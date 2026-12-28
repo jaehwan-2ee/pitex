@@ -1166,6 +1166,7 @@ fn a_read_the_index_cannot_follow_silences_undefined_references() {
         "\\newenvironment{chap}[1]{\\input{chapters/#1}}{}\\begin{chap}{a}\\end{chap}",
         "\\newcommand{\\chap}[1]{\\input{chapters/#1}}\\newcommand{\\all}{\\chap{a}}\\all",
         "\\newcommand{\\chap}[1]{\\input{chapters/#1}}\\csname chap\\endcsname{a}",
+        "\\newcommand{\\chap}[1]{\\input{figs/#1.pdf_tex}\\import{chapters/}{#1}}\\chap{a}",
         // The tested file is not the one read, or the branch runs without it.
         "\\IfFileExists{flag}{\\input{b}}{}",
         "\\IfFileExists{b}{}{\\input{b}}",
@@ -1196,6 +1197,9 @@ fn a_read_the_index_cannot_follow_silences_undefined_references() {
         "\\newcommand{\\tbl}[1]{\\input{t/#1}}\\label{tbl:a}",
         "\\newcommand*\\tbl[1]{\\input{t/#1}}% \\tbl{a}\n\\verb|\\tbl|\\iffalse\\tbl{a}\\fi",
         "\\newenvironment{tbl}{\\input{t/a}}{}\\tbls",
+        // Drawings hold no labels.
+        "\\newcommand{\\incfig}[1]{\\def\\w{1}\\import{./figs/}{#1.pdf_tex}}\\incfig{a}",
+        "\\newcommand{\\plot}[1]{\\input{plots/#1.pgf}}\\plot{a}\\input{plots/b.pgf}",
     ];
     for source in certain {
         assert_eq!(verdicts(&[("main.tex", &format!("{source}\\ref{{gone}}")), chapter]), ["label:gone"], "{source}");

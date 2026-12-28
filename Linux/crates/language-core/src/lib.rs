@@ -1258,7 +1258,7 @@ impl ProjectLanguageIndex {
         // What a build writes or TeX ships, and no label is in.
         let holds_no_label = |target: &str| {
             let name = target.trim_matches('"').rsplit('/').next().unwrap_or("");
-            name.ends_with(".bbl") || name.starts_with("glyphtounicode")
+            name.ends_with(".bbl") || language_parser::is_drawing(name) || name.starts_with("glyphtounicode")
         };
         self.snapshots.iter().any(|(id, snapshot)| {
             let runs = |include: &&IncludeRecord| {
@@ -1947,7 +1947,7 @@ mod language_parser {
                 let definition = &bytes[command_start..index];
                 result.defines_hidden_labels = result.defines_hidden_labels || makes_label(definition, &custom_lists);
                 result.facts.defines_hidden_zref_labels |= runs_any(definition, &["zlabel"]);
-                if runs_any(definition, READERS) && bytes.get(index) != Some(&b'@') {
+                if reads_a_file(definition) && bytes.get(index) != Some(&b'@') {
                     let range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
                     let name = defined_name(&source[name_start + command.len()..index]);
                     if name.is_empty() {
@@ -2754,6 +2754,29 @@ mod language_parser {
         definition.split(|&b| b == b'\\').skip(1).any(|word| {
             let end = word.iter().position(|b| !is_name(b)).unwrap_or(word.len());
             std::str::from_utf8(&word[..end]).is_ok_and(|name| commands.contains(&name))
+        })
+    }
+
+    /// What Inkscape and matplotlib write for `\input`: no label is in it.
+    pub(crate) fn is_drawing(name: &str) -> bool {
+        name.ends_with(".pdf_tex") || name.ends_with(".pgf")
+    }
+
+    /// Whether the text of a definition reads a file that may hold labels, so
+    /// not `\import{figs/}{#1.pdf_tex}`.
+    fn reads_a_file(definition: &[u8]) -> bool {
+        definition.iter().enumerate().filter(|(_, b)| **b == b'\\').any(|(at, _)| {
+            let start = at + 1;
+            let end = start + definition[start..].iter().position(|b| !is_letter(*b) && *b != b'@').unwrap_or(definition.len() - start);
+            let command = std::str::from_utf8(&definition[start..end]).unwrap_or("");
+            if !READERS.contains(&command) {
+                return false;
+            }
+            // `\import` and its kin name a folder first.
+            let has_folder = command.contains("import") || command.ends_with("from");
+            let after = if has_folder { group_after(end, definition).map(|g| g.2) } else { Some(end) };
+            let name = after.and_then(|at| group_after(at, definition)).map(|g| group_text(definition, g.0, g.1));
+            !name.is_some_and(|name| is_drawing(trimmed(&name).trim_matches('"')))
         })
     }
 
