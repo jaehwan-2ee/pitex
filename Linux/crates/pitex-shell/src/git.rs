@@ -868,6 +868,25 @@ fn guard_refusal(
     }
 }
 
+/// `git clean` skips a nested repository and still succeeds, so a Discard that
+/// would leave one behind stops here and says why.
+fn nested_repository_refusal(
+    runner: &GitRunner,
+    root: &str,
+    steps: &[Vec<String>],
+    guard: Option<&git_core::RowGuard>,
+) -> Option<String> {
+    let guard = guard.filter(|guard| guard.is_untracked_folder())?;
+    if !steps.iter().any(|args| args[0] == "clean") {
+        return None;
+    }
+    match runner.output(root, &guard.snapshot_status_args()) {
+        Ok(output) if output.code == 0 => guard.nested_repository_refusal(&output.stdout),
+        Ok(output) => Some(output.error_text()),
+        Err(error) => Some(error),
+    }
+}
+
 /// The steps of Accept Ours/Theirs from the row's unmerged entries now. A read
 /// that failed or no longer lists the conflict is an error, never a deletion.
 fn conflict_steps(
@@ -1710,6 +1729,7 @@ impl WorkspaceModel {
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
             let refusal = guard_refusal(&runner, &root, guard.as_ref())
+                .or_else(|| nested_repository_refusal(&runner, &root, &steps, guard.as_ref()))
                 .or_else(|| confirmed.and_then(|confirmed| confirmed.refusal(&runner, &root, guard.as_ref()?)))
                 .or_else(|| {
                     commit_guard.as_ref().and_then(|(expected, state)| {
@@ -6848,6 +6868,60 @@ mod tests {
         std::fs::write(project.0.join("new.tex"), "new\n").unwrap();
         assert_eq!(changes_row(&project, "new.tex", false, |model, change| model.git_stage(change)), None);
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "M  build/kept.tex\nA  new.tex\n");
+    }
+
+    #[test]
+    fn discard_refuses_a_nested_repository_and_says_why() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "a\n").unwrap();
+        project.commit("base");
+        // One repository is the row itself, one lies deeper in an untracked folder.
+        for nested in ["lib", "outer/inner"] {
+            let nested = project.0.join(nested);
+            std::fs::create_dir_all(&nested).unwrap();
+            run_git(&nested, ["init", "-q"]).unwrap();
+            std::fs::write(nested.join("x.tex"), "x\n").unwrap();
+        }
+        std::fs::write(project.0.join("outer/loose.tex"), "loose\n").unwrap();
+        let confirmed: fn(&mut WorkspaceModel, &GitChange) = |model, change| {
+            let snapshot = model.git_row_snapshot(change).unwrap()();
+            model.git_discard_confirmed(change, Some(snapshot));
+        };
+        for (row, nested) in [("lib/", "'lib/'"), ("outer/", "'outer/inner/'")] {
+            for discard in [confirmed, |model: &mut WorkspaceModel, change: &GitChange| model.git_discard(change)] {
+                let error = changes_row(&project, row, false, discard).unwrap();
+                assert!(error.contains(nested) && error.contains("separate Git repository"), "{error}");
+            }
+        }
+        assert!(project.0.join("lib/x.tex").exists() && project.0.join("lib/.git").exists());
+        assert!(project.0.join("outer/loose.tex").exists() && project.0.join("outer/inner/x.tex").exists());
+        // Without a repository inside, the folder still goes.
+        std::fs::remove_dir_all(project.0.join("outer/inner")).unwrap();
+        assert_eq!(changes_row(&project, "outer/", false, confirmed), None);
+        assert!(!project.0.join("outer").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_rows_find_a_nested_repository_and_a_deleted_side() {
+        let project = conflicted_project(true);
+        let nested = project.0.join("lib");
+        std::fs::create_dir(&nested).unwrap();
+        run_git(&nested, ["init", "-q"]).unwrap();
+        let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
+        let root = project.0.to_str().unwrap();
+        let (status, lib) = listed_row(&project, "lib/", false);
+        let guard = git_core::row_guard(&lib, &status);
+        let refusal = nested_repository_refusal(&remote, root, &git_core::discard_steps(&lib), Some(&guard));
+        assert!(refusal.unwrap().contains("separate Git repository"));
+        let (status, change) = listed_row(&project, "main.tex", false);
+        let guard = git_core::row_guard(&change, &status);
+        for step in conflict_steps(&remote, root, &guard, "main.tex", false).unwrap() {
+            remote.run(root, &step).unwrap();
+        }
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "D  main.tex\n?? lib/\n");
+        let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
     }
 
     #[test]

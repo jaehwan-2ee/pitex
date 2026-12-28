@@ -450,6 +450,24 @@ impl RowGuard {
         args
     }
 
+    /// Whether the row is a wholly untracked folder, which may hold a nested
+    /// repository.
+    pub fn is_untracked_folder(&self) -> bool {
+        is_untracked_folder(&self.row)
+    }
+
+    /// The error for Discard when `snapshot_status_args` output lists a nested
+    /// repository, the only untracked entry it prints as `dir/`. `git clean`
+    /// skips one without failing, and nothing here may delete its history.
+    pub fn nested_repository_refusal(&self, raw: &[u8]) -> Option<String> {
+        let nested = porcelain_records_bytes(raw).find_map(|field| field.strip_prefix(b"?? ").filter(|path| path.ends_with(b"/")))?;
+        Some(format!(
+            "Cannot discard '{}': '{}' is a separate Git repository. Manage it on its own; nothing was changed.",
+            self.row.path,
+            String::from_utf8_lossy(nested)
+        ))
+    }
+
     pub fn snapshot_index_args(&self) -> Vec<String> {
         let mut args: Vec<String> = ["ls-files", "--stage", "-z", "--"].map(String::from).to_vec();
         args.extend(self.names().map(|name| literal_pathspec(name)));
