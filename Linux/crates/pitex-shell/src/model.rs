@@ -3521,6 +3521,8 @@ impl QuoteLevel<'_> {
         use crate::compat::WindowsShell;
         let mut text = match self.open {
             Some(quote) => WorkspaceModel::shell_quote_inside(self.shell, quote, value),
+            // The `"` of a cmd.exe string do not get through WSL: only where needed.
+            None if self.shell == "cmd" && value.chars().all(|c| c.is_alphanumeric() || "/._-+:@".contains(c)) => value.to_string(),
             None => WorkspaceModel::shell_quote(self.shell, value),
         };
         let dialect = |shell| crate::compat::windows_shell(Some(shell));
@@ -8943,7 +8945,7 @@ impl WorkspaceModel {
             } else if level.open == Some(ch) {
                 level.open = None;
             } else if level.open.is_none() && quotes.contains(&ch) {
-                if let Some(shell) = Self::command_string_shell(&level.before, level.shell) {
+                if let Some(shell) = Self::command_string_shell(&level.before, level.shell, ch) {
                     // `bash -c "latexmk {file}"`: the inner shell needs quotes of its own.
                     let mut layers = level.layers.clone();
                     layers.push((ch, level.shell));
@@ -8958,24 +8960,28 @@ impl WorkspaceModel {
         result
     }
 
-    /// The shell that runs the string a quote opens after `before`, a command
+    /// The shell that runs the string `quote` opens after `before`, a command
     /// line of `shell`: `bash -lc "…"`, `cmd /c "…"`, `eval "…"` or latexmk's
     /// `-pdflatex="…"`. None for any other quote.
-    fn command_string_shell<'a>(before: &str, shell: &'a str) -> Option<&'a str> {
+    fn command_string_shell<'a>(before: &str, shell: &'a str, quote: char) -> Option<&'a str> {
         /// Commands that run the command after them.
         const PREFIXES: [&str; 16] =
             ["env", "exec", "command", "nohup", "nice", "time", "timeout", "sudo", "stdbuf", "{", "!", "if", "then", "else", "do", "while"];
         let (quotes, escape) = quote_rules(shell);
-        // The words of the command under way, and whether each has a quote.
+        // The words, and whether each has a quote.
         let mut words: Vec<(String, bool)> = Vec::new();
+        // Where the command under way starts in them.
+        let mut start = 0;
         let mut word: Option<(String, bool)> = None;
         let mut open: Option<char> = None;
         let mut chars = before.chars().peekable();
         while let Some(ch) = chars.next() {
             let literal = (Some(ch) == escape && open != Some('\''))
-                .then(|| chars.next_if(|next| *next == ' ' || Some(*next) == escape || quotes.contains(next)))
+                .then(|| chars.next_if(|next| matches!(next, ' ' | '\n') || Some(*next) == escape || quotes.contains(next)))
                 .flatten();
-            if let Some(next) = literal {
+            if literal == Some('\n') {
+                // The command goes on in the next line.
+            } else if let Some(next) = literal {
                 word.get_or_insert_with(Default::default).0.push(next);
             } else if open == Some(ch) {
                 open = None;
@@ -8985,14 +8991,24 @@ impl WorkspaceModel {
             } else if open.is_none() && matches!(ch, ' ' | '\t') {
                 words.extend(word.take());
             } else if open.is_none() && ";|&(\n".contains(ch) {
-                words.clear();
-                word = None;
+                words.extend(word.take());
+                start = words.len();
             } else {
                 word.get_or_insert_with(Default::default).0.push(ch);
             }
         }
         if let Some((word, _)) = word {
-            return (word.starts_with('-') && word.ends_with("latex=")).then_some(shell);
+            if !word.starts_with('-') || !word.ends_with("latex=") {
+                return None;
+            }
+            // latexmk runs it, on Windows with cmd.exe whatever shell started latexmk.
+            use crate::compat::WindowsShell;
+            return Some(match crate::compat::windows_shell(Some(shell)) {
+                WindowsShell::PowerShell if cfg!(windows) => "cmd",
+                WindowsShell::Posix if cfg!(windows) && quote == '\'' => "cmd",
+                WindowsShell::PowerShell => "sh",
+                _ => shell,
+            });
         }
         let last = words.pop()?.0.to_ascii_lowercase();
         if matches!(last.as_str(), "eval" | "iex") {
@@ -9003,31 +9019,38 @@ impl WorkspaceModel {
         if !is_flag {
             return None;
         }
-        words.iter().enumerate().find_map(|(at, (word, is_quoted))| {
+        words.iter().enumerate().rev().find_map(|(at, (word, is_quoted))| {
             let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
             let name = name.strip_suffix(".exe").unwrap_or(&name);
             let is_posix = matches!(name, "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish");
             if !is_posix && !matches!(name, "cmd" | "pwsh" | "powershell") {
                 return None;
             }
-            // A quoted word can be any argument: it must stand where a command does.
-            let first = words[..at].iter().find(|(word, _)| word.starts_with('-') || !word.contains('='));
-            if *is_quoted && (escape.is_none() || first.is_some_and(|(word, _)| !PREFIXES.contains(&word.as_str()))) {
-                return None;
-            }
-            // `bash build.sh -c "…"`: the flag is the script's.
-            let options = &words[at + 1..];
-            let is_script = |n: usize| {
-                let takes_value = n > 0 && (options[n - 1].0.starts_with("--") || options[n - 1].0.ends_with(['o', 'O']));
-                !options[n].0.starts_with(['-', '+']) && !takes_value
-            };
-            if is_posix && (0..options.len()).any(is_script) {
-                return None;
+            // A quoted word can be any argument: it must stand where a command
+            // does. A bare name counts anywhere (`docker run --entrypoint sh
+            // image -c "…"`): a shell missed here would run a file name as code.
+            if *is_quoted {
+                if escape.is_none() || at < start {
+                    return None;
+                }
+                let first = words[start..at].iter().find(|(word, _)| word.starts_with('-') || !word.contains('='));
+                if first.is_some_and(|(word, _)| !PREFIXES.contains(&word.as_str())) {
+                    return None;
+                }
+                // `"bash" build.sh -c "…"`: the flag is the script's.
+                let options = &words[at + 1..];
+                let is_script = |n: usize| {
+                    let takes_value = n > 0 && (options[n - 1].0.starts_with("--") || options[n - 1].0.ends_with(['o', 'O']));
+                    !options[n].0.starts_with(['-', '+', '$']) && !takes_value
+                };
+                if is_posix && (0..options.len()).any(is_script) {
+                    return None;
+                }
             }
             Some(match name {
                 // cmd.exe has one kind of quote for every program.
                 _ if escape.is_none() => shell,
-                "cmd" => shell,
+                "cmd" => "cmd",
                 "pwsh" | "powershell" => "pwsh",
                 _ => "sh",
             })
@@ -13089,14 +13112,65 @@ mod wave2a_fixes {
             for (template, expected) in [
                 ("printf '%s\\n' \"bash\" -c \"{outdir}/a\"", vec!["bash", "-c", "my dir/a"]),
                 ("printf '%s\\n' '/bin/bash' -c '{outdir}/a'", vec!["/bin/bash", "-c", "my dir/a"]),
-                ("bash -c true; printf '%s\\n' -c \"{outdir}/a\"", vec!["-c", "my dir/a"]),
+                ("\"bash\" -c true; printf '%s\\n' -c \"{outdir}/a\"", vec!["-c", "my dir/a"]),
                 ("printf '%s\\n' \"a bash\" -c \"{outdir}/a\" '{outdir}/b'", vec!["a bash", "-c", "my dir/a", "my dir/b"]),
             ] {
                 assert_eq!(live_arguments(shell, "my dir/main.tex", "my dir", template), expected, "{template}");
             }
         }
-        let script = WorkspaceModel::substitute_placeholders_for_source("a.tex", "bash build.sh -c \"{outdir}/a\"", "my dir", "/bin/sh", true);
-        assert_eq!(script, "bash build.sh -c \"\"'my dir'\"/a\"");
+        let script = WorkspaceModel::substitute_placeholders_for_source("a.tex", "\"bash\" build.sh -c \"{outdir}/a\"", "my dir", "/bin/sh", true);
+        assert_eq!(script, "\"bash\" build.sh -c \"\"'my dir'\"/a\"");
+    }
+
+    /// A bare shell name counts wherever it stands: missing one would run a file name as code.
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_shell_name_before_other_words_still_opens_a_command_string() {
+        let run = "() { while [ $# -gt 0 ]; do case $1 in --entrypoint) p=$2; shift 2;; image) shift; break;; *) shift;; esac; done; \"$p\" \"$@\"; }";
+        for shell in REAL_SHELLS {
+            for name in ["my paper", "a; touch ran; b", "it's $(touch ran)"] {
+                let (file, folder) = (format!("{name}.tex"), format!(".pitex-live/{name}"));
+                for start in [
+                    &format!("docker{run}\ndocker run --rm --entrypoint sh image -c"),
+                    "bash $UNSET_OPTIONS -c",
+                    "\"bash\" $UNSET_OPTIONS -c",
+                    "bash 2>&1 -c",
+                    "bash \\\n -c",
+                    "\"bash\" \\\n -c \\\n",
+                ] {
+                    let template = format!("{start} \"printf '%s\\n' {{outdir}} {{file}}\"");
+                    assert_eq!(live_arguments(shell, &file, &folder, &template), [folder.as_str(), &file], "{shell} {template}");
+                }
+            }
+        }
+    }
+
+    /// cmd.exe knows only `"`, also in a string that another shell reads first.
+    #[test]
+    fn a_string_for_cmd_gets_the_quotes_of_cmd() {
+        let line = |shell: &str, source: &str, template: &str, quoted: bool| {
+            WorkspaceModel::substitute_placeholders_for_source(source, template, "my dir", shell, quoted)
+        };
+        for shell in ["pwsh", "powershell.exe", "wsl.exe"] {
+            for quoted in [true, false] {
+                assert_eq!(
+                    line(shell, "my paper.tex", "cmd /c 'latexmk -outdir=\"{outdir}\" \"{file}\"'", quoted),
+                    "cmd /c 'latexmk -outdir=\"my dir\" \"my paper.tex\"'"
+                );
+            }
+            assert_eq!(line(shell, "R & P.tex", "cmd /c 'latexmk {file}'", true), "cmd /c 'latexmk \"R & P.tex\"'");
+            assert_eq!(line(shell, "논문.tex", "cmd.exe /c 'latexmk {file}'", true), "cmd.exe /c 'latexmk 논문.tex'");
+        }
+        assert_eq!(line("pwsh", "it's (1).tex", "cmd /c 'latexmk {file}'", true), "cmd /c 'latexmk \"it''s (1).tex\"'");
+        assert_eq!(line("pwsh", "my paper.tex", "cmd /c \"latexmk {file}\"", true), "cmd /c \"latexmk `\"my paper.tex`\"\"");
+        // The nearest shell is the one that reads the string.
+        assert_eq!(line("pwsh", "my paper.tex", "cmd /c dir; bash -c \"latexmk {file}\"", true), "cmd /c dir; bash -c \"latexmk 'my paper.tex'\"");
+        // latexmk runs its own commands with cmd.exe on Windows and with sh elsewhere.
+        let template = "latexmk -pdflatex='pdflatex -output-directory=\"{outdir}\" %O %S'";
+        for (shell, posix) in [("pwsh", "''my dir''"), (r"C:\Git\bin\bash.exe", "'\\''my dir'\\''")] {
+            let value = if cfg!(windows) { "\"my dir\"" } else { posix };
+            assert_eq!(line(shell, "a.tex", template, true), template.replace("\"{outdir}\"", value), "{shell}");
+        }
     }
 
     /// Git Bash from PowerShell, by a bare name and by a quoted path.
