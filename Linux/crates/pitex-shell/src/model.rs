@@ -1357,21 +1357,17 @@ macro_rules! addplot {
     };
 }
 
-/// etoolbox's tests, which take their branches as arguments and end without
-/// a `\fi`. Any other `\if…` word may be a real conditional.
+/// etoolbox's other tests, which take their branches as arguments and end
+/// without a `\fi`. A paper may give a real conditional one of these names.
 const ETOOLBOX_TESTS: &[&str] = &[
-    "ifblank", "ifbool", "ifboolexpe", "ifboolexpr", "ifcscounter", "ifcsdef", "ifcsdimen", "ifcsempty",
+    "ifboolexpe", "ifboolexpr", "ifcscounter", "ifcsdef", "ifcsdimen", "ifcsempty",
     "ifcsequal", "ifcslength", "ifcsltxprotect", "ifcsmacro", "ifcsparam", "ifcsprefix", "ifcsprotected",
     "ifcsstrequal", "ifcsstring", "ifcsundef", "ifcsvoid", "ifdef", "ifdefcounter", "ifdefdimen", "ifdefempty",
     "ifdefequal", "ifdeflength", "ifdefltxprotect", "ifdefmacro", "ifdefparam", "ifdefprefix", "ifdefprotected",
     "ifdefstrequal", "ifdefstring", "ifdefvoid", "ifdimcomp", "ifdimequal", "ifdimgreater", "ifdimless",
     "ifinlist", "ifinlistcs", "ifltxcounter", "ifnumcomp", "ifnumequal", "ifnumgreater", "ifnumless", "ifnumodd",
-    "ifpatchable", "ifrmnum", "ifstrempty", "ifstrequal", "iftoggle", "ifundef",
+    "ifpatchable", "ifrmnum", "ifundef",
 ];
-
-/// The name a `tcblisting` that runs its body gets in the export's own view of
-/// a source, as long as the real one, so that the lexer reads that body.
-const RUNNING_LISTING: &str = "tcbl!sting";
 
 #[derive(Clone)]
 pub struct TeXProjectResolver {
@@ -1956,9 +1952,11 @@ impl TeXProjectResolver {
         // Each source with the directories its names are looked up in. The
         // import package puts the import path first, then the importing
         // file's directories, so `dirs[0]` is the path `\subimport` extends.
-        let mut queue = vec![(main.clone(), vec![base.clone()])];
+        // A `tcblisting` body the build may run is a source of its own, with the
+        // index of the one that shows it, so what it shows changes nothing there.
+        let mut queue = vec![(main.clone(), vec![base.clone()], None::<(usize, String)>)];
         let mut seen = HashSet::from([(main.clone(), Self::canonical(&base))]);
-        let mut sources: Vec<(PathBuf, Vec<PathBuf>, std::sync::Arc<SnapshotScan>)> = Vec::new();
+        let mut sources: Vec<(PathBuf, Vec<PathBuf>, std::sync::Arc<SnapshotScan>, usize)> = Vec::new();
         // Every name a source is read by: two links to one file are two inputs.
         let mut source_names = vec![main.clone()];
         let mut checked: Vec<PathBuf> = Vec::new();
@@ -1996,7 +1994,14 @@ impl TeXProjectResolver {
         let mut dynamic: Vec<(String, Option<String>, bool)> = Vec::new();
         let mut texts: Vec<(String, bool)> = Vec::new();
 
-        while let Some((file, dirs)) = queue.pop() {
+        // `\jobname` is the main file's name. The paper's own `.bbl` stays as
+        // written: the export picks and refreshes that one itself.
+        let job = main.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let in_job = |name: &str| {
+            if name.contains("\\jobname.bbl") { name.to_string() } else { name.replace("\\jobname", &job) }
+        };
+
+        while let Some((file, dirs, shown)) = queue.pop() {
             let mut lookup = dirs.clone();
             lookup.extend(file.parent().map(Path::to_path_buf));
             let Some((parsed, scan)) = self
@@ -2007,6 +2012,17 @@ impl TeXProjectResolver {
                     unreadable_sources.push(file);
                 }
                 continue;
+            };
+            let (parsed, scan) = match &shown {
+                None => (parsed, scan),
+                Some((_, body)) => {
+                    let id = index_source_id(&file);
+                    let Ok(parsed) = LanguageFileSnapshot::parse_structure(&id, 0, body, TeXDialect::Latex) else {
+                        continue;
+                    };
+                    let scan = Self::build_snapshot_scan(&parsed.source);
+                    (std::sync::Arc::new(parsed), std::sync::Arc::new(scan))
+                }
             };
             // Navigation keeps all links; export scans only the active text
             // so existing private files inside `\iffalse ... \fi` never enter
@@ -2020,65 +2036,72 @@ impl TeXProjectResolver {
                 &dirs,
                 &lookup,
                 root,
-                file == main,
+                file == main && shown.is_none(),
             ));
             let active_source = Self::blank_inactive(&parsed.source, &inactive);
-            let active_source = Self::name_running_listings(active_source);
-            let runs_listing = active_source.contains(RUNNING_LISTING);
-            let active_scan = if inactive.is_empty() && seeded_verbatim.is_empty() && !runs_listing {
+            let active_scan = if inactive.is_empty() && seeded_verbatim.is_empty() {
                 scan
             } else {
                 std::sync::Arc::new(Self::build_snapshot_scan_with(&active_source, seeded_verbatim))
             };
             let is_style =
                 file.extension().is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
-            sources.push((file.clone(), dirs.clone(), active_scan.clone()));
-            let index = sources.len() - 1;
+            let index = sources.len();
+            let owner = shown.as_ref().map_or(index, |(owner, _)| *owner);
+            sources.push((file.clone(), dirs.clone(), active_scan.clone(), owner));
+            for (at, mut body) in Self::running_listings(&active_source, seeded_verbatim) {
+                if let Some(scope) = Self::scope_at(&active_scan.graphics_path_decls, at) {
+                    let paths = active_scan.graphics_path_decls[scope].1.join("}{");
+                    body.insert_str(0, &format!("\\graphicspath{{{{{paths}}}}}\n"));
+                }
+                queue.push((file.clone(), dirs.clone(), Some((index, body))));
+            }
             graphics_scopes.extend(
                 active_scan
                     .graphics_path_decls
                     .iter()
-                    .map(|(_, decl)| (index, decl.clone())),
+                    .map(|(_, decl)| (owner, decl.clone())),
             );
             let mut push = |target: PathBuf, dirs: Vec<PathBuf>| {
                 if !source_names.contains(&target) {
                     source_names.push(target.clone());
                 }
                 if seen.insert((Self::canonical(&target), Self::canonical(&dirs[0]))) {
-                    queue.push((target, dirs));
+                    queue.push((target, dirs, None));
                 }
             };
             // The commands the build runs, at their offsets: no comment,
             // verbatim body, inline literal argument, or inactive `\iffalse`
             // branch names an exported file.
             let stripped = Self::blank_inert_with_custom_verbatim(&active_source, seeded_verbatim);
-            for env in Self::custom_verbatim_envs(&stripped, &mut examples) {
-                if !custom_verbatim.contains(&env) {
-                    custom_verbatim.push(env);
+            if shown.is_none() {
+                for env in Self::custom_verbatim_envs(&stripped, &mut examples) {
+                    if !custom_verbatim.contains(&env) {
+                        custom_verbatim.push(env);
+                    }
                 }
             }
-            if includeonly.is_none() {
+            if includeonly.is_none() && shown.is_none() {
                 includeonly = Self::captures(r"\\includeonly\s*\{([^}]*)\}", &stripped).pop().map(|list| {
                     list.split(',').map(Self::include_name).collect()
                 });
             }
             // Where a use may not run, so the file it names may be absent.
             let mut unsure = Self::conditional_ranges(&stripped, &lookup);
-            // A tcolorbox style or `\tcbset` may still make an example only print.
-            let mut listing_bodies = Vec::new();
-            for env in seeded_examples.iter().map(String::as_str).chain([RUNNING_LISTING]) {
-                let end = format!("\\end{{{}}}", if env == RUNNING_LISTING { "tcblisting" } else { env });
+            for env in seeded_examples {
+                let end = format!("\\end{{{env}}}");
                 for (at, _) in stripped.match_indices(&format!("{{{env}}}")) {
                     if !stripped[..at].trim_end_matches([' ', '\t']).ends_with("\\begin") {
                         continue;
                     }
                     let body = at..stripped[at..].find(&end).map_or(stripped.len(), |n| at + n);
                     example_bodies.push_str(&stripped[body.clone()]);
-                    if env == RUNNING_LISTING {
-                        listing_bodies.push(body.clone());
-                    }
                     unsure.push(body);
                 }
+            }
+            // A tcolorbox style or `\tcbset` may still make a listing only print.
+            if shown.is_some() {
+                unsure.push(0..stripped.len());
             }
             let runs = |at: usize| !unsure.iter().any(|r| r.contains(&at));
             let in_inactive = |at: usize| {
@@ -2090,8 +2113,7 @@ impl TeXProjectResolver {
             };
             // A file `\IfFileExists` tests may be absent on purpose.
             for found in conditional.captures_iter(&stripped) {
-                let name = found[2].trim();
-                if let Some(target) = Self::find_named(&lookup, name, "tex") {
+                if let Some(target) = Self::find_named(&lookup, &in_job(found[2].trim()), "tex") {
                     if found.get(1).is_some() {
                         push(target, dirs.clone());
                     } else {
@@ -2121,15 +2143,6 @@ impl TeXProjectResolver {
                     Some((inc.target.clone(), dirs.clone(), runs(at) && !skipped))
                 })
                 .collect();
-            // The parser takes the body of a `tcblisting` as printed only.
-            if !listing_bodies.is_empty() {
-                required.extend(
-                    Self::captures_at(r"\\(?:input|include)\s*\{([^}]+)\}", &stripped)
-                        .into_iter()
-                        .filter(|(at, _)| listing_bodies.iter().any(|body| body.contains(at)))
-                        .map(|(_, name)| (name, dirs.clone(), false)),
-                );
-            }
             // `\subfileinclude` runs `\include`, which `\includeonly` can skip.
             required.extend(
                 Self::captures_at(r"\\subfileinclude\s*\{([^}]+)\}", &stripped)
@@ -2180,8 +2193,31 @@ impl TeXProjectResolver {
                     _ => {}
                 }
             }
-            for (at, label) in Self::dynamic_readers(&stripped) {
-                if runs(at) {
+            // animate's timeline names files of its own.
+            for (at, name) in Self::captures_at(
+                r"\\(?:animategraphics|begin\s*\{animateinline\})\s*\[(?:[^\[\]{}]|\{[^{}]*\})*?\btimeline\s*=\s*\{?([^,\[\]{}]+)",
+                &stripped,
+            ) {
+                let plain = in_job(&name);
+                let ext = Path::new(&plain).extension().and_then(|e| e.to_str()).unwrap_or("");
+                if let Some(target) = Self::find_named(&lookup, &plain, ext) {
+                    checked.push(target);
+                } else if runs(at) {
+                    dynamic.push((format!("timeline={name}"), Self::enclosing_macro(&stripped, at), is_style));
+                }
+            }
+            for (at, label, names) in Self::dynamic_readers(&stripped) {
+                let ext = if Self::reads_database(&label) { "bib" } else { "tex" };
+                let targets: Option<Vec<PathBuf>> =
+                    names.iter().map(|name| Self::find_named(&lookup, &in_job(name), ext)).collect();
+                if let Some(targets) = targets {
+                    // The parser names no `\input{\jobname-x}`, so follow it here.
+                    if ["\\input{", "\\include{"].iter().any(|command| label.starts_with(command)) {
+                        targets.into_iter().for_each(|target| push(target, dirs.clone()));
+                    } else {
+                        checked.extend(targets);
+                    }
+                } else if runs(at) {
                     dynamic.push((label, Self::enclosing_macro(&stripped, at), is_style));
                 }
             }
@@ -2198,7 +2234,8 @@ impl TeXProjectResolver {
                     .map(|(at, name)| (name, dirs.clone(), runs(at))),
             );
             for found in import.captures_iter(&stripped) {
-                let (path, name) = (Path::new(found[2].trim()), found[3].trim());
+                let (path, name) = (in_job(found[2].trim()), found[3].trim());
+                let path = Path::new(&path);
                 let from = if found.get(1).is_some() { &dirs[0] } else { &base };
                 // TeX itself stops at 15 nested files.
                 if dirs.len() < 15 {
@@ -2211,7 +2248,7 @@ impl TeXProjectResolver {
                 }
             }
             for (name, dirs, must) in required {
-                if let Some(target) = Self::find_named(&lookup, &name, "tex") {
+                if let Some(target) = Self::find_named(&lookup, &in_job(&name), "tex") {
                     push(target, dirs);
                 } else if must && is_absent(&name) {
                     let name = Self::tex_file_name(&name);
@@ -2234,7 +2271,7 @@ impl TeXProjectResolver {
                     } else {
                         ext
                     };
-                    if let Some(target) = Self::find_named(&lookup, &name, ext) {
+                    if let Some(target) = Self::find_named(&lookup, &in_job(&name), ext) {
                         listings.push(target.clone());
                         checked.push(target);
                     } else if runs(at) && is_absent(&name) {
@@ -2312,14 +2349,34 @@ impl TeXProjectResolver {
                 page_figures.push((index, name, scope, None, found.then(String::new)));
             }
         }
-        // A macro no source uses reads nothing. A package reads its own parts in
-        // TeX's tree this way (`\input{size1\@ptsize.clo}`), so in a style only a
+        let aliases: Vec<(String, String)> = {
+            let copy = regex::Regex::new(r"\\let\s*\\([A-Za-z@]+)\s*=?\s*\\([A-Za-z@]+)").unwrap();
+            texts
+                .iter()
+                .flat_map(|(text, _)| copy.captures_iter(text).map(|c| (c[1].to_string(), c[2].to_string())))
+                .collect()
+        };
+        // A macro no source uses, itself or by a `\let` copy, reads nothing.
+        // A package reads its own parts in TeX's tree this way (`\input{size1\@ptsize.clo}`), so in a style only a
         // name with a folder, or a macro the paper itself uses, is the project's.
         let mut unresolved: Vec<String> = Vec::new();
         for (label, holder, in_style) in dynamic {
             let own = !in_style || label.contains('/') && !label.contains('@');
             let used = holder.map_or(own, |name| {
-                texts.iter().any(|(text, is_style)| (own || !is_style) && Self::uses_macro(text, &name))
+                let mut names = vec![name];
+                let mut next = 0;
+                while let Some(name) = names.get(next).cloned() {
+                    if texts.iter().any(|(text, is_style)| (own || !is_style) && Self::uses_macro(text, &name)) {
+                        return true;
+                    }
+                    for (alias, target) in &aliases {
+                        if *target == name && !names.contains(alias) {
+                            names.push(alias.clone());
+                        }
+                    }
+                    next += 1;
+                }
+                false
             });
             if used && !unresolved.contains(&label) {
                 unresolved.push(label);
@@ -2347,7 +2404,7 @@ impl TeXProjectResolver {
         // it, the order of expansion decides, so each one is tried: every
         // file a build could pick ships.
         let unscoped = Vec::new();
-        for (index, (file, dirs, scan)) in sources.iter().enumerate() {
+        for (index, (file, dirs, scan, owner)) in sources.iter().enumerate() {
             let parent = file.parent().unwrap_or(&base);
             for (name, ext) in &scan.extra_links {
                 if !ext.eq_ignore_ascii_case("tex") {
@@ -2373,7 +2430,7 @@ impl TeXProjectResolver {
                 };
                 let mut scopes: Vec<&Vec<String>> = match scope {
                     Some(own) => std::iter::once(&scan.graphics_path_decls[own].1)
-                        .chain(graphics_scopes.iter().filter(|(source, _)| *source != index).map(|(_, d)| d))
+                        .chain(graphics_scopes.iter().filter(|(source, _)| source != owner).map(|(_, d)| d))
                         .collect(),
                     None => graphics_scopes.iter().map(|(_, d)| d).collect(),
                 };
@@ -2403,6 +2460,7 @@ impl TeXProjectResolver {
                         unresolved.push(label.clone());
                     }
                 } else if !found
+                    && *owner == index
                     && !missing_figures.contains(name)
                     && !example_bodies.contains(&format!("{{{name}}}"))
                     && !(is_style && name.contains(['#', '\\']))
@@ -2619,26 +2677,41 @@ impl TeXProjectResolver {
             .collect()
     }
 
-    /// `source` with each `tcblisting` that also runs its body renamed to
-    /// `RUNNING_LISTING`. Only `listing only` just prints it.
-    fn name_running_listings(source: std::borrow::Cow<'_, str>) -> std::borrow::Cow<'_, str> {
+    /// The body of each `tcblisting` in `source` that may also run, with the
+    /// offset of its `\begin`. Only `listing only` just prints it.
+    fn running_listings(source: &str, extra_verbatim: &[String]) -> Vec<(usize, String)> {
+        const END: &str = "\\end{tcblisting}";
+        let mut bodies = Vec::new();
         if !source.contains("{tcblisting}") {
-            return source;
+            return bodies;
         }
         let begin = regex::Regex::new(r"\\begin[ \t]*\{tcblisting\}").unwrap();
-        let mut named = source.to_string();
-        for found in begin.find_iter(&source) {
-            let options = Self::group_at(&source, found.end()).map(|(inner, _)| inner);
-            if options.is_some_and(|inner| !language_core::blank_inert(&source[inner]).contains("listing only")) {
-                named.replace_range(found.end() - 1 - RUNNING_LISTING.len()..found.end() - 1, RUNNING_LISTING);
+        // The text since the last listing: does it print or comment out this one?
+        let mut from = 0;
+        for found in begin.find_iter(source) {
+            if found.start() < from {
+                continue;
+            }
+            let before = format!("{}\\begin", &source[from..found.start()]);
+            if !Self::blank_inert_with_custom_verbatim(&before, extra_verbatim).ends_with("\\begin") {
+                continue;
+            }
+            let end = source[found.end()..].find(END).map_or(source.len(), |n| found.end() + n);
+            from = (end + END.len()).min(source.len());
+            let inside = &source[found.end()..end];
+            let blanked = language_core::blank_inert(inside);
+            if let Some((options, body)) = Self::group_at(&blanked, 0) {
+                if !blanked[options].contains("listing only") {
+                    bodies.push((found.start(), inside[body..].to_string()));
+                }
             }
         }
-        std::borrow::Cow::Owned(named)
+        bodies
     }
 
     /// The commands of the blanked `source` that read a file whose name holds a
-    /// macro or an argument, each as (offset, command and names).
-    fn dynamic_readers(source: &str) -> Vec<(usize, String)> {
+    /// macro or an argument, each as (offset, command and names, files).
+    fn dynamic_readers(source: &str) -> Vec<(usize, String, Vec<String>)> {
         thread_local! {
             static READERS: Vec<(regex::Regex, usize, bool)> = [
                 (r"\\(?:input|include|subfile|subfileinclude)\b", 1, false),
@@ -2652,6 +2725,7 @@ impl TeXProjectResolver {
                     false,
                 ),
                 (concat!(r"\\inputminted", listing_options!(), r"\s*\{[^{}]*\}"), 1, false),
+                (r"\\(?:bibliography\b|addbibresource\b(?:\s*\[[^\]]*\])?)", 1, false),
                 (r"\\(?:pgfplotstable(?:typeset|read)|csv(?:autotabular|reader))\*?(?:\s*\[[^\]]*\])?", 1, true),
                 (concat!(addplot!(), "(?:table|file)", plot_options!(), r"(?:\s*from)?"), 1, true),
                 (concat!(r"\\DTLload(?:raw)?db", plot_options!(), r"\s*\{[^{}]*\}"), 1, true),
@@ -2682,7 +2756,13 @@ impl TeXProjectResolver {
                         && !names.contains(char::is_whitespace)
                         && names.contains(['/', '.', '#']);
                     if is_dynamic(&names) && (!data || is_path) {
-                        reads.push((found.start(), label));
+                        // An `\import` folder ends in `/`; `\bibliography` takes a list.
+                        let files = if Self::reads_database(&label) {
+                            names.split(',').map(|name| name.trim().to_string()).collect()
+                        } else {
+                            vec![names]
+                        };
+                        reads.push((found.start(), label, files));
                     }
                 }
             }
@@ -2691,11 +2771,16 @@ impl TeXProjectResolver {
             for found in plain.captures_iter(source) {
                 let at = found.get(0).map_or(0, |m| m.start());
                 if is_dynamic(&found[1]) && !Self::is_only_named(source, at) {
-                    reads.push((at, format!("\\input {}", found[1].trim())));
+                    reads.push((at, format!("\\input {}", found[1].trim()), vec![found[1].trim().to_string()]));
                 }
             }
         });
         reads
+    }
+
+    /// Whether `label`, one of `unresolved`, reads a bibliography database.
+    pub(crate) fn reads_database(label: &str) -> bool {
+        label.starts_with("\\bibliography{") || label.starts_with("\\addbibresource{")
     }
 
     /// Whether the control word at `at` is only defined, copied or compared there.
@@ -2713,19 +2798,21 @@ impl TeXProjectResolver {
     fn enclosing_macro(source: &str, at: usize) -> Option<String> {
         thread_local! {
             static DEFINITION: regex::Regex = regex::Regex::new(
-                r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|(?:New|Renew|Provide|Declare)DocumentCommand|[egx]?def)\b\*?\s*(?:\{\s*)?\\([A-Za-z@]+)(?:\s*\})?"
+                r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|((?:New|Renew|Provide|Declare)DocumentCommand)|([egx]?def))\b\*?\s*(?:\{\s*)?\\([A-Za-z@]+)(?:\s*\})?(?:\s*\[(?:[^\[\]{}]|\{[^{}]*\})*\])*"
             ).unwrap();
         }
         DEFINITION.with(|definition| {
             let mut holder = None;
             for found in definition.captures_iter(&source[..at]) {
-                let end = found.get(0).map_or(0, |m| m.end());
-                // The body, after any argument text or `{specification}`.
-                let Some(open) = source[end..].find('{') else { continue };
-                let first = Self::group_at(source, end + open);
-                let second = first.as_ref().and_then(|(_, after)| Self::group_at(source, *after));
-                if [first, second].into_iter().flatten().any(|(inner, _)| inner.contains(&at)) {
-                    holder = Some(found[1].to_string());
+                let mut open = found.get(0).map_or(0, |m| m.end());
+                // The body follows a `\def`'s argument text or a `{specification}`.
+                if found.get(2).is_some() {
+                    open += source[open..].find('{').unwrap_or(0);
+                } else if found.get(1).is_some() {
+                    open = Self::group_at(source, open).map_or(open, |(_, after)| after);
+                }
+                if Self::group_at(source, open).is_some_and(|(body, _)| body.contains(&at)) {
+                    holder = Some(found[3].to_string());
                 }
             }
             holder
@@ -2757,6 +2844,12 @@ impl TeXProjectResolver {
             r"|(ifx)\s*(?:\\csname[^{}\r\n]*?\\endcsname|\\[A-Za-z@]+)(?:\s*\\(?:if|fi)[A-Za-z@]*)?",
             r"|([A-Za-z@]+))",
         ))
+        .unwrap();
+        // What etoolbox's tests take: names, then groups. A conditional of the
+        // same name, which a local package may declare, has none after it.
+        let branches = regex::Regex::new(
+            r"^(?:\s*\\[A-Za-z@]+)*\s*\{(?:\\(?s:.)|[^{}\\]|\{(?:\\(?s:.)|[^{}\\]|\{(?:\\(?s:.)|[^{}\\])*\})*\})*\}\s*\{"
+        )
         .unwrap();
         let bytes = source.as_bytes();
         let (mut depth, mut begun, mut end, mut at) = (0usize, false, None, 0);
@@ -2791,8 +2884,14 @@ impl TeXProjectResolver {
                             None => match found.get(3).or(found.get(4)).or(found.get(5)).map_or("", |word| word.as_str()) {
                                 "fi" => ifs = ifs.saturating_sub(1),
                                 // `\iff` is a symbol, `\ifthenelse{…}{…}{…}` has no `\fi`.
-                                word if (matches!(word, "iff" | "ifthenelse") || ETOOLBOX_TESTS.contains(&word))
-                                    && !source.contains(&format!("\\newif\\{word}")) => {}
+                                word if (matches!(
+                                    word,
+                                    "iff" | "ifthenelse" | "iftoggle" | "ifbool" | "ifblank" | "ifstrempty" | "ifstrequal"
+                                ) || ETOOLBOX_TESTS.contains(&word) && branches.is_match(&source[at..]))
+                                    && !source.match_indices(&format!("\\{word}")).any(|(at, _)| {
+                                        let before = source[..at].trim_end();
+                                        before.ends_with("\\newif") || before.ends_with("\\let")
+                                    }) => {}
                                 word if word.starts_with("if") => ifs += 1,
                                 _ => {}
                             },

@@ -2977,3 +2977,166 @@ fn export_names_what_only_a_recorder_can_follow() {
         }
     }
 }
+
+/// R18L-15: what a `tcblisting` shows says nothing about the paper around it,
+/// whether a style makes it only print or not.
+#[test]
+fn export_reads_the_paper_around_a_tcblisting_as_written() {
+    let preamble = "\\usepackage{graphicx}\\usepackage[listings]{tcolorbox}\n\\tcbset{latexcode/.style={listing only}}\n";
+    let shown = |text: &str| format!("\\begin{{tcblisting}}{{latexcode}}\n{text}\n\\end{{tcblisting}}\n");
+    for text in ["\\begin{comment}", "\\begin{lstlisting}[language=C]", "\\iffalse", "\\verb|", "\\end{document}", "{"] {
+        let body = format!("{}\\includegraphics{{plot}}\n\\lstinputlisting{{code.c}}", shown(text));
+        let (dir, main) = project("tcb-around", &[("main.tex", &paper(preamble, &body)), ("plot.png", "x"), ("code.c", "int x;\n")]);
+        let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+        assert_eq!(files, ["code.c", "main.tex", "plot.png"], "{text}");
+    }
+    for (text, read) in [("\\iffalse", "\\input{gone}"), ("\\includeonly{x}", "\\include{gone}"), ("\\begin{comment}", "\\input{gone}")] {
+        let (dir, main) = project("tcb-gone", &[("main.tex", &paper(preamble, &format!("{}{read}", shown(text))))]);
+        assert!(
+            matches!(export(&dir.0, &main, &dir.0.join("out.zip")), Err(ExportError::Failed(detail)) if detail.contains("gone")),
+            "{text}"
+        );
+    }
+    let figure = "\\includegraphics{photo}";
+    let (dir, main) = project("tcb-photo", &[("main.tex", &paper(preamble, &format!("{}{figure}", shown(figure))))]);
+    assert_eq!(export(&dir.0, &main, &dir.0.join("out.zip")).unwrap().missing_figures, ["photo"]);
+
+    // Each body is read by itself, in the `\graphicspath` around it; what it
+    // skips does not ship.
+    let body = format!(
+        "\\graphicspath{{{{a/}}}}\n{}{}\\graphicspath{{{{b/}}}}",
+        shown("\\begin{comment}"),
+        shown("\\includegraphics{plot}\n\\iffalse\\input{private}\\fi")
+    );
+    let (dir, main) = project("tcb-each", &[("main.tex", &paper(preamble, &body)), ("a/plot.png", "x"), ("b/plot.png", "x"), ("private.tex", "x")]);
+    let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+    assert_eq!(files, ["a/plot.png", "main.tex"]);
+}
+
+/// R18L-15: a comment may stand before or in the options.
+#[test]
+fn export_ships_what_a_tcblisting_with_commented_options_runs() {
+    for (options, runs) in [
+        ("%\n{colback=red}", true),
+        ("{colback=red, % }\n  colframe=blue}", true),
+        ("{colback=red, % listing only\n  colframe=blue}", true),
+        ("% {}\n{listing only}", false),
+    ] {
+        let body = format!("\\begin{{tcblisting}}{options}\n\\input{{answer}}\n\\end{{tcblisting}}");
+        let (dir, main) = project("tcb-comment", &[("main.tex", &paper("\\usepackage[listings]{tcolorbox}\n", &body)), ("answer.tex", "Answer\n")]);
+        let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+        assert_eq!(files.contains(&"answer.tex".to_string()), runs, "{options}");
+    }
+}
+
+/// R18L-14: a paper or its style may give a real conditional an etoolbox name.
+#[test]
+fn export_keeps_what_follows_an_end_in_a_conditional_with_an_etoolbox_name() {
+    for (preamble, style) in [
+        ("\\let\\ifundef\\iffalse\n", ""),
+        ("\\let\\ifbool=\\iffalse\n", ""),
+        ("\\newif \\ifundef\n", ""),
+        ("\\usepackage{loc}\n", "\\newif\\ifundef\n"),
+    ] {
+        let name = if preamble.contains("ifbool") { "ifbool" } else { "ifundef" };
+        let (dir, main) = project("etoolbox-name", &[
+            ("main.tex", &paper(preamble, &format!("Start\n\\{name}\n\\end{{document}}\n\\fi\n\\input{{late}}"))),
+            ("loc.sty", style),
+            ("late.tex", "Lateword\n"),
+        ]);
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(read.values().any(|bytes| String::from_utf8_lossy(bytes).contains("Lateword")), "{preamble}");
+        if let Some(printed) = compiled_text(&read) {
+            assert!(printed.contains("Lateword"), "{preamble}: {printed}");
+        }
+    }
+}
+
+/// R18L-13: reads behind a copied macro, in a group after a definition, of a
+/// database and of an animation's timeline are named too.
+#[test]
+fn export_names_reads_behind_copies_groups_databases_and_timelines() {
+    let chap = "\\newcommand{\\chap}[1]{\\input{sub/#1}}\n";
+    let bib = "\\cite{a}\\bibliographystyle{plain}\\bibliography{\\dir/refs}";
+    for (preamble, body, named) in [
+        (format!("{chap}\\let\\ch\\chap\n"), "\\ch{a}", Some("\\input{sub/#1}")),
+        (format!("{chap}\\let\\ch=\\chap\\let\\c\\ch\n"), "\\c{a}", Some("\\input{sub/#1}")),
+        (format!("{chap}\\let\\ch\\chap\n"), "Text", None),
+        ("\\newcommand{\\dir}{sub}\\newcommand{\\blue}{x}\n".into(), "{\\small\\input{\\dir/a}}", Some("\\input{\\dir/a}")),
+        ("\\newcommand{\\dir}{sub}\n".into(), "\\newcommand{\\blue}{x}\n{\\small\\input{\\dir/a}}", Some("\\input{\\dir/a}")),
+        ("\\newcommand{\\chap}[2][{x}]{\\input{sub/#2}}\n".into(), "Text", None),
+        ("\\def\\chap#1#2{\\input{sub/#2}}\n".into(), "Text", None),
+        ("\\def\\dir{sub}\n".into(), bib, Some("\\bibliography{\\dir/refs}")),
+        ("\\usepackage{biblatex}\\def\\dir{sub}\\addbibresource{\\dir/refs.bib}\n".into(), "\\cite{a}", Some("\\addbibresource{\\dir/refs.bib}")),
+        ("\\usepackage{animate}\n".into(), "\\animategraphics[loop,timeline=gone.txt]{2}{f-}{1}{1}", Some("timeline=gone.txt")),
+    ] {
+        let (dir, main) = project("dynamic-more", &[
+            ("main.tex", &paper(&preamble, body)),
+            ("sub/a.tex", "A\n"),
+            ("sub/refs.bib", "@misc{a, title={T}}\n"),
+            ("f-1.png", "x"),
+        ]);
+        let report = export(&dir.0, &main, &dir.0.join("out.zip")).unwrap();
+        assert_eq!(report.missing_figures, named.into_iter().collect::<Vec<_>>(), "{preamble}{body}");
+        assert_eq!(report.build_first, named.map(|_| "submission.recorder_absent"), "{preamble}{body}");
+    }
+    // The archive's `.bbl` replaces the database.
+    let (dir, main) = project("dynamic-bbl", &[
+        ("main.tex", &paper("\\def\\dir{sub}\n", bib)),
+        ("sub/refs.bib", "@misc{a, title={T}}\n"),
+        ("main.bbl", "\\begin{thebibliography}{1}\n\\bibitem{a} T.\n\\end{thebibliography}\n"),
+    ]);
+    let report = export(&dir.0, &main, &dir.0.join("out.zip")).unwrap();
+    assert!(report.missing_figures.is_empty() && report.build_first.is_none(), "{report:?}");
+    let (dir, main) = project("timeline", &[
+        ("main.tex", &paper("\\usepackage{animate}\n", "\\animategraphics[timeline=tl.txt]{2}{f-}{1}{2}")),
+        ("tl.txt", "::0\n::1\n"),
+        ("f-1.png", "x"),
+        ("f-2.png", "x"),
+    ]);
+    let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+    assert_eq!(files, ["f-1.png", "f-2.png", "main.tex", "tl.txt"]);
+}
+
+/// R18L-13: `\jobname` is the main file's name, so a read by it is known.
+#[test]
+fn export_knows_the_files_named_after_the_job() {
+    let bbl = "\\begin{thebibliography}{1}\n\\bibitem{a} T.\n\\end{thebibliography}\n";
+    let (dir, main) = project("jobname-bbl", &[("main.tex", &paper("", "\\cite{a}\\input{\\jobname.bbl}")), ("main.bbl", bbl)]);
+    let zip = dir.0.join("out.zip");
+    // Also after an edit since the last build.
+    for recorder in [false, true] {
+        if recorder {
+            let fls = dir.0.join("main.fls");
+            std::fs::write(&fls, format!("PWD {}\nINPUT ./main.tex\nINPUT ./main.bbl\n", dir.0.display())).unwrap();
+            let day_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+            std::fs::File::options().write(true).open(&fls).unwrap().set_modified(day_ago).unwrap();
+        }
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(report.missing_figures.is_empty() && report.build_first.is_none(), "{report:?}");
+        let Some(read) = read_zip(&zip) else { return };
+        assert_eq!(read.keys().collect::<Vec<_>>(), ["main.bbl", "main.tex"]);
+    }
+    let (dir, main) = project("jobname-none", &[("main.tex", &paper("", "\\input{\\jobname.bbl}\\input{\\jobname-gone}"))]);
+    let report = export(&dir.0, &main, &dir.0.join("out.zip")).unwrap();
+    assert_eq!(report.missing_figures, ["\\input{\\jobname-gone}", "\\input{\\jobname.bbl}"]);
+
+    let (dir, main) = project("jobname-more", &[
+        ("main.tex", &paper("\\usepackage{listings}\n", "\\input{\\jobname-tables}\\lstinputlisting{\\jobname.c}\\InputIfFileExists{\\jobname.cfg}{}{}")),
+        ("main-tables.tex", "Tableword \\input{deep}\n"),
+        ("deep.tex", "Deepword\n"),
+        ("main.c", "int x;\n"),
+        ("main.cfg", "\\relax\n"),
+    ]);
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(report.missing_figures.is_empty() && report.build_first.is_none(), "{report:?}");
+    let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+    assert_eq!(files, ["deep.tex", "main-tables.tex", "main.c", "main.cfg", "main.tex"]);
+    let Some(read) = read_zip(&zip) else { return };
+    if let Some(printed) = compiled_text(&read) {
+        assert!(printed.contains("Tableword") && printed.contains("Deepword"), "{printed}");
+    }
+}

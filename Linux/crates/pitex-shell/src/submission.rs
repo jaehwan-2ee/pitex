@@ -2218,6 +2218,18 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     if !recorded.stale {
         missing_figures.extend(recorded.absent);
     }
+    // No recorder lists a database, but the shipped `.bbl` replaces it.
+    let (databases, unresolved): (Vec<String>, Vec<String>) = inputs.unresolved.into_iter().partition(|name| {
+        TeXProjectResolver::reads_database(name) || name.contains("\\jobname.bbl")
+    });
+    inputs.unresolved = unresolved;
+    if bbl.is_none() {
+        if recorded.stale || !recorded.found {
+            inputs.unresolved.extend(databases);
+        } else {
+            missing_figures.extend(databases);
+        }
+    }
     // No recorder of these sources tells which files these read.
     let mut build_first = None;
     if (recorded.stale || !recorded.found) && !inputs.unresolved.is_empty() {
