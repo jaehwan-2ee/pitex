@@ -17,7 +17,8 @@ import Foundation
 /// to the same quoted form rather than nesting — but only when the
 /// emitted value is itself quoted: `"{outdir}"` becomes `'a b'`,
 /// never `"'a b'"`; a raw-mode `"{file}"` keeps the user's quotes.
-/// Other quoting styles (mixed, backslash-escaped) are left alone.
+/// A quoted value inside a longer quoted word, as in `"{outdir}/main.pdf"`,
+/// closes the user's quote and opens it again: `""'a b'"/main.pdf"`, one word.
 public enum BuildCommandPlaceholders {
 
     /// Replace `{file}`, `{filename}` and `{outdir}` in `template`.
@@ -28,42 +29,87 @@ public enum BuildCommandPlaceholders {
     /// rewritten by a later pass.
     public static func expand(_ template: String, file: String, filename: String, outdir: String,
                               quotePaths: Bool = true) -> String {
-        let values = ["{file}": file, "{filename}": filename, "{outdir}": outdir]
-        var result = ""
-        var index = template.startIndex
-        while index < template.endIndex {
-            // The nearest token occurrence — tokens are searched in the
-            // original template, so substituted values are never input.
-            var nearest: (token: String, range: Range<String.Index>)?
-            for token in values.keys {
-                if let range = template.range(of: token, range: index..<template.endIndex),
-                   nearest.map({ range.lowerBound < $0.range.lowerBound }) ?? true {
-                    nearest = (token, range)
+        let values: [(token: [UInt8], value: String)] = [
+            (Array("{file}".utf8), file), (Array("{filename}".utf8), filename), (Array("{outdir}".utf8), outdir),
+        ]
+        let quotes: Set<UInt8> = [UInt8(ascii: "'"), UInt8(ascii: "\"")]
+        // Bytes, not Characters: a combining mark after a quote would hide it.
+        let input = Array(template.utf8)
+        var result: [UInt8] = []
+        // The user's quote open at this place.
+        var open: UInt8?
+        // Each `$(…)`, `` `…` `` or command string around this place has quotes of its
+        // own: the byte that closes it and the quote open around it.
+        var nested: [(close: UInt8, around: UInt8?)] = []
+        var index = 0
+        while index < input.count {
+            let byte = input[index]
+            // The user's own quotes around exactly one placeholder.
+            let wrapped = open == nil && quotes.contains(byte)
+            if let (token, value) = values.first(where: { input[(index + (wrapped ? 1 : 0))...].starts(with: $0.token) }) {
+                let quoted = quotePaths || token == Array("{outdir}".utf8)
+                let end = index + token.count
+                let word = Array("'\(value.replacingOccurrences(of: "'", with: "'\\''"))'".utf8)
+                if wrapped, quoted, end + 1 < input.count, input[end + 1] == byte {
+                    result += word
+                    index = end + 2
+                    continue
+                }
+                if !wrapped {
+                    let around = open.map { [$0] } ?? []
+                    result += quoted ? around + word + around : Array(value.utf8)
+                    index = end
+                    continue
                 }
             }
-            guard let found = nearest else {
-                result += template[index...]
-                break
+            result.append(byte)
+            index += 1
+            let next = index < input.count ? input[index] : nil
+            if open == UInt8(ascii: "'"), byte != UInt8(ascii: "'") {
+                // Nothing else counts between single quotes.
+            } else if byte == UInt8(ascii: "\\"), let next, quotes.contains(next) || "\\$`".utf8.contains(next) {
+                // `\"` is a character, not a quote.
+                result.append(next)
+                index += 1
+            } else if byte == UInt8(ascii: "$"), next == UInt8(ascii: "(") {
+                result.append(UInt8(ascii: "("))
+                index += 1
+                nested.append((UInt8(ascii: ")"), open))
+                open = nil
+            } else if byte == UInt8(ascii: "("), open == nil, !nested.isEmpty {
+                nested.append((UInt8(ascii: ")"), nil))
+            } else if open == nil, let last = nested.last, last.close == byte {
+                open = last.around
+                nested.removeLast()
+            } else if byte == UInt8(ascii: "`") {
+                nested.append((byte, open))
+                open = nil
+            } else if byte == UInt8(ascii: "\""), open == nil, opensCommandString(input[..<(index - 1)]) {
+                nested.append((byte, nil))
+            } else if open == byte {
+                open = nil
+            } else if open == nil, quotes.contains(byte) {
+                open = byte
             }
-            // Raw-mode file values emit verbatim, so a user-quoted
-            // `"{file}"` keeps its quotes; quoted values eat the
-            // user's matching quotes instead of nesting inside them.
-            let quoted = quotePaths || found.token == "{outdir}"
-            var lower = found.range.lowerBound
-            var upper = found.range.upperBound
-            if quoted, lower > index, upper < template.endIndex {
-                let quoteIndex = template.index(before: lower)
-                let quote = template[quoteIndex]
-                if (quote == "'" || quote == "\""), template[upper] == quote {
-                    lower = quoteIndex
-                    upper = template.index(after: upper)
-                }
-            }
-            result += template[index..<lower]
-            let value = values[found.token] ?? ""
-            result += quoted ? "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'" : value
-            index = upper
         }
-        return result
+        return String(decoding: result, as: UTF8.self)
+    }
+
+    /// Whether a double quote after `before` holds a command line for another
+    /// shell, which needs the value's quotes as they are: `bash -lc "…"`,
+    /// `eval "…"` or latexmk's `-pdflatex="…"`. Ported from `opens_command_string`
+    /// in `Linux/crates/pitex-shell/src/model.rs`.
+    private static func opensCommandString(_ before: ArraySlice<UInt8>) -> Bool {
+        let text = String(decoding: before, as: UTF8.self).lowercased()
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard let last = words.last else { return false }
+        if text.hasSuffix("latex=") { return last.hasPrefix("-") }
+        guard text.last?.isWhitespace == true else { return false }
+        if last == "eval" { return true }
+        let isFlag = last.hasPrefix("-") && last.hasSuffix("c") && last.utf8.count <= 5
+            && last.dropFirst().utf8.allSatisfy { (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0) }
+        return isFlag && words.dropLast().contains { word in
+            ["sh", "bash", "dash", "zsh", "ksh", "fish"].contains(word.split(separator: "/").last ?? "")
+        }
     }
 }
