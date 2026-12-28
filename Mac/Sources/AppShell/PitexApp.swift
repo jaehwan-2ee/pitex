@@ -5522,7 +5522,15 @@ final class WorkspaceModel: ObservableObject {
     /// F2: asks for a new name for the `\label` or reference at the caret.
     func beginRenameLabel() {
         guard let token = referenceTokenAtCaret(), token.kind == .label || token.kind == .reference else { return }
+        if let problem = renameLabelOriginProblem() { return showNavigationNote(problem) }
         navigationPrompt = .renameLabel(token.key)
+    }
+
+    /// Why a rename cannot begin in the active document, nil when it can: only .tex files are
+    /// rewritten, so the label or reference at the caret elsewhere would keep the old name.
+    private func renameLabelOriginProblem() -> String? {
+        guard let active = activeDocumentURL, !ProjectLanguageIndex.canRenameLabels(in: active) else { return nil }
+        return String(format: String(localized: "navigation.rename_not_tex"), active.lastPathComponent)
     }
 
     /// Renames label `old` in every project .tex file: the active document
@@ -5530,6 +5538,7 @@ final class WorkspaceModel: ObservableObject {
     /// while a file that uses the label has unsaved edits in another tab.
     /// Returns the problem to show in the prompt, nil once renamed.
     func renameLabel(_ old: String, to new: String) async -> String? {
+        if let problem = renameLabelOriginProblem() { return problem }
         guard ProjectLanguageIndex.isValidLabel(new) else { return String(localized: "navigation.rename_invalid") }
         guard new != old else { navigationPrompt = nil; return nil }
         guard !projectLabels.contains(new) else { return String(format: String(localized: "navigation.rename_exists"), new) }
@@ -5542,7 +5551,7 @@ final class WorkspaceModel: ObservableObject {
             let snapshot = await session.snapshot()
             if snapshot.saveState != .clean { unsaved[session.path.rawValue] = snapshot.text }
         }
-        let others = projectFiles.filter { $0.pathExtension.lowercased() == "tex" && !isActiveDocument($0) }
+        let others = projectFiles.filter { ProjectLanguageIndex.canRenameLabels(in: $0) && !isActiveDocument($0) }
         let unsavedTexts = unsaved
         let scan = await Task.detached(priority: .userInitiated) { () -> (affected: [(url: URL, dirty: Bool, baseline: DiskContentHash)], unreadable: [URL]) in
             var affected: [(url: URL, dirty: Bool, baseline: DiskContentHash)] = []

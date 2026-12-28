@@ -368,6 +368,16 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertEqual(untouched.text, source)
     }
 
+    /// R18M-23: the label token is recognised in any file, so the file type decides whether a rename may begin.
+    func testRenameLabelBeginsOnlyInTeXFiles() {
+        for name in ["main.tex", "MAIN.TEX", "논문.tex", "a.tikz.tex"] {
+            XCTAssertTrue(ProjectLanguageIndex.canRenameLabels(in: URL(fileURLWithPath: "/p/" + name)), name)
+        }
+        for name in ["fig.tikz", "local.sty", "thesis.cls", "notes.md", "refs.bib", "tex", "a.tex.txt"] {
+            XCTAssertFalse(ProjectLanguageIndex.canRenameLabels(in: URL(fileURLWithPath: "/p/" + name)), name)
+        }
+    }
+
     func testRenameLabelCoversHyperrefAndBothCrefrangeArguments() {
         let source = "\\label{a}\n\\hyperref[a]{see \\ref{a}} \\crefrange{a}{b} \\Crefrange{b}{ a }\n"
             + "\\hyperref{http://a}{a}{a}{a} \\newcommand{\\x}{\\ref{a}}"

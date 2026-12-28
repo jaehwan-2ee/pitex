@@ -916,6 +916,7 @@
 "navigation.rename_invalid" = "标签不能为空，也不能包含空格或 { } , % \\ #。";
 "navigation.rename_exists" = "标签“%@”已存在。";
 "navigation.rename_dirty" = "请先保存“%@”：它有未保存的更改并使用此标签。";
+"navigation.rename_not_tex" = "“重命名标签”仅适用于 .tex 文件，而“%@”不是 .tex 文件。未重命名任何内容。";
 "navigation.rename_changed" = "重命名期间文件已更改或有未保存的更改,未重命名:%@";
 "navigation.renamed" = "已在 %2$@ 个文件中重命名 %1$@ 处。";
 "navigation.rename_button" = "重命名";

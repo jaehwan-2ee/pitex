@@ -916,6 +916,7 @@
 "navigation.rename_invalid" = "Nhãn không được để trống hoặc chứa khoảng trắng hay { } , % \\ #.";
 "navigation.rename_exists" = "Nhãn “%@” đã tồn tại.";
 "navigation.rename_dirty" = "Hãy lưu “%@” trước: tệp có thay đổi chưa lưu và dùng nhãn này.";
+"navigation.rename_not_tex" = "Đổi tên nhãn chỉ dùng được trong tệp .tex, còn “%@” không phải tệp .tex. Chưa đổi tên gì.";
 "navigation.rename_changed" = "Không đổi tên vì tệp đã thay đổi hoặc có thay đổi chưa lưu trong lúc đổi tên: %@";
 "navigation.renamed" = "Đã đổi tên %1$@ chỗ trong %2$@ tệp.";
 "navigation.rename_button" = "Đổi tên";
