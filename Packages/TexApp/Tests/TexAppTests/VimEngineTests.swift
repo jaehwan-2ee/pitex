@@ -405,6 +405,39 @@ final class VimEngineTests: XCTestCase {
         XCTAssertEqual(vim("a|😀", "aX<Esc>"), "a😀|X")
     }
 
+    /// R18M-21: a word ends where the script changes. The classes are Vim 9.1's `charclass()`,
+    /// so Jamo, bopomofo, halfwidth kana and fullwidth letters stay with Latin.
+    func testWordsEndWhereVimsCharacterClassChanges() {
+        XCTAssertEqual(vim("|PDF를 만든다", "cwX<Esc>"), "|X를 만든다")
+        XCTAssertEqual(vim("|LaTeX는 좋다", "dw"), "|는 좋다")
+        XCTAssertEqual(vim("|東京へ行く", "w"), "東京|へ行く")
+        XCTAssertEqual(vim("|東京へ行く", "3e"), "東京へ|行く")
+        XCTAssertEqual(vim("東京へ行|く", "2b"), "東京|へ行く")
+        XCTAssertEqual(vim("|catカタカナ", "de"), "|カタカナ")
+        XCTAssertEqual(vim("|A\u{1100}\u{1161}", "dw"), "|")
+
+        let classes: [(name: String, characters: [String])] = [
+            ("word", ["A", "3", "_", "é", "\u{3131}", "\u{3105}", "\u{FF71}", "Ａ", "３"]),
+            ("punctuation", ["-", "！", "、", "「", "々", "〇"]),
+            ("syllable", ["가", "힣"]),
+            ("hiragana", ["の", "ん"]),
+            ("katakana", ["カ", "ー", "・"]),
+            ("Han", ["漢", "㎞", "\u{F900}", "\u{20000}"]),
+        ]
+        let all = classes.flatMap { entry in entry.characters.map { (entry.name, $0) } }
+        for (firstClass, first) in all {
+            for (secondClass, second) in all {
+                let pair = first + second
+                let split = firstClass != secondClass
+                XCTAssertEqual(vim("|\(pair)", "dw"), split ? "|\(second)" : "|", pair)
+                XCTAssertEqual(vim("|\(pair)", "cwX<Esc>"), split ? "|X\(second)" : "|X", pair)
+                XCTAssertEqual(vim("|\(pair) z", "w"), split ? "\(first)|\(second) z" : "\(pair) |z", pair)
+                XCTAssertEqual(vim("\(pair) |z", "b"), split ? "\(first)|\(second) z" : "|\(pair) z", pair)
+                XCTAssertEqual(vim("|\(first)\(pair)", "e"), split ? "\(first)|\(pair)" : "\(first)\(first)|\(second)", pair)
+            }
+        }
+    }
+
     func testCRLFLinesKeepTheirTerminatorWhole() {
         XCTAssertEqual(vim("|abc\r\ndef", "J"), "abc| def")
         XCTAssertEqual(vim("|abc\r\ndef", "jdd"), "|abc")

@@ -754,7 +754,8 @@ struct VimText {
         return start
     }
 
-    /// Vim's cls(): 0 blank or line end, 1 punctuation, 2 word character.
+    /// Vim's cls(): 0 blank or line end, 1 punctuation, 2 word character. Hangul syllables,
+    /// hiragana, katakana and Han are each a word of their own; Jamo and halfwidth kana are not.
     func cls(_ i: Int) -> Int {
         guard i < length else { return 0 }
         let c = s.character(at: i)
@@ -763,9 +764,22 @@ struct VimText {
             let isWord = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F
             return isWord ? 2 : 1
         }
-        if UTF16.isLeadSurrogate(c) || UTF16.isTrailSurrogate(c) { return 2 }
+        if UTF16.isLeadSurrogate(c) || UTF16.isTrailSurrogate(c) {
+            switch string(i, min(i + 2, length)).unicodeScalars.first?.value ?? 0 {
+            case 0x20000...0x2A6DF, 0x2A700...0x2B81F, 0x2F800...0x2FA1F: return 0x4E00
+            default: return 2
+            }
+        }
         guard let scalar = Unicode.Scalar(c) else { return 1 }
         if scalar.properties.isWhitespace { return 0 }
+        switch c {
+        case 0x3001...0x3020: return 1
+        case 0x3040...0x309F: return 0x3040
+        case 0x30A0...0x30FF: return 0x30A0
+        case 0x3300...0x9FFF, 0xF900...0xFAFF: return 0x4E00
+        case 0xAC00...0xD7A3: return 0xAC00
+        default: break
+        }
         return scalar.properties.isAlphabetic || scalar.properties.numericType != nil ? 2 : 1
     }
 
