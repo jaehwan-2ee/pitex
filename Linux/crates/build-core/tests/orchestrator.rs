@@ -3045,6 +3045,52 @@ fn latex_warning_on_input_line_extracts_line_number() {
     assert_eq!(issues[0].line, Some(3));
 }
 
+/// A package goes on with its warning on lines that start with its name in
+/// parentheses, and the source line is on the last of them.
+#[test]
+fn a_package_warning_over_several_lines_is_one_issue_with_its_line() {
+    let log = "(./main.tex (./a.tex\n\
+        Package hyperref Warning: Token not allowed in a PDF string (Unicode):\n\
+        (hyperref)                removing `math shift' on input line 5.\n\n\
+        Package hyperref Warning: Token not allowed in a PDF string (Unicode):\n\
+        (hyperref)                removing `\\alpha' on input line 9.\n\
+        Class mine Warning: File `x' not found (see\n\
+        (mine)              the manual at line 3)\n\
+        (mine)\n\
+        (mine)              or ask on input line 11.\n\
+        )\n\
+        Package a Warning: first on input line 2.\n\
+        (b)                another package's note on input line 7.\n\
+        Package a Warning: second on input line 3.\n\
+        LaTeX Warning: Reference `r' on page 1 undefined on input line 4.\n\
+        Package a Warning: third.\n\
+        Warning--empty year in k\n\
+        --line 8 of file refs.bib\n\
+        Package a Warning: last\n\
+        (a)                part on input line 12.";
+    let expected: Vec<(&str, Option<&str>, Option<i64>)> = vec![
+        ("Package hyperref Warning: Token not allowed in a PDF string (Unicode): removing `math shift' on input line 5.", Some("a.tex"), Some(5)),
+        ("Package hyperref Warning: Token not allowed in a PDF string (Unicode): removing `\\alpha' on input line 9.", Some("a.tex"), Some(9)),
+        ("Class mine Warning: File `x' not found (see the manual at line 3) or ask on input line 11.", Some("a.tex"), Some(11)),
+        ("Package a Warning: first on input line 2.", Some("main.tex"), Some(2)),
+        ("Package a Warning: second on input line 3.", Some("main.tex"), Some(3)),
+        ("LaTeX Warning: Reference `r' on page 1 undefined on input line 4.", Some("main.tex"), Some(4)),
+        ("Package a Warning: third.", Some("main.tex"), None),
+        ("Warning--empty year in k", Some("refs.bib"), Some(8)),
+        ("Package a Warning: last part on input line 12.", Some("main.tex"), Some(12)),
+    ];
+    for chunk in [log.len(), 7] {
+        let mut parser = BuildLogParser::new(Path::new("/work/project"));
+        let mut issues = Vec::new();
+        for bytes in log.as_bytes().chunks(chunk) {
+            issues.extend(parser.consume_bytes(bytes, BuildLogChannel::StandardOutput));
+        }
+        issues.extend(parser.finish());
+        let found: Vec<_> = issues.iter().map(|i| (i.message.as_str(), i.file.as_deref(), i.line)).collect();
+        assert_eq!(found, expected);
+    }
+}
+
 /// R6-62: live build skips unreadable subdirectories (e.g. `lost+found`) and
 /// mirrors linked folder names so `\include{chapters/x}` can write aux files.
 #[cfg(unix)]

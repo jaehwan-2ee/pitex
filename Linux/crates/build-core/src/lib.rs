@@ -770,7 +770,8 @@ pub struct BuildLogParser {
     echo: Echo,
     /// The last line that reported nothing: BibTeX names the place of an error on the next one.
     unreported_line: String,
-    /// A BibTeX warning, until the next line tells whether it has a place.
+    /// A BibTeX warning, until the next line tells whether it has a place, or
+    /// a package's warning, until a line that does not go on with it.
     pending_warning: Option<PendingIssue>,
     /// The `.bib` file biber reads, and the one behind each of its temporary copies.
     biber_source: Option<String>,
@@ -918,6 +919,13 @@ impl BuildLogParser {
             warning.line = Some(number);
             return vec![self.make_record(warning)];
         }
+        if let Some(text) = continued_warning(&warning.message, &line) {
+            // LaTeX puts the place at the end of the last line.
+            warning.line = first_positive_integer("on input line ", text).or(warning.line);
+            warning.message = format!("{} {text}", warning.message).trim_end().to_string();
+            self.pending_warning = Some(warning);
+            return self.parse(&line, data);
+        }
         let mut records = vec![self.make_record(warning)];
         records.extend(self.parse(&line, data));
         records
@@ -946,6 +954,10 @@ impl BuildLogParser {
 
         let location_file = self.file_stack.last().cloned();
         self.update_file_stack(data, is_full);
+        // The warning this line goes on with already has its text.
+        if self.pending_warning.is_some() {
+            return vec![];
+        }
 
         if let Some(pending) = self.pending_classic_error.take() {
             if !self.is_diagnostic_start(line) {
@@ -1142,7 +1154,7 @@ impl BuildLogParser {
             return issues.into_iter().map(|issue| self.make_record(issue)).collect();
         }
         if let Some(diagnostic) = self.parse_tool_diagnostic(trimmed, location_file) {
-            if trimmed.starts_with("Warning--") {
+            if trimmed.starts_with("Warning--") || warning_package(trimmed).is_some() {
                 self.pending_warning = Some(diagnostic);
                 return vec![];
             }
@@ -1470,6 +1482,20 @@ fn severity_for(message: &str) -> BuildIssueSeverity {
     } else {
         BuildIssueSeverity::Error
     }
+}
+
+/// The package or class whose own warning `line` starts: `Package hyperref Warning: …`.
+fn warning_package(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("Package ").or_else(|| line.strip_prefix("Class "))?;
+    let (name, _) = rest.split_once(" Warning:")?;
+    (!name.contains(char::is_whitespace)).then_some(name)
+}
+
+/// The text of a `line` that goes on with a package's `warning`:
+/// `(hyperref)                removing `math shift' on input line 5.`
+fn continued_warning<'a>(warning: &str, line: &'a str) -> Option<&'a str> {
+    let rest = line.strip_prefix('(')?.strip_prefix(warning_package(warning)?)?.strip_prefix(')')?;
+    (rest.is_empty() || rest.starts_with(' ')).then(|| rest.trim())
 }
 
 fn first_positive_integer(marker: &str, text: &str) -> Option<i64> {
