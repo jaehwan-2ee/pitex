@@ -2988,10 +2988,12 @@ impl AppState {
     /// submission), so it must not borrow it again.
     /// The editor shows the session's newest text; a changed text gets
     /// highlighted again (an older revision's tokens are dropped with it).
+    /// So does the other pane: a click there passes an offset of its text.
     pub(crate) fn refresh_editor_from_session(&self) {
         if self.editor.as_ref().is_some_and(|editor| editor.refresh_from_session()) {
             self.schedule_rehighlight();
         }
+        self.sync_split_pane();
     }
 
     fn schedule_rehighlight(&self) {
@@ -9100,6 +9102,8 @@ impl AppState {
         }
         if self.model.active_document_url.as_ref().is_some_and(|a| paths.contains(a)) {
             self.refresh_editor_from_session();
+        } else {
+            self.sync_split_pane();
         }
         self.refresh_after_document_change();
         // TeX may have read them (an unopened \input, a figure, a .bib): the
@@ -22412,6 +22416,7 @@ mod fold_multi_cursor_tests {
         jumps_and_find_open_the_fold_they_land_in();
         undo_and_redo_open_the_fold_they_change();
         a_removed_file_leaves_the_editor();
+        the_other_pane_follows_its_file();
         replace_all_reaches_folded_text();
         a_block_typed_above_takes_no_fold_over();
         a_diff_over_the_editor_blocks_edits_to_the_document_behind_it();
@@ -22907,6 +22912,53 @@ mod fold_multi_cursor_tests {
         assert!(state.borrow().active_session.is_none());
         show_old();
         close(state, base);
+    }
+
+    /// A click there passes an offset of the text it shows.
+    fn the_other_pane_follows_its_file() {
+        let root = std::env::temp_dir().join(format!("pitex-split-disk-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("b.tex"), "First.\n\nThird.\n").unwrap();
+        let (state, root) = open_in(root, "SplitDisk", "MAIN\n", None);
+        let root = std::fs::canonicalize(root).unwrap();
+        let b = root.join("b.tex");
+        activate(&state, &root, "b.tex");
+        state.borrow_mut().toggle_split_editor();
+        activate(&state, &root, "main.tex");
+        let pane = || {
+            let buffer = UI.with(|ui| ui.split_view.borrow().clone().unwrap().buffer());
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        };
+        assert_eq!(pane(), "First.\n\nThird.\n");
+        state.borrow_mut().watchers.clear();
+
+        let changed = "Written outside.\n\nFirst.\n\nThird.\n";
+        std::fs::write(&b, changed).unwrap();
+        state.borrow_mut().apply_disk_changes(&HashSet::from([b.clone()]));
+        assert_eq!(pane(), changed, "the watcher");
+        let third = pane().find("Third").unwrap();
+        state.borrow_mut().focus_passive_pane_at(Some(third));
+        drive_until("b.tex is active", || state.borrow().editor_path.as_ref() == Some(&b));
+        assert_eq!(caret_line(&state), 4);
+
+        // Edits not saved yet stay in the pane, and the change is a conflict.
+        editor(&state).buffer().insert_interactive_at_cursor("DRAFT ", true);
+        drain();
+        state.borrow_mut().focus_passive_pane();
+        drive_until("main.tex is active", || state.borrow().editor_path.as_ref() == Some(&root.join("main.tex")));
+        state.borrow_mut().watchers.clear();
+        std::fs::write(&b, "Again.\n").unwrap();
+        state.borrow_mut().apply_disk_changes(&HashSet::from([b.clone()]));
+        assert!(pane().contains("DRAFT Third"), "{:?}", pane());
+        let session = state.borrow().model.session_for_url(&b).unwrap();
+        assert!(session.snapshot().conflict.is_some());
+        assert!(session.snapshot().text.contains("DRAFT"));
+
+        // An agent turn or a pull adopts the files without the watcher.
+        state.borrow_mut().model.close_document(&b);
+        state.borrow_mut().dispatch(WorkspaceMessage::AgentActivityFinished);
+        assert_eq!(pane(), "Again.\n");
+        close(state, root);
     }
 
     fn replace_all_reaches_folded_text() {
