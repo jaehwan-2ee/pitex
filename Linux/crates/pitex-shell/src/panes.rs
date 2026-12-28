@@ -3340,8 +3340,12 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     tab_width.set_value(store_settings.editor.tab_width as f64);
     {
         let state = state.clone();
+        let row = tab_width_row.downgrade();
         tab_width.connect_value_notify(move |r| {
             let w = r.value().clamp(1.0, 16.0) as u8;
+            if let Some(row) = row.upgrade() {
+                row.set_title(&tr1(lang, "settings.editor.tab_width", &w.to_string()));
+            }
             with_state_mut(&state, move |s| {
                 s.update_editor_prefs(|e| e.tab_width = w);
                 s.apply_editor_preferences();

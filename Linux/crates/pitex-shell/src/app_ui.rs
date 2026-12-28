@@ -22471,6 +22471,7 @@ mod fold_multi_cursor_tests {
         accepting_a_merge_side_keeps_the_place();
         updated_references_keep_the_caret();
         own_colors_show_as_custom_in_the_theme_row();
+        the_tab_width_row_names_the_chosen_width();
         the_first_window_leaves_room_for_the_preview();
     }
 
@@ -23212,6 +23213,44 @@ mod fold_multi_cursor_tests {
         let presets = AppearanceThemePreset::ALL.len() as u32;
         drive_until("Custom leaves the list", || row.model().unwrap().n_items() == presets);
         assert_eq!(shown().as_deref(), Some(AppearanceThemePreset::ALL[0].title()));
+        close(state, root);
+    }
+
+    fn the_tab_width_row_names_the_chosen_width() {
+        let (state, root) = open("TabWidth", "x\n");
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        crate::panes::show_settings(&state, window.upcast_ref());
+        let lang = state.borrow().language;
+        let named = |width: u8| tr1(lang, "settings.editor.tab_width", &width.to_string());
+        let before = state.borrow().store.settings.editor.tab_width;
+        // Another case may have left its own settings window behind.
+        let mut stack: Vec<gtk4::Widget> = gtk4::Window::list_toplevels();
+        stack.retain(|top| {
+            let parent = top.downcast_ref::<adw::PreferencesWindow>().and_then(|settings| settings.transient_for());
+            parent.as_ref() == Some(window.upcast_ref::<gtk4::Window>())
+        });
+        let (mut row, mut spin) = (None, None);
+        while let Some(widget) = stack.pop() {
+            if let Some(found) = widget.downcast_ref::<adw::ActionRow>().filter(|row| row.title() == named(before)) {
+                // Only this row's own widgets are left to search for its spin button.
+                row = Some(found.clone());
+                stack.clear();
+            }
+            if row.is_some() {
+                spin = widget.clone().downcast::<gtk4::SpinButton>().ok().or(spin);
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                stack.push(c);
+            }
+        }
+        let (row, spin) = (row.expect("the tab width row"), spin.expect("its spin button"));
+        for width in [16, 1, before] {
+            spin.set_value(f64::from(width));
+            assert_eq!(row.title(), named(width));
+            drive_until("the width is stored", || state.borrow().store.settings.editor.tab_width == width);
+        }
         close(state, root);
     }
 
