@@ -166,6 +166,8 @@ final class BibliographyImportTests: XCTestCase {
     func testCitationInsertionJoinsTheKeyGroupFromAnOptionalArgumentOrAfterAnyKey() {
         // The caret in an optional argument: the keys go to the end of the key group.
         XCTAssertEqual(inserted("\\cite[see|]{a}", ["b"]), "\\cite[see]{a,b}")
+        // R17M-11: a comment between the command and its keys.
+        XCTAssertEqual(inserted("\\cite[see]% note\n{a|}", ["b"]), "\\cite[see]% note\n{a,b}")
         XCTAssertEqual(inserted("\\citep[see][p.~5|]{a, c}", ["b", "c"], ["natbib"]), "\\citep[see][p.~5]{a, c,b}")
         XCTAssertEqual(inserted("\\cite[|]{}", ["b"]), "\\cite[]{b}")
         XCTAssertEqual(inserted("\\cite[for $\\{x_n\\}$ see|]{a}", ["b"]), "\\cite[for $\\{x_n\\}$ see]{a,b}")

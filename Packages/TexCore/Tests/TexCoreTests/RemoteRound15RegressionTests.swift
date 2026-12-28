@@ -450,6 +450,64 @@ final class RemoteRound15RegressionTests: XCTestCase {
         XCTAssertNil(readText("main.synctex.gz", in: fixture.remote))
     }
 
+    /// R17M-12: `fetch` removed the map here, so one the device makes later is no conflict.
+    func testPullTakesASourceMapTheDeviceMakesAgain() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        for name in ["main.pdf", "main.synctex.gz", "ch.tex"] { try put("old\n", name, in: fixture.remote) }
+        _ = try await fixture.sync.pull()
+        try FileManager.default.removeItem(at: fixture.remote.appendingPathComponent("main.synctex.gz"))
+        _ = try await fixture.sync.fetch(["main.pdf", "main.synctex.gz"])
+
+        try put("new\n", "main.synctex.gz", in: fixture.remote)
+        // A source deleted here and changed there still is one.
+        try FileManager.default.removeItem(at: fixture.mirror.root.appendingPathComponent("ch.tex"))
+        try put("new\n", "ch.tex", in: fixture.remote)
+        let report = try await fixture.sync.pull()
+        XCTAssertEqual(report.conflicts, ["ch.tex"])
+        XCTAssertEqual(readText("main.synctex.gz", in: fixture.mirror.root), "new\n")
+    }
+
+    /// R17M-14: a link made here is kept when the device gets a file of its name; either answer settles it.
+    func testPullReportsADeviceFileOverALocalLink() async throws {
+        for keep in [true, false] {
+            let fixture = try Fixture()
+            defer { fixture.cleanup() }
+            try put("text\n", "main.tex", in: fixture.remote)
+            _ = try await fixture.sync.pull()
+            let link = fixture.mirror.root.appendingPathComponent("alias.tex")
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "main.tex")
+            try put("device\n", "alias.tex", in: fixture.remote)
+            func target() -> String? { try? FileManager.default.destinationOfSymbolicLink(atPath: link.path) }
+            let report = try await fixture.sync.pull()
+            XCTAssertEqual(report.conflicts, ["alias.tex"])
+            XCTAssertEqual(target(), "main.tex")
+
+            let left = keep ? try await fixture.sync.acceptLocalConflict("alias.tex") : try await fixture.sync.resolve("alias.tex", keepLocal: false)
+            XCTAssertEqual(left, [])
+            let next = try await fixture.sync.pull()
+            XCTAssertEqual(next.conflicts, [])
+            XCTAssertEqual(target(), keep ? "main.tex" : nil)
+            XCTAssertEqual(readText("alias.tex", in: fixture.mirror.root), keep ? "text\n" : "device\n")
+        }
+    }
+
+    /// R17M-13: a duplicate made on the device can be newer than the mirror's; the pull that
+    /// `duplicateWorkspaceItems` runs next brings that text without a conflict.
+    func testPullAfterADuplicateBringsTheDevicesText() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        try put("old\n", "main.tex", in: fixture.remote)
+        _ = try await fixture.sync.pull()
+        try put("newer on the device\n", "main.tex", in: fixture.remote)
+        try await fixture.sync.duplicateRemoteItem(from: "main.tex", to: "main copy.tex")
+        let report = try await fixture.sync.pull()
+        XCTAssertEqual(report.conflicts, [])
+        for name in ["main.tex", "main copy.tex"] {
+            XCTAssertEqual(readText(name, in: fixture.mirror.root), "newer on the device\n", name)
+        }
+    }
+
     // MARK: - R16M-09: a synced folder replaced by a file
 
     func testPullReplacesAnUntouchedFolderWithADeviceFileAndProtectsLocalWork() async throws {

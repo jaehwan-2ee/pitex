@@ -854,21 +854,26 @@ public enum GitSupport {
     /// or Resolve runs, in the repository that runs it. A file row needs
     /// `all`: under a tracked name `normal` hides untracked files in a folder
     /// now there. A folder row keeps `normal`, which lists it as one `dir/`
-    /// entry however many files it holds. Staged rows ignore dirty submodule
-    /// worktrees because resetting a gitlink does not touch submodule files.
+    /// entry however many files it holds.
     public static func rowProbeArgs(_ change: GitChange) -> [String] {
         let untracked = change.path.hasSuffix("/") ? "normal" : "all"
         var args = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=\(untracked)", "--ignored"]
-        if change.staged { args.append("--ignore-submodules=dirty") }
+        args.append(contentsOf: submoduleArgs(change))
         args.append("--")
         args.append(contentsOf: [change.originalPath, change.path].compactMap { $0 }.map(literalPathspec))
         return args
+    }
+    /// A staged row ignores work inside a submodule, which resetting its gitlink does not touch.
+    /// Discarding a new name is `git rm -f`, which deletes the submodule's folder: that work counts.
+    private static func submoduleArgs(_ change: GitChange) -> [String] {
+        guard change.staged else { return [] }
+        return ["--ignore-submodules=" + ([.added, .copied, .renamed].contains(change.kind) ? "none" : "dirty")]
     }
     /// Snapshot status for binding a Discard confirmation to the exact files
     /// present when the prompt opened (`--untracked-files=all` expands folder rows).
     public static func snapshotStatusArgs(_ change: GitChange) -> [String] {
         var args = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"]
-        if change.staged { args.append("--ignore-submodules=dirty") }
+        args.append(contentsOf: submoduleArgs(change))
         args.append("--")
         args.append(contentsOf: [change.originalPath, change.path].compactMap { $0 }.map(literalPathspec))
         return args
@@ -981,6 +986,7 @@ public enum GitSupport {
                 nonRegularEntries.append("L:\(file)\0\(hexString(target))")
             case S_IFREG:
                 regularFiles.append(file)
+                if info.st_mode & S_IXUSR != 0 { nonRegularEntries.append("X:\(file)") }
             case S_IFDIR:
                 nonRegularEntries.append("D:\(file)")
             default:

@@ -747,7 +747,8 @@ final class LanguageIndexTests: XCTestCase {
             return try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
                 .inactiveBranches.map { String(decoding: bytes[$0], as: UTF8.self) }
         }
-        for test in [#"\unless\ifnum1=1"#, #"\unless \iffalse"#, #"\ifnum10=1\zero\relax"#] {
+        for test in [#"\unless\ifnum1=1"#, #"\unless \iffalse"#, #"\ifnum10=1\zero\relax"#,
+                     "\\unless% why\n\\iffalse", "\\ifnum10=1%\n0\\relax"] { // R17M-10: a comment ends neither
             XCTAssertEqual(try hidden(test), [], test)
         }
         for test in [#"\ifnum1=1"#, #"\ifnum1=1\relax"#] {

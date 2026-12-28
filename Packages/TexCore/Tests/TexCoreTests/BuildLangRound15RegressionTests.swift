@@ -311,6 +311,51 @@ final class BuildLangRound15RegressionTests: XCTestCase {
         }
     }
 
+    /// R17M-05: `text.tex` and `a/text.tex` are two sources; a name that resolves here is only itself.
+    func testBibliographyProvenanceTellsSameNamedSourcesApart() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("r17m05-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root.appendingPathComponent("a"), withIntermediateDirectories: true)
+        func put(_ name: String, _ text: String) throws -> (URL, String) {
+            let url = root.appendingPathComponent(name)
+            try Data(text.utf8).write(to: url)
+            return (url, "\(text.utf8.count) \(BibliographyProvenance.md5Hex(Data(text.utf8)))")
+        }
+        let (main, mainSum) = try put("main.tex", "\\input{a/text}\\input{text}\n")
+        let (first, firstSum) = try put("a/text.tex", "A\n")
+        let (second, secondSum) = try put("text.tex", "B \\cite{removed}\n")
+        let (bib, bibSum) = try put("refs.bib", "@book{removed}\n")
+        let (_, auxSum) = try put("main.aux", "\\citation{removed}\n")
+        let (bbl, bblSum) = try put("main.bbl", "\\bibitem{removed}\n")
+        _ = try put("main.fdb_latexmk", """
+        # Fdb version 4
+        ["bibtex main"] 100 "main.aux" "main.bbl" "main" 100 0
+          "main.aux" 100 \(auxSum) "pdflatex"
+          "refs.bib" 100 \(bibSum) ""
+          (generated)
+          "main.bbl"
+        ["pdflatex"] 200 "main.tex" "main.pdf" "main" 200 0
+          "a/text.tex" 200 \(firstSum) ""
+          "main.aux" 200 \(auxSum) "pdflatex"
+          "main.bbl" 100 \(bblSum) "bibtex main"
+          "main.tex" 200 \(mainSum) ""
+          "text.tex" 200 \(secondSum) ""
+          (generated)
+          "main.aux"
+
+        """)
+        for sources in [[main, first, second], [main, second, first]] {
+            func isCurrent() -> Bool {
+                BibliographyProvenance.isBibliographyCurrent(bbl: bbl, main: main, root: root, sources: sources, bibInputs: [bib])
+            }
+            _ = try put("text.tex", "B \\cite{removed}\n")
+            XCTAssertTrue(isCurrent())
+            _ = try put("text.tex", "A\n")
+            XCTAssertFalse(isCurrent(), "the other file's contents")
+        }
+    }
+
     func testBibliographyProvenanceCurrentInFdbLatexmk() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("r15m50-\(UUID().uuidString)")

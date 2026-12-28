@@ -2673,3 +2673,67 @@ test("R16M-18: a picked label goes back to Claude as offered, hidden characters 
   assert.deepEqual(claudeAnswers(input, { "0": [shown, "English"] }), { "Which edition?": `${label}, English` });
   assert.deepEqual(claudeAnswers(input, { "0": " my own " }), { "Which edition?": "my own" });
 });
+
+test("R17M-03: a refused mode is not saved, and overlapping refusals go back to the mode the CLI took", async () => {
+  const { sessionModeFor } = await import("./session-index.ts");
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-r17m03-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const base = scriptedQuery(opened, "record");
+  const asked: { take: () => void; refuse: () => void }[] = [];
+  const adapter = new ClaudeAdapter({
+    query: (args) => {
+      const handle = base(args);
+      handle.setPermissionMode = (mode: string) =>
+        mode === "default" ? Promise.resolve() : new Promise((resolve, reject) => asked.push({ take: resolve, refuse: () => reject(new Error("refused")) }));
+      return handle;
+    },
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const { host, events, responses } = collect();
+  const send = (type: string, rest = {}) => adapter.handleCommand({ type, ...rest }, host);
+  const live = async () => {
+    await send("get_state");
+    return (response(responses, "get_state").data as { mode: { id: string } }).mode.id;
+  };
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await send("prompt", { message: "one" });
+    await waitUntil(() => opened[0].query.received.length === 1, "the prompt");
+    // The turn's result names the session while the change is still open.
+    const refused = send("set_mode", { modeId: "acceptEdits" });
+    opened[0].query.push({ type: "result", subtype: "success", result: "done", session_id: "sess-1" });
+    await waitUntil(() => events.some((event) => event.type === "agent_end"), "the turn's end");
+    asked.shift()!.refuse();
+    await refused;
+    assert.equal(await live(), "default");
+    assert.equal(sessionModeFor(dir, claudeSession(dir)), null);
+
+    for (const [answers, mode] of [[["refuse", "refuse"], "default"], [["take", "refuse"], "acceptEdits"]] as const) {
+      const picks = [send("set_mode", { modeId: "acceptEdits" }), send("set_mode", { modeId: "plan" })];
+      for (const [i, answer] of answers.entries()) {
+        asked.shift()![answer]();
+        await picks[i];
+      }
+      assert.equal(await live(), mode, answers.join(", "));
+    }
+
+    // The CLI leaves the picked mode itself before it answers that pick: a later refusal goes back to the CLI's mode.
+    const first = send("set_mode", { modeId: "plan" });
+    asked.shift()!.take();
+    await first;
+    const open = send("set_mode", { modeId: "acceptEdits" });
+    opened[0].query.push({ type: "system", subtype: "status", permissionMode: "default" });
+    await waitUntil(() => sessionModeFor(dir, claudeSession(dir)) === null, "the CLI's own change");
+    asked.shift()!.take();
+    await open;
+    const last = send("set_mode", { modeId: "plan" });
+    asked.shift()!.refuse();
+    await last;
+    assert.equal(await live(), "default");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

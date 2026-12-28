@@ -549,6 +549,9 @@ export class AcpAdapter implements CliAdapter {
   private modeOptions: ModeState["options"] = [];
   /** Mode the user picked for this conversation; null means profile.forceMode. */
   private selectedMode: string | null = null;
+  /** The pick the CLI took last in this conversation: a refused one goes back to it. */
+  private acceptedMode: string | null = null;
+  private modePicks = 0;
   private loadSession = false;
   private listSessions = false;
   /** `promptCapabilities.image` from initialize. */
@@ -1094,7 +1097,8 @@ export class AcpAdapter implements CliAdapter {
     this.asked.clear();
     this.toolKinds.clear();
     // A new conversation starts in the profile's mode; accept-edits is picked again per chat.
-    this.selectedMode = null;
+    this.selectedMode = this.acceptedMode = null;
+    this.modePicks += 1;
     this.emitMode();
     // Sessions started in a terminal since the last scan join the history list here.
     await this.importSessions();
@@ -1132,12 +1136,15 @@ export class AcpAdapter implements CliAdapter {
       this.completeTurn("cancelled");
     }
     const saved = sessionModeFor(this.sessionDir, sessionPath);
-    const previousMode = this.selectedMode;
-    this.selectedMode = saved && this.profile.modes.includes(saved) ? saved : null;
+    const { selectedMode, acceptedMode } = this;
+    this.selectedMode = this.acceptedMode = saved && this.profile.modes.includes(saved) ? saved : null;
+    const change = ++this.modePicks;
     try {
       await this.openSession(sessionId);
     } catch (error) {
-      this.selectedMode = previousMode;
+      Object.assign(this, { selectedMode, acceptedMode });
+      // The old conversation stays: a pick still open there counts again.
+      if (change === this.modePicks) this.modePicks -= 1;
       throw error;
     }
     this.allowRules.clear();
@@ -1190,14 +1197,21 @@ export class AcpAdapter implements CliAdapter {
       host.respond("set_mode", false, undefined, `${this.displayName} cannot use that permission mode.`, command.id);
       return;
     }
-    const previous = this.selectedMode;
+    const { sessionId } = this;
+    const pick = ++this.modePicks;
     this.selectedMode = modeId;
     try {
-      if (this.sessionId) await this.forceMode();
+      if (sessionId) await this.forceMode();
     } catch (error) {
-      this.selectedMode = previous;
+      // New Chat, another conversation or a later pick has set the mode since.
+      if (pick === this.modePicks) {
+        this.selectedMode = this.acceptedMode;
+        // While another conversation loads, sessionPath still names the old one.
+        if (!this.loadingId) this.remember();
+      }
       throw error;
     }
+    if (this.sessionId === sessionId && (!this.loadingId || this.loadingId === sessionId)) this.acceptedMode = modeId;
     this.remember();
     this.emitMode();
     host.respond("set_mode", true, { mode: this.modeState() }, undefined, command.id);

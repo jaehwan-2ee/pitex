@@ -111,11 +111,15 @@ final class TeXSourceScanTests: XCTestCase {
             ("verbatim", true), ("verbatim*", true), ("comment", true), ("tcblisting", true), ("mybox", true),
             ("lstlisting", false), ("Verbatim", false), ("BVerbatim*", false), ("minted", false), ("filecontents*", false),
         ] {
-            let text = "a\n\\end {\(name)}\nb\n\\end{\(name)}\nc"
+            let text = "a\n\\end {\(name)}\nb\n\\begin{\(name)}\nc\n\\end{\(name)}\nd"
             let found = try XCTUnwrap(TeXSourceScan.verbatimEnd(Array(text.utf8), name: name, from: 0), name)
             let end = spaced ? "\\end {\(name)}" : "\\end{\(name)}"
             XCTAssertEqual(String(decoding: Array(text.utf8)[found], as: UTF8.self), end)
         }
+        // R17M-09: LaTeX's own verbatim prints the spaced form; where the package ends at it, this does not compile.
+        let printed = Array("a\n\\end {verbatim}\nb\n\\end{verbatim}\nc".utf8)
+        XCTAssertEqual(String(decoding: printed[try XCTUnwrap(TeXSourceScan.verbatimEnd(printed, name: "verbatim", from: 0))], as: UTF8.self),
+                       "\\end{verbatim}")
         let source = "\\begin{lstlisting}\n\\end {lstlisting}\n\\ref{a} 100%\n\\end{lstlisting}\n\\label{a}\\ref{a}\n"
         let renamed = ProjectLanguageIndex.renameLabel(in: source, from: "a", to: "b")
         XCTAssertEqual(renamed.text, source.replacingOccurrences(of: "\\label{a}\\ref{a}", with: "\\label{b}\\ref{b}"))

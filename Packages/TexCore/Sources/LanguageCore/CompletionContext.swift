@@ -215,7 +215,7 @@ public enum CompletionContextDetector {
                 while let u = unit(i), u != 10, u != 13 { i += 1 }
                 return i
             }
-            func nextClosingBracket(from start: Int) -> Int? {
+            func next(_ wanted: unichar, from start: Int) -> Int? {
                 var i = start
                 var braceDepth = 0
                 while i < units.length {
@@ -230,16 +230,13 @@ public enum CompletionContextDetector {
                     }
                     if u == 123 { braceDepth += 1 }
                     else if u == 125, braceDepth > 0 { braceDepth -= 1 }
-                    else if u == 93, braceDepth == 0 { return i }
+                    else if u == wanted, braceDepth == 0 { return i }
                     i += 1
                 }
                 return nil
             }
-            func next(_ wanted: unichar, from start: Int) -> Int? {
-                (start..<units.length).first { units.character(at: $0) == wanted }
-            }
             while true {
-                guard let bracket = nextClosingBracket(from: target) else { return nil }
+                guard let bracket = next(93, from: target) else { return nil }
                 target = bracket + 1
                 while let u = unit(target), isWhitespace(u) || u == 37 { target = u == 37 ? commentEnd(target) : target + 1 }
                 if unit(target) == 91 {
@@ -249,7 +246,7 @@ public enum CompletionContextDetector {
                 guard unit(target) == 123 else { return nil }
                 break
             }
-            guard let close = next(125, from: target) else { return nil }
+            guard let close = next(125, from: target + 1) else { return nil }
             target = close
         }
         return target
@@ -259,8 +256,7 @@ public enum CompletionContextDetector {
     /// trailing whitespace, `*`, and `[…]` optional args. Returns nil when
     /// the text before the brace is not a `\name` sequence.
     private static func commandName(before brace: Int, units: NSString) -> String? {
-        var index = brace
-        while index > 0, isWhitespace(units.character(at: index - 1)) { index -= 1 }
+        var index = blanksStart(before: brace, units: units)
         while index > 0 {
             if units.character(at: index - 1) == 93 {
                 // `]` — walk back over the balanced `[…]` optional arg.
@@ -274,8 +270,7 @@ public enum CompletionContextDetector {
                     }
                 }
                 guard depth == 0 else { break }
-                index = cursor
-                while index > 0, isWhitespace(units.character(at: index - 1)) { index -= 1 }
+                index = blanksStart(before: cursor, units: units)
                 continue
             }
             if units.character(at: index - 1) == 42 {
@@ -290,6 +285,20 @@ public enum CompletionContextDetector {
         guard index < nameEnd, index > 0, units.character(at: index - 1) == 92,
               !(index > 1 && units.character(at: index - 2) == 92) else { return nil }
         return units.substring(with: NSRange(location: index, length: nameEnd - index))
+    }
+
+    /// Where the blanks, and the comments that end the lines among them, before `index` start.
+    private static func blanksStart(before index: Int, units: NSString) -> Int {
+        var index = index
+        while index > 0, isWhitespace(units.character(at: index - 1)) {
+            index -= 1
+            guard units.character(at: index) == 10 || units.character(at: index) == 13 else { continue }
+            var lineStart = index
+            while lineStart > 0, units.character(at: lineStart - 1) != 10, units.character(at: lineStart - 1) != 13 { lineStart -= 1 }
+            let line = units.substring(with: NSRange(location: lineStart, length: index - lineStart))
+            index = lineStart + TeXSourceScan.commentStart(Array(line.utf16), from: 0)
+        }
+        return index
     }
 
     /// Letters, digits and the punctuation a BibTeX/label key or an

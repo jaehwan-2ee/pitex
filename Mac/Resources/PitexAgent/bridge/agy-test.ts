@@ -2612,3 +2612,99 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("R17M-02: a mode agy refuses late stays out of New Chat, and overlapping refusals go back to the mode it took", async () => {
+  const prepared = prepare();
+  // While the `.refuse` file is there, agy refuses the user's picks, 100 ms late.
+  const method = 'case "session/set_config_option":';
+  const refusing = `${method}
+      if (["plan", "accept-edits"].includes(msg.params.value) && existsSync(record + ".refuse")) {
+        setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "mode not available" } }), 100);
+        return;
+      }`;
+  writeFileSync(prepared.env.AGY_PATH!, FAKE_AGY.replace(method, refusing), { mode: 0o755 });
+  const booted = await boot(prepared);
+  const send = (type: string, id: string, rest = {}) => booted.adapter.handleCommand({ type, id, ...rest }, booted.host);
+  const live = async (id: string) => {
+    await send("get_state", id);
+    return (response(booted.responses, id).data as { mode: { id: string } }).mode.id;
+  };
+  try {
+    await send("set_mode", "taken", { modeId: "accept-edits" });
+    assert.equal(response(booted.responses, "taken").success, true);
+    writeFileSync(`${booted.record}.refuse`, "");
+    const late = send("set_mode", "late", { modeId: "plan" });
+    await send("new_session", "new");
+    await late;
+    assert.equal(response(booted.responses, "late").success, false);
+    assert.equal(await live("after New Chat"), "default");
+
+    rmSync(`${booted.record}.refuse`);
+    await send("prompt", "first", { message: "usage" });
+    await waitUntil("the turn's end", () => count(booted.events, "agent_end") === 1);
+    writeFileSync(`${booted.record}.refuse`, "");
+    await Promise.all([send("set_mode", "a", { modeId: "accept-edits" }), send("set_mode", "b", { modeId: "plan" })]);
+    assert.equal(await live("after two refusals"), "default");
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("R17M-02: a pick agy refuses around a conversation switch leaves each conversation its own mode", async () => {
+  // `.rules` gives the delay and the answer of a mode change; `.nofile` fails session/load.
+  const method = 'case "session/set_config_option":';
+  const ruled = FAKE_AGY.replace(method, `${method}
+      const rule = existsSync(record + ".rules") && JSON.parse(readFileSync(record + ".rules", "utf8"))[msg.params.value];
+      if (rule) {
+        setTimeout(() => {
+          if (rule.refuse) return send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "mode not available" } });
+          mode = msg.params.value;
+          reply({ configOptions: configOptions() });
+        }, rule.ms);
+        return;
+      }`).replace('if (process.env.FAKE_LOAD_FAIL === "1")', 'if (existsSync(record + ".nofile"))');
+  const modeChanges = (booted: Boot) => traffic(booted.record).filter((line) => line.params?.configId === "mode").length;
+  const cases = [
+    // Refused while B still replays: A's mode must not reach B, nor A's file B's session.
+    { name: "during the replay", rules: { plan: { ms: 0, refuse: true } }, pick: "loading", fails: false, open: "B" },
+    // Refused after the switch, whose own mode change was still open at the pick.
+    { name: "during the switch's own change", rules: { default: { ms: 300 }, plan: { ms: 500, refuse: true } }, pick: "changing", fails: false, open: "B" },
+    // B does not load, so A stays, and its open pick is refused then.
+    { name: "before a switch that fails", rules: { plan: { ms: 400, refuse: true } }, pick: "before", fails: true, open: "A" },
+  ] as const;
+  for (const { name, rules, pick, fails, open } of cases) {
+    const prepared = prepare();
+    writeFileSync(prepared.env.AGY_PATH!, ruled, { mode: 0o755 });
+    mkdirSync(prepared.sessionDir, { recursive: true });
+    const file = (id: string) => join(prepared.sessionDir, `agy-${id}.jsonl`);
+    for (const [id, mode] of [["A", "accept-edits"], ["B", undefined]] as const) {
+      writeSessionPrelude(file(id), "hi", prepared.project);
+      rememberSession(prepared.sessionDir, file(id), `s${id}`, undefined, mode);
+    }
+    const booted = await boot(prepared);
+    const send = (type: string, id: string, rest = {}) => booted.adapter.handleCommand({ type, id, ...rest }, booted.host);
+    try {
+      await send("switch_session", "A", { sessionPath: file("A") });
+      writeFileSync(`${booted.record}.rules`, JSON.stringify(rules));
+      if (fails) writeFileSync(`${booted.record}.nofile`, "");
+      const changes = modeChanges(booted);
+      const picks: Promise<void>[] = [];
+      if (pick === "before") picks.push(send("set_mode", "pick", { modeId: "plan" }));
+      const switched = send("switch_session", "B", { sessionPath: file("B") });
+      if (pick === "loading") await waitUntil(name, () => (booted.adapter as unknown as { sessionId: string }).sessionId === "sB");
+      if (pick === "changing") await waitUntil(name, () => modeChanges(booted) > changes);
+      if (pick !== "before") picks.push(send("set_mode", "pick", { modeId: "plan" }));
+      await Promise.all([switched, ...picks]);
+      assert.equal(response(booted.responses, "pick").success, false, name);
+      assert.equal(response(booted.responses, "B").success, !fails, name);
+      await send("get_state", "state");
+      const { mode } = response(booted.responses, "state").data as { mode: { id: string } };
+      assert.equal(mode.id, open === "A" ? "accept-edits" : "default", name);
+      const { sessions } = loadIndex(prepared.sessionDir);
+      assert.deepEqual(["A", "B"].map((id) => [sessions[`agy-${id}.jsonl`].threadId, sessions[`agy-${id}.jsonl`].mode ?? "default"]),
+        [["sA", "accept-edits"], ["sB", "default"]], name);
+    } finally {
+      await shutdown(booted);
+    }
+  }
+});

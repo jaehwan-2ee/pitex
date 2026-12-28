@@ -561,6 +561,7 @@ enum LanguageParser {
             "part": (.part, 0), "chapter": (.chapter, 1), "section": (.section, 2),
             "subsection": (.subsection, 3), "subsubsection": (.subsubsection, 4), "paragraph": (.paragraph, 5),
         ]
+        var negatedTest = -1
         while index < bytes.count || inactive != nil {
             if let skipped = inactive, index >= skipped.end {
                 // Files named there stay in the project; nothing else counts.
@@ -620,12 +621,14 @@ enum LanguageParser {
             guard sectioning[command] != nil || referenceCommand || citationCommand
                     || ["include", "input", "subfile", "label", "bibitem", "begin", "bibliography", "addbibresource"]
                         .contains(command) else {
-                if inactive == nil, opensConditional(bytes, name: nameStart..<index) {
-                    // e-TeX's `\unless` turns the test around.
-                    var before = commandStart
-                    while before > 0, isWhitespace(bytes[before - 1]) { before -= 1 }
-                    let negated = text(bytes, max(0, before - 7), before) == "\\unless"
-                    let staticResult = negated ? nil : staticConditional(bytes, command: command, after: index)
+                if command == "unless" {
+                    // e-TeX's `\unless` turns the next test around; comments may stand between.
+                    negatedTest = index
+                    while negatedTest < bytes.count, isWhitespace(bytes[negatedTest]) || bytes[negatedTest] == 37 {
+                        negatedTest = bytes[negatedTest] == 37 ? TeXSourceScan.contentEnd(bytes, from: negatedTest) : negatedTest + 1
+                    }
+                } else if inactive == nil, opensConditional(bytes, name: nameStart..<index) {
+                    let staticResult = commandStart == negatedTest ? nil : staticConditional(bytes, command: command, after: index)
                     if let staticResult, !staticResult.truth,
                        !readsInactive, let end = inactiveEnd(bytes, from: staticResult.bodyStart) {
                         if end > staticResult.bodyStart {
@@ -1007,7 +1010,8 @@ enum LanguageParser {
         let op = bytes[cursor]
         cursor += 1
         guard let rhs = readInt() else { return nil }
-        if cursor < bytes.count, bytes[cursor] == 35 { return nil } // `#1` macro parameter
+        // A `#1` parameter, or a comment, after which the digits may go on.
+        if cursor < bytes.count, [35, 37].contains(bytes[cursor]) { return nil }
         if cursor < bytes.count, bytes[cursor] == 92 {
             // TeX expands what follows a number: a macro there can add digits.
             var end = cursor + 1

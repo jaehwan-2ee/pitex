@@ -496,9 +496,7 @@ public enum SubmissionBundle {
         var bytes = Array(text.utf8)
         let n = bytes.count
         var declared = verbatimEnvironments
-        var verbatimEnd: String? = nil
         let beginBytes = Array("begin".utf8)
-        let endBytes = Array("end".utf8)
 
         func blank(_ range: Range<Int>) {
             // Multi-byte UTF-8 sequences stay whole, keeping UTF-8 and UTF-16 offsets identical;
@@ -528,26 +526,11 @@ public enum SubmissionBundle {
         }
 
         var i = 0
-        while i < n {
+        lines: while i < n {
             let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
             let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
             var p = i
             while p < contentEnd {
-                if let targetEnd = verbatimEnd {
-                    if bytes[p] == 0x5C,
-                       let (name, nextPos) = matchEnv(at: p, keyword: endBytes, limit: contentEnd),
-                       name == targetEnd {
-                        blank(p..<nextPos)
-                        p = nextPos
-                        verbatimEnd = nil
-                        continue
-                    }
-                    if bytes[p] < 0x80 && bytes[p] != 0x0A && bytes[p] != 0x0D {
-                        bytes[p] = 0x20
-                    }
-                    p += 1
-                    continue
-                }
                 if bytes[p] == 0x25 { // '%'
                     break
                 }
@@ -563,10 +546,9 @@ public enum SubmissionBundle {
                 let nameRange = (p + 1)..<nameEnd
                 if let (env, nextPos) = matchEnv(at: p, keyword: beginBytes, limit: contentEnd),
                    verbatimEnvs.contains(env) || declared.contains(env) {
-                    blank(p..<nextPos)
-                    verbatimEnd = env
-                    p = nextPos
-                    continue
+                    i = TeXSourceScan.verbatimEnd(bytes, name: env, from: nextPos)?.upperBound ?? n
+                    blank(p..<i)
+                    continue lines
                 }
                 let added = TeXSourceScan.verbatimDeclaration(bytes, name: nameRange)
                 if !added.isEmpty { declared.formUnion(added) }

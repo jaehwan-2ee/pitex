@@ -134,6 +134,10 @@ public enum TeXSourceScan {
 
     /// Returns the range `(start..<end)` of the first `\end{name}` (or `\end {name}`
     /// where the environment allows it) at or after `start` in `b`.
+    /// LaTeX's own `verbatim` prints `\end {name}`; the verbatim package ends there, and then an
+    /// exact `\end{name}` without a `\begin{name}` before it does not compile. So that one wins.
+    /// shortcut: a `verbatim` that prints two such examples ends at the first one; look for the
+    /// package in the preamble if a document does that.
     public static func verbatimEnd<C: RandomAccessCollection>(
         _ b: C,
         name: String,
@@ -143,25 +147,28 @@ public enum TeXSourceScan {
         let nameBytes = Array(name.utf8)
         let n = nameBytes.count
         let allowSpaceBeforeBrace = !exactEndEnvironments.contains(name)
+        /// The end of `{name}` after the control word that ends at `i`, blanks before it allowed.
+        func group(after i: Int) -> (open: Int, end: Int)? {
+            var k = i
+            while k < b.endIndex, b[k] == 32 || b[k] == 9 { k += 1 }
+            guard k + 2 + n <= b.endIndex, b[k] == 123, b[k + 1 + n] == 125,
+                  (0..<n).allSatisfy({ b[k + 1 + $0] == C.Element(nameBytes[$0]) }) else { return nil }
+            return (k, k + 2 + n)
+        }
+        var spaced: Range<Int>?
         var j = start
         while j + 6 + n <= b.endIndex {
-            if b[j] == 92, b[j + 1] == 101, b[j + 2] == 110, b[j + 3] == 100 {
-                var k = j + 4
-                if allowSpaceBeforeBrace {
-                    while k < b.endIndex, b[k] == 32 || b[k] == 9 { k += 1 }
-                }
-                if k + 2 + n <= b.endIndex, b[k] == 123, b[k + 1 + n] == 125 {
-                    var matched = true
-                    for m in 0..<n where b[k + 1 + m] != C.Element(nameBytes[m]) {
-                        matched = false
-                        break
-                    }
-                    if matched { return j..<(k + 2 + n) }
+            if b[j] == 92 {
+                if matches(b, j + 1..<j + 4, "end"), let found = group(after: j + 4) {
+                    if found.open == j + 4 { return j..<found.end }
+                    if allowSpaceBeforeBrace, spaced == nil { spaced = j..<found.end }
+                } else if spaced != nil, j + 6 <= b.endIndex, matches(b, j + 1..<j + 6, "begin"), group(after: j + 6) != nil {
+                    return spaced
                 }
             }
             j += 1
         }
-        return nil
+        return spaced
     }
 
     /// The document's first line break (`"\r\n"`, `"\r"`, or `"\n"`),
