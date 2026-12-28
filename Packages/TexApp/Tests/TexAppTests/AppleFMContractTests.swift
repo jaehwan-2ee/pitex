@@ -33,6 +33,16 @@ final class AppleFMContractTests: XCTestCase {
         XCTAssertEqual(fitted, .ready("Fix the title"))
     }
 
+    /// R18M-24: the prompt went out without its images, as if the model had seen them.
+    func testAPromptWithImagesIsRejected() throws {
+        let image = try AgentImage(name: "a.png", mimeType: "image/png", data: Data([1]), attached: 0)
+        guard case .rejected(let error) = AppleFMPromptBudget.fit("Look", images: [image], contextTokens: 4096) else {
+            return XCTFail("expected a rejection")
+        }
+        XCTAssertTrue(error.contains("do not accept images"))
+        XCTAssertEqual(AppleFMPromptBudget.fit("Look", images: [], contextTokens: 4096), .ready("Look"))
+    }
+
     func testHugeQuestionKeepsASuffixInsideTheBudget() {
         let question = String(repeating: "y", count: 50_000)
         let fitted = AppleFMPromptBudget.fit(question, contextTokens: 100)

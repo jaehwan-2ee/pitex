@@ -542,6 +542,7 @@ final class AgentCoordinator: ObservableObject {
         currentModel = model.flatMap(Self.descriptor(from:))
         catalogGeneration &+= 1
         sessionBackend = backend
+        capabilities.reported = false
         if !transcript.isEmpty {
             transcript.append(AgentTranscriptEntry(
                 role: .notice,
@@ -1078,6 +1079,11 @@ final class AgentCoordinator: ObservableObject {
             statusMessage = nil
             return true
         }
+        // Attached for a backend or model picked before this one.
+        guard draftImages.isEmpty || !capabilities.refusesImages else {
+            statusMessage = String(localized: "assistant.image.not_supported_backend")
+            return false
+        }
         let images = draftImages
         draftImages = []
         queue.paused = false
@@ -1264,6 +1270,15 @@ final class AgentCoordinator: ObservableObject {
                 cancelInFlight()
                 releasePending()
                 if id == nil { waitForAgent(trimmed, images: images) } else { refuseDrain(id) }
+                return
+            }
+            // A queued or retried message, or a backend that only now said so.
+            guard images.isEmpty || !capabilities.refusesImages else {
+                contextSent = [:]
+                cancelInFlight()
+                releasePending()
+                refuse(trimmed, images: images, id: id)
+                statusMessage = String(localized: "assistant.image.not_supported_backend")
                 return
             }
             let requestID = id ?? UUID().uuidString

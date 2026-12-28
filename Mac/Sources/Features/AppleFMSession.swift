@@ -57,8 +57,8 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
     func send(_ command: PiRPCCommand, id: String?) throws {
         guard isRunning else { throw PiAgentProcessError.notRunning }
         switch command {
-        case let .prompt(message, _, _):
-            beginPrompt(message, id: id)
+        case let .prompt(message, images, _):
+            beginPrompt(message, images: images, id: id)
         case .abort:
             cancelTurn()
             emit(AppleFMEvents.response(command: "abort", id: id, success: true))
@@ -127,7 +127,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         continuation.finish()
     }
 
-    private func beginPrompt(_ message: String, id: String?) {
+    private func beginPrompt(_ message: String, images: [AgentImage], id: String?) {
         if turnIsActive() {
             emit(AppleFMEvents.response(
                 command: "prompt",
@@ -137,7 +137,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
             ))
             return
         }
-        switch AppleFMPromptBudget.fit(message, contextTokens: contextTokens) {
+        switch AppleFMPromptBudget.fit(message, images: images, contextTokens: contextTokens) {
         case .rejected(let error):
             emit(AppleFMEvents.response(command: "prompt", id: id, success: false, error: error))
         case .ready(let text):

@@ -31,6 +31,22 @@ final class AgentCoordinatorWiringTests: XCTestCase {
         XCTAssertEqual(AgentComposer.returned("", to: draft), draft, "an image-only message brings no text")
     }
 
+    /// R18M-24: images attached for one backend were dropped without a word by one that takes none.
+    func testImagesAreCheckedBeforeTheDraftIsTakenAndAgainWhereTheMessageGoesOut() throws {
+        let coordinator = try source("AgentCoordinator.swift")
+        try assertOrder(function("send", in: coordinator), [
+            "\"/clear\"", "guard draftImages.isEmpty || !capabilities.refusesImages else {", "return false", "draftImages = []",
+        ])
+        try assertOrder(function("dispatch", in: coordinator), [
+            "await persistDirtySessions()", "guard images.isEmpty || !capabilities.refusesImages else {",
+            "releasePending()", "refuse(trimmed, images: images, id: id)", "return", "process.send(.prompt(",
+        ])
+        // The last backend's answer says nothing about the next one.
+        try assertOrder(function("beginSwitch", in: coordinator), ["capabilities.reported = false", "restart()"])
+        XCTAssertTrue(try source("PiRPC.swift").contains("var refusesImages: Bool { reported && !images }"))
+        XCTAssertTrue(try source("AppleFMSession.swift").contains("AppleFMPromptBudget.fit(message, images: images,"))
+    }
+
     /// R18M-25: after a crash or a restart the next turn also counted the time the agent was down.
     func testATurnCutOffByAnExitOrARestartLeavesNoStartTime() throws {
         let coordinator = try source("AgentCoordinator.swift")

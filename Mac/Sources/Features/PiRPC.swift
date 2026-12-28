@@ -210,6 +210,8 @@ struct PiSlashCommand: Identifiable {
 
 /// `get_state.capabilities`: may the composer steer a running turn, and attach images.
 struct AgentCapabilities: Equatable {
+    /// The running backend's own `get_state` answered; until then the rest is a guess.
+    var reported = false
     var steer = false
     var images = false
     /// `fork_session` works; otherwise Fork quotes the earlier chat into a new one.
@@ -226,6 +228,7 @@ struct AgentCapabilities: Equatable {
     /// The bridges report `capabilities`; pi does not, but has `steer` and takes
     /// images when the model's `input` lists them.
     init(state: [String: Any]) {
+        reported = true
         if let caps = state["capabilities"] as? [String: Any] {
             steer = caps["steer"] as? Bool ?? false
             images = caps["images"] as? Bool ?? false
@@ -242,4 +245,7 @@ struct AgentCapabilities: Equatable {
             images = true
         }
     }
+
+    /// The backend said it takes no images, not merely that it has not answered yet.
+    var refusesImages: Bool { reported && !images }
 }
