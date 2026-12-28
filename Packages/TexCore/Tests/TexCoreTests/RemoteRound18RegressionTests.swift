@@ -165,6 +165,41 @@ final class RemoteRound18RegressionTests: XCTestCase {
         XCTAssertEqual(try edited.names(in: edited.mirror.root), [Array("Main.pdf".utf8)])
     }
 
+    /// main.tex renamed to Main.tex: the device keeps the old main.pdf beside the new Main.pdf, and the
+    /// copy here is only the earlier build's. One changed here since is kept.
+    func testACaseRenamedDocumentStillFetchesItsBuild() async throws {
+        for editedHere in [false, true] {
+            let fixture = try Fixture(foldsCase: true)
+            defer { fixture.cleanup() }
+            try fixture.put("source", "main.tex", in: fixture.remote)
+            _ = try await fixture.sync.pull()
+            for name in ["main.pdf", "main.log"] { try fixture.put("old", name, in: fixture.remote) }
+            _ = try await fixture.sync.fetch(["main.pdf", "main.log"])
+            try await fixture.sync.moveRemoteItem(from: "main.tex", to: "Main.tex")
+            for name in ["Main.pdf", "Main.log"] { try fixture.put("new", name, in: fixture.remote) }
+            if editedHere {
+                try fixture.put("mine", "main.pdf", in: fixture.mirror.root)
+                do {
+                    _ = try await fixture.sync.fetch(["Main.pdf", "Main.log"])
+                    XCTFail("fetch must keep the file changed here")
+                } catch {}
+                XCTAssertEqual(text("main.pdf", in: fixture.mirror.root), "mine")
+                continue
+            }
+            // Built again, and by a new engine: the next launch of the app.
+            for build in ["new", "newer"] {
+                try fixture.put(build, "Main.pdf", in: fixture.remote)
+                let fetched = try await fixture.sync.fetch(["Main.pdf", "Main.log"])
+                XCTAssertEqual(fetched.keys.sorted(), ["Main.log", "Main.pdf"])
+                XCTAssertEqual(text("Main.pdf", in: fixture.mirror.root), build)
+            }
+            let relaunched = RemoteSync(mirror: fixture.mirror, client: fixture.sync.client, foldsCase: true)
+            try fixture.put("newest", "Main.pdf", in: fixture.remote)
+            let fetched = try await relaunched.fetch(["Main.pdf"])
+            XCTAssertEqual(fetched.keys.sorted(), ["Main.pdf"])
+        }
+    }
+
     /// Two device names that differ in Unicode form are two files on every volume there, and one
     /// `String` here; one name in the other form here is the same file.
     func testUnicodeFormsAreComparedAsBytes() async throws {

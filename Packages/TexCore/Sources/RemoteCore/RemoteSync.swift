@@ -788,6 +788,9 @@ public actor RemoteSync {
         var placed: String
     }
     private var replacedOutputs: [String: ReplacedOutput] = [:]
+    /// R18M-09: the hash of each output `fetch` placed. While the file here still has it, it is only an
+    /// earlier build's output: after a rename of main.tex to Main.tex the new Main.pdf may replace main.pdf.
+    private var fetchedOutputs: [String: String] = [:] { didSet { cachesChanged = true } }
 
     private static func isRestorableOutput(_ path: String) -> Bool {
         path.hasSuffix(".pdf") || isSourceMap(path)
@@ -850,6 +853,7 @@ public actor RemoteSync {
         if let cache = decodedCache {
             localCache = cache.local.mapValues { ($0.stamp, $0.hash) }
             remoteStats = cache.device.mapValues { ($0.stamp, $0.hash) }
+            fetchedOutputs = cache.fetched ?? [:]
             for directory in cache.directories ?? [] { Self.recordDeviceDirs(of: directory + "/.", into: &knownDeviceDirs) }
         }
         var replacedInfo = stat()
@@ -892,6 +896,8 @@ public actor RemoteSync {
         /// Absent in a file an older version wrote.
         var directories: [String]?
         var replaced: [String: ReplacedOutput]?
+        /// `fetchedOutputs`.
+        var fetched: [String: String]?
     }
 
     private static func recordDeviceDirs(of path: String, into map: inout [String: String]) {
@@ -1492,7 +1498,10 @@ public actor RemoteSync {
                 // uploaded either, until the next download or upload of the path.
                 let before = recorded && Self.isRestorableOutput(path) ? fileHash(path) : nil
                 fetched[path] = try place(file.url, at: path, hash: file.hash)
-                if recorded { manifest[path] = file.hash }
+                if recorded {
+                    manifest[path] = file.hash
+                    fetchedOutputs[path] = file.hash
+                }
                 if let before, before != file.hash { replacedOutputs[path] = ReplacedOutput(before: before, placed: file.hash) }
                 conflicts[path] = nil
             }
@@ -2252,6 +2261,8 @@ public actor RemoteSync {
         for path in placing + removing {
             let held = otherSpelling(of: path)
             guard held != nil || asked.contains(path) else { continue }
+            // An output of an earlier build, whatever spelling the volume kept for it.
+            if let held, held.isWhole, let hash = localHash(held.path), [held.path, path].contains(where: { fetchedOutputs[$0] == hash }) { continue }
             var folder = remoteRoot
             for component in path.split(separator: "/").map(String.init) {
                 if listings[folder] == nil {
@@ -2731,7 +2742,8 @@ public actor RemoteSync {
         let cache = HashCache(
             local: localCache.filter { manifest[$0.key] == $0.value.hash }.mapValues { .init(stamp: $0.stamp, hash: $0.hash) },
             device: remoteStats.filter { manifest[$0.key] == $0.value.hash }.mapValues { .init(stamp: $0.key, hash: $0.hash) },
-            directories: knownDeviceDirs.values.sorted(), replaced: nil)
+            directories: knownDeviceDirs.values.sorted(), replaced: nil,
+            fetched: fetchedOutputs.filter { manifest[$0.key] == $0.value })
         if (try? JSONEncoder().encode(cache).write(to: mirror.hashCacheURL, options: .atomic)) != nil {
             cachesChanged = false
         }
