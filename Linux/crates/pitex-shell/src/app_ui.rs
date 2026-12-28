@@ -11429,6 +11429,18 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) -> g
     })
 }
 
+/// The place in the text a click at `x`, `y` of the view means.
+pub(crate) fn iter_at_point(view: &sourceview5::View, x: f64, y: f64) -> gtk4::TextIter {
+    let (x, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+    view.iter_at_location(x, y).unwrap_or_else(|| {
+        let (mut end, _top) = view.line_at_y(y);
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        end
+    })
+}
+
 /// R12W-11: on Windows GTK turns every line break of copied text into LF, so
 /// there pasted and dropped text takes the document's own. Elsewhere the text
 /// arrives as it was copied, and stays so.
@@ -11447,14 +11459,7 @@ fn install_paste_line_break(view: &sourceview5::View) {
         }
         gesture.set_state(gtk4::EventSequenceState::Claimed);
         view.grab_focus();
-        let (x, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
-        let at = view.iter_at_location(x, y).unwrap_or_else(|| {
-            let (mut end, _top) = view.line_at_y(y);
-            if !end.ends_line() {
-                end.forward_to_line_end();
-            }
-            end
-        });
+        let at = iter_at_point(&view, x, y);
         paste_with_line_break(&view, &view.primary_clipboard(), Some(&at));
     });
     view.add_controller(middle);

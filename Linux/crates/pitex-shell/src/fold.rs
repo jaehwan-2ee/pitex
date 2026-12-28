@@ -107,6 +107,12 @@ pub(crate) fn set_map_view(map: &sourceview5::Map, view: &sourceview5::View) {
     }
 }
 
+fn offers_primary(clipboard: &gtk4::gdk::Clipboard, buffer: &sourceview5::Buffer) -> bool {
+    clipboard.content().and_downcast::<SelectedText>().is_some_and(|content| {
+        content.imp().0.upgrade().as_ref() == Some(buffer.upcast_ref())
+    })
+}
+
 /// Offers `buffer`'s selection as the primary one, or withdraws it.
 fn offer_primary(view: &sourceview5::View, buffer: &sourceview5::Buffer) {
     if !view.is_realized() {
@@ -115,9 +121,7 @@ fn offer_primary(view: &sourceview5::View, buffer: &sourceview5::Buffer) {
     let clipboard = view.primary_clipboard();
     // `has-selection` still has its old value while a mark moves.
     let selected = buffer.selection_bounds().is_some();
-    let offered = clipboard.content().and_downcast::<SelectedText>().is_some_and(|content| {
-        content.imp().0.upgrade().as_ref() == Some(buffer.upcast_ref())
-    });
+    let offered = offers_primary(&clipboard, buffer);
     if selected && !offered {
         let content: SelectedText = glib::Object::new();
         content.imp().0.set(Some(buffer.upcast_ref()));
@@ -409,6 +413,23 @@ impl FoldEngine {
             }
         });
         self.view.add_controller(click);
+
+        // GTK pastes no selection over itself, but cannot tell from plain text
+        // that this is one.
+        let weak = Rc::downgrade(self);
+        let middle = gtk4::GestureClick::new();
+        middle.set_button(gtk4::gdk::BUTTON_MIDDLE);
+        middle.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        middle.connect_pressed(move |gesture, _n, x, y| {
+            let Some(engine) = weak.upgrade() else { return };
+            let Some((start, end)) = engine.buffer.selection_bounds() else { return };
+            let at = crate::app_ui::iter_at_point(&engine.view, x, y);
+            if at >= start && at <= end && offers_primary(&engine.view.primary_clipboard(), &engine.buffer) {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                engine.view.grab_focus();
+            }
+        });
+        self.view.add_controller(middle);
 
         // A press on the selected text leaves it selected, and GTK starts to
         // drag it at the threshold: the capture phase comes right before.
@@ -1095,6 +1116,32 @@ mod tests {
         mouse(format!("xdotool mousemove {} {} sleep 0.2 click 1", from.0, from.1));
         assert!(!buffer.has_selection());
         assert!(fold.is_line_hidden(1), "a click opens no fold");
+
+        // A middle click on the selected text pastes nothing over it, at its
+        // end neither; elsewhere it pastes a copy.
+        let middle = |(x, y): (i32, i32)| mouse(format!("xdotool mousemove {x} {y} sleep 0.2 click 2"));
+        view.settings().set_gtk_enable_primary_paste(true);
+        for (to, line, dx) in [(3, 0, 30), (1, 0, 30), (1, 1, 1)] {
+            settle(500);
+            // The end of the selection is not to be clicked while it is hidden.
+            if to == 1 {
+                fold.unfold(0);
+                settle(200);
+            }
+            select_lines(&buffer, 0, to);
+            let undo = buffer.can_undo();
+            middle(at(line, dx));
+            assert_eq!(buffer.selection_bounds().map(|(start, end)| (start.line(), end.line())), Some((0, to)));
+            assert_eq!((all(&buffer).as_str(), buffer.can_undo()), (SECTIONS, undo));
+            assert_eq!(fold.is_line_hidden(1), to == 3, "the fold stays as it was");
+        }
+        fold.toggle(0);
+        settle(200);
+        select_lines(&buffer, 0, 3);
+        middle(at(5, 1));
+        assert_eq!(all(&buffer), SECTIONS.replace("\\section{C}", &format!("{SECTION_A}\\section{{C}}")));
+        buffer.undo();
+        assert_eq!(all(&buffer), SECTIONS);
 
         // Past the end of the last line, which the opened fold moves down.
         settle(500);
