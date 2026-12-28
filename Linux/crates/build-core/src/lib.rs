@@ -4971,16 +4971,37 @@ fn has_newer_source(
     // BibTeX, makeindex and makeglossaries run separately from TeX, so their
     // outputs appear as `INPUT` without a matching `OUTPUT` in `.fls` (R15L-10).
     // Each writes its log last, so an output newer than its log, or without
-    // one, was edited by hand and is a source (R16L-05).
+    // one, was edited by hand and is a source (R16L-05). A `.blg` never names
+    // its `.bbl`; the other logs do (R17L-02).
     for base in [output, recorder_path.as_path()] {
         for (ext, log) in [("bbl", "blg"), ("ind", "ilg"), ("gls", "glg"), ("acr", "alg"), ("nls", "ilg")] {
-            let written = |ext: &str| std::fs::metadata(base.with_extension(ext)).and_then(|m| m.modified()).ok();
-            if written(log) >= written(ext) {
-                generated.insert(resolving_symlinks_in_path(&base.with_extension(ext)));
+            let (written, log) = (base.with_extension(ext), base.with_extension(log));
+            let time = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            let by_tool = match ext {
+                "bbl" => time(&log) >= time(&written),
+                _ => index_tool_wrote(&written, &log),
+            };
+            if by_tool {
+                generated.insert(resolving_symlinks_in_path(&written));
             }
         }
     }
     inputs.difference(&generated).any(|path| is_newer(path))
+}
+
+/// Whether makeindex, makeglossaries or nomencl wrote `output` as it is now:
+/// its `log`, written last, is at least as new and names it. An index and a
+/// nomenclature share one `.ilg`, which tells only about the last of them.
+pub fn index_tool_wrote(output: &Path, log: &Path) -> bool {
+    let time = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .and_then(|meta| meta.modified().ok())
+    };
+    let Some(name) = output.file_name().and_then(|name| name.to_str()) else { return false };
+    time(log).is_some_and(|logged| time(output).is_none_or(|written| logged >= written))
+        && std::fs::read(log).is_ok_and(|text| String::from_utf8_lossy(&text).contains(name))
 }
 
 fn read_recorder_bytes(

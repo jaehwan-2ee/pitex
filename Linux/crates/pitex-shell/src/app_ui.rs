@@ -4482,11 +4482,16 @@ impl AppState {
             window.present();
         }
         let Some((target, declared)) = resolved_target else { return };
-        let (keys, new_entries) = crate::bib_import::zotero_entries(
-            &picked,
-            &self.import_existing_keys(&target),
-            &self.import_target_text(&target),
-        );
+        // A picked key may be another work's in any .bib of the project (R17L-10).
+        let mut files = vec![target.as_path()];
+        for item in &self.model.bibliography_items {
+            if !files.contains(&item.url.as_path()) {
+                files.push(&item.url);
+            }
+        }
+        let known: Vec<String> = files.into_iter().map(|file| self.import_target_text(file)).collect();
+        let (keys, new_entries) =
+            crate::bib_import::zotero_entries(&picked, &self.import_existing_keys(&target), &known.join("\n"));
         // An empty pick is Zotero's cancel.
         if keys.is_empty() {
             return;
@@ -18149,6 +18154,7 @@ mod reference_import_tests {
     fn imports_append_to_the_project_bib_and_cite_at_the_caret() {
         adw::init().unwrap();
         a_zotero_pick_appends_new_entries_and_cites_every_key();
+        a_zotero_pick_never_cites_another_work_of_a_second_bib();
         a_fetched_reference_is_re_keyed_appended_and_cited();
         a_doi_already_in_the_bib_is_cited_without_a_request();
         without_a_linked_bib_references_bib_is_created_and_named();
@@ -18279,6 +18285,29 @@ mod reference_import_tests {
         project.pick(ZoteroPick::Picked(String::new()));
         assert_eq!(project.editor_tail(), "See \\cite{knuth1984,lamport1994}.", "a cancelled pick changes nothing");
         assert_eq!(note(), "", "and leaves no note behind");
+    }
+
+    /// R17L-10: the picked key is another work's in the second linked .bib.
+    fn a_zotero_pick_never_cites_another_work_of_a_second_bib() {
+        let project = Project::new("zotero-second", "\\bibliography{refs,second}", Some("@misc{other, title = {Other}}\n"));
+        let more = "@misc{kim2020, title = {First}, doi = {10.1234/one}}\n";
+        let url = project.dir.join("second.bib");
+        std::fs::write(&url, more).unwrap();
+        {
+            let mut st = project.state.borrow_mut();
+            st.model.citation_keys = ["other".to_string(), "kim2020".to_string()].into();
+            st.model.bibliography_items = LanguageIndex::bibliography_entries(more)
+                .into_iter()
+                .map(|entry| crate::model::BibliographyItem { entry, file: "second.bib".into(), url: url.clone(), line: 1 })
+                .collect();
+        }
+        project.pick(ZoteroPick::Picked("@misc{kim2020, title = {First}, doi = {10.1234/ONE}}\n".into()));
+        assert_eq!(project.editor_tail(), "See \\cite{kim2020}.");
+        assert_eq!(project.file("refs.bib"), "@misc{other, title = {Other}}\n", "the same work is cited, not added");
+        project.pick(ZoteroPick::Picked("@misc{kim2020, title = {Second}, doi = {10.1234/two}}\n".into()));
+        assert_eq!(project.editor_tail(), "See \\cite{kim2020}\\cite{kim2020a}.");
+        assert!(project.file("refs.bib").contains("@misc{kim2020a, title = {Second}"), "{}", project.file("refs.bib"));
+        assert_eq!(project.file("second.bib"), more);
     }
 
     fn a_fetched_reference_is_re_keyed_appended_and_cited() {

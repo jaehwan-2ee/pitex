@@ -1477,3 +1477,67 @@ fn named_streams_and_stale_baseline_succeed_with_restrictive_dacl() {
     assert_eq!(std::fs::read_to_string(&zone).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// R17W-01, R17L-01: a save that fails partway through a hard-linked file puts the old text back.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_save_that_runs_out_of_room_keeps_the_old_text_under_both_names() {
+    const NAME: &str = "a_save_that_runs_out_of_room_keeps_the_old_text_under_both_names";
+    if std::env::var_os("PITEX_TEST_SMALL_FILES").is_none() {
+        // The size limit stays with a child process.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env("PITEX_TEST_SMALL_FILES", "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let root = temp_root();
+    let (paper, alias) = (root.join("main.tex"), root.join("alias.tex"));
+    std::fs::write(&paper, "Original text").unwrap();
+    std::fs::hard_link(&paper, &alias).unwrap();
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        let limit = libc::rlimit { rlim_cur: 16, rlim_max: 16 };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+    }
+    let saved = AtomicDocumentStore::new().save("Replacement text with more lines", &paper, Some(DiskContentHash::hashing("Original text")));
+    let texts = [&paper, &alias].map(|path| std::fs::read_to_string(path).unwrap());
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(matches!(saved, DocumentSaveOutcome::InterruptedWrite { .. }), "{saved:?}");
+    assert_eq!(texts, ["Original text", "Original text"]);
+}
+
+/// R17W-01: the same where another program's view of the file keeps Windows from shortening it.
+#[cfg(windows)]
+#[test]
+fn a_save_that_cannot_shorten_a_mapped_file_keeps_the_old_text() {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr::null};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileMappingW(file: *mut c_void, security: *const c_void, protect: u32, high: u32, low: u32, name: *const u16) -> *mut c_void;
+        fn MapViewOfFile(mapping: *mut c_void, access: u32, high: u32, low: u32, bytes: usize) -> *mut c_void;
+        fn UnmapViewOfFile(view: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    let root = temp_root();
+    let (paper, alias) = (root.join("main.tex"), root.join("alias.tex"));
+    std::fs::write(&paper, "Original text").unwrap();
+    std::fs::hard_link(&paper, &alias).unwrap();
+    let file = std::fs::File::open(&alias).unwrap();
+    // PAGE_READONLY, FILE_MAP_READ
+    let mapping = unsafe { CreateFileMappingW(file.as_raw_handle().cast(), null(), 2, 0, 0, null()) };
+    let view = unsafe { MapViewOfFile(mapping, 4, 0, 0, 0) };
+    assert!(!mapping.is_null() && !view.is_null());
+    let saved = AtomicDocumentStore::new().save("Short", &paper, Some(DiskContentHash::hashing("Original text")));
+    unsafe {
+        UnmapViewOfFile(view);
+        CloseHandle(mapping);
+    }
+    drop(file);
+    let texts = [&paper, &alias].map(|path| std::fs::read_to_string(path).unwrap());
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(matches!(saved, DocumentSaveOutcome::InterruptedWrite { .. }), "{saved:?}");
+    assert_eq!(texts, ["Original text", "Original text"]);
+}

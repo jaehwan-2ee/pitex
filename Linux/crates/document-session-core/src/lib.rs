@@ -1310,23 +1310,34 @@ fn write_in_place(
     url: &Path,
     destination: Destination,
 ) -> Result<Replaced, StoreError> {
-    use std::io::Write;
     if let Destination::Baseline(expected) = destination {
         let observed = observe(url)?;
         if observed.as_ref().map(|disk| disk.hash) != expected {
             return Ok(Replaced::Stale(observed));
         }
     }
+    let before = std::fs::read(url).map_err(classify_io)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(url)
         .map_err(classify_io)?;
-    // Overwrite first and cut the tail only once the new bytes are in: a
-    // write that fails (disk full, quota) leaves the old text in front.
-    file.write_all(bytes).map_err(classify_io)?;
-    file.set_len(bytes.len() as u64).map_err(classify_io)?;
-    file.sync_all().map_err(classify_io)?;
+    overwrite(&mut file, bytes).map_err(|error| {
+        // A full disk, or a view Windows cannot cut, must not leave the new
+        // text's start over the old one. Cutting first frees what the new
+        // bytes took, so the old ones fit again.
+        let _ = file.set_len(before.len() as u64);
+        let _ = overwrite(&mut file, &before);
+        classify_io(error)
+    })?;
     Ok(Replaced::Done)
+}
+
+fn overwrite(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    file.rewind()?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    file.sync_all()
 }
 
 /// What is at `url`. Absence is proven without following a final link: a

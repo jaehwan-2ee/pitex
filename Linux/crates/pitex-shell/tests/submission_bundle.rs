@@ -2616,3 +2616,153 @@ fn export_names_the_citations_a_rebuilt_bibliography_has_no_entry_for() {
         assert!(String::from_utf8_lossy(&read["main.bbl"]).contains("Changedbook"), "{tool}");
     }
 }
+
+/// R17W-03, R17W-04, R17L-05: what TeX never reads stays out of the bundle, also inside a flattened main file.
+#[test]
+fn export_leaves_out_an_old_draft_and_a_fallback_whose_flag_is_elsewhere_in_the_project() {
+    let paper = |body: &str| format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+    for (name, main, text) in [
+        ("draft", "main.tex", format!("{}{}", paper("Public"), paper("\\input{notes}"))),
+        ("unfinished", "main.tex", format!("{}\\input{{notes}}\n\\section{{Unfinished\n", paper("Public"))),
+        ("flag", "paper/main.tex", paper("\\IfFileExists{../shared/flag.tex}{Public}{\\input{notes}}")),
+    ] {
+        let (dir, _) = project(&format!("r17w03-{name}"), &[(main, &text), ("shared/flag.tex", "Flag\n"), ("notes.tex", "UNPUBLISHED\n"), ("paper/notes.tex", "UNPUBLISHED\n")]);
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &dir.0.join(main), &zip).unwrap();
+        let files = read_zip(&zip).unwrap();
+        assert!(!files.values().any(|bytes| String::from_utf8_lossy(bytes).contains("UNPUBLISHED")), "{name}: {:?}", files.keys());
+        assert_eq!(files.contains_key("shared/flag.tex"), name == "flag");
+    }
+}
+
+/// R17L-06: TeX looks for an absent `./` name nowhere else, so what only its
+/// `yes` branch reads does not ship. Any other name may be in TeX's own tree.
+#[test]
+fn export_leaves_out_the_branch_of_an_absent_explicit_flag_only() {
+    for (flag, ships) in [
+        ("./internal.flag", false),
+        ("../internal.flag", false),
+        ("microtype.sty", true),
+        ("internal.flag", true),
+        ("./\\jobname.flag", true),
+        ("./present.tex", true),
+    ] {
+        for command in ["IfFileExists", "InputIfFileExists"] {
+            let text = format!("\\documentclass{{article}}\n\\begin{{document}}\n\\{command}{{{flag}}}{{\\input{{private}}}}{{\\input{{public}}}}\n\\end{{document}}\n");
+            let (dir, main) = project("absent-flag", &[("main.tex", &text), ("private.tex", "UNPUBLISHED\n"), ("public.tex", "Public\n"), ("present.tex", "Present\n")]);
+            let zip = dir.0.join("out.zip");
+            export(&dir.0, &main, &zip).unwrap();
+            let read = read_zip(&zip).unwrap();
+            let holds = |text: &str| read.values().any(|bytes| String::from_utf8_lossy(bytes).contains(text));
+            assert_eq!(holds("UNPUBLISHED"), ships, "{command} {flag}: {:?}", read.keys());
+            assert_eq!(holds("Public"), flag != "./present.tex", "{command} {flag}: {:?}", read.keys());
+        }
+    }
+}
+
+/// R17L-06: `\subfile` looks in the chapter's folder, so a flag there is not absent.
+#[test]
+fn submission_inputs_follow_a_flag_beside_a_subfile() {
+    let (dir, main) = project("subfile-flag", &[
+        ("main.tex", "\\documentclass{article}\n\\usepackage{subfiles}\n\\begin{document}\n\\subfile{ch/c}\n\\end{document}\n"),
+        ("ch/c.tex", "\\IfFileExists{./flag.tex}{\\input{x}}{none}\n"),
+        ("ch/flag.tex", "Flag\n"),
+        ("ch/x.tex", "X\n"),
+    ]);
+    let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+    assert!(files.contains(&"ch/x.tex".to_string()), "{files:?}");
+}
+
+/// R17L-07: BibTeX run by hand in a chapter's folder reads that folder's
+/// database; run from the main folder, or by latexmk, it reads the main one.
+#[test]
+fn export_compares_a_chapter_bibliography_with_the_database_bibtex_read() {
+    let (dir, main) = project("chapter-database", &[
+        ("main.tex", "\\documentclass{article}\n\\usepackage{chapterbib}\n\\begin{document}\n\\IfFileExists{chapters/refs.bib}{}{}\n\\include{chapters/one}\n\\end{document}\n"),
+        ("chapters/one.tex", "One \\cite{a}.\n\\bibliography{refs}\n"),
+        ("chapters/one.aux", "\\citation{a}\n\\bibdata{refs}\n"),
+        ("chapters/one.bbl", "\\begin{thebibliography}{1}\n\\bibitem{a} A.\n\\end{thebibliography}\n"),
+        ("refs.bib", "@misc{a, title={Main}}\n"),
+        ("chapters/refs.bib", "@misc{a, title={Chapter}}\n"),
+    ]);
+    std::fs::write(dir.0.join("main.fls"), format!("PWD {}\nINPUT ./main.tex\nINPUT ./chapters/one.tex\nINPUT ./chapters/one.bbl\n", dir.0.display())).unwrap();
+    let age = |name: &str, seconds: u64| {
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        std::fs::File::options().write(true).open(dir.0.join(name)).unwrap().set_modified(time).unwrap();
+    };
+    let latexmk = "[\"bibtex chapters/one\"] 1 \"chapters/one.aux\" \"chapters/one.bbl\" \"chapters/one\" 1 0\n";
+    for (run, aux, rules, reads) in [
+        ("by hand in the folder", "one.aux", "", "chapters/refs.bib"),
+        ("in the folder, beside another rule", "one.aux", "[\"bibtex main\"] 1\n", "chapters/refs.bib"),
+        ("by latexmk", "one.aux", latexmk, "refs.bib"),
+        ("by hand in the main folder", "chapters/one.aux", "", "refs.bib"),
+    ] {
+        std::fs::write(dir.0.join("chapters/one.blg"), format!("This is BibTeX, Version 0.99d\nThe top-level auxiliary file: {aux}\n")).unwrap();
+        std::fs::write(dir.0.join("main.fdb_latexmk"), rules).unwrap();
+        for edited in ["refs.bib", "chapters/refs.bib"] {
+            for (name, seconds) in [("main.tex", 500), ("chapters/one.tex", 500), ("refs.bib", 500), ("chapters/refs.bib", 500), ("chapters/one.bbl", 400), ("main.fdb_latexmk", 300), ("main.fls", 300)] {
+                age(name, seconds);
+            }
+            age(edited, 200);
+            let exported = export(&dir.0, &main, &dir.0.join("out.zip"));
+            assert_eq!(exported.is_err(), edited == reads, "{run}, {edited} edited: {exported:?}");
+        }
+    }
+}
+
+/// R17L-08: a tcolorbox listing also runs its body unless it says `listing only`.
+#[test]
+fn submission_inputs_follow_a_tcolorbox_example_that_runs() {
+    for (declaration, runs) in [
+        ("\\NewTCBListing{myexample}{}{listing and text}", true),
+        ("\\newtcblisting{myexample}{colback=red}", true),
+        ("\\newtcblisting[auto counter]{myexample}[2][]{title={#2},listing only,#1}", false),
+        ("\\DeclareTCBListing{myexample}{ O{} m }{listing only}", false),
+        ("\\newtcblisting{myexample}[1][language={[LaTeX]TeX}]{listing only,listing options={#1}}", false),
+        ("\\newtcblisting{other}{listing only}\\newtcblisting{myexample}{}", true),
+    ] {
+        let (dir, main) = project("tcb-example", &[
+            ("main.tex", "\\documentclass{article}\n\\usepackage{myboxes}\n\\begin{document}\n\\begin{myexample}\n\\input{answer}\n\\end{myexample}\n\\end{document}\n"),
+            ("myboxes.sty", &format!("\\RequirePackage{{tcolorbox}}\n{declaration}\n")),
+            ("answer.tex", "Answer\n"),
+        ]);
+        let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+        assert_eq!(files.contains(&"answer.tex".to_string()), runs, "{declaration}: {files:?}");
+    }
+    // A style can make a listing print only: a name it shows need not exist.
+    let (dir, main) = project("tcb-style", &[
+        ("main.tex", "\\documentclass{article}\n\\usepackage{myboxes}\n\\begin{document}\n\\begin{code}\n\\input{chapters/intro}\n\\includegraphics{photo}\n\\end{code}\n\\end{document}\n"),
+        ("myboxes.sty", "\\RequirePackage{tcolorbox}\n\\tcbset{codebox/.style={listing only}}\n\\newtcblisting{code}{codebox}\n"),
+    ]);
+    assert!(export(&dir.0, &main, &dir.0.join("out.zip")).unwrap().missing_figures.is_empty());
+}
+
+/// R17L-09: a bracket under three levels of braces, or beside an escaped brace.
+#[test]
+fn submission_inputs_read_options_with_brackets_deep_in_braces() {
+    for options in [
+        "caption={See \\texttt{\\textbf{array[i]}} here}",
+        "caption={\\{ array[i] \\}}",
+        "caption={A \\} b[i]}, label=x",
+        "caption={a\\\nb}",
+        "language={[LaTeX]TeX}",
+    ] {
+        for command in ["\\lstinputlisting", "\\VerbatimInput", "\\includegraphics"] {
+            let text = format!("\\documentclass{{article}}\n\\begin{{document}}\n{command}[{options}]{{code.png}}\n\\end{{document}}\n");
+            let (dir, main) = project("deep-options", &[("main.tex", &text), ("code.png", "x\n")]);
+            let files = relative(&dir.0, &TeXProjectResolver::new().submission_inputs(&main).files);
+            assert!(files.contains(&"code.png".to_string()), "{command}[{options}]: {files:?}");
+        }
+    }
+}
+
+/// R17L-11: Biber's own `.bbl` names the cited keys it found no entry for.
+#[test]
+fn export_names_the_citations_an_unchanged_biber_list_misses() {
+    let (dir, main) = project("missing-key", &[
+        ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\end{document}\n"),
+        ("main.bbl", "\\refsection{0}\n  \\datalist[entry]{nty/global//global/global/global}\n  \\enddatalist\n  \\missing{lost}\n  \\missing{gone too}\n\\endrefsection\n\\refsection{1}\n  \\missing{lost}\n\\endrefsection\n\\endinput\n"),
+    ]);
+    let report = export(&dir.0, &main, &dir.0.join("out.zip")).unwrap();
+    assert_eq!(report.missing_figures, ["\\cite{lost}", "\\cite{gone too}"]);
+}

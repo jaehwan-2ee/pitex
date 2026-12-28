@@ -1140,3 +1140,23 @@ fn an_own_write_echo_leaves_its_session_alone() {
     assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);
     assert_eq!(snapshot.conflict, None);
 }
+
+/// R17L-04: Save As onto a hard link outside a read-only project would change
+/// the project's file with it; any other place outside still works.
+#[cfg(unix)]
+#[test]
+fn save_as_through_an_outside_hard_link_keeps_a_read_only_project() {
+    let (dir, outside) = (tex_project("read-only-link"), tex_project("read-only-elsewhere"));
+    let (chapter, backup, copy) = (dir.0.join("chapter.tex"), outside.0.join("backup.tex"), outside.0.join("copy.tex"));
+    std::fs::write(&chapter, "Original chapter\n").unwrap();
+    std::fs::hard_link(&chapter, &backup).unwrap();
+    std::fs::write(&copy, "Old copy\n").unwrap();
+    let mut model = WorkspaceModel::new();
+    let reply = open_reply(&mut model, &dir.0.join("main.tex"));
+    assert!(deliver_open(&mut model, reply));
+    model.read_write = false;
+    assert!(model.save_as(backup, channel().0).is_some());
+    assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "Original chapter\n");
+    assert_eq!(model.save_as(copy.clone(), channel().0), None);
+    assert!(std::fs::read_to_string(&copy).unwrap().contains("Hi."));
+}
