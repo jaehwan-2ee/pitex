@@ -59,14 +59,34 @@ pub fn kpsewhich(directory: &Path, name: &str) -> TexLibrary {
     let Some(hit) = kpsewhich_line(directory, name) else { return TexLibrary::Missing };
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
     let mut roots: Vec<PathBuf> = kpsewhich_line(directory, "-var-value=TEXMFHOME")
-        .map(|list| search_roots(std::ffi::OsStr::new(&list), &home, directory))
+        .map(|list| texmfhome_roots(&list, &home, directory, build_core::ansi_text))
         .unwrap_or_default();
     for variable in ["BIBINPUTS", "TEXBIB"] {
         if let Some(list) = std::env::var_os(variable) {
             roots.extend(search_roots(&list, &home, directory));
         }
     }
-    tex_library(&directory.join(hit), &roots)
+    found_library(&hit, &roots, directory, build_core::ansi_text)
+}
+
+/// The library at the path `hit` that kpsewhich printed. TeX found a file
+/// there, so when its name cannot be told for certain it is not ours to write,
+/// nor to hide behind a new one: `Shipped`.
+fn found_library(hit: &[u8], roots: &[PathBuf], directory: &Path, ansi: impl Fn(&[u8]) -> Option<String>) -> TexLibrary {
+    match build_core::recorded_path(hit, ansi, |path| directory.join(path).is_file()) {
+        Some(path) => tex_library(&directory.join(path), roots),
+        None => TexLibrary::Shipped,
+    }
+}
+
+/// `search_roots` of the TEXMFHOME `list` that kpsewhich printed, without the
+/// entries that cannot be told for certain: a root makes its files the user's.
+fn texmfhome_roots(list: &[u8], home: &Path, directory: &Path, ansi: impl Fn(&[u8]) -> Option<String>) -> Vec<PathBuf> {
+    let roots = |entry: &str| search_roots(std::ffi::OsStr::new(entry), home, directory);
+    list.split(|byte| *byte == if cfg!(windows) { b';' } else { b':' })
+        .filter_map(|entry| build_core::recorded_path(entry, &ansi, |entry| roots(entry).iter().any(|root| root.is_dir())))
+        .flat_map(|entry| roots(&entry))
+        .collect()
 }
 
 /// The directories a BIBINPUTS-style `list` names, with the leading `!!`,
@@ -106,8 +126,9 @@ fn kpsewhich_command(directory: &Path, argument: &str) -> std::process::Command 
     command
 }
 
-/// The first line `kpsewhich argument` prints when run in `directory`.
-fn kpsewhich_line(directory: &Path, argument: &str) -> Option<String> {
+/// The first line `kpsewhich argument` prints when run in `directory`, as
+/// bytes: on Windows its paths are in the ANSI code page.
+fn kpsewhich_line(directory: &Path, argument: &str) -> Option<Vec<u8>> {
     let mut child = kpsewhich_command(directory, argument).spawn().ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while child.try_wait().ok()?.is_none() {
@@ -118,9 +139,17 @@ fn kpsewhich_line(directory: &Path, argument: &str) -> Option<String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let mut printed = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut printed).ok()?;
-    printed.lines().next().map(|line| line.trim().to_string()).filter(|line| !line.is_empty())
+    let mut printed = Vec::new();
+    std::io::Read::read_to_end(&mut child.stdout.take()?, &mut printed).ok()?;
+    first_line(&printed).map(<[u8]>::to_vec)
+}
+
+/// The first line of `printed` without the spaces around it, unless blank.
+fn first_line(printed: &[u8]) -> Option<&[u8]> {
+    let line = printed.split(|byte| *byte == b'\n').next()?;
+    let start = line.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    let end = line.iter().rposition(|byte| !byte.is_ascii_whitespace())?;
+    Some(&line[start..=end])
 }
 
 /// `Own` when the file TeX found at `path` lies in one of the user's `roots`
@@ -420,6 +449,45 @@ mod tests {
             std::os::unix::fs::symlink(&export, &link).unwrap();
             assert_eq!(tex_library(&link, &roots), TexLibrary::Own(crate::model::standardize(export)));
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R18W-14: kpsewhich prints paths in the ANSI code page on Windows.
+    #[test]
+    fn a_kpsewhich_hit_in_the_code_page_is_the_users_library_when_it_is_certain() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pitex-kpse-ansi-{}-{nanos}", std::process::id()));
+        for file in ["논문/a.bib", "홍/a.bib", "박/a.bib", "ȫ/a.bib", "texmf/a.bib"] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "@book{a, title = {A}}\n").unwrap();
+        }
+        // CP949 for the folders below; 홍 and 박 stand for bytes that are UTF-8 too.
+        let cp949 = |bytes: &[u8]| {
+            let text = [(&b"\xb3\xed\xb9\xae"[..], "논문"), (b"\xc8\xab", "홍"), (b"\xc8\xac", "박")]
+                .iter()
+                .find_map(|(code, name)| Some((bytes.strip_prefix(*code)?, *name)));
+            let (rest, name) = text.unwrap_or((bytes, ""));
+            std::str::from_utf8(rest).ok().filter(|rest| rest.is_ascii()).map(|rest| format!("{name}{rest}"))
+        };
+        let own = |folder: &str| TexLibrary::Own(crate::model::standardize(root.join(folder).join("a.bib")));
+        let printed: &[u8] = b"\xb3\xed\xb9\xae/a.bib\r\nsecond \xff line\r\n";
+        let hit = first_line(printed).unwrap();
+        assert_eq!(hit, b"\xb3\xed\xb9\xae/a.bib");
+        assert_eq!(first_line(b" \r\nx\n"), None);
+
+        let list: &[u8] = if cfg!(windows) { b"\xb3\xed\xb9\xae;texmf;\xc8\xab;\xc8\xac;\xff" } else { b"\xb3\xed\xb9\xae:texmf:\xc8\xab:\xc8\xac:\xff" };
+        let roots = texmfhome_roots(list, &root, &root, cp949);
+        // 홍 and ȫ both exist, so that entry owns nothing.
+        assert_eq!(roots, ["논문", "texmf", "박"].map(|folder| root.join(folder)));
+        assert_eq!(found_library(hit, &roots, &root, cp949), own("논문"));
+        assert_eq!(found_library(b"texmf/a.bib", &roots, &root, cp949), own("texmf"));
+        assert_eq!(found_library(b"\xc8\xac/a.bib", &roots, &root, cp949), own("박"));
+        // Not in a root of the user's, two files, no exact reading, no file.
+        assert_eq!(found_library(hit, &roots[1..], &root, cp949), TexLibrary::Shipped);
+        assert_eq!(found_library(b"\xc8\xab/a.bib", &[root.clone()], &root, cp949), TexLibrary::Shipped);
+        assert_eq!(found_library(b"\xff/a.bib", &[root.clone()], &root, cp949), TexLibrary::Shipped);
+        assert_eq!(found_library(b"\xb3\xed\xb9\xae/b.bib", &roots, &root, cp949), TexLibrary::Missing);
         let _ = std::fs::remove_dir_all(&root);
     }
 
