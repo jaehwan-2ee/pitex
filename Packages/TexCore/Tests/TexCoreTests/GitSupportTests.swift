@@ -164,6 +164,53 @@ final class GitSupportTests: XCTestCase {
         ])
     }
 
+    /// R18M-18: a renamed file's row shows what changed in it, not the whole file as added.
+    func testRenamedCommitFileDiffsAgainstItsOldName() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        let lines = (1...6).map { "line \($0)\n" }
+        try repo.write("intro [1].tex", lines.joined())
+        try repo.write("intro 1.tex", "sibling\n")
+        try repo.git(["add", "--all"])
+        try repo.commit()
+        try repo.git(["mv", "intro [1].tex", "01-intro.tex"])
+        try repo.write("01-intro.tex", (lines.dropLast() + ["edited\n"]).joined())
+        try repo.write("intro 1.tex", "changed sibling\n")
+        try repo.git(["add", "--all"])
+        try repo.commit()
+
+        for files in [
+            GitSupport.parseCommitFiles(try repo.git(GitSupport.commitFilesArgs("HEAD"))),
+            GitSupport.parseCommitFiles(try repo.git(GitSupport.commitFilesArgs("HEAD").filter { $0 != "-z" })),
+        ] {
+            let file = try XCTUnwrap(files.first { $0.kind == .renamed })
+            XCTAssertEqual([file.originalPath, file.path], ["intro [1].tex", "01-intro.tex"])
+            XCTAssertEqual(files.filter { $0.kind != .renamed }.map(\.originalPath), [nil])
+            let patch = try repo.git(GitSupport.fileDiffArgs("HEAD", path: file.path, originalPath: file.originalPath))
+            let rows = GitSupport.parseFileDiff(patch)
+            let changed = rows.compactMap { row -> [String?]? in
+                guard case let .pair(left, right) = row, left?.kind != .context else { return nil }
+                return [left?.text, right?.text]
+            }
+            XCTAssertEqual(changed, [["line 6", "edited"]])
+            XCTAssertFalse(patch.contains("sibling"))
+        }
+    }
+
+    /// R18M-18: the status decides, since `String` equates names that differ only in Unicode form,
+    /// and a copy's source has changes of its own.
+    func testCommitFileKeepsTheOldNameOfARenameOnly() {
+        let composed = "caf\u{e9}.tex", decomposed = "cafe\u{301}.tex"
+        for raw in ["R100\0\(composed)\0\(decomposed)\0C75\0a.tex\0b.tex\0M\0c.tex\0",
+                    "R100\t\(composed)\t\(decomposed)\nC75\ta.tex\tb.tex\nM\tc.tex\n"] {
+            let files = GitSupport.parseCommitFiles(raw)
+            XCTAssertEqual(files.map { $0.originalPath.map { Array($0.utf8) } }, [Array(composed.utf8), nil, nil])
+            XCTAssertEqual(files.map { Array($0.path.utf8) }, [decomposed, "b.tex", "c.tex"].map { Array($0.utf8) })
+        }
+        XCTAssertEqual(GitSupport.fileDiffArgs("abc", path: decomposed, originalPath: composed).suffix(3).map { Array($0.utf8) },
+                       ["--", ":(literal)" + composed, ":(literal)" + decomposed].map { Array($0.utf8) })
+    }
+
     func testQuotedPatchPathsAndKindsNeedNoSeparateFileList() {
         XCTAssertTrue(GitSupport.parseCommitDiffSections("").isEmpty)
         XCTAssertTrue(GitSupport.parseCommitDiffSections("\n").isEmpty)
@@ -1128,6 +1175,43 @@ final class GitSupportTests: XCTestCase {
         XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "sub/main.tex"))
         XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "-bad", main: "main.tex"))
         XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc;id", main: "main.tex"))
+    }
+
+    /// R18M-17: from the main file's folder the old revision has no `../shared/intro`.
+    func testLatexdiffRunsFromTheRepository() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-latexdiff-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let repository = base.appendingPathComponent("repo (final)", isDirectory: true)
+        for folder in ["my paper/논문", "-draft", "draft (2)"] {
+            try FileManager.default.createDirectory(at: repository.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        let link = base.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: repository)
+        func invocation(_ main: String, repository named: URL) -> [String] {
+            let found = GitSupport.latexdiffInvocation(main: repository.appendingPathComponent(main), repository: named)
+            return [found.directory.standardizedFileURL.path, found.main]
+        }
+        XCTAssertEqual(invocation("main.tex", repository: repository), [repository.standardizedFileURL.path, "main.tex"])
+        XCTAssertEqual(invocation("my paper/논문/main.tex", repository: repository), [repository.standardizedFileURL.path, "my paper/논문/main.tex"])
+        XCTAssertEqual(invocation("my paper/main.tex", repository: link), [link.standardizedFileURL.path, "my paper/main.tex"])
+        // A folder name the tool's shell would misread, and a repository elsewhere: as before, from the file's folder.
+        for folder in ["-draft", "draft (2)"] {
+            XCTAssertEqual(invocation(folder + "/main.tex", repository: repository), [repository.appendingPathComponent(folder).standardizedFileURL.path, "main.tex"])
+        }
+        XCTAssertEqual(invocation("main.tex", repository: base.appendingPathComponent("other")), [repository.standardizedFileURL.path, "main.tex"])
+        // latexdiff would take the repository's own `sections/` for the one an `\\import` names.
+        let paper = repository.appendingPathComponent("my paper", isDirectory: true)
+        try Data("\\import{sections/}{intro}\n".utf8).write(to: paper.appendingPathComponent("chapter.tex"))
+        XCTAssertEqual(invocation("my paper/main.tex", repository: repository), [repository.standardizedFileURL.path, "my paper/main.tex"])
+        try FileManager.default.createDirectory(at: repository.appendingPathComponent("sections"), withIntermediateDirectories: true)
+        XCTAssertEqual(invocation("my paper/main.tex", repository: repository), [paper.standardizedFileURL.path, "main.tex"])
+        XCTAssertEqual(invocation("main.tex", repository: repository), [repository.standardizedFileURL.path, "main.tex"])
+
+        // The comment latexdiff puts after an `\import` it did not expand hides the text behind it.
+        let source = "\u{e9} \\import{ch/}{x.tex} % Processed trailing\n\\import{ch/}{y.tex} % Processed\nkept % Processed\n"
+        XCTAssertEqual(String(decoding: GitSupport.uncommentingAfterImports(Data(source.utf8)), as: UTF8.self),
+                       "\u{e9} \\import{ch/}{x.tex}  trailing\n\\import{ch/}{y.tex} \nkept % Processed\n")
+        XCTAssertEqual(GitSupport.uncommentingAfterImports(Data([0xE9, 0x0A])), Data([0xE9, 0x0A]))
     }
 
     /// R12M-39: the engine `runLatexdiff` picks, from the main file's own

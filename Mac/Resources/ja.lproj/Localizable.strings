@@ -917,6 +917,7 @@
 "navigation.rename_invalid" = "ラベルは空にできず、空白や { } , % \\ # を含められません。";
 "navigation.rename_exists" = "ラベル「%@」は既に存在します。";
 "navigation.rename_dirty" = "先に「%@」を保存してください。未保存の変更があり、このラベルを使っています。";
+"navigation.rename_not_tex" = "「ラベル名を変更」は .tex ファイルでのみ使えます。「%@」は .tex ファイルではないため、何も変更していません。";
 "navigation.rename_changed" = "名前の変更中に変更されたか未保存の変更ができたため、名前を変更していません: %@";
 "navigation.renamed" = "%2$@ 個のファイルで %1$@ 箇所の名前を変更しました。";
 "navigation.rename_button" = "名前を変更";

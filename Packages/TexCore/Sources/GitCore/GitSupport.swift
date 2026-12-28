@@ -114,10 +114,13 @@ public struct GitCommit: Sendable, Equatable {
 public struct GitCommitFile: Sendable, Equatable, Identifiable {
     public let path: String
     public let kind: GitChangeKind
+    /// The name before a rename. Nil for a copy: its source has changes of its own.
+    public let originalPath: String?
 
-    public init(path: String, kind: GitChangeKind) {
+    public init(path: String, kind: GitChangeKind, originalPath: String? = nil) {
         self.path = path
         self.kind = kind
+        self.originalPath = originalPath
     }
 
     /// Byte-exact path identity for UI lists.
@@ -438,7 +441,59 @@ public enum GitSupport {
         return nil
     }
 
-    /// `latexdiff-vc` argv marking up `main` (a file name in the working
+    /// Where `latexdiff-vc` runs, and `main` as named from there. It takes the
+    /// old revision's files from its working directory down, so that is the
+    /// `repository`: from the main file's own folder, an old `../shared/intro`
+    /// is missing and the whole input counts as added.
+    /// shortcut: a folder name the tool's shell commands cannot take keeps the
+    /// main file's folder; run git archive and latexdiff directly if that matters.
+    /// So does a paper with an `\import` whose folder the repository has too:
+    /// latexdiff looks for that one from its working directory only.
+    public static func latexdiffInvocation(main: URL, repository: URL) -> (directory: URL, main: String) {
+        let directory = main.deletingLastPathComponent()
+        let root = repository.resolvingSymlinksInPath().pathComponents
+        let folders = directory.resolvingSymlinksInPath().pathComponents
+        let below = folders.dropFirst(root.count)
+        guard folders.starts(with: root), below.allSatisfy({ validateLatexdiffInputs(rev: "HEAD", main: $0) == nil }) else {
+            return (directory, main.lastPathComponent)
+        }
+        if !below.isEmpty, importedFolders(below: directory).contains(where: { folder in
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: repository.appendingPathComponent(folder).path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }) {
+            return (directory, main.lastPathComponent)
+        }
+        return (repository, (below + [main.lastPathComponent]).joined(separator: "/"))
+    }
+
+    private static let importFolderRegex = try? NSRegularExpression(pattern: #"\\(?:import|inputfrom|includefrom)\*?\s*\{([^}]*)\}"#)
+
+    /// The folders that `\import` and its kin name in the .tex files of `directory` and below.
+    private static func importedFolders(below directory: URL) -> Set<String> {
+        var folders: Set<String> = []
+        let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles)
+        while let file = files?.nextObject() as? URL {
+            guard file.pathExtension.lowercased() == "tex", (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+                  let data = try? Data(contentsOf: file), data.range(of: Data("from".utf8)) != nil || data.range(of: Data("import".utf8)) != nil else { continue }
+            let text = String(decoding: data, as: UTF8.self)
+            for match in importFolderRegex?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? [] {
+                if let range = Range(match.range(at: 1), in: text) { folders.insert(String(text[range])) }
+            }
+        }
+        return folders
+    }
+
+    /// latexdiff keeps an `\import` it cannot find and ends it with a comment, which
+    /// hides the rest of the line. From the repository that is every `\import` of a
+    /// main file in a folder; TeX still finds the file.
+    public static func uncommentingAfterImports(_ source: Data) -> Data {
+        var source = source
+        let marker = Data("} % Processed".utf8)
+        while let range = source.range(of: marker) { source.replaceSubrange(range, with: Data("} ".utf8)) }
+        return source
+    }
+
+    /// `latexdiff-vc` argv marking up `main` (a path from the working
     /// directory) against `rev`, with `\input`/`\include` files flattened in.
     /// Writes the marked-up source into `outdir` instead of the project directory.
     public static func latexdiffArgs(_ rev: String, _ main: String, outdir: String) -> [String] {
@@ -1188,10 +1243,12 @@ public enum GitSupport {
         return false
     }
 
-    /// One file's patch inside a commit (`diff --git` header + hunks).
-    public static func fileDiffArgs(_ hash: String, path: String) -> [String] {
+    /// One file's patch inside a commit (`diff --git` header + hunks). A renamed
+    /// file needs both names, or git shows the new one as added whole.
+    public static func fileDiffArgs(_ hash: String, path: String, originalPath: String? = nil) -> [String] {
         ["show", noSignature, "--no-color", "--no-ext-diff", "--format=", "--diff-merges=first-parent",
-         "--unified=\(diffContextLines)", hash, "--", literalPathspec(path)]
+         "--unified=\(diffContextLines)", hash, "--"]
+            + ((originalPath.map { [$0] } ?? []) + [path]).map(literalPathspec)
     }
 
     /// Every file's patch inside a commit — the "Open Changes" payload.
@@ -1233,7 +1290,8 @@ public enum GitSupport {
                     guard let destination = fields.next() else { break }
                     path = destination
                 } else { path = firstPath }
-                files.append(GitCommitFile(path: String(path), kind: kind(from: code)))
+                files.append(GitCommitFile(path: String(path), kind: kind(from: code),
+                                           originalPath: code == "R" ? String(firstPath) : nil))
             }
             return files
         }
@@ -1241,7 +1299,8 @@ public enum GitSupport {
             let fields = line.split(separator: "\t")
             guard fields.count >= 2, let code = fields[0].first else { return nil }
             let path = unquoteGitPath(String(fields[fields.count - 1]))
-            return GitCommitFile(path: path, kind: kind(from: code))
+            let originalPath = code == "R" && fields.count > 2 ? unquoteGitPath(String(fields[1])) : nil
+            return GitCommitFile(path: path, kind: kind(from: code), originalPath: originalPath)
         }
     }
 

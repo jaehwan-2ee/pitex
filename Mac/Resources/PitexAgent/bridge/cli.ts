@@ -5,8 +5,6 @@
 // CLAUDE_PATH                    optional explicit Claude Code CLI binary
 // AGY_PATH                       optional explicit Antigravity CLI binary
 
-import readline from "node:readline";
-
 import { createAdapter, type AdapterHost, type PiCommand } from "./adapter.ts";
 import { sanitizeOutbound } from "./tool-detail.ts";
 
@@ -65,8 +63,7 @@ if (adapter.unavailableReason) {
   write({ type: "extension_error", error: adapter.unavailableReason });
 }
 
-const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-lines.on("line", (line) => {
+function handleLine(line: string): void {
   const trimmed = line.trim();
   if (!trimmed) return;
   let command: PiCommand;
@@ -80,6 +77,18 @@ lines.on("line", (line) => {
     const message = error instanceof Error ? error.message : "The bridge command failed.";
     host.respond(command.type, false, undefined, message, command.id);
   });
-});
+}
 
-lines.on("close", shutdown);
+// Lines end at LF only: readline also breaks one at U+2028 and U+2029, which JSON may carry unescaped.
+let partial = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  const lines = chunk.split("\n");
+  lines[0] = partial + lines[0];
+  partial = lines.pop() ?? "";
+  lines.forEach(handleLine);
+});
+process.stdin.on("end", () => {
+  handleLine(partial);
+  shutdown();
+});

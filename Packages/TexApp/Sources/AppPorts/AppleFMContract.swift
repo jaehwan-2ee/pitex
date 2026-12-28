@@ -68,7 +68,11 @@ public enum AppleFMPromptBudget {
         return tokens * bytesPerToken / inputShareDenominator
     }
 
-    public static func fit(_ message: String, contextTokens: Int) -> AppleFMPromptFit {
+    public static func fit(_ message: String, images: [AgentImage] = [], contextTokens: Int) -> AppleFMPromptFit {
+        // The composer checks too, but a message can be queued or retried from another backend.
+        guard images.isEmpty else {
+            return .rejected("Apple Foundation Models do not accept images. Remove them, or pick another model.")
+        }
         let budget = inputByteBudget(contextTokens: contextTokens)
         if budget < 64 {
             return .rejected(AppleFMUnavailableReason.unknown.message)

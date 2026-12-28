@@ -38,7 +38,6 @@ import { AGY } from "./acp-profiles.ts";
 import { importListedSessions, loadIndex, rememberSession, writeSessionPrelude } from "./session-index.ts";
 
 const FAKE_AGY = `#!/usr/bin/env node
-import readline from "node:readline";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -393,7 +392,15 @@ function handle(msg) {
   }
 }
 
-readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line", (line) => {
+// Not readline: the bridge may send U+2028 and U+2029 unescaped.
+let partial = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  const lines = (partial + chunk).split("\\n");
+  partial = lines.pop();
+  lines.forEach(received);
+});
+function received(line) {
   let msg;
   try {
     msg = JSON.parse(line);
@@ -417,7 +424,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line
     return;
   }
   handle(msg);
-});
+}
 `;
 
 interface Boot {
@@ -2225,6 +2232,61 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line
       });
     });
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("R18M-02: cli.ts ends a command at LF only, joins split UTF-8, and answers a last line without LF", { timeout: 60_000 }, async () => {
+  const messages = {
+    ls: "usage 한글 a\u2028b",
+    ps: "usage a\u2029b",
+    escaped: "usage a\r\nb",
+    after: "usage still there",
+  };
+  const cases = [
+    { adapter: "agy", succeeds: true, env: {} },
+    // Without its CLI, Claude refuses each prompt, by id.
+    { adapter: "claude", succeeds: false, env: { CLAUDE_PATH: join(tmpdir(), "pitex-no-such-claude") } },
+  ];
+  for (const { adapter, succeeds, env } of cases) {
+    const prepared = prepare();
+    const bridge = spawn(process.execPath, [fileURLToPath(new URL("./cli.ts", import.meta.url))], {
+      cwd: prepared.project,
+      env: { ...prepared.env, ...env, PITEX_CLI_ADAPTER: adapter, PITEX_SESSION_DIR: prepared.sessionDir },
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    const exited = new Promise<number | null>((resolve) => bridge.on("exit", (code) => resolve(code)));
+    const closed = new Promise<void>((resolve) => bridge.stdout.on("close", () => resolve()));
+    let output = "";
+    bridge.stdout.setEncoding("utf8");
+    bridge.stdout.on("data", (chunk: string) => (output += chunk));
+    const answers = () =>
+      output.split("\n").slice(0, -1).map((line) => JSON.parse(line)).filter((event) => event.type === "response");
+    const answered = (id: string) => answers().find((event) => event.id === id);
+    try {
+      for (const [id, message] of Object.entries(messages)) {
+        const line = Buffer.from(`\r\n\n${JSON.stringify({ type: "prompt", id, message })}\r\n`);
+        // The cuts fall inside every multi-byte character.
+        const cuts = [0, ...line.keys()].filter((at) => at === 0 || (line[at]! & 0xc0) === 0x80).concat(line.length);
+        for (let i = 1; i < cuts.length; i++) {
+          bridge.stdin.write(line.subarray(cuts[i - 1], cuts[i]));
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        await waitUntil(`${adapter} to answer ${id}`, () => answered(id) !== undefined, 10_000);
+        assert.equal(answered(id).success, succeeds, `${adapter} ${id}: ${answered(id).error}`);
+      }
+      bridge.stdin.end('{"type":"get_commands","id":"last"}');
+      assert.equal(await exited, 0, adapter);
+      await closed;
+      assert.ok(answered("last"), `${adapter} answers the unterminated last line before it stops`);
+      assert.equal(answers().filter((event) => event.command === "prompt").length, Object.keys(messages).length, adapter);
+      if (succeeds) {
+        const prompts = traffic(prepared.record).filter((line) => line.method === "session/prompt");
+        assert.deepEqual(prompts.map((line) => line.params.prompt.at(-1).text), Object.values(messages));
+      }
+    } finally {
+      bridge.kill("SIGKILL");
+      rmSync(prepared.dir, { recursive: true, force: true });
+    }
   }
 });
 

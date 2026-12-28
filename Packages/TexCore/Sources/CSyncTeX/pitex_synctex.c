@@ -24,10 +24,10 @@ struct pitex_synctex {
 };
 
 /* Node bytes allowed: a parse gets the base plus 16 per byte of .synctex text
- * (real engine output needs about 3.4), a query the base plus what the parse
+ * (real engine output needs 3 to 4.3), a query the base plus what the parse
  * used (a query's 48-byte handles never outnumber the 72+-byte nodes they
  * point to). Only a runaway (cyclic form refs in a corrupt file) reaches
- * them; a failed open then falls back to the CLI. */
+ * them, or valid metadata too dense for BUDGET_MAX. */
 #define BUDGET_BASE ((size_t)16 << 20)
 #define BUDGET_PER_BYTE 16
 /* Hard ceiling on the per-call node allocation budget and estimated .synctex
@@ -36,8 +36,11 @@ struct pitex_synctex {
  * runaway memory bound. Repetitive TeX tables can compress ~80x+, so capping
  * ISIZE at 128x the compressed file size (matching READ_BUDGET_GZIP_RATIO)
  * preserves legitimate repetitive documents while BUDGET_MAX keeps the hard
- * memory ceiling intact. */
-#define BUDGET_MAX ((size_t)128 << 20)
+ * memory ceiling intact.
+ * Measured: pdfTeX's dense math needs 138 MB of nodes at 579 pages and 197 MB
+ * at 826; a cyclic file that spends all of BUDGET_MAX peaks at 224 MiB RSS,
+ * below the 256 MiB the tests allow. */
+#define BUDGET_MAX ((size_t)192 << 20)
 #define SYNCTEX_TEXT_SIZE_MAX ((BUDGET_MAX - BUDGET_BASE) / BUDGET_PER_BYTE)
 #define SYNCTEX_GZIP_MAX_RATIO 128
 #define READ_BUDGET_BASE ((size_t)1 << 20)

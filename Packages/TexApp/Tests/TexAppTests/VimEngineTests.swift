@@ -10,8 +10,10 @@ private struct Harness {
     var state = VimState()
     var commands: [VimCommand] = []
     var refusals = 0
+    let register: VimRegister
 
-    init(_ marked: String) {
+    init(_ marked: String, register: VimRegister = VimRegister()) {
+        self.register = register
         var plain = ""
         var start = 0, end = 0
         for character in marked {
@@ -50,7 +52,7 @@ private struct Harness {
     }
 
     mutating func press(_ key: VimKey) {
-        let outcome = state.handle(key, text: text as NSString, selection: selection)
+        let outcome = state.handle(key, text: text as NSString, selection: selection, register: register)
         if outcome.passThrough {
             guard case .character(let character) = key else { return }
             text = (text as NSString).replacingCharacters(in: selection, with: String(character))
@@ -363,7 +365,7 @@ final class VimEngineTests: XCTestCase {
     func testExCommands() {
         var save = Harness("|a")
         save.type(":w<CR>:q<CR>:wq<CR>:x<CR>:q!<CR>")
-        XCTAssertEqual(save.commands, [.save, .close, .saveAndClose, .saveAndClose, .close])
+        XCTAssertEqual(save.commands, [.save, .close, .saveAndClose, .saveAndClose, .forceClose])
 
         let twenty = (1...20).map { "  line \($0)" }.joined(separator: "\n")
         var jump = Harness("|" + twenty)
@@ -403,6 +405,85 @@ final class VimEngineTests: XCTestCase {
         XCTAssertEqual(vim("|😀a", "l"), "😀|a")
         XCTAssertEqual(vim("|😀a", "x"), "|a")
         XCTAssertEqual(vim("a|😀", "aX<Esc>"), "a😀|X")
+    }
+
+    /// R18M-21: a word ends where the script changes. The classes are Vim 9.1's `charclass()`,
+    /// so Jamo, bopomofo, halfwidth kana and fullwidth letters stay with Latin.
+    func testWordsEndWhereVimsCharacterClassChanges() {
+        XCTAssertEqual(vim("|PDF를 만든다", "cwX<Esc>"), "|X를 만든다")
+        XCTAssertEqual(vim("|LaTeX는 좋다", "dw"), "|는 좋다")
+        XCTAssertEqual(vim("|東京へ行く", "w"), "東京|へ行く")
+        XCTAssertEqual(vim("|東京へ行く", "3e"), "東京へ|行く")
+        XCTAssertEqual(vim("東京へ行|く", "2b"), "東京|へ行く")
+        XCTAssertEqual(vim("|catカタカナ", "de"), "|カタカナ")
+        XCTAssertEqual(vim("|A\u{1100}\u{1161}", "dw"), "|")
+
+        let classes: [(name: String, characters: [String])] = [
+            ("word", ["A", "3", "_", "é", "\u{3131}", "\u{3105}", "\u{FF71}", "Ａ", "３"]),
+            ("punctuation", ["-", "！", "、", "「", "々", "〇"]),
+            ("syllable", ["가", "힣"]),
+            ("hiragana", ["の", "ん"]),
+            ("katakana", ["カ", "ー", "・"]),
+            ("Han", ["漢", "㎞", "\u{F900}", "\u{20000}"]),
+        ]
+        let all = classes.flatMap { entry in entry.characters.map { (entry.name, $0) } }
+        for (firstClass, first) in all {
+            for (secondClass, second) in all {
+                let pair = first + second
+                let split = firstClass != secondClass
+                XCTAssertEqual(vim("|\(pair)", "dw"), split ? "|\(second)" : "|", pair)
+                XCTAssertEqual(vim("|\(pair)", "cwX<Esc>"), split ? "|X\(second)" : "|X", pair)
+                XCTAssertEqual(vim("|\(pair) z", "w"), split ? "\(first)|\(second) z" : "\(pair) |z", pair)
+                XCTAssertEqual(vim("\(pair) |z", "b"), split ? "\(first)|\(second) z" : "|\(pair) z", pair)
+                XCTAssertEqual(vim("|\(first)\(pair)", "e"), split ? "\(first)|\(pair)" : "\(first)\(first)|\(second)", pair)
+            }
+        }
+    }
+
+    /// R18M-22: one register serves a workspace's editors, also one mounted after the yank;
+    /// modes, pending keys and another workspace's register stay apart.
+    func testEditorsOfAWorkspaceShareTheRegisterOnly() {
+        let shared = VimRegister()
+        var left = Harness("|alpha\nbeta", register: shared)
+        var right = Harness("|one two", register: shared)
+        left.type("yy")
+        right.type("p")
+        XCTAssertEqual(right.rendered, "one two\n|alpha")
+        right.type("ggdw")
+        left.type("P")
+        XCTAssertEqual(left.rendered, "one| alpha\nbeta")
+        left.type("jdd")
+        var remounted = Harness("|x", register: shared)
+        remounted.type("P")
+        XCTAssertEqual(remounted.rendered, "|beta\nx")
+        left.type("yl")
+        right.type("p")
+        XCTAssertEqual(right.rendered, "t|owo\nalpha")
+
+        left.type("v")
+        right.type("2d")
+        XCTAssertEqual(left.state.status, "VISUAL")
+        XCTAssertEqual(right.state.status, "NORMAL  2d")
+        XCTAssertEqual(remounted.state.status, "NORMAL")
+
+        var elsewhere = Harness("|x", register: VimRegister())
+        elsewhere.type("p")
+        XCTAssertEqual(elsewhere.rendered, "|x")
+    }
+
+    /// R18M-22: text yanked in a file with other line breaks takes this file's, as in Vim.
+    func testPutUsesTheFilesOwnLineBreaks() {
+        for (from, to) in [("\r\n", "\n"), ("\n", "\r\n"), ("\r", "\n"), ("\n", "\r")] {
+            let shared = VimRegister()
+            var source = Harness("|a\(from)b\(from)c", register: shared)
+            source.type("2yy")
+            var target = Harness("|x\(to)y", register: shared)
+            target.type("p")
+            XCTAssertEqual(Array(target.text.utf16), Array("x\(to)a\(to)b\(to)y".utf16))
+            source.type("vjy")
+            target.type("P")
+            XCTAssertEqual(Array(target.text.utf16), Array("x\(to)a\(to)ba\(to)b\(to)y".utf16))
+        }
     }
 
     func testCRLFLinesKeepTheirTerminatorWhole() {

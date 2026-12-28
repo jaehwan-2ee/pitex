@@ -54,7 +54,9 @@ public actor RemoteBuildExecutor: BuildProcessExecuting {
         case let .loginShell(plan):
             workingDirectory = plan.workingDirectory
             environment = plan.environment
-            command = ["/bin/sh", "-c", plan.command]
+            // Only the device knows whether its login shell already set a width (R18M-19).
+            let (name, width) = EnvironmentPolicy.texPrintLine
+            command = ["/bin/sh", "-c", "export \(name)=\"${\(name):-\(width)}\"; " + plan.command]
         }
         switch workingDirectory {
         case .projectRoot:

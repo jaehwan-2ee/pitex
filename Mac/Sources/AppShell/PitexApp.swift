@@ -313,6 +313,8 @@ final class WorkspaceModel: ObservableObject {
     @Published var workspaceOperationNotice: String?
     /// Current Vim mode / command-line status when Vim mode is enabled.
     @Published var vimStatus: String?
+    /// The Vim register this project's editors share.
+    private(set) var vimRegister = VimRegister()
     /// Progress or result of a reference import, shown in the BibTeX pane.
     @Published var bibliographyNote: String?
     @Published var showingAddReference = false
@@ -617,6 +619,7 @@ final class WorkspaceModel: ObservableObject {
     /// The retained PDF's stamp when a restore found it unchanged and still
     /// could not bind SyncTeX to it.
     private var unboundRetainedPDFStamp: (path: String, stamp: FileStamp)?
+    private var syncTeXBindingFailure: (epoch: UUID, reason: String)?
     /// Symlink-resolved URLs the resolver computed, kept across
     /// refreshBuildTarget calls; dropped whenever the inventory changes.
     private var resolverCanonicalCache: [URL: URL] = [:]
@@ -921,12 +924,12 @@ final class WorkspaceModel: ObservableObject {
         var seen: Set<String> = []
         // Newest first: older copies of a file stay on disk for later.
         for buffer in buffers where seen.insert(buffer.path).inserted {
-            guard let url = projectFiles.first(where: {
-                (try? Self.relativePath(for: $0, root: root))?.rawValue == buffer.path
-            }) else { continue }
+            // By the file itself: a copy made below a mirror's root names it from its own folder.
+            guard let url = matchingProjectFile(for: buffer.url),
+                  let path = try? Self.relativePath(for: url, root: root) else { continue }
             if url != activeDocumentURL { await activateDocument(url) }
             guard activeDocumentURL == url, projectURL == root,
-                  let session = registeredSessions.first(where: { $0.path.rawValue == buffer.path }) else { continue }
+                  let session = registeredSessions.first(where: { $0.path == path }) else { continue }
             let current = await session.snapshot()
             // Bytes, not `==`: a draft that only changed Unicode normalization is still unsaved.
             guard !current.text.sameUTF8(buffer.text) else {
@@ -1927,6 +1930,8 @@ final class WorkspaceModel: ObservableObject {
         // A remote project's mirror is refreshed from the device before any
         // file is read; an unreachable device with nothing cached fails here.
         guard await beginRemoteSession(for: selectedURL), ownsOpen() else { return }
+        // A file or folder inside a mirror opens the whole mirror: the device's paths start at its root.
+        let mirrored = remote?.sync.mirror.project(for: selectedURL)
         do {
             let (root, files, directories, scanLimited, initialURL, initialText, initialDiskCache) = try await Task.detached(priority: .userInitiated) {
                 let values = try selectedURL.resourceValues(forKeys: [.isDirectoryKey])
@@ -1934,19 +1939,23 @@ final class WorkspaceModel: ObservableObject {
                 // Standardize so symlinked roots (/tmp → /private/tmp) canonicalize
                 // identically to document paths in SyncTeX/path containment checks.
                 var resolver = TeXProjectResolver()
-                let root = isDirectory
+                let root = mirrored?.root ?? (isDirectory
                     ? selectedURL.standardizedFileURL
-                    : Self.clampedProjectRoot(resolved: resolver.projectRoot(for: selectedURL), selectedFile: selectedURL)
-                let scan = try Self.discoverTexFiles(root: root, selected: selectedURL, isDirectory: isDirectory)
+                    : Self.clampedProjectRoot(resolved: resolver.projectRoot(for: selectedURL), selectedFile: selectedURL))
+                let scan = try Self.discoverTexFiles(root: root, selected: mirrored?.selected ?? selectedURL, isDirectory: isDirectory)
                 let files = scan.files
                 let initialURL: URL
                 if isDirectory {
-                    guard let first = resolver.initialDocument(in: files) else {
+                    // The mirror's selected subfolder, when it is not the root, has the document first.
+                    let below = mirrored.map { mirrored in
+                        files.filter { $0.standardizedFileURL.path.hasPrefix(mirrored.selected.path + "/") }
+                    } ?? files
+                    guard let first = resolver.initialDocument(in: below) ?? resolver.initialDocument(in: files) else {
                         throw scan.limited ? WorkspaceOpenError.folderTooLarge : WorkspaceOpenError.noTexSources
                     }
                     initialURL = first
                 } else {
-                    initialURL = selectedURL.standardizedFileURL
+                    initialURL = mirrored?.selected ?? selectedURL.standardizedFileURL
                 }
 
                 // NSOpenPanel grants immediate access. AppShell's broker then owns the durable lease.
@@ -2902,16 +2911,47 @@ final class WorkspaceModel: ObservableObject {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    func closeDocument(_ url: URL) async {
+    /// Vim's `:q!` in `editor`: closes its document without asking, saving or uploading. While the
+    /// other pane shows the same document only this pane ends, and the edits stay in that one.
+    func forceQuit(_ editor: EditorMacAdapter) async {
+        if editor === splitPane?.environment.editor { await focusPassivePane() }
+        guard editor === environment?.editor, !isClosing, let url = activeDocumentURL else { return }
+        guard EditorSplit.forceQuitEndsPaneOnly(active: url, split: splitPane?.split) else {
+            return await closeDocument(url, discardingEdits: true)
+        }
+        await flushEditors()
+        await takePassivePane(leaving: nil)
+        await refreshEditors(showing: url)
+    }
+
+    /// `discardingEdits` drops this document's unsaved text and leaves its file as it is on disk; a
+    /// normal close asks (local) or saves and uploads (SSH).
+    func closeDocument(_ url: URL, discardingEdits: Bool = false) async {
         guard let root = projectURL, !isClosing else { return }
-        guard await resolveConflictsBeforeClose(matching: url), projectURL == root, !isClosing else { return }
-        if remote == nil {
-            guard await confirmLocalClose(matching: url) else { return }
-            guard projectURL == root, !isClosing else { return }
-            retireSession(for: url)
+        var discarded: DocumentSessionCore.DocumentSession?
+        if discardingEdits {
+            // A file a running rename moves stays open under its new name.
+            await waitForFileOperations()
+            guard projectURL == root, !isClosing, openDocuments.contains(url),
+                  let path = try? Self.relativePath(for: url, root: root) else { return }
+            // Out of the list at once: no queued write lands, and a save of the other tabs
+            // already under way neither writes this text nor fails over it.
+            if let index = registeredSessions.firstIndex(where: { $0.path == path }) {
+                let session = registeredSessions.remove(at: index)
+                session.retire()
+                cancelAutosave(for: session)
+                discarded = session
+            }
+        } else {
+            guard await resolveConflictsBeforeClose(matching: url), projectURL == root, !isClosing else { return }
+            if remote == nil {
+                guard await confirmLocalClose(matching: url) else { return }
+                guard projectURL == root, !isClosing else { return }
+                retireSession(for: url)
+            }
         }
         let context = projectGeneration
-        let savingRemote = remote != nil
+        let savingRemote = remote != nil && !discardingEdits
         isClosing = true
         defer { isClosing = false }
         if savingRemote {
@@ -2939,6 +2979,9 @@ final class WorkspaceModel: ObservableObject {
             autosaveTasks.removeValue(forKey: session.instanceID)?.cancel()
             session.retire()
             _ = try? await registry.close(projectRoot: root, session: session)
+            BufferRecovery.record()
+        } else if let discarded {
+            _ = try? await registry.close(projectRoot: root, session: discarded)
             BufferRecovery.record()
         }
         openDocuments.removeAll { $0 == url }
@@ -3103,6 +3146,7 @@ final class WorkspaceModel: ObservableObject {
         unsavedPaths = []
         closedDocuments = []
         editorViewStates.removeAll()
+        vimRegister = VimRegister()
         activeDocumentURL = nil
         paneLayout.reset()
         documentSnapshot = nil
@@ -3356,14 +3400,24 @@ final class WorkspaceModel: ObservableObject {
                   projectGeneration == context,
                   projectURL == root else { return }
             syncTeXBinding = binding
+            syncTeXBindingFailure = nil
             syncTeXState = .current
         } catch {
             guard syncTeXEpoch == epoch,
                   projectGeneration == context,
                   projectURL == root else { return }
             syncTeXBinding = nil
-            syncTeXState = .unavailable("SyncTeX metadata could not be loaded for this build.")
+            let reason = (error as? SyncTeXSupportError) == .budgetExceeded
+                ? error.localizedDescription : "SyncTeX metadata could not be loaded for this build."
+            syncTeXBindingFailure = (epoch, reason)
+            syncTeXState = .unavailable(reason)
         }
+    }
+
+    /// Why the current build's metadata did not bind, so that a click which
+    /// finds no binding can say it again.
+    private var currentSyncTeXBindingFailure: String? {
+        syncTeXBindingFailure.flatMap { $0.epoch == syncTeXEpoch ? $0.reason : nil }
     }
 
     /// Lazily binds SyncTeX to the PDF on disk so Cmd-click navigation works
@@ -3580,7 +3634,7 @@ final class WorkspaceModel: ObservableObject {
         guard activeDocumentURL == requested else { return }
         guard let binding = syncTeXBinding,
               let url = requested else {
-            syncTeXState = .unavailable("SyncTeX requires a completed build.")
+            syncTeXState = .unavailable(currentSyncTeXBindingFailure ?? "SyncTeX requires a completed build.")
             return
         }
         let epoch = syncTeXEpoch
@@ -3648,6 +3702,7 @@ final class WorkspaceModel: ObservableObject {
         }
         guard let binding = syncTeXBinding, let root = projectURL else {
             NSLog("[SyncTeX] inverse dropped: no binding/root")
+            if let reason = currentSyncTeXBindingFailure { syncTeXState = .unavailable(reason) }
             return
         }
         let epoch = syncTeXEpoch
@@ -4840,15 +4895,16 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Fetches `id`'s BibTeX, appends it to the project's .bib and cites it.
-    /// An entry already carrying the same DOI is cited without a request.
+    /// An entry already carrying the same DOI in any linked .bib is cited
+    /// without a request.
     func importReference(_ id: ReferenceIdentifier) {
         guard let origin = beginReferenceImport() else { return }
         bibliographyNote = String(localized: "bibimport.fetching")
         Task { @MainActor in
             guard let target = await bibliographyImportTarget(), owns(origin) else { return }
-            let bib = await bibliographyText(target.url)
+            let bibs = [await bibliographyText(target.url)] + (await otherBibliographyTexts(target))
             guard owns(origin) else { return }
-            if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
+            if let doi = id.doi, let key = bibs.lazy.compactMap({ BibliographyImport.keyForDOI(bib: $0, doi: doi) }).first {
                 citeImported([key], note: nil, created: nil, origin: origin)
                 return
             }
@@ -4861,8 +4917,13 @@ final class WorkspaceModel: ObservableObject {
             }
             do {
                 let response = try response.get()
+                // Read again: they may have changed while the request ran.
+                let others = await otherBibliographyTexts(target)
+                guard owns(origin) else { return }
                 let outcome = try await mutateBibliography(at: target.url, origin: origin) { currentBib in
-                    guard let imported = BibliographyImport.importing(response: response, for: id, into: currentBib) else {
+                    guard let imported = BibliographyImport.importing(
+                        response: response, for: id, into: currentBib, others: others
+                    ) else {
                         throw URLError(.cannotParseResponse)
                     }
                     return (updated: imported.bib, result: (key: imported.key, added: imported.added))
@@ -4904,8 +4965,10 @@ final class WorkspaceModel: ObservableObject {
                 guard owns(origin), buildSourceURL() == initialMain else { return }
                 bibliographyNote = nil
                 present()
+                let others = await otherBibliographyTexts(target)
+                guard owns(origin), buildSourceURL() == initialMain else { return }
                 let outcome = try await mutateBibliography(at: target.url, origin: origin) { currentBib in
-                    let merged = BibliographyImport.mergingZotero(bibtex: picked, into: currentBib)
+                    let merged = BibliographyImport.mergingZotero(bibtex: picked, into: currentBib, others: others)
                     return (updated: merged.bib, result: (keys: merged.keys, addedCount: merged.addedCount))
                 }
                 guard owns(origin), buildSourceURL() == initialMain else { return }
@@ -4967,28 +5030,22 @@ final class WorkspaceModel: ObservableObject {
         bibliographyNote = text.isEmpty ? nil : text
     }
 
+    /// The .bib an import into the root document `main` writes to.
+    private struct BibliographyImportTarget {
+        let main: URL
+        let url: URL
+        let declared: Bool
+    }
+
     /// Where imported references go and whether the root document declares
     /// that file (`BibliographyImport.importTarget`): an existing linked
     /// .bib, else the first declared one (where TeX finds it, when the
-    /// project does not have it), else `references.bib` beside it. Unsaved
-    /// text counts, as it does for the sidebar.
-    private func bibliographyImportTarget() async -> (url: URL, declared: Bool)? {
+    /// project does not have it), else `references.bib` beside it.
+    private func bibliographyImportTarget() async -> BibliographyImportTarget? {
         guard let main = buildSourceURL() ?? activeDocumentURL else { return nil }
-        let active = activeDocumentURL.flatMap { url in documentSnapshot.map { (url, $0.text) } }
-        var buffers: [URL: String] = [:]
-        if let root = projectURL {
-            for session in registeredSessions {
-                let open = await session.snapshot()
-                guard open.saveState != .clean, open.documentID != documentSnapshot?.documentID else { continue }
-                buffers[root.appendingPathComponent(open.path.rawValue).resolvingSymlinksInPath().standardizedFileURL] = open.text
-            }
-        }
-        let diskCache = resolverDiskCache
+        let current = await bibliographyResolver()
         return await Task.detached(priority: .userInitiated) {
-            var resolver = TeXProjectResolver()
-            resolver.diskCache = diskCache
-            if let active { resolver.activeText = active }
-            resolver.bufferTexts = buffers
+            var resolver = current
             let linked = resolver.linkedBibliographyFiles(of: main)
             var declared = resolver.firstDeclaredBibliography(of: main)
             // A declared file the project lacks may be one TeX finds on
@@ -5002,15 +5059,51 @@ final class WorkspaceModel: ObservableObject {
                 case .shipped: declared = nil
                 }
             }
-            return BibliographyImport.importTarget(main: main, linked: linked, declared: declared)
+            let target = BibliographyImport.importTarget(main: main, linked: linked, declared: declared)
+            return BibliographyImportTarget(main: main, url: target.url, declared: target.declared)
         }.value
     }
 
-    /// `url`'s current text: the editor or open buffer, else disk ("" when missing).
+    /// The current texts of the other .bib files `target.main` links. BibTeX
+    /// reads them with the target, so an import must not repeat their keys.
+    private func otherBibliographyTexts(_ target: BibliographyImportTarget) async -> [String] {
+        let current = await bibliographyResolver()
+        let linked = await Task.detached(priority: .userInitiated) {
+            var resolver = current
+            return resolver.linkedBibliographyFiles(of: target.main)
+        }.value
+        var texts: [String] = []
+        for url in linked where url.resolvingSymlinksInPath() != target.url.resolvingSymlinksInPath() {
+            texts.append(await bibliographyText(url))
+        }
+        return texts
+    }
+
+    /// A resolver that reads unsaved text, as the sidebar does.
+    private func bibliographyResolver() async -> TeXProjectResolver {
+        let active = activeDocumentURL.flatMap { url in documentSnapshot.map { (url, $0.text) } }
+        var buffers: [URL: String] = [:]
+        if let root = projectURL {
+            for session in registeredSessions {
+                let open = await session.snapshot()
+                guard open.saveState != .clean, open.documentID != documentSnapshot?.documentID else { continue }
+                buffers[root.appendingPathComponent(open.path.rawValue).resolvingSymlinksInPath().standardizedFileURL] = open.text
+            }
+        }
+        var resolver = TeXProjectResolver()
+        resolver.diskCache = resolverDiskCache
+        if let active { resolver.activeText = active }
+        resolver.bufferTexts = buffers
+        return resolver
+    }
+
+    /// `url`'s current text: the editor or unsaved buffer, else disk, as
+    /// `mutateBibliography` reads it ("" when missing). Only keys and DOIs are
+    /// read from it, so a .bib in another encoding counts too.
     private func bibliographyText(_ url: URL) async -> String {
         if isActiveDocument(url), let textView = environment?.editor.textView { return textView.string }
-        if let session = registeredSession(for: url) { return await session.snapshot().text }
-        return (try? Self.readExactUTF8(url)) ?? ""
+        if let open = await registeredSession(for: url)?.snapshot(), open.saveState != .clean { return open.text }
+        return (try? RegularFile.read(url, maxBytes: Self.maxTextBytes)).map { String(decoding: $0, as: UTF8.self) } ?? ""
     }
 
     /// The open session for `url`, by project path or by the file it
@@ -5516,7 +5609,15 @@ final class WorkspaceModel: ObservableObject {
     /// F2: asks for a new name for the `\label` or reference at the caret.
     func beginRenameLabel() {
         guard let token = referenceTokenAtCaret(), token.kind == .label || token.kind == .reference else { return }
+        if let problem = renameLabelOriginProblem() { return showNavigationNote(problem) }
         navigationPrompt = .renameLabel(token.key)
+    }
+
+    /// Why a rename cannot begin in the active document, nil when it can: only .tex files are
+    /// rewritten, so the label or reference at the caret elsewhere would keep the old name.
+    private func renameLabelOriginProblem() -> String? {
+        guard let active = activeDocumentURL, !ProjectLanguageIndex.canRenameLabels(in: active) else { return nil }
+        return String(format: String(localized: "navigation.rename_not_tex"), active.lastPathComponent)
     }
 
     /// Renames label `old` in every project .tex file: the active document
@@ -5524,6 +5625,7 @@ final class WorkspaceModel: ObservableObject {
     /// while a file that uses the label has unsaved edits in another tab.
     /// Returns the problem to show in the prompt, nil once renamed.
     func renameLabel(_ old: String, to new: String) async -> String? {
+        if let problem = renameLabelOriginProblem() { return problem }
         guard ProjectLanguageIndex.isValidLabel(new) else { return String(localized: "navigation.rename_invalid") }
         guard new != old else { navigationPrompt = nil; return nil }
         guard !projectLabels.contains(new) else { return String(format: String(localized: "navigation.rename_exists"), new) }
@@ -5536,7 +5638,7 @@ final class WorkspaceModel: ObservableObject {
             let snapshot = await session.snapshot()
             if snapshot.saveState != .clean { unsaved[session.path.rawValue] = snapshot.text }
         }
-        let others = projectFiles.filter { $0.pathExtension.lowercased() == "tex" && !isActiveDocument($0) }
+        let others = projectFiles.filter { ProjectLanguageIndex.canRenameLabels(in: $0) && !isActiveDocument($0) }
         let unsavedTexts = unsaved
         let scan = await Task.detached(priority: .userInitiated) { () -> (affected: [(url: URL, dirty: Bool, baseline: DiskContentHash)], unreadable: [URL]) in
             var affected: [(url: URL, dirty: Bool, baseline: DiskContentHash)] = []
@@ -6458,7 +6560,19 @@ final class WorkspaceModel: ObservableObject {
             in: root,
             remote: remote != nil
         )
-        let failed = BuildOutputCleaner.clean(targets, in: root)
+        var failed = BuildOutputCleaner.clean(targets, in: root)
+        // R18M-03: the compiler preview's own auxiliaries, always on this Mac;
+        // a stale .aux or .bbl there fails every later live build. The folder
+        // is never in `targets`, which the device also gets.
+        if liveScheduler.active == nil {
+            let liveFolder = { (Self.livePDFPath(forSourcePath: $0) as NSString).deletingLastPathComponent }
+            failed += BuildOutputCleaner.clean(
+                [liveFolder(relative) + "/"], in: root,
+                keeping: sources.filter { $0.lowercased().hasSuffix(".tex") }.map(liveFolder)
+            )
+        } else {
+            terminalSession.feed("\u{001B}[33mkept the live preview files: a build is running. Clean again when it ends.\u{001B}[0m\r\n")
+        }
         if let sync = remote?.sync {
             Task {
                 do {

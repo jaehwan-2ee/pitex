@@ -626,6 +626,71 @@ extension BibliographyImportTests {
         XCTAssertEqual(reused?.bib, existing)
     }
 
+    /// R18M-04: the document reads every linked .bib, so a work in another one
+    /// is cited instead of repeated, whether by DOI or by key.
+    func testImportsMatchAndAvoidTheEntriesOfOtherLinkedBibs() throws {
+        let refs = "@misc{old, title={Old}}\n"
+        let second = "@article{Kim2020Deep, title={Deep Nets}, year={2020}, doi={https://doi.org/10.1234/ABC\\_d}}\n"
+        let lookup = "@article{x, author={Kim, Ann}, title={Deep Nets}, year={2020}, doi={10.1234/abc_d}}"
+        let known = try XCTUnwrap(BibliographyImport.importing(
+            response: lookup, for: .doi("10.1234/abc_d"), into: refs, others: [second]))
+        XCTAssertEqual(known.key, "Kim2020Deep")
+        XCTAssertFalse(known.added)
+        XCTAssertEqual(known.bib, refs)
+        let sameKeyPick = "@article{kim2020deep, title={Deep Nets}, doi={10.1234/abc_d}}\n"
+        let otherKeyPick = "@article{kimDeep, title={Deep Nets}, doi={10.1234/ABC_D}}\n"
+        for pick in [sameKeyPick, otherKeyPick] {
+            let merged = BibliographyImport.mergingZotero(bibtex: pick, into: refs, others: [second])
+            XCTAssertEqual(merged.keys, ["Kim2020Deep"])
+            XCTAssertEqual(merged.bib, refs)
+        }
+
+        // Another work whose key the other .bib uses gets its own key; an ISBN has no DOI to match.
+        let another = try XCTUnwrap(BibliographyImport.importing(
+            response: lookup.replacingOccurrences(of: "abc_d", with: "other"), for: .doi("10.1234/other"), into: refs, others: [second]))
+        XCTAssertEqual(another.key, "kim2020deepa")
+        XCTAssertTrue(another.added)
+        XCTAssertFalse(another.bib.contains("Kim2020Deep"), "only the target's text is written")
+        let book = #"{"ISBN:0262033844": {"title": "Deep Books", "authors": [{"name": "Ann Kim"}], "publish_date": "2020"}}"#
+        XCTAssertEqual(BibliographyImport.importing(
+            response: book, for: .isbn("0262033844"), into: refs, others: [second])?.key, "kim2020deepa")
+
+        // Control: without the other .bib the plain key is free.
+        XCTAssertEqual(BibliographyImport.importing(response: lookup, for: .doi("10.1234/abc_d"), into: refs)?.key, "kim2020deep")
+    }
+
+    /// R18M-04: a picked key that belongs to a work with another DOI must not
+    /// cite that work.
+    func testZoteroPickWithAnotherDOIGetsItsOwnKey() {
+        let bib = "@article{kim2020, title={One}, doi={10.1234/one}}\n"
+        let pick = "@article{kim2020, title={Two}, doi={10.1234/two}}\n"
+        for (target, others) in [(bib, []), ("", [bib])] {
+            let merged = BibliographyImport.mergingZotero(bibtex: pick + pick, into: target, others: others)
+            XCTAssertEqual(merged.keys, ["kim2020a"], "the repeated pick is one work")
+            XCTAssertEqual(merged.addedCount, 1)
+            XCTAssertTrue(merged.bib.hasPrefix(target))
+            XCTAssertTrue(merged.bib.contains("@article{kim2020a, title={Two}"))
+            // Picked again, the work is found under the key it got.
+            let again = BibliographyImport.mergingZotero(bibtex: pick, into: merged.bib, others: others)
+            XCTAssertEqual(again.keys, ["kim2020a"])
+            XCTAssertEqual(again.addedCount, 0)
+        }
+
+        // Control: without two DOIs to compare, the key is that work.
+        for same in ["@article{kim2020, title={One}}\n", "@article{KIM2020, title={One}, doi={10.1234/ONE}}\n"] {
+            let merged = BibliographyImport.mergingZotero(bibtex: same, into: bib)
+            XCTAssertEqual(merged.keys, ["kim2020"])
+            XCTAssertEqual(merged.bib, bib)
+        }
+    }
+
+    func testZoteroPickRepeatingADisambiguatedEntryAddsItOnce() {
+        let one = "@book{key, title={A}}\n", two = "@book{key, title={B}}\n"
+        let merged = BibliographyImport.mergingZotero(bibtex: one + two + two, into: "")
+        XCTAssertEqual(merged.keys, ["key", "keya"])
+        XCTAssertEqual(merged.addedCount, 2)
+    }
+
     /// R14M-40: `@string`, `@preamble`, and `@comment` blocks (with braces,
     /// parens, nested braces, or quoted delimiters) before the real entry are
     /// skipped until the first real entry is parsed.

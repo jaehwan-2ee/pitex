@@ -158,4 +158,69 @@ final class BuildCommandPlaceholdersTests: XCTestCase {
             XCTAssertEqual(output, "2\n--synctex\n\(name)\n", name)
         }
     }
+
+    /// The words /bin/sh makes of `template` expanded.
+    private func words(_ template: String, file: String = "a b.tex", outdir: String, quotePaths: Bool = false) throws -> [String] {
+        let expanded = BuildCommandPlaceholders.expand(
+            template, file: file, filename: (file as NSString).deletingPathExtension, outdir: outdir, quotePaths: quotePaths)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "set -- \(expanded); for a in \"$@\"; do printf '%s\\0' \"$a\"; done"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, expanded)
+        return output.split(separator: 0, omittingEmptySubsequences: false).dropLast().map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    /// R18M-13: a placeholder inside a longer quoted word stays part of that
+    /// word: the value's own quotes never reach the command.
+    func testPlaceholdersInsideAQuotedWordKeepItOneWord() throws {
+        for outdir in [".pitex-live", "o dir/it's $HOME `x` \"q\"", "{file} 논문"] {
+            for (template, expected) in [
+                ("\"{outdir}/main.pdf\"", ["\(outdir)/main.pdf"]),
+                ("'{outdir}/main.pdf'", ["\(outdir)/main.pdf"]),
+                ("\"./{outdir}\" x", ["./\(outdir)", "x"]),
+                ("\"{outdir}{outdir}\"", [outdir + outdir]),
+                ("\"it's {outdir}/a\" '\"{outdir}'", ["it's \(outdir)/a", "\"\(outdir)"]),
+                ("\"\\\"{outdir}/a\"", ["\"\(outdir)/a"]),
+                ("\\\"{outdir}", ["\"\(outdir)"]),
+                ("\"a\"{outdir}\"b\"", ["a\(outdir)b"]),
+                ("'\\'{outdir}", ["\\\(outdir)"]),
+                ("\"$(printf %s {outdir}/a)/b\"", ["\(outdir)/a/b"]),
+                ("\"$(printf %s \"{outdir}/a\")/{outdir}\"", ["\(outdir)/a/\(outdir)"]),
+                ("\"`printf %s {outdir}`/b\"", ["\(outdir)/b"]),
+                // A quote with a combining mark after it is still a quote.
+                ("\"\u{0301}{outdir}/a\"", ["\u{0301}\(outdir)/a"]),
+            ] {
+                // Backslashes and backquotes inside `…` belong to the outer shell first,
+                // and macOS's bash 3.2 misreads some quotes inside "$(…)".
+                if template.contains("`") || template.contains("$("), outdir.contains("`") { continue }
+                XCTAssertEqual(try words(template, outdir: outdir), expected, template)
+            }
+            XCTAssertEqual(try words("\"{file}.bak\" '{outdir}/{filename}.pdf'", file: "it's.tex", outdir: outdir, quotePaths: true),
+                           ["it's.tex.bak", "\(outdir)/it's.pdf"])
+        }
+        // Manual {file} stays as it was, in quotes or not.
+        XCTAssertEqual(try words("\"{file}.bak\" \"{filename}\"", outdir: "o"), ["a b.tex.bak", "a b"])
+    }
+
+    /// R18M-13: a command line in double quotes for another shell needs the
+    /// value quoted for that shell, as before.
+    func testCommandStringsKeepTheValuesOwnQuotes() throws {
+        for command in ["sh -c", "/bin/bash -lc", "eval", "script -qec", "nix-shell --run", "nix develop --command"] {
+            XCTAssertEqual(
+                BuildCommandPlaceholders.expand("\(command) \"latexmk -outdir={outdir} {file}\" && ls \"{outdir}/x\"",
+                                                file: "a b.tex", filename: "a b", outdir: "o dir"),
+                "\(command) \"latexmk -outdir='o dir' 'a b.tex'\" && ls \"\"'o dir'\"/x\"")
+        }
+        XCTAssertEqual(try words("$(sh -c \"printf '%s|' {outdir}/a\")", outdir: "o"), ["o/a|"])
+        XCTAssertEqual(
+            BuildCommandPlaceholders.expand("latexmk -pdflatex=\"pdflatex -output-directory={outdir} %S\"", file: "a", filename: "a", outdir: "o d"),
+            "latexmk -pdflatex=\"pdflatex -output-directory='o d' %S\"")
+        // -c of another program is an ordinary option.
+        XCTAssertEqual(BuildCommandPlaceholders.expand("cc -c \"{outdir}/x\"", file: "a", filename: "a", outdir: "o"), "cc -c \"\"'o'\"/x\"")
+    }
 }

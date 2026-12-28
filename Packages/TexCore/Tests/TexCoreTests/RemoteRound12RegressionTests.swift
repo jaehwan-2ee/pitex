@@ -121,6 +121,34 @@ final class RemoteRound12RegressionTests: XCTestCase {
 
     // MARK: - The device's login shell and Git
 
+    /// R18M-19: a custom command on the device gets TeX's wide log width
+    /// unless the login shell there, or the command, sets one. A direct
+    /// command keeps the width its plan carries.
+    func testACustomCommandOnTheDeviceDefaultsMaxPrintLine() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanup() }
+        let authority = try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "test")
+        let show = #"printf %s "$max_print_line" > "it's.pdf""#
+        func width(profile: String, _ command: BuildProcessRequest.Command) async throws -> String? {
+            try Data(profile.utf8).write(to: fixture.home.appendingPathComponent(".bash_profile"))
+            let result = try await build(fixture, sync: fixture.sync, command: command, outputs: ["it's.pdf"], required: "it's.pdf")
+            XCTAssertEqual(result.exitCode, 0)
+            return readText("it's.pdf", in: fixture.mirror.root)
+        }
+        func custom(_ command: String) throws -> BuildProcessRequest.Command {
+            .loginShell(try LoginShellCommandPlan(shellExecutable: "/bin/zsh", command: command, authority: authority))
+        }
+        let own = "export max_print_line=200\n"
+        let plain = try await width(profile: "", custom(show))
+        XCTAssertEqual(plain, "10000")
+        let profile = try await width(profile: own, custom(show))
+        XCTAssertEqual(profile, "200")
+        let command = try await width(profile: own, custom("max_print_line=79; " + show))
+        XCTAssertEqual(command, "79")
+        let direct = try await width(profile: own, shell(show))
+        XCTAssertEqual(direct, "200")
+    }
+
     /// R12M-12: a login profile that prints (`module load` on a cluster),
     /// with or without a final newline, adds nothing to what Git sends
     /// back: the Git pane's frames, a file's HEAD bytes for the gutter, a

@@ -143,28 +143,72 @@ public enum SubmissionBundle {
     /// does not fetch every one), and a secondary bibliography (multibib,
     /// chapterbib) whose relevant `.bib`/`.bst` sources changed after the
     /// `.bbl` itself was written or whose companion `.aux` names citations
-    /// missing from that `.bbl`.
+    /// missing from that `.bbl`. `mainDirectory` is the main file's folder,
+    /// where the build ran, beside the `recorder` unless given.
     public static func unusableToolOutputs(
-        _ read: (inputs: [URL], missing: [URL]), recorder: URL, files: [URL], root: URL? = nil
+        _ read: (inputs: [URL], missing: [URL]), recorder: URL, files: [URL], root: URL? = nil, mainDirectory: URL? = nil
     ) -> (absent: [URL], outdated: [URL]) {
         let absent = read.missing.filter { toolOutputExtensions.contains($0.pathExtension.lowercased()) }
         let bibFiles = files.filter { $0.pathExtension.lowercased() == "bib" }
         let bstFiles = files.filter { $0.pathExtension.lowercased() == "bst" }
-        let built = [recorder, recorder.deletingPathExtension().appendingPathExtension("fdb_latexmk")]
-            .compactMap(modified).max() ?? .distantPast
+        let fdb = recorder.deletingPathExtension().appendingPathExtension("fdb_latexmk")
+        let built = [recorder, fdb].compactMap(modified).max() ?? .distantPast
         let resolvedRoot = root?.resolvingSymlinksInPath().standardizedFileURL
         let recorderDir = recorder.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let mainDir = mainDirectory?.resolvingSymlinksInPath().standardizedFileURL ?? recorderDir
         let outdated = read.inputs.filter { bbl in
             guard bbl.pathExtension.lowercased() == "bbl" else { return false }
             let searchDirs = [bbl.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL, recorderDir, resolvedRoot]
                 .compactMap { $0 }
-            return isSecondaryBBLOutdated(bbl, built: built, bibFiles: bibFiles, bstFiles: bstFiles, searchDirs: searchDirs, root: resolvedRoot)
+            return isSecondaryBBLOutdated(
+                bbl, built: built, bibFiles: bibFiles, bstFiles: bstFiles, searchDirs: searchDirs, root: resolvedRoot,
+                recorded: BibliographyProvenance.bibtexInputs(of: bbl, fdb: fdb, mainDirectory: mainDir), mainDirectory: mainDir
+            )
         }
         return (absent, outdated)
     }
 
+    /// The log BibTeX wrote with `bbl`, unless it lies outside `root` or is no log's size.
+    private static func bibtexLog(of bbl: URL, root: URL?) -> String? {
+        let log = bbl.deletingPathExtension().appendingPathExtension("blg").resolvingSymlinksInPath().standardizedFileURL
+        if let root, !isInside(log, directory: root) { return nil }
+        return (try? RegularFile.read(log, maxBytes: BibliographyProvenance.maxProvenanceBytes)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private static let controlEntryRegex = try? NSRegularExpression(
+        pattern: #"(?m)^(?:\*\* IEEEtran BST control entry "([^"\r\n]+)" detected\.|control\{([^{}\s]+)\}, control\.key\{)"#
+    )
+
+    /// The cited keys that are settings of the bibliography style, by what the
+    /// style wrote to BibTeX's `log`: IEEEtran's `\bstctlcite` and REVTeX's
+    /// own print no entry, so the `.bbl` does not name them (R18M-06).
+    private static func controlKeys(in log: String?) -> Set<String> {
+        guard let log, let controlEntryRegex else { return [] }
+        let ns = log as NSString
+        return Set(controlEntryRegex.matches(in: log, range: NSRange(location: 0, length: ns.length)).map { match in
+            ns.substring(with: match.range(at: match.range(at: 1).location == NSNotFound ? 2 : 1))
+        })
+    }
+
+    private static let topLevelAuxRegex = try? NSRegularExpression(pattern: #"(?m)^The top-level auxiliary file: ([^\r\n]+)"#)
+
+    /// The one folder of `directories` where BibTeX ran for `bbl`, by the
+    /// `.aux` its `log` names. Nil when that leaves a doubt: latexmk names
+    /// `one.aux` for `chapters/one` too, but has BibTeX search the main folder first.
+    private static func bibtexDirectory(of bbl: URL, log: String?, mainDirectory: URL, directories: [URL]) -> URL? {
+        guard let log, let match = topLevelAuxRegex?.firstMatch(in: log, range: NSRange(location: 0, length: log.utf16.count)) else { return nil }
+        let name = (log as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+        let aux = bbl.deletingPathExtension().appendingPathExtension("aux").resolvingSymlinksInPath().standardizedFileURL
+        guard !name.hasPrefix("/"), name.contains("/") || aux.deletingLastPathComponent().path == mainDirectory.path else { return nil }
+        let ran = Set(directories.filter {
+            $0.appendingPathComponent(name).resolvingSymlinksInPath().standardizedFileURL.path == aux.path
+        }.map(\.path))
+        return ran.count == 1 ? ran.first.map { URL(fileURLWithPath: $0, isDirectory: true) } : nil
+    }
+
     private static func isSecondaryBBLOutdated(
-        _ bbl: URL, built: Date, bibFiles: [URL], bstFiles: [URL], searchDirs: [URL], root: URL?
+        _ bbl: URL, built: Date, bibFiles: [URL], bstFiles: [URL], searchDirs: [URL], root: URL?,
+        recorded: [String]?, mainDirectory: URL
     ) -> Bool {
         let stem = bbl.deletingPathExtension()
         let auxURL = stem.appendingPathExtension("aux")
@@ -212,8 +256,32 @@ public enum SubmissionBundle {
 
         let declaredBibs = aux.map { captureLists(auxBibDataRegex, in: $0) } ?? []
         let declaredBsts = aux.map { captureLists(auxBibStyleRegex, in: $0) } ?? []
-        let relevantEntries = matching(bibFiles, names: declaredBibs, ext: "bib")
-            + matching(bstFiles, names: declaredBsts, ext: "bst")
+        let log = bibtexLog(of: bbl, root: root)
+        let ranIn = bibtexDirectory(of: bbl, log: log, mainDirectory: mainDirectory, directories: searchDirs + [mainDirectory])
+        /// `name` from `folder` under its own name, when the project has it.
+        func inProject(_ name: String, from folder: URL) -> URL? {
+            let file = (name.hasPrefix("/") ? URL(fileURLWithPath: name) : folder.appendingPathComponent(name)).standardizedFileURL
+            guard FileManager.default.isReadableFile(atPath: file.path), root.map({ isInside(file, directory: $0) }) ?? true else { return nil }
+            return file
+        }
+        // The files BibTeX read, not their namesakes in other folders (R18M-14).
+        // shortcut: a `BIBINPUTS` set by hand may put another folder first; only latexmk's rule tells.
+        func relevant(_ candidates: [URL], names: [String], ext: String) -> [URL] {
+            guard !names.isEmpty else { return candidates }
+            let files = names.map { $0.lowercased().hasSuffix(".\(ext)") ? $0 : "\($0).\(ext)" }
+            let read = files.compactMap { file in
+                recorded?.first {
+                    // A database that is gone, or on an SSH device, tells nothing; a style may be TeX's own.
+                    ($0 == file || $0.hasSuffix("/" + file)) && (ext == "bst" || inProject($0, from: mainDirectory) != nil)
+                }
+            }
+            if read.count == files.count { return read.compactMap { inProject($0, from: mainDirectory) } }
+            return zip(names, files).flatMap { name, file in
+                ranIn.flatMap { inProject(file, from: $0) }.map { [$0] } ?? matching(candidates, names: [name], ext: ext)
+            }
+        }
+        let relevantEntries = relevant(bibFiles, names: declaredBibs, ext: "bib")
+            + relevant(bstFiles, names: declaredBsts, ext: "bst")
         let bblMod = modified(bbl) ?? .distantPast
         // Files written together in one checkout, copy, or test fixture can
         // differ by a few milliseconds regardless of creation order; still
@@ -227,7 +295,8 @@ public enum SubmissionBundle {
         guard let aux else { return false }
         guard let bblData = try? Data(contentsOf: bbl) else { return true }
         let bblText = String(decoding: bblData, as: UTF8.self)
-        for key in captureLists(auxCitationRegex, in: aux) where key != "*" {
+        let control = controlKeys(in: log)
+        for key in captureLists(auxCitationRegex, in: aux) where key != "*" && !control.contains(key) {
             if !bblText.contains("{\(key)}") { return true }
         }
         if let auxAbxCiteRegex {
@@ -492,7 +561,10 @@ public enum SubmissionBundle {
     /// `text` with inline literal command arguments and verbatim/comment
     /// environment blocks blanked to spaces, preserving line breaks and UTF-8 /
     /// UTF-16 offsets so no command shown there names a file or alters groups.
-    public static func blankingLiteralsAndVerbatim(_ text: String, verbatimEnvironments: Set<String> = []) -> String {
+    /// `body` gets the UTF-8 range each such environment prints, with its options.
+    public static func blankingLiteralsAndVerbatim(
+        _ text: String, verbatimEnvironments: Set<String> = [], body: ((_ environment: String, Range<Int>) -> Void)? = nil
+    ) -> String {
         var bytes = Array(text.utf8)
         let n = bytes.count
         var declared = verbatimEnvironments
@@ -546,7 +618,9 @@ public enum SubmissionBundle {
                 let nameRange = (p + 1)..<nameEnd
                 if let (env, nextPos) = matchEnv(at: p, keyword: beginBytes, limit: contentEnd),
                    verbatimEnvs.contains(env) || declared.contains(env) {
-                    i = TeXSourceScan.verbatimEnd(bytes, name: env, from: nextPos)?.upperBound ?? n
+                    let end = TeXSourceScan.verbatimEnd(bytes, name: env, from: nextPos) ?? n..<n
+                    body?(env, nextPos..<end.lowerBound)
+                    i = end.upperBound
                     blank(p..<i)
                     continue lines
                 }
@@ -560,6 +634,262 @@ public enum SubmissionBundle {
                 p = nameEnd
             }
             i = lineEnd
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// What the export knows of a file that `\IfFileExists{name}` tests.
+    public enum TestedFile: Equatable, Sendable {
+        /// TeX finds it, and the bundle ships it.
+        case found
+        /// TeX looks for it nowhere else, and no source makes it.
+        case absent
+        case unknown
+    }
+
+    /// Whether `source` may write a file its paper then tests, or have
+    /// `\IfFileExists` look in more folders: an absent file proves nothing then.
+    public static func mayMakeTestedFiles(_ source: String) -> Bool {
+        ["filecontents", "\\openout", "\\newwrite", "\\write18", "\\newoutputstream", "ShellEscape", "VerbatimOut", "verbatimwrite", "input@path"]
+            .contains { source.contains($0) }
+    }
+
+    private static let fileTestRegex = try? NSRegularExpression(pattern: #"\\(?:Input)?IfFileExists\*?\s*\{([^{}]*)\}"#)
+
+    /// The UTF-8 ranges of `source`, in order and apart, that the build surely
+    /// never reads (R18M-05): the branch of `\IfFileExists{name}{yes}{no}`
+    /// that `tested` rules out, and in the main file all after the
+    /// `\end{document}` that ends it.
+    public static func unreadRanges(
+        in source: String, isMain: Bool, verbatimEnvironments: Set<String> = [], tested: (String) -> TestedFile
+    ) -> [Range<Int>] {
+        guard source.contains("IfFileExists") || isMain else { return [] }
+        var code = Array(blankingLiteralsAndVerbatim(source, verbatimEnvironments: verbatimEnvironments).utf8)
+        var at = 0
+        while at < code.count {
+            if code[at] == 0x25 { // '%'
+                let end = TeXSourceScan.contentEnd(code, from: at)
+                for i in at..<end where code[i] < 0x80 { code[i] = 0x20 }
+                at = end
+            } else {
+                at += code[at] == 0x5C ? 2 : 1 // '\'
+            }
+        }
+        var ranges: [Range<Int>] = []
+        let text = String(decoding: code, as: UTF8.self)
+        for match in fileTestRegex?.matches(in: text, range: NSRange(location: 0, length: text.utf16.count)) ?? [] {
+            guard let range = Range(match.range, in: text), let name = Range(match.range(at: 1), in: text) else { continue }
+            let file = text[name].trimmingCharacters(in: .whitespacesAndNewlines)
+            // A build makes such a file: `\IfFileExists{main.bbl}{…}{\bibliography{refs}}` reads both.
+            let ext = (file as NSString).pathExtension.lowercased()
+            guard !file.isEmpty, !file.contains("#"), !file.contains("\\"),
+                  !generatedRecorderExtensions.contains(ext), !toolOutputExtensions.contains(ext) else { continue }
+            let answer = tested(file)
+            guard answer != .unknown,
+                  let yes = bracedGroup(code, from: text.utf8.distance(from: text.startIndex, to: range.upperBound)) else { continue }
+            if answer == .absent {
+                ranges.append(yes)
+            } else if let no = bracedGroup(code, from: yes.upperBound + 1) {
+                ranges.append(no)
+            }
+        }
+        if isMain, let end = documentEnd(code) { ranges.append(end..<code.count) }
+        // A test inside a branch that is not read either lies in its range.
+        var apart: [Range<Int>] = []
+        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) where !range.isEmpty {
+            if let last = apart.last, range.lowerBound < last.upperBound {
+                apart[apart.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                apart.append(range)
+            }
+        }
+        return apart
+    }
+
+    /// What the `{…}` after `start`, past blanks but no empty line, holds.
+    private static func bracedGroup(_ code: [UInt8], from start: Int) -> Range<Int>? {
+        var open = start
+        var breaks = 0
+        while open < code.count, breaks < 2, [0x20, 0x09, 0x0A, 0x0D].contains(code[open]) {
+            let lineBreak = TeXSourceScan.lineBreakLength(code, at: open)
+            breaks += lineBreak > 0 ? 1 : 0
+            open += max(lineBreak, 1)
+        }
+        guard breaks < 2, open < code.count, code[open] == 0x7B else { return nil } // '{'
+        var depth = 0
+        var at = open
+        while at < code.count {
+            switch code[at] {
+            case 0x5C: at += 1 // '\'
+            case 0x7B: depth += 1
+            case 0x7D: // '}'
+                depth -= 1
+                if depth == 0 { return open + 1..<at }
+            default: break
+            }
+            at += 1
+        }
+        return nil
+    }
+
+    private static let documentMarkRegex = try? NSRegularExpression(
+        pattern: #"\\(?:(begin|end)[ \t]*\{([^{}\r\n]*)\}([ \t]*(?=[\r\n]|\z))?"#
+            // Names of conditionals that do not run here.
+            + #"|(?:newif|string|noexpand)\s*\\[A-Za-z@]+|let\s*\\[A-Za-z@]+\s*=?\s*(?:\\[A-Za-z@]+)?"#
+            // `\ifthenelse{…}{…}{…}` and its like have no `\fi`; `\iff` is a symbol.
+            + #"|(fi(?![A-Za-z@])|(?!iff(?![A-Za-z@]))if[A-Za-z@]*+(?!\s*\{))|.)|([{}])"#,
+        options: .dotMatchesLineSeparators
+    )
+
+    /// The offset after the `\end{document}` that surely ends the comment-free
+    /// `code`: outside braces, conditionals and every other environment, with
+    /// nothing after it on its line and no `\fi` later that closes a
+    /// conditional around it. Nil when in doubt, as after printed text this
+    /// scan does not know.
+    private static func documentEnd(_ code: [UInt8]) -> Int? {
+        let text = String(decoding: code, as: UTF8.self)
+        let ns = text as NSString
+        var depth = 0, conditionals = 0
+        var open: [String] = []
+        var end: Int?
+        for match in documentMarkRegex?.matches(in: text, range: NSRange(location: 0, length: ns.length)) ?? [] {
+            func group(_ index: Int) -> String? {
+                match.range(at: index).location == NSNotFound ? nil : ns.substring(with: match.range(at: index))
+            }
+            if let brace = group(5) {
+                depth = max(depth + (brace == "{" ? 1 : -1), 0)
+            } else if let word = group(4), depth == 0 || end != nil {
+                conditionals += word == "fi" ? -1 : 1
+                if conditionals < 0 {
+                    if end != nil { return nil }
+                    conditionals = 0
+                }
+            } else if end == nil, depth == 0, let name = group(2) {
+                if group(1) == "begin" {
+                    open.append(name)
+                } else if name != "document" {
+                    if let last = open.lastIndex(of: name) { open.removeSubrange(last...) }
+                } else if open == ["document"], conditionals == 0, group(3) != nil {
+                    end = ns.substring(to: NSMaxRange(match.range(at: 2)) + 1).utf8.count
+                }
+            }
+        }
+        return end
+    }
+
+    /// tcolorbox's own listing environments: they typeset their body too.
+    public static let tcolorboxExamples = ["tcblisting": true, "tcblisting*": true]
+
+    /// The tcolorbox listings that `text`, without comments and printed text,
+    /// declares, and whether each runs its body: tcolorbox does unless the
+    /// options say `listing only`.
+    /// shortcut: a style or `\tcbset` that says it is not followed, so such a body still names files.
+    public static func declaredExamples(in text: String) -> [String: Bool] {
+        let bytes = Array(text.utf8)
+        var found: [String: Bool] = [:]
+        for match in exampleDeclarationRegex?.matches(in: text, range: NSRange(location: 0, length: text.utf16.count)) ?? [] {
+            guard let word = Range(match.range(at: 1), in: text) else { continue }
+            let start = text.utf8.distance(from: text.startIndex, to: word.lowerBound)
+            let end = text.utf8.distance(from: text.startIndex, to: word.upperBound)
+            guard let name = TeXSourceScan.verbatimDeclaration(bytes, name: start..<end).first else { continue }
+            var at = end
+            if let options = optionGroup(bytes, from: at), bytes[options.lowerBound - 1] == 0x5B { at = options.upperBound + 1 }
+            guard let nameGroup = bracedGroup(bytes, from: at) else { continue }
+            found[name] = (runsExample(bytes, optionsFrom: nameGroup.upperBound + 1) ?? true) || found[name] == true
+        }
+        return found
+    }
+
+    /// The bodies in `text` that the listings of `examples` also run, each
+    /// apart: one that only prints after all, by a style, hides nothing of another.
+    public static func exampleBodies(in text: String, verbatimEnvironments: Set<String>, examples: [String: Bool]) -> [String] {
+        guard examples.keys.contains(where: text.contains) else { return [] }
+        let bytes = Array(text.utf8)
+        var bodies: [String] = []
+        _ = blankingLiteralsAndVerbatim(text, verbatimEnvironments: verbatimEnvironments) { environment, range in
+            guard let runs = examples[environment], runsExample(bytes, optionsFrom: range.lowerBound) ?? runs else { return }
+            bodies.append(String(decoding: bytes[range], as: UTF8.self))
+        }
+        return bodies
+    }
+
+    private static let exampleDeclarationRegex = try? NSRegularExpression(
+        pattern: #"\\((?:re)?newtcblisting|(?:New|Renew|Provide|Declare)TCBListing)(?![A-Za-z])"#
+    )
+    private static let exampleModeRegex = try? NSRegularExpression(
+        pattern: #"(?:^|,)\s*(?:(listing\s+only)|text\s+only|(?:listing|text)\s+(?:and|side|outside|above\*?)\s+(?:listing|text))\s*(?=,|$)"#
+    )
+
+    /// Whether the options in the groups at `start` make tcolorbox run the
+    /// listing's body, or nil when they do not say. A brace group in them is a value.
+    private static func runsExample(_ code: [UInt8], optionsFrom start: Int) -> Bool? {
+        var at = start
+        var runs: Bool?
+        while let options = optionGroup(code, from: at) {
+            var depth = 0
+            let keys = String(decoding: code[options].filter { byte in
+                if byte == 0x7B { depth += 1 } else if byte == 0x7D { depth -= 1; return false }
+                return depth == 0
+            }, as: UTF8.self)
+            for mode in exampleModeRegex?.matches(in: keys, range: NSRange(location: 0, length: keys.utf16.count)) ?? [] {
+                runs = mode.range(at: 1).location == NSNotFound || runs == true
+            }
+            at = options.upperBound + 1
+        }
+        return runs
+    }
+
+    /// What the `{…}` or `[…]` after `start` holds. A `]` in braces ends no option.
+    private static func optionGroup(_ code: [UInt8], from start: Int) -> Range<Int>? {
+        if let group = bracedGroup(code, from: start) { return group }
+        var open = start
+        while open < code.count, code[open] == 0x20 || code[open] == 0x09 { open += 1 }
+        guard open < code.count, code[open] == 0x5B else { return nil } // '['
+        return optionEnd(code, from: open).map { open + 1..<$0 }
+    }
+
+    /// The first `]` after the `[` at `open` that is outside braces.
+    private static func optionEnd(_ code: [UInt8], from open: Int) -> Int? {
+        var depth = 0
+        var at = open + 1
+        while at < code.count {
+            switch code[at] {
+            case 0x5C: at += 1 // '\'
+            case 0x7B: depth += 1
+            case 0x7D: // '}'
+                depth -= 1
+                if depth < 0 { return nil }
+            case 0x5D where depth == 0: return at
+            default: break
+            }
+            at += 1
+        }
+        return nil
+    }
+
+    private static let optionedCommandRegex = try? NSRegularExpression(
+        pattern: #"\\(?:lstinputlisting|(?:verbatim|[BL]?Verbatim)[iI]nput|inputminted|loadglsentries|pgfplotstable(?:typeset|read)|csv(?:autotabular|reader)|DTLload(?:raw)?db|usepackage|RequirePackage(?:WithOptions)?|documentclass|LoadClass(?:WithOptions)?)\*?\s*\["#
+    )
+
+    /// `text` with the brackets and escaped characters blanked inside the
+    /// `[options]` of the commands `references` reads, so that its patterns
+    /// see where the options really end (R18M-07): `[caption={array[i]}]`.
+    private static func blankingOptionBrackets(_ text: String) -> String {
+        var bytes = Array(text.utf8)
+        for match in optionedCommandRegex?.matches(in: text, range: NSRange(location: 0, length: text.utf16.count)) ?? [] {
+            guard let range = Range(match.range, in: text) else { continue }
+            let open = text.utf8.distance(from: text.startIndex, to: range.upperBound) - 1
+            guard let end = optionEnd(bytes, from: open) else { continue }
+            var at = open + 1
+            while at < end {
+                if bytes[at] == 0x5C, at + 1 < end, [0x5B, 0x5C, 0x5D, 0x7B, 0x7D].contains(bytes[at + 1]) {
+                    (bytes[at], bytes[at + 1]) = (0x20, 0x20)
+                    at += 1
+                } else if bytes[at] == 0x5B || bytes[at] == 0x5D {
+                    bytes[at] = 0x20
+                }
+                at += 1
+            }
         }
         return String(decoding: bytes, as: UTF8.self)
     }
@@ -651,7 +981,7 @@ public enum SubmissionBundle {
     private static let dataRegexes = [
         #"\\(?:pgfplotstable(?:typeset|read)|csv(?:autotabular|reader))\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#,
         addplot + #"(?:table|file)"# + plotOptions + #"\s*(?:from\s*)?\{([^{}\\\r\n]+)\}"#,
-        #"\\DTLload(?:raw)?db"# + plotOptions + #"\s*\{[^{}]*\}\s*\{([^{}]+)\}"#,
+        #"\\DTLload(?:raw)?db(?:\s*\[[^\]]*\])?\s*\{[^{}]*\}\s*\{([^{}]+)\}"#,
     ].map { try? NSRegularExpression(pattern: $0) }
 
     /// The imports, the `.sty`/`.cls`/`.bst` names, the literal names a
@@ -662,11 +992,11 @@ public enum SubmissionBundle {
         listings: [String], glossaries: [String], data: [String]
     ) {
         // A list may break its lines with `%`, which `stripComments` keeps.
-        let stripped = blankingLiteralsAndVerbatim(
+        let stripped = blankingOptionBrackets(blankingLiteralsAndVerbatim(
             stripComments(source, verbatimEnvironments: verbatimEnvironments),
             verbatimEnvironments: verbatimEnvironments
         )
-            .replacingOccurrences(of: "%\r\n", with: "\n").replacingOccurrences(of: "%\n", with: "\n")
+            .replacingOccurrences(of: "%\r\n", with: "\n").replacingOccurrences(of: "%\n", with: "\n"))
         let text = stripped as NSString
         let full = NSRange(location: 0, length: text.length)
         func group(_ match: NSTextCheckingResult, _ index: Int) -> String {
@@ -837,7 +1167,8 @@ public enum SubmissionBundle {
 
         var i = 0
         var atTop = true
-        var verbatimEnd: String? = nil
+        // The `\end{name}` of the verbatim environment being copied.
+        var verbatimEnd: Range<Int>? = nil
         // The `{` a URL-like argument left open at the end of an earlier line.
         var braceDepth = 0
 
@@ -869,16 +1200,14 @@ public enum SubmissionBundle {
             return max(depth, 0)
         }
 
-        func matchEnvCommand(at pos: Int, keyword: [UInt8], allowSpace: Bool = true) -> (name: String, end: Int)? {
+        func matchEnvCommand(at pos: Int, keyword: [UInt8]) -> (name: String, end: Int)? {
             var p = pos
             guard p < n, bytes[p] == 0x5C else { return nil } // '\'
             p += 1
             guard p + keyword.count <= n else { return nil }
             for k in 0..<keyword.count where bytes[p + k] != keyword[k] { return nil }
             p += keyword.count
-            if allowSpace {
-                while p < n, bytes[p] == 0x20 || bytes[p] == 0x09 { p += 1 }
-            }
+            while p < n, bytes[p] == 0x20 || bytes[p] == 0x09 { p += 1 }
             guard p < n, bytes[p] == 0x7B else { return nil } // '{'
             p += 1
             let nameStart = p
@@ -907,7 +1236,6 @@ public enum SubmissionBundle {
         }
 
         let beginBytes = Array("begin".utf8)
-        let endBytes = Array("end".utf8)
 
         while i < n {
             // Find current line bounds [lineStart, contentEnd) and line ending [contentEnd, lineEnd).
@@ -942,20 +1270,11 @@ public enum SubmissionBundle {
             }
 
             while p < contentEnd {
-                if let targetEnd = verbatimEnd {
-                    // Spaced `\end {verbatim}` / `\end {comment}` closes the
-                    // `verbatim` package environments, not listings/fancyvrb.
-                    let allowSpacedEnd = targetEnd == "verbatim" || targetEnd == "verbatim*" || targetEnd == "comment"
-                    if let (name, nextPos) = matchEnvCommand(at: p, keyword: endBytes, allowSpace: allowSpacedEnd),
-                       name == targetEnd {
-                        lineOut.append(contentsOf: bytes[p..<nextPos])
-                        p = nextPos
-                        verbatimEnd = nil
-                        onlyWhitespaceBeforeComment = false
-                        continue
-                    }
-                    lineOut.append(bytes[p])
-                    p += 1
+                if let end = verbatimEnd {
+                    let copied = p < end.lowerBound ? min(contentEnd, end.lowerBound) : end.upperBound
+                    lineOut.append(contentsOf: bytes[p..<copied])
+                    p = copied
+                    if p == end.upperBound { verbatimEnd = nil }
                     onlyWhitespaceBeforeComment = false
                     continue
                 }
@@ -967,7 +1286,7 @@ public enum SubmissionBundle {
                        verbatimEnvs.contains(name) || verbatimEnvironments.contains(name) {
                         lineOut.append(contentsOf: bytes[p..<nextPos])
                         p = nextPos
-                        verbatimEnd = name
+                        verbatimEnd = TeXSourceScan.verbatimEnd(bytes, name: name, from: nextPos) ?? n..<n
                         onlyWhitespaceBeforeComment = false
                         atTop = false
                         continue
@@ -1183,13 +1502,14 @@ public enum SubmissionBundle {
         }
         guard let citeRegex = auxCitationRegex else { return false }
         let isBibLaTeXBBL = bblText.contains("\\entry{")
+        let control = controlKeys(in: bibtexLog(of: bbl, root: root))
         let nsAux = combinedAux as NSString
         for match in citeRegex.matches(in: combinedAux, range: NSRange(location: 0, length: nsAux.length)) {
             let keys = nsAux.substring(with: match.range(at: 1)).split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             for key in keys where !key.isEmpty {
                 if key == "*" { return false }
-                if isBibLaTeXBBL && key == "biblatex-control" { continue }
+                if (isBibLaTeXBBL && key == "biblatex-control") || control.contains(key) { continue }
                 if !bblText.contains("{\(key)}") { return false }
             }
         }
@@ -1447,7 +1767,7 @@ public enum SubmissionBundle {
     private static func includesAny(_ text: String, sources: Set<String>) -> Bool {
         let pattern = #"\\(?:(?:sub)?(?:import|includefrom|inputfrom)\*?\s*\{[^}]*\}|loadglsentries(?:\s*\[[^\]]*\])?|(?:input|include|subfile|InputIfFileExists|IfFileExists)\b)\s*(?:\{([^}]*)\}|([^\s{}%\\]+))"#
         guard let directive = try? NSRegularExpression(pattern: pattern) else { return true }
-        let stripped = stripComments(text) as NSString
+        let stripped = blankingOptionBrackets(stripComments(text)) as NSString
         return directive.matches(in: stripped as String, range: NSRange(location: 0, length: stripped.length)).contains { match in
             let range = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
             let target = stripped.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1470,9 +1790,7 @@ public enum SubmissionBundle {
         let bytes = Array(text.utf8)
         let n = bytes.count
         var i = 0
-        var verbatimEnd: String? = nil
         let beginBytes = Array("begin".utf8)
-        let endBytes = Array("end".utf8)
 
         func containsDirective(_ slice: ArraySlice<UInt8>) -> Bool {
             let s = String(decoding: slice, as: UTF8.self)
@@ -1495,34 +1813,19 @@ public enum SubmissionBundle {
             return (String(decoding: bytes[start..<p], as: UTF8.self), p + 1)
         }
 
-        while i < n {
+        lines: while i < n {
             let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
             let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
             var p = i
             while p < contentEnd {
-                if let targetEnd = verbatimEnd {
-                    if let (name, nextPos) = matchEnv(at: p, keyword: endBytes), name == targetEnd {
-                        p = nextPos
-                        verbatimEnd = nil
-                        continue
-                    }
-                    let spanStart = p
-                    while p < contentEnd {
-                        if bytes[p] == 0x5C, let (name, _) = matchEnv(at: p, keyword: endBytes), name == targetEnd {
-                            break
-                        }
-                        p += 1
-                    }
-                    if containsDirective(bytes[spanStart..<p]) { return true }
-                    continue
-                }
                 if bytes[p] == 0x25 { break } // comment
                 if bytes[p] == 0x5C {
                     if let (name, nextPos) = matchEnv(at: p, keyword: beginBytes),
                        verbatimEnvs.contains(name) || verbatimEnvironments.contains(name) {
-                        verbatimEnd = name
-                        p = nextPos
-                        continue
+                        let end = TeXSourceScan.verbatimEnd(bytes, name: name, from: nextPos) ?? n..<n
+                        if containsDirective(bytes[nextPos..<end.lowerBound]) { return true }
+                        i = end.upperBound
+                        continue lines
                     }
                     var nameEnd = p + 1
                     while nameEnd < contentEnd, (0x41...0x5A).contains(bytes[nameEnd]) || (0x61...0x7A).contains(bytes[nameEnd]) {

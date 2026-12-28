@@ -1,4 +1,5 @@
 import Foundation
+import ProjectCore
 import ProjectFeature
 import XCTest
 
@@ -1780,5 +1781,216 @@ final class SubmissionBundleTests: XCTestCase {
         // Editing sec.bib MUST mark sec.bbl outdated even though sec.bib is not in `files`.
         try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -100)], ofItemAtPath: secBib.path)
         XCTAssertEqual(SubmissionBundle.unusableToolOutputs(([secBBL], []), recorder: recorder, files: files, root: root).outdated, [secBBL])
+    }
+
+    // MARK: - Round-18 fixes
+
+    /// R18M-12: LaTeX's own `verbatim` prints `\end {verbatim}`, so the `%`
+    /// lines after it are text too, and latexpand must not expand a command there.
+    func testPercentLinesAfterAPrintedSpacedEndStay() throws {
+        let body = "\\end {verbatim}\nx = 5 % keep this\n% and this line\n\\input{ch}\n"
+        let printed = "\\begin{verbatim}\n" + body + "\\end{verbatim}\n"
+        XCTAssertEqual(SubmissionBundle.stripComments(printed + "After. % drop\n% drop\n"), printed + "After. %\n")
+        // A listing on one line, a second environment, CRLF breaks and no end at all.
+        let pair = "\\begin{verbatim}%a\\end {verbatim}%b\\end{verbatim} c % d\r\n\\begin{comment}\r\n% e\r\n\\end {comment}\r\n% f\r\n"
+        XCTAssertEqual(SubmissionBundle.stripComments(pair),
+                       "\\begin{verbatim}%a\\end {verbatim}%b\\end{verbatim} c %\r\n\\begin{comment}\r\n% e\r\n\\end {comment}\r\n")
+        XCTAssertEqual(SubmissionBundle.stripComments("\\begin{verbatim}\n% open\n"), "\\begin{verbatim}\n% open\n")
+
+        for (body, flattens) in [(printed, false), ("\\begin{lstlisting}\n\\end {lstlisting}\n\\input{ch}\n\\end{lstlisting}\n", false),
+                                 ("\\begin{verbatim}\nx\n\\end {verbatim}\n\\input{ch}\n", true)] {
+            let root = try project([("main.tex", body), ("ch.tex", "Chapter\n")])
+            let files = ["main.tex", "ch.tex"].map { root.appendingPathComponent($0) }
+            let flattened = SubmissionBundle.flatten(root: root, main: files[0], files: files, bbl: nil, path: try fakeLatexpand("echo Flat", in: root))
+            XCTAssertEqual(flattened, flattens ? "Flat\n" : nil, body)
+        }
+    }
+
+    /// R18M-05: what TeX surely never reads names no file, with the source's
+    /// offsets; a doubtful range counts as read.
+    func testUnreadRangesCoverOnlyWhatTheBuildNeverReads() {
+        func unread(_ source: String, isMain: Bool = true, _ files: [String: SubmissionBundle.TestedFile] = [:]) -> [String] {
+            let bytes = Array(source.utf8)
+            return SubmissionBundle.unreadRanges(in: source, isMain: isMain, verbatimEnvironments: ["code"]) { files[$0] ?? .unknown }
+                .map { String(decoding: bytes[$0], as: UTF8.self) }
+        }
+        func paper(_ body: String) -> String { "\\documentclass{article}\n\\begin{document}\n\(body)\n\\end{document}" }
+
+        // After the document.
+        XCTAssertEqual(unread(paper("é") + "\n\\input{notes}\n"), ["\n\\input{notes}\n"])
+        XCTAssertEqual(unread(paper("x") + " % end\r\n\\input{notes}"), [" % end\r\n\\input{notes}"])
+        XCTAssertEqual(unread(paper("x") + "\n\\iffalse a \\fi\n{\n" + paper("old")), ["\n\\iffalse a \\fi\n{\n" + paper("old")])
+        XCTAssertEqual(unread(paper("\\newif\\ifdraft \\let\\ifa=\\iftrue \\ifdraft a\\else b\\fi $a \\iff b$ \\ifthenelse{a}{b}{c}")
+                              + "\n\\input{notes}"), ["\n\\input{notes}"])
+        XCTAssertEqual(unread(paper("x"), isMain: true), [])
+        XCTAssertEqual(unread(paper("x") + "\n\\input{notes}\n", isMain: false), [], "only the main file ends the document")
+        // An end that is printed, defined, or may not run ends nothing.
+        for body in ["% \\end{document}\n", "\\begin{verbatim}\n\\end{document}\n\\end{verbatim}\n", "\\begin{code}\n\\end{document}\n\\end{code}\n",
+                     "\\verb|\\end{document}|\n", "\\newcommand\\finish{\n\\end{document}\n}\n", "\\ifshort\n\\end{document}\n\\fi\n",
+                     "\\csname ifshort\\endcsname\n\\end{document}\n\\fi\n", "\\begin{unknown}\n\\end{document}\n\\end{unknown}\n",
+                     "|\\end{document}|\n", "\\string\\end{document} ends it.\n"] {
+            XCTAssertEqual(unread(paper(body + "\\input{chapter}")), [], body)
+        }
+        XCTAssertEqual(unread("\\input{preamble}\n\\end{document}\n\\input{chapter}\n"), [], "no \\begin{document} here")
+
+        // The branch a file test does not take.
+        let test = "\\IfFileExists{final.tex}{\\input{final}} {\\input{draft}} \\input{both}\n"
+        XCTAssertEqual(unread(test, isMain: false, ["final.tex": .found]), ["\\input{draft}"])
+        XCTAssertEqual(unread(test, isMain: false, ["final.tex": .absent]), ["\\input{final}"])
+        XCTAssertEqual(unread(test, isMain: false), [])
+        let nested = "\\InputIfFileExists{a}{\\{ % }\n\\IfFileExists{b}{B}{C}}{D}"
+        XCTAssertEqual(unread(nested, isMain: false, ["a": .absent, "b": .found]), ["\\{ % }\n\\IfFileExists{b}{B}{C}"])
+        XCTAssertEqual(unread(nested, isMain: false, ["a": .found, "b": .absent]), ["B", "D"])
+        // Printed or commented tests, names only TeX knows, and files the build makes.
+        for source in ["\\verb|\\IfFileExists{a}{b}{c}|", "% \\IfFileExists{a}{b}{c}\n", "\\IfFileExists{a}\\yes{c}", "\\IfFileExists{a}{b}\n\n{c}",
+                       "\\IfFileExists{#1}{b}{c}", "\\IfFileExists{\\jobname.x}{b}{c}", "\\IfFileExists{main.bbl}{b}{c}"] {
+            XCTAssertEqual(unread(source, isMain: false, ["a": .found, "#1": .found, "\\jobname.x": .found, "main.bbl": .found]), [], source)
+        }
+        for source in ["\\begin{filecontents}{./a}\n", "\\newwrite\\w", "\\immediate\\write18{touch a}", "\\def\\input@path{{ch/}}"] {
+            XCTAssertTrue(SubmissionBundle.mayMakeTestedFiles(source), source)
+        }
+        XCTAssertFalse(SubmissionBundle.mayMakeTestedFiles(paper("\\input{a}")))
+    }
+
+    /// R18M-07: a `]` in braces, or an escaped brace, ends no option.
+    func testReferencesReadOptionsUpToTheirOwnBracket() throws {
+        for options in ["caption={Interval [0, 1]}", "language={[LaTeX]TeX}", "caption={\\texttt{\\textbf{a [x]}}}", "caption={50\\% \\{x]\\}}",
+                        "caption={a\\\\]}", "x={\n a[1] % note ]\n},\n y", "plain", ""] {
+            func names(_ source: String) -> ([String], [String], [String], [String]) {
+                let refs = SubmissionBundle.references(in: source + "\nText [a]{b} \\item[c]{d}\n")
+                return (refs.listings, refs.glossaries, refs.data, refs.styles.map(\.name))
+            }
+            for command in ["\\lstinputlisting", "\\VerbatimInput", "\\BVerbatimInput*", "\\verbatiminput", "\\inputminted"] {
+                let file = command == "\\inputminted" ? "{python}{f.txt}" : "{f.txt}"
+                XCTAssertTrue(names("\(command)[\(options)]\(file)") == (["f.txt"], [], [], []), "\(command)[\(options)]")
+            }
+            XCTAssertTrue(names("\\loadglsentries[\(options)]{f}") == ([], ["f"], [], []), options)
+            for command in ["\\pgfplotstabletypeset", "\\csvreader", "\\csvautotabular*", "\\DTLloaddb"] {
+                let file = command == "\\DTLloaddb" ? "{db}{f.txt}" : "{f.txt}"
+                XCTAssertTrue(names("\(command)[\(options)]\(file)") == ([], [], ["f.txt"], []), "\(command)[\(options)]")
+            }
+            XCTAssertTrue(names("\\usepackage[\(options)]{f}") == ([], [], [], ["f"]), options)
+            // latexpand leaves the command, so its file must stay in the bundle.
+            let root = try project([("main.tex", "\\loadglsentries[\(options)]{terms}\n"), ("terms.tex", "x\n")])
+            let files = ["main.tex", "terms.tex"].map { root.appendingPathComponent($0) }
+            XCTAssertNil(SubmissionBundle.flatten(root: root, main: files[0], files: files, bbl: nil, path: try fakeLatexpand("cat \"$3\"", in: root)), options)
+        }
+    }
+
+    /// R18M-07: a tcolorbox listing also runs its body unless it says `listing only`;
+    /// the scanners still take that body for printed text.
+    func testExampleBodiesAreThoseTcolorboxRuns() {
+        let declarations: [(String, [String: Bool])] = [
+            ("\\newtcblisting{ex}{}", ["ex": true]),
+            ("\\newtcblisting{ex}{colback=red}", ["ex": true]),
+            ("\\newtcblisting[auto counter]{ex}[2][]{title={#2},listing only,#1}", ["ex": false]),
+            ("\\DeclareTCBListing{ex}{ O{} m }{listing only}", ["ex": false]),
+            ("\\NewTCBListing{ex}{ O{} m }{\n  title={A listing only #2}, #1}", ["ex": true]),
+            ("\\renewtcblisting{ex}{listing only, listing side text}", ["ex": true]),
+            ("\\newtcblisting{ex}{every box/.style={listing only}}", ["ex": true]),
+            ("\\lstnewenvironment{ex}{}{}", [:]), ("\\newtcolorbox{ex}{}", [:]),
+        ]
+        for (source, expected) in declarations {
+            XCTAssertEqual(SubmissionBundle.declaredExamples(in: source + "\n"), expected, source)
+        }
+
+        let examples = SubmissionBundle.tcolorboxExamples.merging(["ex": true, "only": false]) { $1 }
+        func bodies(_ source: String) -> [String] {
+            SubmissionBundle.exampleBodies(in: source, verbatimEnvironments: ["ex", "only", "code"], examples: examples)
+        }
+        XCTAssertEqual(bodies("é\\begin{tcblisting}{}\n\\input{a}\n\\end{tcblisting}\n\\begin{ex}\n\\input{b}\n\\end{ex}\n"),
+                       ["{}\n\\input{a}\n", "\n\\input{b}\n"])
+        XCTAssertEqual(bodies("\\begin{only}[listing and text]\n\\input{a}\n\\end{only}\n"), ["[listing and text]\n\\input{a}\n"])
+        for source in ["\\begin{tcblisting}{listing only}\n\\input{a}\n\\end{tcblisting}\n", "\\begin{only}\n\\input{a}\n\\end{only}\n",
+                       "\\begin{code}\n\\begin{ex}\n\\input{a}\n\\end{ex}\n\\end{code}\n", "% \\begin{ex}\n", "\\verb|\\begin{ex}|\n", "\\input{ex}\n"] {
+            XCTAssertEqual(bodies(source), [], source)
+        }
+        let listing = "\\begin{tcblisting}{}\n\\lstinputlisting{a} % b\n\\end{tcblisting}\n"
+        XCTAssertEqual(SubmissionBundle.references(in: listing).listings, [])
+        XCTAssertEqual(SubmissionBundle.stripComments(listing), listing)
+    }
+
+    /// The modification times of `names`, oldest first, a minute apart.
+    private func age(_ names: [String], in root: URL) throws {
+        for (index, name) in names.enumerated() {
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSinceNow: Double(index - names.count) * 60)],
+                ofItemAtPath: root.appendingPathComponent(name).path
+            )
+        }
+    }
+
+    /// R18M-06: a key the style's log calls a setting has no entry to miss;
+    /// any other cited key the `.bbl` lacks still makes it stale.
+    func testControlEntriesAreNoMissingCitations() throws {
+        let ieee = "This is BibTeX, Version 0.99d\nDatabase file #1: refs.bib\n** IEEEtran BST control entry \"ctl\" detected.\n"
+        let revtex = "This is BibTeX, Version 0.99d\ncontrol{REVTEX42Control}, control.key{N/A}, control.author{N/A}, \n"
+            + "control{ctl}, control.key{N/A}, control.author{08}, \n"
+        let bbl = "\\begin{thebibliography}{1}\n\\bibitem{a} Corrected by hand.\n\\end{thebibliography}\n"
+        for (log, cited, current) in [
+            (ieee, "ctl", true), (revtex, "ctl", true), (revtex, "ctl,REVTEX42Control", true),
+            (ieee, "ctl,b", false), (ieee, "b", false), ("This is BibTeX, Version 0.99d\n", "ctl", false),
+            ("This is BibTeX, Version 0.99d\nWarning--I didn't find a database entry for \"ctl\"\n", "ctl", false),
+            ("This is BibTeX, Version 0.99d\nWarning--control{ctl}, control.key{N/A}\n", "ctl", false), (nil, "ctl", false),
+        ] as [(String?, String, Bool)] {
+            let label = "\(cited) with \(log ?? "no log")"
+            let aux = "\\relax\n\\citation{\(cited)}\n\\citation{a}\n\\bibstyle{IEEEtran}\n\\bibdata{refs}\n\\gdef \\@abspage@last{1}\n"
+            let root = try project([("main.tex", "x\n"), ("refs.bib", "@misc{a}\n"), ("main.aux", aux), ("main.bbl", bbl), ("main.blg", log ?? ""),
+                                    ("sec.aux", aux), ("sec.bbl", bbl), ("sec.blg", log ?? ""), ("main.fls", "PWD .\n")])
+            if log == nil { for name in ["main.blg", "sec.blg"] { try FileManager.default.removeItem(at: root.appendingPathComponent(name)) } }
+            // The log, then the edit by hand, then a new text and TeX run.
+            try age(["refs.bib"] + (log == nil ? [] : ["main.blg", "sec.blg"]) + ["main.bbl", "sec.bbl", "main.tex", "main.aux", "sec.aux", "main.fls"], in: root)
+            let files = ["main.tex", "refs.bib"].map { root.appendingPathComponent($0) }
+            let shipped = try? SubmissionBundle.bblURL(main: files[0], root: root, files: files, path: "/nonexistent")
+            XCTAssertEqual(shipped?.lastPathComponent, current ? "main.bbl" : nil, label)
+            let second = root.appendingPathComponent("sec.bbl")
+            let outdated = SubmissionBundle.unusableToolOutputs(([second], []), recorder: root.appendingPathComponent("main.fls"), files: files, root: root).outdated
+            XCTAssertEqual(outdated, current ? [] : [second], label)
+        }
+    }
+
+    /// R18M-14: only the database BibTeX read makes a chapter's `.bbl` old,
+    /// not its namesake in another folder; in doubt either does.
+    func testAChapterBibliographyIsAsOldAsTheDatabaseItRead() throws {
+        let bbl = "\\begin{thebibliography}{1}\n\\bibitem{a} A.\n\\end{thebibliography}\n"
+        let digest = BibliographyProvenance.md5Hex(Data(bbl.utf8))
+        func rule(_ folder: String, reads: [String], md5: String, status: Int = 0) -> String {
+            let job = folder + "chapters/one"
+            return "# Fdb version 4\n[\"bibtex \(job)\"] 1 \"\(job).aux\" \"\(job).bbl\" \"\(job)\" 1 \(status)\n"
+                + reads.map { "  \"\($0)\" 1 1 0 \"\"\n" }.joined()
+                + "  \"\(job).aux\" 1 1 0 \"pdflatex\"\n[\"pdflatex\"] 1 \"main.tex\" \"main.pdf\" \"main\" 1 0\n"
+                + "  \"\(job).bbl\" 1 \(bbl.utf8.count) \(md5) \"bibtex \(job)\"\n"
+        }
+        let main = "refs.bib", chapter = "chapters/refs.bib", live = ".pitex-live/main/"
+        let style = "/usr/share/texlive/plain.bst"
+        for (label, folder, aux, fdb, old) in [
+            ("latexmk", "", "one.aux", rule("", reads: ["./refs.bib", style], md5: digest), [main]),
+            ("latexmk, the chapter's own", "", "one.aux", rule("", reads: ["chapters/refs.bib", style], md5: digest), [chapter]),
+            ("the live build", live, "one.aux", rule(live, reads: ["./refs.bib", style], md5: digest), [main]),
+            ("by hand from the main folder", "", "chapters/one.aux", "", [main]),
+            ("latexmk, then by hand", "", "chapters/one.aux", rule("", reads: ["chapters/refs.bib", style], md5: "0"), [main]),
+            // One log line for two folders, a failed rule, a changed `.bbl`, another database: in doubt.
+            ("no rule", "", "one.aux", "", [main, chapter]),
+            ("a failed rule", "", "one.aux", rule("", reads: ["./refs.bib", style], md5: digest, status: 2), [main, chapter]),
+            ("another output", "", "one.aux", rule("", reads: ["./refs.bib", style], md5: "0"), [main, chapter]),
+            ("another database", "", "one.aux", rule("", reads: ["./other.bib", style], md5: digest), [main, chapter]),
+            ("a database on the device", "", "one.aux", rule("", reads: ["/pitex-no-such-device/refs.bib", style], md5: digest), [main, chapter]),
+        ] as [(String, String, String, String, [String])] {
+            let job = folder + "chapters/one"
+            let root = try project([
+                ("main.tex", ""), (main, ""), (chapter, ""), (folder + "main.fls", ""), (folder + "main.fdb_latexmk", fdb), (job + ".bbl", bbl),
+                (job + ".aux", "\\citation{a}\n\\bibstyle{plain}\n\\bibdata{refs}\n"),
+                (job + ".blg", "This is BibTeX, Version 0.99d\nThe top-level auxiliary file: \(aux)\n"),
+            ])
+            let second = root.appendingPathComponent(job + ".bbl")
+            for edited in [main, chapter] {
+                try age([edited == main ? chapter : main, job + ".bbl", folder + "main.fls", folder + "main.fdb_latexmk", edited], in: root)
+                let outdated = SubmissionBundle.unusableToolOutputs(
+                    ([second], []), recorder: root.appendingPathComponent(folder + "main.fls"),
+                    files: ["main.tex", main, chapter].map { root.appendingPathComponent($0) }, root: root, mainDirectory: root
+                ).outdated
+                XCTAssertEqual(outdated, old.contains(edited) ? [second] : [], "\(label), \(edited) edited")
+            }
+        }
     }
 }

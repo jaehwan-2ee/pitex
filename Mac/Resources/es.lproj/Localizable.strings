@@ -916,6 +916,7 @@
 "navigation.rename_invalid" = "Una etiqueta no puede estar vacía ni contener espacios ni { } , % \\ #.";
 "navigation.rename_exists" = "La etiqueta «%@» ya existe.";
 "navigation.rename_dirty" = "Guarda primero «%@»: tiene cambios sin guardar y usa esta etiqueta.";
+"navigation.rename_not_tex" = "Renombrar etiqueta solo funciona en archivos .tex y «%@» no lo es. No se renombró nada.";
 "navigation.rename_changed" = "No se renombró porque cambió o recibió cambios sin guardar durante el cambio de nombre: %@";
 "navigation.renamed" = "Se renombraron %1$@ apariciones en %2$@ archivos.";
 "navigation.rename_button" = "Renombrar";

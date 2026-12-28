@@ -940,7 +940,7 @@ extension WorkspaceModel {
 
     func openGitDiff(_ commit: GitCommit, file: GitCommitFile) {
         loadGitDiff(source: .commit(commit), file: file,
-                    arguments: GitSupport.fileDiffArgs(commit.fullHash, path: file.path),
+                    arguments: GitSupport.fileDiffArgs(commit.fullHash, path: file.path, originalPath: file.originalPath),
                     cacheKey: commit.fullHash + "\0file\0" + file.path)
     }
 
@@ -1087,6 +1087,7 @@ extension WorkspaceModel {
         guard !gitBusy else { return }
         guard remote == nil else { gitError = String(localized: "git.latexdiff_remote"); return }
         guard let main = buildSourceURL() else { gitError = String(localized: "git.latexdiff_no_main"); return }
+        guard let repository = gitStatus?.root else { return }
         let generation = projectGeneration
         let buildCommand = settings.settings.build.buildCommand(field: buildCommandText)
         let engineSetting = engineSettingStage
@@ -1097,6 +1098,7 @@ extension WorkspaceModel {
         gitRuntime.operationTask = Task {
             let result = await Self.runLatexdiff(
                 directory: main.deletingLastPathComponent(), main: main.lastPathComponent,
+                repository: URL(fileURLWithPath: repository, isDirectory: true),
                 rev: commit.hash, buildCommand: buildCommand, engineSetting: engineSetting)
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
             gitRuntime.operationTask = nil
@@ -1117,11 +1119,12 @@ extension WorkspaceModel {
     }
 
     /// `latexdiff-vc` writes the marked-up source into a fresh private temp folder
-    /// (`--dir=<outdir>`) so the project directory is never written or deleted;
+    /// (`--dir=<outdir>`) so the project directory is never written or deleted. It runs in
+    /// `repository`, for the old revision's files outside `directory`;
     /// latexmk typesets it with `directory` as working directory so project inputs resolve.
     /// A PDF counts as success even when latexmk reports errors, since latexdiff
     /// markup often trips harmless ones.
-    nonisolated static func runLatexdiff(directory: URL, main: String, rev: String, buildCommand: String,
+    nonisolated static func runLatexdiff(directory: URL, main: String, repository: URL, rev: String, buildCommand: String,
                                          engineSetting: BuildToolStage) async -> Result<URL, LatexdiffFailure> {
         if let invalid = GitSupport.validateLatexdiffInputs(rev: rev, main: main) {
             return .failure(.failed(invalid))
@@ -1139,12 +1142,15 @@ extension WorkspaceModel {
             return .failure(.failed(error.localizedDescription))
         }
         let diffFile = GitSupport.latexdiffOutput(main, rev: rev)
-        let generated = outdir.appendingPathComponent(main)
         let diffPath = outdir.appendingPathComponent(diffFile)
-        var failure = await runTeXTool(directory, "latexdiff-vc", GitSupport.latexdiffArgs(rev, main, outdir: outdir.path))
+        let invocation = GitSupport.latexdiffInvocation(main: directory.appendingPathComponent(main), repository: repository)
+        let generated = outdir.appendingPathComponent(invocation.main)
+        var failure = await runTeXTool(invocation.directory, "latexdiff-vc",
+                                       GitSupport.latexdiffArgs(rev, invocation.main, outdir: outdir.path))
         if failure == nil {
             do {
-                try files.moveItem(at: generated, to: diffPath)
+                try GitSupport.uncommentingAfterImports(Data(contentsOf: generated)).write(to: diffPath)
+                try files.removeItem(at: generated)
             } catch {
                 failure = .failed("latexdiff-vc: \(error.localizedDescription)")
             }

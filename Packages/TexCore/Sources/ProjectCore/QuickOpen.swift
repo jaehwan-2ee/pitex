@@ -1,3 +1,5 @@
+import Foundation
+
 /// Quick Open's file filter — ported to
 /// `Linux/crates/project-core/src/quick_open.rs`.
 public enum QuickOpen {
@@ -5,12 +7,13 @@ public enum QuickOpen {
     /// as a case-insensitive subsequence: basename substring matches
     /// first, then path substring matches, then the rest; shorter paths
     /// first within a tier. An empty query lists every candidate sorted.
+    /// Composed and decomposed names compare equal; results keep their own spelling.
     public static func filter(query: String, candidates: [String]) -> [String] {
-        let needle = query.lowercased().filter { $0 != " " }
+        let needle = query.precomposedStringWithCanonicalMapping.lowercased().filter { $0 != " " }
         guard !needle.isEmpty else { return candidates.sorted() }
         let scalars = Array(needle.unicodeScalars)
         return candidates.compactMap { path -> (tier: Int, path: String)? in
-            let lower = path.lowercased()
+            let lower = path.precomposedStringWithCanonicalMapping.lowercased()
             let base = lower.lastIndex(of: "/").map { lower[lower.index(after: $0)...] } ?? lower[...]
             if base.contains(needle) { return (0, path) }
             if lower.contains(needle) { return (1, path) }

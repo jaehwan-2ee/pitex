@@ -916,6 +916,7 @@
 "navigation.rename_invalid" = "A label cannot be empty or contain spaces or { } , % \\ #.";
 "navigation.rename_exists" = "The label “%@” already exists.";
 "navigation.rename_dirty" = "Save “%@” first: it has unsaved changes and uses this label.";
+"navigation.rename_not_tex" = "Rename Label works only in .tex files, and “%@” is not one. Nothing was renamed.";
 "navigation.rename_changed" = "Not renamed because it changed or gained unsaved changes during the rename: %@";
 "navigation.renamed" = "Renamed %1$@ occurrences in %2$@ files.";
 "navigation.rename_button" = "Rename";

@@ -1342,6 +1342,121 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                         "diagrams/flow.tex": "\\input{sections/labels}\n"])
     }
 
+    /// R18M-10: `\subfile{chapters/ch}` reads the chapter as `\subimport{chapters/}{ch}` does. Checked against pdfTeX.
+    func testReferenceUpdaterReadsASubfilesNamesBesideIt() {
+        func plan(_ chapter: String, _ others: [String], _ from: String, _ to: String, preamble: String = "", isDirectory: Bool = false,
+                  caseInsensitive: Bool = false) -> [String: String] {
+            var files = ["main.tex": "\\documentclass{article}\n\\usepackage{graphicx,subfiles}\n\(preamble)\\begin{document}\n\\subfile{chapters/ch}\n\\end{document}\n",
+                         "chapters/ch.tex": "\\documentclass[../main]{subfiles}\n\\begin{document}\n\(chapter)\n\\end{document}\n"]
+            for path in others where path.hasSuffix(".tex") { files[path] = "" }
+            let plan = TeXReferencePlan(files: files, moves: [(from, to, isDirectory)], existingPaths: Set(files.keys).union(others),
+                                        buildRootDirectory: "", buildSourcePath: "main.tex", caseInsensitive: caseInsensitive)
+            XCTAssertNil(plan.unwritableNotice, "\(chapter): \(from) to \(to)")
+            return Dictionary(uniqueKeysWithValues: plan.updates.map { ($0.fileRelativePath, $0.edits.map(\.newTarget).joined(separator: " ")) })
+        }
+        for fold in [false, true] {
+            XCTAssertEqual(plan("\\includegraphics{plot}", ["chapters/plot.pdf"], "chapters/plot.pdf", "chapters/new.pdf", caseInsensitive: fold), ["chapters/ch.tex": "new"])
+            XCTAssertEqual(plan("\\input{part}", ["chapters/part.tex"], "chapters/part.tex", "chapters/new.tex", caseInsensitive: fold), ["chapters/ch.tex": "new"])
+            XCTAssertEqual(plan("\\includegraphics{../figs/plot}", ["figs/plot.pdf"], "figs/plot.pdf", "figs/new.pdf", caseInsensitive: fold), ["chapters/ch.tex": "../figs/new"])
+            // The chapter's folder always follows the chapter.
+            XCTAssertEqual(plan("\\includegraphics{../figs/plot}", ["figs/plot.pdf"], "chapters/ch.tex", "chapters/one/ch.tex", caseInsensitive: fold),
+                           ["main.tex": "chapters/one/ch", "chapters/ch.tex": "../../figs/plot"])
+            XCTAssertEqual(plan("\\includegraphics{plot}", ["chapters/plot.pdf"], "chapters", "text", isDirectory: true, caseInsensitive: fold), ["main.tex": "text/ch"])
+        }
+        // Names from the main source still work, unless the chapter's folder has the file.
+        XCTAssertEqual(plan("\\includegraphics{figs/plot}", ["figs/plot.pdf"], "figs/plot.pdf", "figs/new.pdf"), ["chapters/ch.tex": "figs/new"])
+        XCTAssertEqual(plan("\\includegraphics{plot}", ["plot.pdf", "chapters/plot.pdf"], "plot.pdf", "new.pdf"), [:])
+        // subfiles reads `\bibliography` and `\graphicspath` from the chapter's folder.
+        XCTAssertEqual(plan("\\bibliography{refs}", ["chapters/refs.bib", "refs.bib"], "chapters/refs.bib", "chapters/new.bib"), ["chapters/ch.tex": "new"])
+        XCTAssertEqual(plan("\\bibliography{refs}", ["chapters/refs.bib", "refs.bib"], "refs.bib", "new.bib"), [:])
+        let own = "\\graphicspath{{../figs/}}\\includegraphics{plot}"
+        XCTAssertEqual(plan(own, ["figs/plot.pdf"], "figs/plot.pdf", "figs/new.pdf"), ["chapters/ch.tex": "new"])
+        XCTAssertEqual(plan(own, ["figs/plot.pdf"], "figs", "images", isDirectory: true), ["chapters/ch.tex": "../images/"])
+        XCTAssertEqual(plan("\\includegraphics{plot}", ["figs/plot.pdf"], "figs/plot.pdf", "figs/new.pdf", preamble: "\\graphicspath{{figs/}}\n"), ["chapters/ch.tex": "new"])
+    }
+
+    /// R18M-10: a subfile names its own subfiles from its folder, and papers that share one must agree.
+    func testReferenceUpdaterFollowsNestedAndSharedSubfiles() {
+        func plan(_ files: [String: String], _ from: String, _ to: String) -> (updates: [String: String], notice: String?) {
+            let plan = TeXReferencePlan(files: files, moves: [(from, to, false)], existingPaths: Set(files.keys),
+                                        buildRootDirectory: "", buildSourcePath: "main.tex")
+            return (Dictionary(uniqueKeysWithValues: plan.updates.map { ($0.fileRelativePath, $0.updatedText) }), plan.unwritableNotice)
+        }
+        let main = "\\documentclass{article}\n\\begin{document}\n\\subfile{chapters/ch}\n\\end{document}\n"
+        let nested = ["main.tex": main, "chapters/ch.tex": "\\subfile{sections/one}\n", "chapters/sections/one.tex": "\\input{data}\n", "chapters/sections/data.tex": ""]
+        XCTAssertEqual(plan(nested, "chapters/sections/data.tex", "chapters/sections/new.tex").updates, ["chapters/sections/one.tex": "\\input{new}\n"])
+        XCTAssertEqual(plan(nested, "chapters/sections/one.tex", "chapters/two.tex").updates,
+                       ["chapters/ch.tex": "\\subfile{two}\n", "chapters/sections/one.tex": "\\input{sections/data}\n"])
+
+        // One paper reads the chapter with `\subfile`, the other with `\input`: they need different names.
+        let shared = ["main.tex": main, "other.tex": main.replacingOccurrences(of: "subfile", with: "input"),
+                      "chapters/ch.tex": "\\input{part}\n", "chapters/part.tex": "", "part.tex": ""]
+        let disputed = plan(shared, "chapters/part.tex", "chapters/new.tex")
+        XCTAssertEqual(disputed.updates, [:])
+        XCTAssertEqual(disputed.notice?.hasPrefix("Check the references in chapters/ch.tex. The papers"), true)
+
+        // Many chapters that read the same files: each folder is another way to them.
+        var book = ["main.tex": "\\documentclass{article}\n\\begin{document}\n" + (0..<80).map { "\\subfile{c\($0)/text}\n" }.joined() + "\\end{document}\n"]
+        for index in 0..<80 { book["c\(index)/text.tex"] = "\\input{../shared/a}\\input{../shared/b}\n" }
+        book["shared/a.tex"] = "\\input{../shared/b}\n"
+        book["shared/b.tex"] = ""
+        let renamed = plan(book, "shared/b.tex", "shared/new.tex")
+        XCTAssertEqual(renamed.updates.count, 81)
+        XCTAssertEqual(renamed.updates["shared/a.tex"], "\\input{../shared/new}\n")
+        XCTAssertNil(renamed.notice)
+    }
+
+    /// R18M-10: an import with a macro or `#1` in its path is not evaluated; what it may read is named instead.
+    func testReferenceUpdaterReportsImportsWithMacrosInTheirPath() {
+        func plan(_ files: [String: String], _ from: String, _ to: String, isDirectory: Bool = false) -> (updates: [String: String], notice: String?) {
+            let plan = TeXReferencePlan(files: files, moves: [(from, to, isDirectory)], existingPaths: Set(files.keys).union([from]),
+                                        buildRootDirectory: "", buildSourcePath: "main.tex")
+            return (Dictionary(uniqueKeysWithValues: plan.updates.map { ($0.fileRelativePath, $0.updatedText) }), plan.unwritableNotice)
+        }
+        func project(_ definition: String, _ chapter: String) -> [String: String] {
+            ["main.tex": "\\documentclass{article}\n\(definition)\n\\begin{document}\n\\chap{intro}\n\\input{plain}\n\\end{document}\n",
+             "chapters/intro/text.tex": chapter, "plain.tex": "\\input{figs/a}\n", "figs/a.tex": "", "notes.tex": "\\input{b}\n"]
+        }
+        let definitions = ["\\newcommand{\\chap}[1]{\\subimport{chapters/#1/}{text}}", "\\newcommand{\\chap}[1]{\\import{./chapters/#1}{text.tex}}",
+                           "\\newcommand{\\chap}[1]{\\subfile{chapters/#1/text}}", "\\newcommand{\\chap}[1]{\\import{\\folder/#1/}{text}}",
+                           "\\newcommand{\\chap}[1]{\\import{#1/}{text}}"]
+        for definition in definitions {
+            let figure = plan(project(definition, "\\includegraphics{plot}\n"), "chapters/intro/plot.pdf", "chapters/intro/new.pdf")
+            XCTAssertEqual(figure.updates, [:], definition)
+            XCTAssertEqual(figure.notice?.hasPrefix("Check the references in chapters/intro/text.tex. An \\import or \\subfile"), true, definition)
+            // The import itself no longer finds a chapter that moved.
+            let chapter = plan(project(definition, ""), "chapters/intro/text.tex", "chapters/start/text.tex")
+            XCTAssertEqual(chapter.notice?.contains("Check the references in main.tex. An \\import or \\subfile"), true, definition)
+            // A name both folders agree on is changed; files the import does not read say nothing.
+            let fromMain = plan(project(definition, "\\input{figs/a}\n"), "figs/a.tex", "figs/new.tex")
+            XCTAssertEqual(fromMain.updates, ["plain.tex": "\\input{figs/new}\n", "chapters/intro/text.tex": "\\input{figs/new}\n"], definition)
+            XCTAssertNil(fromMain.notice, definition)
+            XCTAssertNil(plan(project(definition, "\\includegraphics{plot}\n"), "chapters/intro/unused.pdf", "chapters/intro/new.pdf").notice, definition)
+            XCTAssertNil(plan(project(definition, ""), "notes.tex", "ideas.tex").notice, definition)
+        }
+        // A chapter that a written import reads is changed for that one, and named.
+        let both = ["main.tex": "\\documentclass{article}\n\\newcommand{\\chap}[1]{\\import{ch/}{#1}}\n\\begin{document}\n\\import{ch/}{methods/body}\n\\end{document}\n",
+                    "ch/methods/body.tex": "\\includegraphics{figs/plot}\n"]
+        let traced = plan(both, "ch/figs/plot.pdf", "ch/figs/new.pdf")
+        XCTAssertEqual(traced.updates, ["ch/methods/body.tex": "\\includegraphics{figs/new}\n"])
+        XCTAssertEqual(traced.notice?.hasPrefix("Check the references in ch/methods/body.tex."), true)
+        // `{#1}{#2}` fits every file, so one that the main source reads itself is not suspected.
+        let open = project("\\newcommand{\\chap}[2]{\\subimport{#1/}{#2}}", "")
+        let plain = plan(open, "plain.tex", "text.tex")
+        XCTAssertEqual(plain.updates.keys.sorted(), ["main.tex"])
+        XCTAssertNil(plain.notice)
+    }
+
+    /// R18M-10: `\InputIfFileExists` in a subfile passes the chapter's folder on, as `\input` does.
+    func testReferenceUpdaterFollowsInputIfFileExists() {
+        let files = ["main.tex": "\\documentclass{article}\n\\begin{document}\n\\subfile{chapters/ch}\n\\end{document}\n",
+                     "chapters/ch.tex": "\\InputIfFileExists{part}{}{}\n", "chapters/part.tex": "\\input{detail}\n", "chapters/detail.tex": ""]
+        let plan = TeXReferencePlan(files: files, moves: [("chapters/detail.tex", "chapters/new.tex", false)], existingPaths: Set(files.keys),
+                                    buildRootDirectory: "", buildSourcePath: "main.tex")
+        XCTAssertEqual(plan.updates.map(\.updatedText), ["\\input{new}\n"])
+        XCTAssertNil(plan.unwritableNotice)
+    }
+
     /// R17M-08: notes that import their prerequisites reach the first ones along 3^14 paths; the walk still ends.
     func testReferenceUpdaterPlansNotesThatImportSharedNotes() {
         var files = ["main.tex": "\\documentclass{article}\n\\begin{document}\n\\import{n15a/}{note}\n\\end{document}\n"]

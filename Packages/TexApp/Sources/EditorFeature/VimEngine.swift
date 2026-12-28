@@ -32,6 +32,8 @@ public enum VimKey: Sendable, Equatable {
 
 public enum VimCommand: Sendable, Equatable {
     case save, close, saveAndClose
+    /// `:q!`: close and discard this buffer's unsaved edits.
+    case forceClose
     case undo(Int), redo(Int)
 }
 
@@ -49,6 +51,14 @@ public struct VimOutcome: Sendable, Equatable {
     public var passThrough = false
     /// The command would grow the text past `VimState.maxTextBytes`; nothing changed.
     public var refused = false
+}
+
+/// The unnamed register the editors of one workspace share.
+public final class VimRegister {
+    fileprivate var text = ""
+    fileprivate var isLinewise = false
+
+    public init() {}
 }
 
 public struct VimState: Sendable, Equatable {
@@ -85,6 +95,17 @@ public struct VimState: Sendable, Equatable {
     /// Where a normal-mode caret may sit: on a character, not past a non-empty line's end.
     public static func normalCaret(in text: NSString, at offset: Int) -> Int {
         VimText(text).normal(offset)
+    }
+
+    /// Handles `key` with the register shared by the workspace's editors in place of this one's own.
+    public mutating func handle(_ key: VimKey, text: NSString, selection: NSRange, register shared: VimRegister) -> VimOutcome {
+        register = shared.text
+        registerIsLinewise = shared.isLinewise
+        defer {
+            shared.text = register
+            shared.isLinewise = registerIsLinewise
+        }
+        return handle(key, text: text, selection: selection)
     }
 
     public mutating func handle(_ key: VimKey, text: NSString, selection: NSRange) -> VimOutcome {
@@ -408,6 +429,8 @@ public struct VimState: Sendable, Equatable {
 
     private mutating func put(after: Bool, count: Int, t: VimText, cursor: Int) -> VimOutcome {
         guard !register.isEmpty else { return finish(t, caret: cursor) }
+        // A yank in another file may carry other line breaks; Vim puts this file's own.
+        let register = t.withOwnLineBreaks(register)
         let (added, overflow) = register.utf8.count.multipliedReportingOverflow(by: count)
         guard !overflow, fits(t, adding: added) else { return refuse(t, caret: cursor) }
         let text = String(repeating: register, count: count)
@@ -489,7 +512,8 @@ public struct VimState: Sendable, Equatable {
         let here = NSRange(location: caret, length: 0)
         switch command {
         case "w": return VimOutcome(selection: here, command: .save)
-        case "q", "q!": return VimOutcome(selection: here, command: .close)
+        case "q": return VimOutcome(selection: here, command: .close)
+        case "q!": return VimOutcome(selection: here, command: .forceClose)
         case "wq", "x": return VimOutcome(selection: here, command: .saveAndClose)
         default:
             guard let number = Int(command), number >= 0 else { return VimOutcome(selection: here) }
@@ -571,6 +595,13 @@ struct VimText {
         guard end < length else { return "\n" }
         if isCRLF(end) { return "\r\n" }
         return s.character(at: end) == 0x0D ? "\r" : "\n"
+    }
+
+    /// A one-line file has no breaks of its own and takes `text` as it is.
+    func withOwnLineBreaks(_ text: String) -> String {
+        guard lineEnd(0) < length else { return text }
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        return lineBreak == "\n" ? lines : lines.replacingOccurrences(of: "\n", with: lineBreak)
     }
 
     func lineStart(_ i: Int) -> Int {
@@ -754,7 +785,8 @@ struct VimText {
         return start
     }
 
-    /// Vim's cls(): 0 blank or line end, 1 punctuation, 2 word character.
+    /// Vim's cls(): 0 blank or line end, 1 punctuation, 2 word character. Hangul syllables,
+    /// hiragana, katakana and Han are each a word of their own; Jamo and halfwidth kana are not.
     func cls(_ i: Int) -> Int {
         guard i < length else { return 0 }
         let c = s.character(at: i)
@@ -763,9 +795,22 @@ struct VimText {
             let isWord = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F
             return isWord ? 2 : 1
         }
-        if UTF16.isLeadSurrogate(c) || UTF16.isTrailSurrogate(c) { return 2 }
+        if UTF16.isLeadSurrogate(c) || UTF16.isTrailSurrogate(c) {
+            switch string(i, min(i + 2, length)).unicodeScalars.first?.value ?? 0 {
+            case 0x20000...0x2A6DF, 0x2A700...0x2B81F, 0x2F800...0x2FA1F: return 0x4E00
+            default: return 2
+            }
+        }
         guard let scalar = Unicode.Scalar(c) else { return 1 }
         if scalar.properties.isWhitespace { return 0 }
+        switch c {
+        case 0x3001...0x3020: return 1
+        case 0x3040...0x309F: return 0x3040
+        case 0x30A0...0x30FF: return 0x30A0
+        case 0x3300...0x9FFF, 0xF900...0xFAFF: return 0x4E00
+        case 0xAC00...0xD7A3: return 0xAC00
+        default: break
+        }
         return scalar.properties.isAlphabetic || scalar.properties.numericType != nil ? 2 : 1
     }
 

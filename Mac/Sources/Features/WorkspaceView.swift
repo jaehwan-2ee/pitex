@@ -549,6 +549,7 @@ struct WorkspaceView: View {
             },
             vimMode: settingsStore.vimMode,
             isFocusedPane: focused,
+            vimRegister: workspace.vimRegister,
             onVimStatusChange: { [weak workspace] status in
                 if adapter === workspace?.environment?.editor, workspace?.vimStatus != status {
                     workspace?.vimStatus = status
@@ -567,7 +568,8 @@ struct WorkspaceView: View {
                         await workspace.closeDocument(url)
                     }
                 }
-            }
+            },
+            onVimForceClose: { Task { await workspace.forceQuit(adapter) } }
         )
             .accessibilityIdentifier(focused ? "pitex.editor" : "pitex.editor.secondary")
             .overlay(alignment: .top) {

@@ -1454,6 +1454,66 @@ final class BuildOrchestratorTests: XCTestCase {
         }
     }
 
+    /// R18M-19: at the wide width a custom command runs with, pdfTeX keeps
+    /// "on input line N" in the warning's line; at its default of 79 columns
+    /// the number is lost, and no two lines are joined by guess.
+    func testLongReferenceAndCitationWarningsKeepTheirLines() {
+        func warnings(_ log: String) -> [BuildIssueRecord] {
+            var parser = BuildLogParser(projectRoot: URL(fileURLWithPath: "/repo", isDirectory: true))
+            return parser.consume(log, channel: .standardOutput)
+        }
+        let wide = warnings("""
+        (./main.tex
+        LaTeX Warning: Reference `fig:architecture-overview' on page 1 undefined on input line 3.
+
+        LaTeX Warning: Citation `vaswani2017attention-is-all-you-need' on page 1 undefined on input line 4.
+
+        )
+
+        """)
+        XCTAssertEqual(wide.map(\.line), [3, 4])
+        XCTAssertEqual(wide.map(\.file), ["main.tex", "main.tex"])
+        let wrapped = warnings("""
+        (./main.tex
+        LaTeX Warning: Reference `fig:architecture-overview' on page 1 undefined on inp
+        ut line 3.
+
+        )
+
+        """)
+        XCTAssertEqual(wrapped.map(\.line), [nil])
+    }
+
+    /// R18M-19: the user's own command gets the wide width by default; one set
+    /// in the app's environment, by the shell's profile or in the command wins.
+    func testCustomCommandDefaultsMaxPrintLine() async throws {
+        let empty = EnvironmentPolicy.inherit(overrides: [:])
+        XCTAssertEqual(empty.defaultingTeXPrintLine(environment: [:]), .inherit(overrides: ["max_print_line": "10000"]))
+        XCTAssertEqual(empty.defaultingTeXPrintLine(environment: ["max_print_line": "120"]), empty)
+        let own = EnvironmentPolicy.inherit(overrides: ["max_print_line": "90", "PATH": "/bin"])
+        XCTAssertEqual(own.defaultingTeXPrintLine(environment: [:]), own)
+        XCTAssertEqual(EnvironmentPolicy.replace([:]).defaultingTeXPrintLine(environment: [:]), .replace([:]))
+
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        func width(profile: String, _ command: String) async throws -> String {
+            try Data(profile.utf8).write(to: fixture.root.appendingPathComponent(".profile"))
+            let policy = EnvironmentPolicy.inherit(overrides: ["HOME": fixture.root.path]).defaultingTeXPrintLine(environment: [:])
+            let result = try await ProcessRunner().runLoginShell(
+                LoginShellCommandPlan(shellExecutable: "/bin/sh", command: command, environment: policy,
+                                      authority: ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "test")),
+                projectRoot: fixture.root)
+            return String(decoding: result.standardOutput, as: UTF8.self)
+        }
+        let show = #"/bin/sh -c 'printf %s "$max_print_line"'"#
+        let plain = try await width(profile: "", show)
+        XCTAssertEqual(plain, "10000")
+        let profile = try await width(profile: "export max_print_line=200\n", show)
+        XCTAssertEqual(profile, "200")
+        let command = try await width(profile: "export max_print_line=200\n", "max_print_line=79 " + show)
+        XCTAssertEqual(command, "79")
+    }
+
     /// R6M-65: a main inside a folder whose name starts with `-` reaches
     /// latexmk with a leading `./` so latexmk never reads it as an option.
     func testLeadingHyphenFolderReachesLatexmkAsRelativePath() async throws {

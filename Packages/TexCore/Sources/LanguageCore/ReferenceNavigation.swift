@@ -1,3 +1,5 @@
+import Foundation
+
 /// Go to Definition and Rename Label: the reference-like token at a caret,
 /// where it is defined, and label renames. Ported to
 /// `Linux/crates/language-core/src/navigation.rs` — keep both in step.
@@ -412,6 +414,12 @@ extension ProjectLanguageIndex {
             }
         }
         return rangesByStart.keys.sorted().map { rangesByStart[$0]! }
+    }
+
+    /// Whether Rename Label edits `file`. The label index reads only .tex, so a
+    /// rename begun elsewhere would leave its own file at the old name.
+    public static func canRenameLabels(in file: URL) -> Bool {
+        file.pathExtension.lowercased() == "tex"
     }
 
     /// Renames every `\label{old}` and reference to it in one LaTeX file;

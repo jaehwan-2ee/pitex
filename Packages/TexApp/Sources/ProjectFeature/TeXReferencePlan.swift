@@ -13,6 +13,7 @@ public struct TeXReferencePlan: Sendable {
     /// the old name because TeX cannot read the new one there.
     public let unwritable: [String]
     private let ambiguous: [String]
+    private let unresolved: [String]
     /// Path before the moves → the text each update was planned on.
     public let originals: [String: String]
     private let existingPaths: Set<String>
@@ -36,7 +37,7 @@ public struct TeXReferencePlan: Sendable {
         self.buildRootDirectory = buildRootDirectory
         self.buildSourcePath = buildSourcePath
         self.caseInsensitive = caseInsensitive
-        (updates, unwritable, ambiguous) = TeXReferenceUpdater.planUpdates(
+        (updates, unwritable, ambiguous, unresolved) = TeXReferenceUpdater.planUpdates(
             files: files,
             moves: moves,
             existingPaths: existingPaths,
@@ -46,7 +47,7 @@ public struct TeXReferencePlan: Sendable {
         )
     }
 
-    /// What to tell the user about `unwritable`.
+    /// What to tell the user about the references left unchanged.
     public var unwritableNotice: String? {
         var notices: [String] = []
         if !unwritable.isEmpty {
@@ -54,6 +55,9 @@ public struct TeXReferencePlan: Sendable {
         }
         if !ambiguous.isEmpty {
             notices.append("Check the references in \(ambiguous.joined(separator: ", ")). The papers that include them need different paths, so those references were left unchanged.")
+        }
+        if !unresolved.isEmpty {
+            notices.append("Check the references in \(unresolved.joined(separator: ", ")). An \\import or \\subfile with a macro or a parameter in its path may read these files from another folder, where those references may not lead to the moved files.")
         }
         return notices.isEmpty ? nil : notices.joined(separator: " ")
     }

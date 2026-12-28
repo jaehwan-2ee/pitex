@@ -917,6 +917,7 @@
 "navigation.rename_invalid" = "레이블은 비어 있을 수 없고 공백이나 { } , % \\ #를 포함할 수 없습니다.";
 "navigation.rename_exists" = "“%@” 레이블이 이미 있습니다.";
 "navigation.rename_dirty" = "먼저 “%@”를 저장하세요. 저장하지 않은 변경이 있고 이 레이블을 사용합니다.";
+"navigation.rename_not_tex" = "레이블 이름 변경은 .tex 파일에서만 됩니다. “%@”은(는) .tex 파일이 아니므로 아무것도 바꾸지 않았습니다.";
 "navigation.rename_changed" = "이름을 바꾸는 동안 변경되었거나 저장하지 않은 변경 사항이 생겨 바꾸지 않았습니다: %@";
 "navigation.renamed" = "파일 %2$@개에서 %1$@곳의 이름을 변경했습니다.";
 "navigation.rename_button" = "이름 변경";

@@ -150,6 +150,9 @@ final class AgentCoordinator: ObservableObject {
     @Published private(set) var isRunning = false
     /// `get_state.capabilities`; pi omits it (see `AgentCapabilities(state:)`).
     @Published private(set) var capabilities = AgentCapabilities()
+    /// A backend or model was picked and `get_state` has not answered for it: a message with images waits
+    /// in the queue, since pi drops images its model does not take without a word.
+    private var awaitingCapabilities = false
     /// The rewind confirmation on screen (Rewind to here).
     @Published private(set) var rewindOffer: AgentRewindOffer?
     /// Replaces the composer text once (a forked or rewound prompt, a quoted chat).
@@ -164,6 +167,8 @@ final class AgentCoordinator: ObservableObject {
     private var noticeAfterReload: String?
     /// Messages typed while a turn runs, sent one per agent_end.
     @Published private(set) var queue = AgentMessageQueue()
+    /// The composer's text. Kept here: another console tab or a hidden console removes the panel.
+    @Published var draft = ""
     /// Images attached to the draft, shown as chips above the composer.
     @Published var draftImages: [AgentImage] = []
     /// The text of a message that could not go out, once, for the composer (its images are in `draftImages`).
@@ -540,6 +545,7 @@ final class AgentCoordinator: ObservableObject {
         currentModel = model.flatMap(Self.descriptor(from:))
         catalogGeneration &+= 1
         sessionBackend = backend
+        forgetCapabilities()
         if !transcript.isEmpty {
             transcript.append(AgentTranscriptEntry(
                 role: .notice,
@@ -1044,40 +1050,42 @@ final class AgentCoordinator: ObservableObject {
     // MARK: - Send / stop / session
 
     /// Return (`now` false) or Cmd+Return (`now` true) with the draft's images:
-    /// send, steer the running turn, or queue (`AgentComposer.route`).
-    func send(prompt: String, now: Bool = false) {
+    /// send, steer the running turn, or queue (`AgentComposer.route`). False when it was refused
+    /// here: the text then stays in the composer. A later refusal brings it back through `returnedDraft`.
+    func send(prompt: String, now: Bool = false) -> Bool {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         // Images alone are a message too.
-        guard !trimmed.isEmpty || !draftImages.isEmpty, !isBranching else { return }
+        guard !retired, !trimmed.isEmpty || !draftImages.isEmpty, !isBranching else { return false }
         switch connection {
         case .piMissing:
             statusMessage = String(localized: "assistant.pi_missing")
-            return
+            return false
         default:
             break
         }
         // pi's own /resume is an interactive TUI picker; here it opens the
         // panel's history list instead. /clear is a new chat, so the panel and
         // the backend's context agree. Either way the attached images stay.
-        if trimmed == "/resume" {
-            showSessionHistory()
-            return
-        }
-        if trimmed == "/clear" {
-            newSession()
-            return
-        }
+        if trimmed == "/resume" { return showSessionHistory() }
+        if trimmed == "/clear" { return newSession() }
         if let request = AgentComposer.compactRequest(trimmed),
            commands.contains(where: { $0.name == "compact" && $0.source == "pitex" }) {
             if isRunning || drainRequest != nil {
                 statusMessage = "Wait for the reply to finish, then compact."
-            } else if let process, process.isRunning {
-                statusMessage = nil
-                try? process.send(.compact(customInstructions: request.instructions))
-            } else {
-                statusMessage = "The agent is not running."
+                return false
             }
-            return
+            guard let process, process.isRunning,
+                  (try? process.send(.compact(customInstructions: request.instructions))) != nil else {
+                statusMessage = "The agent is not running."
+                return false
+            }
+            statusMessage = nil
+            return true
+        }
+        // Attached for a backend or model picked before this one.
+        guard draftImages.isEmpty || !capabilities.refusesImages else {
+            statusMessage = String(localized: "assistant.image.not_supported_backend")
+            return false
         }
         let images = draftImages
         draftImages = []
@@ -1086,10 +1094,13 @@ final class AgentCoordinator: ObservableObject {
         // So does a chat being opened: the message is for that chat, not for the one the agent still holds.
         let busy = isRunning || drainRequest != nil || pendingPromptDispatches > 0 || drainAfterReload
         switch AgentComposer.route(running: busy, approvalPending: pendingApproval != nil, now: now, canSteer: capabilities.steer && isRunning && !drainAfterReload) {
+        case .send where awaitingCapabilities && process != nil && !images.isEmpty:
+            queue.enqueue(trimmed, images: images)
         case .send: dispatch(trimmed, images: images, steer: false)
         case .steer: dispatch(trimmed, images: images, steer: true)
         case .queue: queue.enqueue(trimmed, images: images)
         }
+        return true
     }
 
     /// "Send now" on a queued row is offered: steer into a running turn, or send
@@ -1180,7 +1191,9 @@ final class AgentCoordinator: ObservableObject {
     /// One queued message per agent_end. A refused send goes back to the front
     /// (`handleResponse`) and the queue waits for the user.
     private func drainQueue() {
-        guard pendingApproval == nil, drainRequest == nil, !drainAfterReload, let item = queue.takeNext() else { return }
+        guard pendingApproval == nil, drainRequest == nil, !drainAfterReload,
+              !awaitingCapabilities || queue.items.first?.images.isEmpty != false,
+              let item = queue.takeNext() else { return }
         let id = UUID().uuidString
         drainRequest = (id, item.id)
         dispatch(item.text, images: item.images, steer: false, id: id)
@@ -1264,6 +1277,15 @@ final class AgentCoordinator: ObservableObject {
                 cancelInFlight()
                 releasePending()
                 if id == nil { waitForAgent(trimmed, images: images) } else { refuseDrain(id) }
+                return
+            }
+            // A queued or retried message, or a backend that only now said so.
+            guard images.isEmpty || !capabilities.refusesImages else {
+                contextSent = [:]
+                cancelInFlight()
+                releasePending()
+                refuse(trimmed, images: images, id: id)
+                statusMessage = String(localized: "assistant.image.not_supported_backend")
                 return
             }
             let requestID = id ?? UUID().uuidString
@@ -1395,8 +1417,10 @@ final class AgentCoordinator: ObservableObject {
         try? process.send(.abort)
     }
 
-    func newSession() {
-        guard !isBranching, pendingPromptDispatches == 0 else { return }
+    /// False when it cannot start now.
+    @discardableResult
+    func newSession() -> Bool {
+        guard !isBranching, pendingPromptDispatches == 0 else { return false }
         denyQueuedApprovals()
         clearTranscript()
         pendingResume = nil
@@ -1404,10 +1428,11 @@ final class AgentCoordinator: ObservableObject {
         guard let process, (try? process.send(.newSession, id: id)) != nil else {
             // No agent (crashed, starting or off): the next one starts a new chat, not the one that was on screen.
             sessionFile = nil
-            return
+            return true
         }
         newChatRequest = id
         drainAfterReload = true
+        return true
     }
 
     /// Answers card `id` with a button, question answers, or feedback. A card
@@ -1691,14 +1716,17 @@ final class AgentCoordinator: ObservableObject {
 
     /// Opens the history list. A bridge backend first mirrors sessions the
     /// CLI started elsewhere (`refresh_sessions`); the list opens on its reply.
-    func showSessionHistory() {
-        guard !isRunning, pendingPromptDispatches == 0 else { return }
+    /// False while a turn runs.
+    @discardableResult
+    func showSessionHistory() -> Bool {
+        guard !isRunning, pendingPromptDispatches == 0 else { return false }
         if Self.bridgeAdapterID(sessionBackend) != nil, let process, process.isRunning {
             let id = UUID().uuidString
             refreshRequestID = id
-            if (try? process.send(.refreshSessions, id: id)) != nil { return }
+            if (try? process.send(.refreshSessions, id: id)) != nil { return true }
         }
         listPastSessions()
+        return true
     }
 
     private func listPastSessions() {
@@ -2154,7 +2182,22 @@ final class AgentCoordinator: ObservableObject {
 
     func selectModel(_ model: PiModelDescriptor) {
         guard !isUpdatingModelSettings else { return }
+        forgetCapabilities()
         sendModelSettings(.setModel(provider: model.provider, modelID: model.id))
+    }
+
+    /// The last model's answer says nothing about the one just picked.
+    private func forgetCapabilities() {
+        capabilities.reported = false
+        awaitingCapabilities = true
+    }
+
+    /// `get_state` answered or failed: a message held for it goes out, or is refused by `dispatch`.
+    private func capabilitiesSettled() {
+        guard awaitingCapabilities else { return }
+        awaitingCapabilities = false
+        // A running turn's agent_end drains instead.
+        if !isRunning, pendingPromptDispatches == 0, !isBranching { drainQueue() }
     }
 
     func selectThinkingLevel(_ level: String) {
@@ -2498,6 +2541,7 @@ final class AgentCoordinator: ObservableObject {
                 } else {
                     retryCatalogCommit()
                 }
+                if event.responseCommand == "get_state" { capabilitiesSettled() }
             }
             let message = event.responseError ?? "The agent command failed."
             if event.responseCommand == "get_available_models" {
@@ -2542,6 +2586,7 @@ final class AgentCoordinator: ObservableObject {
             capabilities = AgentCapabilities(state: event.responseData ?? [:])
             sessionFile = event.responseData?["sessionFile"] as? String
             sendModelSettings(.getAvailableThinkingLevels, id: modelSettingsRequestID)
+            capabilitiesSettled()
         case "get_available_thinking_levels":
             modelSettingsRequestID = nil
             isUpdatingModelSettings = false
@@ -2939,9 +2984,11 @@ final class AgentCoordinator: ObservableObject {
         thinkingContentIndex = nil
     }
 
-    /// The turn is over (it ended, or the agent went away): a tool card that never heard its end was cut off.
+    /// The turn is over (it ended, or the agent went away): a tool card that never heard its end was cut off,
+    /// and the next turn is timed from its own start.
     private func finishTurnRows() {
         finalizeEntries()
+        turnStarted = nil
         for index in transcript.indices where transcript[index].role == .tool && transcript[index].status == .running {
             transcript[index].status = .canceled
         }
