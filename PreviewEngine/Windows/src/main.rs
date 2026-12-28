@@ -128,7 +128,7 @@ fn remove_written_databases(directory: &Path) -> io::Result<()> {
         let path = entry.path();
         if entry.file_type()?.is_dir() {
             remove_written_databases(&path)?;
-        } else if path.extension().is_some_and(|e| e == "bib" || e == "bst") {
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib") || e.eq_ignore_ascii_case("bst")) {
             remove_file_if_present(&path)?;
         }
     }
@@ -739,6 +739,35 @@ impl Session {
                 Some(name) => out.extend(fs::read(self.build.join(name)).unwrap_or_default()),
                 None => out.extend(line),
             }
+        }
+        // `./refs` is read from the paper's folder and nowhere else. The
+        // paper's own build would find what TeX wrote there; here that is in
+        // `build`, which only a bare name searches.
+        for (command, extension) in [("\\bibdata{", "bib"), ("\\bibstyle{", "bst")] {
+            out = self.bare_written_names(&out, command, extension);
+        }
+        out
+    }
+
+    fn bare_written_names(&self, aux: &[u8], command: &str, extension: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(aux.len());
+        for line in aux.split_inclusive(|&b| b == b'\n') {
+            let names = std::str::from_utf8(line)
+                .ok()
+                .and_then(|line| line.trim_end().strip_prefix(command)?.strip_suffix('}'));
+            let Some(names) = names else {
+                out.extend(line);
+                continue;
+            };
+            let written = |name: &str| {
+                let path = self.build.join(name);
+                path.is_file() || path.with_file_name(format!("{}.{extension}", path.file_name().unwrap_or_default().to_string_lossy())).is_file()
+            };
+            let names: Vec<&str> = names
+                .split(',')
+                .map(|name| name.strip_prefix("./").filter(|bare| written(bare)).unwrap_or(name))
+                .collect();
+            out.extend(format!("{command}{}}}\n", names.join(",")).as_bytes());
         }
         out
     }
@@ -1400,5 +1429,19 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R17W-08: Windows reads `refs.BIB` for `refs`, so a leftover one goes too.
+    #[test]
+    fn leftover_databases_go_whatever_the_case_of_their_extension() {
+        let build = std::env::temp_dir().join(format!("pitex-r17w08-{}", std::process::id()));
+        std::fs::create_dir_all(build.join("sub")).unwrap();
+        for name in ["refs.bib", "sub/written.BIB", "local.Bst", "main.bbl"] {
+            std::fs::write(build.join(name), "x").unwrap();
+        }
+        super::remove_written_databases(&build).unwrap();
+        let left = ["refs.bib", "sub/written.BIB", "local.Bst", "main.bbl"].map(|name| build.join(name).exists());
+        std::fs::remove_dir_all(&build).unwrap();
+        assert_eq!(left, [false, false, false, true]);
     }
 }

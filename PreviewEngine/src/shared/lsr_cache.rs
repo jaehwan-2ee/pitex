@@ -634,8 +634,9 @@ mod unix {
 
     struct FormatPath {
         dirs: Vec<SearchDir>,
-        /// Number of leading entries in `dirs` that appear ahead of `.` (CWD).
-        before_cwd: usize,
+        /// Number of leading entries in `dirs` that appear ahead of `.` (CWD),
+        /// or `None` when the path leaves the working folder out.
+        before_cwd: Option<usize>,
     }
 
     pub struct UserTrees {
@@ -667,10 +668,7 @@ mod unix {
                         tree: std::cell::OnceCell::new(),
                     });
                 }
-                FormatPath {
-                    before_cwd: before_cwd.unwrap_or(folders.len()),
-                    dirs: folders,
-                }
+                FormatPath { before_cwd, dirs: folders }
             };
             let mut lines = search.split(|&c| c == b'\n');
             let paths = FORMATS.iter().zip(&mut lines)
@@ -727,11 +725,19 @@ mod unix {
             rank(candidate) < rank(existing)
         }
 
+        /// Whether kpathsea looks for `name` in the working folder. A path that
+        /// could not be read counts as the default one, which holds `.`.
+        pub fn searches_cwd(&self, name: &[u8]) -> bool {
+            [b"/" as &[u8], b"./", b"../"].iter().any(|start| name.starts_with(start))
+                || self.format_entry(name, None)
+                    .is_none_or(|entry| entry.dirs.is_empty() || entry.before_cwd.is_some())
+        }
+
         /// Searches only directories appearing ahead of `.` (CWD) in kpathsea's path.
         pub fn find_before_cwd(&self, name: &[u8], extension: Option<&str>, system: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
             if name.is_empty() || [b"/" as &[u8], b"./", b"../"].iter().any(|start| name.starts_with(start)) { return None; }
             let entry = self.folders_entry(name, extension)?;
-            let prefix = &entry.dirs[..entry.before_cwd];
+            let prefix = &entry.dirs[..entry.before_cwd.unwrap_or(entry.dirs.len())];
             if prefix.is_empty() { return None; }
             let system = system();
             for dir in prefix {

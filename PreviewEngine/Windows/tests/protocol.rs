@@ -512,6 +512,7 @@ fn citations_use_the_database_beside_a_nested_paper() {
             ("CITE", "bibtex", "sibling"),
             ("CITE DOTREFS", "bibtex", "sibling"),
             ("CITE WRITESBIB", "bibtex", "written"),
+            ("CITE DOTREFS WRITESBIB", "bibtex", "written"),
             ("CITE", "bibtex", "sibling"),
             ("BIBLATEX", "biber", "sibling"),
             ("BIBLATEX DOTREFS", "biber", "sibling"),

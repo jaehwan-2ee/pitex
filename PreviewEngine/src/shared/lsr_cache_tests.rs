@@ -263,6 +263,20 @@ fn user_trees_follow_kpathsea_order_and_notice_new_files() {
         "segment after . is not returned by find_before_cwd"
     );
 
+    // R17L-14: a path that leaves out the working folder is not one that ends with it.
+    let ends_with_cwd = UserTrees::read(format!("{r}/first//:.").as_bytes());
+    let without_cwd = UserTrees::read(format!("{r}/first//").as_bytes());
+    for tree in [&ends_with_cwd, &without_cwd] {
+        assert_eq!(tree.find_before_cwd(b"again.sty", None, missing), at("first/deep/again.sty"));
+    }
+    assert!(ends_with_cwd.searches_cwd(b"a.sty"));
+    assert!(!without_cwd.searches_cwd(b"a.sty"));
+    assert!(!without_cwd.searches_cwd(b"sub/a.sty"));
+    for name in [b"./a.sty" as &[u8], b"../a.sty", b"/a.sty"] {
+        assert!(without_cwd.searches_cwd(name), "an explicit path is not searched for");
+    }
+    assert!(UserTrees::read(b"").searches_cwd(b"a.sty"), "an unread path counts as the default");
+
     // R14L-38: find_ignoring_case strips self.root so components above root never match.
     let search_root_name = format!("{r}/flat//");
     let trees_root_name = UserTrees::read(search_root_name.as_bytes());

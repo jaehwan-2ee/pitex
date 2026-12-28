@@ -2179,15 +2179,19 @@ unsafe fn aux_load_original(path: &str) -> Option<String> {
             }
         }
     }
-    if let Some(text) = AUX_ORIGINAL_BUFFERS.get(path) { return Some(text.clone()); }
-    if let Some(text) = aux_editor_buffer(path) { return Some(text); }
-    let main_dir = std::ffi::CStr::from_ptr(cfg.main_dir.as_ptr()).to_string_lossy();
-    if let Some(text) = crate::embedded_aux::read_regular_file_bounded(
-        &std::path::Path::new(main_dir.as_ref()).join(path),
-        libc::O_NONBLOCK,
-        crate::embedded_aux::MAX_AUX_READ_BYTES,
-    ) {
-        return Some(text);
+    // BibTeX does not read a bare database name beside the paper when
+    // BIBINPUTS leaves that folder out.
+    if !path.ends_with(".bib") || crate::xetex_common_texlive_provider::texlive_searches_cwd(path) {
+        if let Some(text) = AUX_ORIGINAL_BUFFERS.get(path) { return Some(text.clone()); }
+        if let Some(text) = aux_editor_buffer(path) { return Some(text); }
+        let main_dir = std::ffi::CStr::from_ptr(cfg.main_dir.as_ptr()).to_string_lossy();
+        if let Some(text) = crate::embedded_aux::read_regular_file_bounded(
+            &std::path::Path::new(main_dir.as_ref()).join(path),
+            libc::O_NONBLOCK,
+            crate::embedded_aux::MAX_AUX_READ_BYTES,
+        ) {
+            return Some(text);
+        }
     }
     // Read package metadata through the same in-process TeX Live provider used
     // by the engine, so BBL version tags match the installed biblatex version.
