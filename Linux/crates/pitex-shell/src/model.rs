@@ -5585,9 +5585,21 @@ impl WorkspaceModel {
         let base = root.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut paths = HashMap::new();
         let mut snapshots = Vec::new();
-        for file in files {
+        let job = root.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let mut pending: Vec<PathBuf> = files.iter().cloned().collect();
+        let mut section_databases = HashSet::new();
+        while let Some(file) = pending.pop() {
             let Some((_, snapshot, scan)) = self.project_resolver.snapshot_entry(&file) else { continue };
             let (mut snapshot, scan) = (snapshot.as_ref().clone(), scan.clone());
+            // `\input{\jobname-extra}`: naming the file keeps its labels from
+            // counting as missing. One that does not exist defines none.
+            for input in &snapshot.diagnostic_facts.unresolved_inputs {
+                if language_core::is_job_file(&input.target) {
+                    let name = input.target.replace("\\jobname", &job);
+                    let target = TeXProjectResolver::link_target(&file, &base, &name, "tex");
+                    snapshot.includes.extend(target.and_then(|t| language_core::IncludeRecord::new(index_source_id(&t), input.range).ok()));
+                }
+            }
             // The index joins targets as written; name the file each one
             // resolves to, which a symlink or a case variant would miss.
             for include in &mut snapshot.includes {
@@ -5606,6 +5618,15 @@ impl WorkspaceModel {
             for resource in &mut snapshot.bibliography_resources {
                 if let Some(target) = TeXProjectResolver::link_target(&file, &base, resource, "bib") {
                     *resource = index_source_id(&target);
+                }
+            }
+            // `\begin{refsection}[two.bib]`: a database only that section searches.
+            for resource in snapshot.diagnostic_facts.reference_sections.iter_mut().flat_map(|s| &mut s.resources) {
+                if let Some(target) = TeXProjectResolver::link_target(&file, &base, resource, "bib") {
+                    *resource = index_source_id(&target);
+                    if !files.contains(&target) && section_databases.insert(target.clone()) {
+                        pending.push(target);
+                    }
                 }
             }
             paths.insert(snapshot.source_id().to_string(), file);

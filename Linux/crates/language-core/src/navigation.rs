@@ -23,11 +23,11 @@ pub enum ReferenceTokenKind {
 impl ReferenceTokenKind {
     fn of(command: &str) -> Option<Self> {
         Some(match command {
-            "label" => Self::Label,
+            "label" | "linelabel" | "nllabel" => Self::Label,
             // hyperref's label is its optional argument; range commands take two labels.
             "hyperref" => Self::Reference,
             _ if CompletionContextDetector::RANGE_REFERENCE_COMMANDS.contains(&command) => Self::Reference,
-            "input" | "include" | "subfile" => Self::Include,
+            "input" | "include" | "subfile" | "subfileinclude" => Self::Include,
             "bibliography" | "addbibresource" => Self::Bibliography,
             "includegraphics" => Self::Graphic,
             _ if CompletionContextDetector::REFERENCE_COMMANDS.contains(&command) => Self::Reference,

@@ -1130,3 +1130,167 @@ fn iffalse_declarations_do_not_leak_into_live_analysis() {
     assert_eq!(s6.includes[0].target, "archived");
     assert_eq!(s6.inactive_branches.len(), 1);
 }
+
+/// The missing and repeated keys the index of `files` (`(name, source)`) reports.
+fn verdicts(files: &[(&str, &str)]) -> Vec<String> {
+    let parse = |&(id, source): &(&str, &str)| {
+        let dialect = if id.ends_with(".bib") { TeXDialect::Bibtex } else { TeXDialect::Latex };
+        LanguageFileSnapshot::parse_structure(id, 1, source, dialect).unwrap()
+    };
+    let mut found: Vec<String> = ProjectLanguageIndex::new(files.iter().map(parse).collect())
+        .unwrap()
+        .diagnostics()
+        .into_iter()
+        .filter_map(|d| match d {
+            LanguageDiagnostic::MissingLabel { key, .. } => Some(format!("label:{key}")),
+            LanguageDiagnostic::MissingCitation { key, .. } => Some(format!("cite:{key}")),
+            LanguageDiagnostic::DuplicateLabel { key, definitions } => Some(format!("twice:{key}:{}", definitions.len())),
+            LanguageDiagnostic::DuplicateCitation { key, .. } => Some(format!("cite twice:{key}")),
+            _ => None,
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// A file TeX reads and the index does not know may define any label. A read
+/// that cannot run, or whose file holds none, leaves the check on.
+#[test]
+fn a_read_the_index_cannot_follow_silences_undefined_references() {
+    let chapter = ("chapters/a.tex", "\\label{sec:a}");
+    let silent = [
+        "\\input{\\chapterdir/a}",
+        "\\newcommand{\\chap}[1]{\\input{chapters/#1}}\\chap{a}",
+        "\\newcommandx{\\chap}[1]{\\input{chapters/#1}}\\chap{a}",
+        "\\def\\chap#1{\\subfileinclude{chapters/#1}}",
+        "\\foreach \\n in {a}{\\input{chapters/\\n}}",
+        "\\makeatletter\\def\\input@path{{elsewhere/}}\\makeatother\\input{b}",
+        "\\let\\oldinput\\input \\oldinput{b}",
+        "\\input chapters/b ",
+        "\\import{\\dir/}{b}",
+        "\\InputIfFileExists{\\dir/b}{}{}",
+    ];
+    for source in silent {
+        assert_eq!(verdicts(&[("main.tex", &format!("{source}\\ref{{gone}}")), chapter]), [""; 0], "{source}");
+    }
+    let certain = [
+        "\\input{chapters/a}\\ref{sec:a}",
+        "\\subfileinclude{chapters/a}\\ref{sec:a}",
+        "\\iffalse\\input{\\dir/b}\\input{b}\\fi",
+        "\\newcommand{\\inputname}{x}\\inputname",
+        "% \\input{\\dir/b}\n",
+        "\\input{glyphtounicode}\\input glyphtounicode\n",
+        "\\input{main.bbl}\\InputIfFileExists{local.cfg}{}{}",
+        "\\excludecomment{old}\\begin{old}\n\\input{\\dir/b}\n\\end{old}",
+    ];
+    for source in certain {
+        assert_eq!(verdicts(&[("main.tex", &format!("{source}\\ref{{gone}}")), chapter]), ["label:gone"], "{source}");
+    }
+    let tail = "\\begin{document}\\ref{gone}\\end{document}\\input{\\dir/b}\\input{b}";
+    assert_eq!(verdicts(&[("main.tex", tail)]), ["label:gone"]);
+    // Repeated labels are certain whatever else is read.
+    assert_eq!(verdicts(&[("main.tex", "\\input{\\dir/a}\\label{q}\\label{q}")]), ["twice:q:2"]);
+}
+
+#[test]
+fn package_label_commands_define_labels_in_their_own_namespace() {
+    assert_eq!(verdicts(&[("a.tex", "\\linelabel{l}\\ref{l}\\nllabel{n}\\ref{n}\\zlabel{z}\\zref{z}\\zref[page]{z}")]), [""; 0]);
+    assert_eq!(verdicts(&[("a.tex", "\\zlabel{z}\\ref{z}\\zref{gone}")]), ["label:gone", "label:z"]);
+    assert_eq!(verdicts(&[("a.tex", "\\label{k}\\zlabel{k}\\ref{k}\\zref{k}")]), [""; 0]);
+    assert_eq!(verdicts(&[("a.tex", "\\linelabel{k}\\label{k}")]), ["twice:k:2"]);
+    assert_eq!(verdicts(&[("a.tex", "\\newcommand{\\ln}[1]{\\linelabel{l:#1}}\\ln{a}\\ref{l:a}")]), [""; 0]);
+    // Rename follows the definitions it now knows.
+    let renamed = ProjectLanguageIndex::rename_label("\\linelabel{k}\\nllabel{k}\\ref{k}", "k", "new");
+    assert_eq!(renamed, ("\\linelabel{new}\\nllabel{new}\\ref{new}".to_string(), 3));
+}
+
+/// Every verdict is LaTeX's own.
+#[test]
+fn a_label_tex_defines_once_is_no_duplicate() {
+    let document = |body: &str| format!("\\begin{{document}}{body}\\end{{document}}");
+    let cases = [
+        ("\\iftoggle{x}{\\label{q}}{\\label{q}}\\ref{q}".to_string(), vec![]),
+        ("\\ifthenelse{\\equal{a}{b}}{\\label{q}}\n {{\\label{q}}}".to_string(), vec![]),
+        ("\\ifbool{x}{\\label{q}}{\\ifstrequal{a}{b}{\\label{q}}{\\label{q}}}".to_string(), vec![]),
+        ("\\iftoggle{x}{\\label{q}}{\\iflong a\\else b\\fi\\label{q}}".to_string(), vec![]),
+        ("\\iftoggle{x}{\\label{q}\\label{q}}{}".to_string(), vec!["twice:q:2"]),
+        ("\\iftoggle{x}{\\label{q}}{}\\iftoggle{y}{}{\\label{q}}".to_string(), vec!["twice:q:2"]),
+        ("\\iftoggle{x}{\\label{q}}{\\label{q}}\\label{q}".to_string(), vec!["twice:q:3"]),
+        ("\\textcolor{red}{\\label{q}}{\\label{q}}".to_string(), vec!["twice:q:2"]),
+        ("\\excludecomment{x}\\label{q}\\begin{x}\n{\\label{q}\\ref{none}\n\\end{x}\\ref{q}".to_string(), vec![]),
+        ("\\excludecomment{x}\\begin{x}\n\\label{q}\n\\end{x}\\ref{q}".to_string(), vec!["label:q"]),
+        ("\\excludecomment{x}\\label{q}\\begin{x}\\label{q}".to_string(), vec!["twice:q:2"]),
+        ("\\excludecomment{x}\\includecomment{x}\\label{q}\\begin{x}\n\\label{q}\n\\end{x}".to_string(), vec!["twice:q:2"]),
+        ("\\iflong\\else\\excludecomment{x}\\fi\\label{q}\\begin{x}\n\\label{q}\n\\end{x}".to_string(), vec!["twice:q:2"]),
+        (document("\\label{q}\\ref{q}") + "\\label{q}\\ref{none}\n\\iffalse", vec![]),
+        (document("\\ref{q}") + "\\label{q}", vec!["label:q"]),
+        // An old draft kept whole behind the paper.
+        (document("\\label{q}") + &document("\\label{q}"), vec![]),
+        // Not the end of this file: skipped, printed, or in no document.
+        (document("\\label{q}\\ifshort\\end{document}\\fi\\label{q}"), vec!["twice:q:2"]),
+        (document("\\label{q}\\iftoggle{x}{\\end{document}}{}\\label{q}"), vec!["twice:q:2"]),
+        (document("\\label{q}\\begin{mycode}\\begin{document}\\end{document}\\end{mycode}\\label{q}"), vec!["twice:q:2"]),
+        (document("\\label{q}\\begin{verbatim}\n\\end{document}\n\\end{verbatim}\\label{q}"), vec!["twice:q:2"]),
+        ("\\label{q}\\end{document}\\label{q}".to_string(), vec!["twice:q:2"]),
+        // The braces of a heading and of skipped text do not hide the end.
+        (document("\\section{A\\label{q}}\\iffalse{\\fi\\{\\verb|{|") + "\\label{q}", vec![]),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(verdicts(&[("main.tex", &source)]), expected, "{source}");
+    }
+    // The preamble excludes what a chapter holds; two files are never alternatives.
+    let main = ("main.tex", "\\excludecomment{x}\\input{a}\\input{b}");
+    let chapter = ("a.tex", "\\label{q}\\begin{x}\n\\label{q}\n\\end{x}");
+    assert_eq!(verdicts(&[main, chapter, ("b.tex", "")]), [""; 0]);
+    assert_eq!(verdicts(&[main, chapter, ("b.tex", "\\label{q}")]), ["twice:q:2"]);
+}
+
+/// Only the diagnostics skip text TeX does not run: what the outline, the
+/// include graph and Rename Label see stays.
+#[test]
+fn unread_text_keeps_its_records() {
+    let source = "\\excludecomment{x}\\begin{document}\\label{q}\\begin{x}\n\\section{X}\\input{x}\\ref{q}\n\\end{x}\\end{document}\\section{Y}\\input{y}\\label{q}";
+    let snapshot = LanguageFileSnapshot::parse_structure("main.tex", 1, source, TeXDialect::Latex).unwrap();
+    assert_eq!(snapshot.includes.iter().map(|i| i.target.as_str()).collect::<Vec<_>>(), ["x", "y"]);
+    assert_eq!(snapshot.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["X", "Y"]);
+    assert_eq!(snapshot.references.len(), 3);
+    assert_eq!(ProjectLanguageIndex::rename_label(source, "q", "z").1, 3);
+}
+
+/// Every verdict is that of BibTeX or Biber.
+#[test]
+fn citations_follow_the_lookup_of_the_bibliography_tool() {
+    let refs = ("refs.bib", "@book{Knuth84, ids={old, older}, title={T}}@book{both,}@book{Both,}");
+    let two = ("two.bib", "@book{b, title={B}}");
+    let bibtex = |body: &str| verdicts(&[("main.tex", &format!("{body}\\bibliography{{refs}}")), refs]);
+    assert_eq!(bibtex("\\cite{knuth84}\\cite{knuth84}"), [""; 0]);
+    // BibTeX stops at a key cited in two spellings.
+    assert_eq!(bibtex("\\cite{knuth84}\\cite{Knuth84}"), ["cite:knuth84"]);
+    assert_eq!(bibtex("\\cite{BOTH}\\cite{old}\\cite{gone}"), ["cite:BOTH", "cite:gone", "cite:old"]);
+    // LaTeX itself compares the keys of a `thebibliography`.
+    assert_eq!(verdicts(&[("main.tex", "\\cite{A}\\bibitem{a}")]), ["cite:A"]);
+
+    let biblatex = |options: &str, body: &str, chapter: &str| {
+        let source = format!("\\usepackage[{options}]{{biblatex}}\\addbibresource{{refs.bib}}{body}");
+        verdicts(&[("main.tex", &source), ("ch.tex", chapter), refs, two])
+    };
+    assert_eq!(biblatex("style=apa", "\\cite{old}\\cite{older}\\cite{Knuth84}", ""), [""; 0]);
+    assert_eq!(biblatex("style=apa", "\\cite{knuth84}\\cite{Old}", ""), ["cite:Old", "cite:knuth84"]);
+    assert_eq!(biblatex("backend = bibtex", "\\cite{knuth84}\\cite{old}", ""), ["cite:old"]);
+
+    // A section with databases of its own searches those alone.
+    let section = "\\cite{both}\\begin{refsection}[two.bib]\\cite{b}\\cite{both}\\end{refsection}\\cite{b}";
+    assert_eq!(biblatex("", section, ""), ["cite:b", "cite:both"]);
+    let plain = "\\begin{refsection}[two.bib]\\end{refsection}\\begin{refsection}\\cite{both}\\cite{b}\\end{refsection}";
+    assert_eq!(biblatex("", plain, ""), ["cite:b"]);
+    assert_eq!(
+        biblatex("", "\\newrefsection[two.bib]\\cite{b}\\newrefsection\\cite{both}\\cite{b}\\endrefsection", ""),
+        ["cite:b"]
+    );
+    // One the index does not hold may have any key; the shared one still counts.
+    let unknown = "\\begin{refsection}[refs.bib, zotero.bib]\\cite{x}\\end{refsection}\\cite{gone}";
+    assert_eq!(biblatex("", unknown, ""), ["cite:gone"]);
+    // A chapter read inside the section is part of it.
+    let read = "\\begin{refsection}[two.bib]\\input{ch}\\end{refsection}";
+    assert_eq!(biblatex("", read, "\\cite{b}\\cite{gone}"), ["cite:gone"]);
+}
