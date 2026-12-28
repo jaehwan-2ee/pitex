@@ -3501,6 +3501,97 @@ fn index_source_id(path: &Path) -> String {
     format!("/{}", raw.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/"))
 }
 
+/// Where a build command's template is, for the values placed into it.
+struct QuoteLevel<'a> {
+    /// The shell that reads this text.
+    shell: &'a str,
+    /// The quote open in this text.
+    open: Option<char>,
+    /// The quotes this text is in, outermost first, each with the shell that
+    /// reads it: `bash -c "…"` is a text of its own inside a `"`.
+    layers: Vec<(char, &'a str)>,
+    /// The text so far, as `shell` sees it.
+    before: String,
+}
+
+impl QuoteLevel<'_> {
+    /// `value` as one literal word (or a part of the open one) for `shell`
+    /// that also gets through every shell around it unchanged.
+    fn place(&self, value: &str) -> String {
+        use crate::compat::WindowsShell;
+        let mut text = match self.open {
+            Some(quote) => WorkspaceModel::shell_quote_inside(self.shell, quote, value),
+            None => WorkspaceModel::shell_quote(self.shell, value),
+        };
+        let dialect = |shell| crate::compat::windows_shell(Some(shell));
+        let is_powershell = |shell| dialect(shell) == WindowsShell::PowerShell;
+        if !is_powershell(self.shell) && self.layers.iter().any(|(_, shell)| is_powershell(shell)) {
+            // Windows PowerShell drops a `"` inside an argument.
+            text = text.replace("'\"'\"'", "'\\''");
+        }
+        for &(quote, shell) in self.layers.iter().rev() {
+            text = match (dialect(shell), quote) {
+                (WindowsShell::Cmd, _) => text,
+                (WindowsShell::PowerShell, _) => WorkspaceModel::shell_quote_inside(shell, quote, &text),
+                (_, '\'') => text.replace('\'', "'\\''"),
+                _ => {
+                    let mut escaped = String::with_capacity(text.len());
+                    for ch in text.chars() {
+                        if matches!(ch, '\\' | '$' | '`') || ch == '"' && quote == '"' {
+                            escaped.push('\\');
+                        }
+                        escaped.push(ch);
+                    }
+                    escaped
+                }
+            };
+        }
+        text
+    }
+}
+
+/// The quotes of `shell` and its escape character.
+fn quote_rules(shell: &str) -> (&'static [char], Option<char>) {
+    match crate::compat::windows_shell(Some(shell)) {
+        crate::compat::WindowsShell::Cmd => (&['"'], None),
+        crate::compat::WindowsShell::PowerShell => (&['"', '\''], Some('`')),
+        _ => (&['"', '\''], Some('\\')),
+    }
+}
+
+/// The first character of `text` for a shell inside `layers`, and the bytes it
+/// takes: in `sh -c "x \"a\""` the inner shell sees `\"` as `"`.
+fn next_unit(text: &str, layers: &[(char, &str)]) -> Option<(char, usize)> {
+    use crate::compat::WindowsShell;
+    let Some((&(quote, shell), outer)) = layers.split_last() else {
+        return text.chars().next().map(|ch| (ch, ch.len_utf8()));
+    };
+    // Each stands for its last character.
+    let escapes: &[&str] = match (crate::compat::windows_shell(Some(shell)), quote) {
+        (WindowsShell::Cmd, _) => &[],
+        (WindowsShell::PowerShell, '"') => &["`\"", "`$", "``", "\"\""],
+        (WindowsShell::PowerShell, _) => &["''"],
+        // The usual ways to write a `'` in a single-quoted string.
+        (_, '\'') => &["'\\''", "'\"'\"'"],
+        (_, '"') => &["\\\"", "\\$", "\\`", "\\\\"],
+        _ => &["\\$", "\\`", "\\\\"],
+    };
+    for escape in escapes {
+        let mut length = 0;
+        let is_here = escape.chars().all(|wanted| match next_unit(&text[length..], outer) {
+            Some((ch, bytes)) if ch == wanted => {
+                length += bytes;
+                true
+            }
+            _ => false,
+        });
+        if is_here {
+            return escape.chars().last().map(|ch| (ch, length));
+        }
+    }
+    next_unit(text, outer)
+}
+
 // ─── WorkspaceModel ─────────────────────────────────────────────────────────
 
 pub struct WorkspaceModel {
@@ -8728,16 +8819,11 @@ impl WorkspaceModel {
         // span wins over the bare token, `{filename}` over `{file}`.
         const KEYS: [(&str, usize); 3] = [("{filename}", 1), ("{outdir}", 2), ("{file}", 0)];
         let raws = [relative, stem.as_str(), directory.as_str()];
-        let (quotes, escape): (&[char], _) = match crate::compat::windows_shell(Some(shell)) {
-            crate::compat::WindowsShell::Cmd => (&['"'], None),
-            crate::compat::WindowsShell::PowerShell => (&['"', '\''], Some('`')),
-            _ => (&['"', '\''], Some('\\')),
-        };
-        // The template's own quote around this place, as in `"{outdir}/main.pdf"`.
-        let mut open: Option<char> = None;
-        // Each command substitution or command string around it: what closes
-        // it, and the quote around it.
-        let mut substitutions: Vec<(char, Option<char>)> = Vec::new();
+        let mut level = QuoteLevel { shell, open: None, layers: Vec::new(), before: String::new() };
+        // What each command substitution or command string is in: the
+        // character that closes it, whether an outer shell runs it, and the
+        // level it returns to.
+        let mut around: Vec<(char, bool, QuoteLevel)> = Vec::new();
         let mut result = String::with_capacity(template.len());
         let mut i = 0;
         while i < template.len() {
@@ -8746,8 +8832,11 @@ impl WorkspaceModel {
             for quote in ['"', '\''] {
                 for (key, slot) in KEYS {
                     let span = format!("{quote}{key}{quote}");
-                    if open.is_none() && rest.starts_with(&span) {
-                        result.push_str(&Self::shell_quote(shell, raws[slot]));
+                    // A manual `bash -c 'x "{file}"'` keeps its verbatim value.
+                    let is_replaced = quoted || key == "{outdir}" || level.layers.iter().all(|(around, _)| *around != '\'');
+                    if level.open.is_none() && is_replaced && rest.starts_with(&span) {
+                        result.push_str(&level.place(raws[slot]));
+                        level.before.push('x');
                         i += span.len();
                         matched = true;
                         break;
@@ -8766,73 +8855,183 @@ impl WorkspaceModel {
                     // commands — quoting them changed existing templates.
                     // `{outdir}` is new, so it gets quoting in every mode.
                     if quoted || key == "{outdir}" {
-                        result.push_str(&match open {
-                            Some(quote) => Self::shell_quote_inside(shell, quote, raws[slot]),
-                            None => Self::shell_quote(shell, raws[slot]),
-                        });
+                        result.push_str(&level.place(raws[slot]));
                     } else {
                         result.push_str(raws[slot]);
                     }
+                    level.before.push('x');
                     i += key.len();
                     matched = true;
                     break;
                 }
             }
-            if !matched {
-                let ch = rest.chars().next().unwrap();
-                result.push(ch);
-                i += ch.len_utf8();
-                let next = template[i..].chars().next();
-                if open == Some('\'') && ch != '\'' {
-                    // Nothing else counts between single quotes.
-                } else if Some(ch) == escape && next.is_some_and(|next| next == ch || "$`".contains(next) || quotes.contains(&next)) {
-                    // `\"` is a character, not a quote.
-                    result.extend(next);
-                    i += 1;
-                } else if escape.is_some() && ch == '$' && next == Some('(') {
-                    // `"$(cat {file})"`: a substitution has quotes of its own.
-                    result.push('(');
-                    i += 1;
-                    substitutions.push((')', open.take()));
-                } else if ch == '(' && open.is_none() && !substitutions.is_empty() {
-                    substitutions.push((')', None));
-                } else if open.is_none() && substitutions.last().is_some_and(|(close, _)| *close == ch) {
-                    open = substitutions.pop().and_then(|(_, around)| around);
-                } else if escape == Some('\\') && ch == '`' {
-                    substitutions.push(('`', open.take()));
-                } else if ch == '"' && open.is_none() && Self::opens_command_string(&template[..i - 1]) {
-                    // `bash -c "latexmk {file}"`: the inner shell needs the quotes.
-                    substitutions.push(('"', None));
-                } else if open == Some(ch) {
-                    open = None;
-                } else if open.is_none() && quotes.contains(&ch) {
-                    open = Some(ch);
+            if matched {
+                continue;
+            }
+            // An outer shell ends its string whatever is open inside.
+            let string = around.iter().rposition(|(close, by_outer, _)| *close != ')' || *by_outer);
+            if let (Some(n), Some((_, outer))) = (string, level.layers.split_last()) {
+                let close = around[n].0;
+                let end = next_unit(rest, outer);
+                if close != ')' && end.is_some_and(|(ch, _)| ch == close) && end == next_unit(rest, &level.layers) {
+                    let length = end.map_or(1, |(_, length)| length);
+                    result.push_str(&rest[..length]);
+                    i += length;
+                    level = around.swap_remove(n).2;
+                    around.truncate(n);
+                    level.before.push('x');
+                    continue;
                 }
             }
+            let Some((ch, length)) = next_unit(rest, &level.layers) else { break };
+            let next = next_unit(&rest[length..], &level.layers);
+            let next_is = |wanted: &dyn Fn(char) -> bool| next.is_some_and(|(next, _)| wanted(next));
+            let (quotes, escape) = quote_rules(level.shell);
+            if ch == '`' || ch == '$' && next_is(&|next| next == '(') {
+                // The outermost shell that reads it between double quotes runs it.
+                let outer = (0..level.layers.len()).find(|&n| {
+                    let (quote, shell) = level.layers[n];
+                    let escape = quote_rules(shell).1;
+                    let seen = next_unit(rest, &level.layers[..n]);
+                    quote == '"' && escape.is_some() && (ch == '$' || escape == Some('\\'))
+                        && seen.is_some_and(|(seen, _)| seen == ch)
+                        && seen == next_unit(rest, &level.layers[..=n])
+                });
+                let runs_here = level.open != Some('\'') && escape.is_some() && (ch == '$' || escape == Some('\\'));
+                if outer.is_some() || runs_here {
+                    // `"$(cat {file})"`: a substitution has quotes of its own.
+                    let mut inside = QuoteLevel { shell: level.shell, open: None, layers: level.layers.clone(), before: String::new() };
+                    if let Some(n) = outer {
+                        inside.shell = level.layers[n].1;
+                        inside.layers.truncate(n);
+                    }
+                    let mut length = length;
+                    if ch == '$' {
+                        length += next.map_or(0, |(_, length)| length);
+                    } else {
+                        inside.layers.push(('`', inside.shell));
+                    }
+                    result.push_str(&rest[..length]);
+                    i += length;
+                    let close = if ch == '$' { ')' } else { '`' };
+                    around.push((close, outer.is_some(), std::mem::replace(&mut level, inside)));
+                    continue;
+                }
+            }
+            result.push_str(&rest[..length]);
+            i += length;
+            if level.open == Some('\'') && ch != '\'' {
+                // Nothing else counts between single quotes.
+            } else if let (true, Some((next, length))) =
+                (Some(ch) == escape && next_is(&|next| next == ch || "$`".contains(next) || quotes.contains(&next)), next)
+            {
+                // `\"` is a character, not a quote.
+                result.push_str(&template[i..i + length]);
+                i += length;
+                level.before.extend([ch, next]);
+                continue;
+            } else if ch == '(' && level.open.is_none() && !around.is_empty() {
+                let inside = QuoteLevel { shell: level.shell, open: None, layers: level.layers.clone(), before: String::new() };
+                around.push((')', false, std::mem::replace(&mut level, inside)));
+                continue;
+            } else if level.open.is_none() && ch == ')' && around.last().is_some_and(|(close, ..)| *close == ')') {
+                if let Some((_, _, outer)) = around.pop() {
+                    level = outer;
+                }
+                level.before.push('x');
+                continue;
+            } else if level.open == Some(ch) {
+                level.open = None;
+            } else if level.open.is_none() && quotes.contains(&ch) {
+                if let Some(shell) = Self::command_string_shell(&level.before, level.shell) {
+                    // `bash -c "latexmk {file}"`: the inner shell needs quotes of its own.
+                    let mut layers = level.layers.clone();
+                    layers.push((ch, level.shell));
+                    let inside = QuoteLevel { shell, open: None, layers, before: String::new() };
+                    around.push((ch, false, std::mem::replace(&mut level, inside)));
+                    continue;
+                }
+                level.open = Some(ch);
+            }
+            level.before.push(ch);
         }
         result
     }
 
-    /// Whether a quote after `before` holds a command line for another shell:
-    /// `bash -lc "…"`, `cmd /c "…"`, `eval "…"` or latexmk's `-pdflatex="…"`.
-    fn opens_command_string(before: &str) -> bool {
-        let lower = before.to_ascii_lowercase();
-        let mut words = lower.split_whitespace().rev();
-        let Some(last) = words.next() else { return false };
-        if before.ends_with("latex=") {
-            return last.starts_with('-');
+    /// The shell that runs the string a quote opens after `before`, a command
+    /// line of `shell`: `bash -lc "…"`, `cmd /c "…"`, `eval "…"` or latexmk's
+    /// `-pdflatex="…"`. None for any other quote.
+    fn command_string_shell<'a>(before: &str, shell: &'a str) -> Option<&'a str> {
+        /// Commands that run the command after them.
+        const PREFIXES: [&str; 16] =
+            ["env", "exec", "command", "nohup", "nice", "time", "timeout", "sudo", "stdbuf", "{", "!", "if", "then", "else", "do", "while"];
+        let (quotes, escape) = quote_rules(shell);
+        // The words of the command under way, and whether each has a quote.
+        let mut words: Vec<(String, bool)> = Vec::new();
+        let mut word: Option<(String, bool)> = None;
+        let mut open: Option<char> = None;
+        let mut chars = before.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let literal = (Some(ch) == escape && open != Some('\''))
+                .then(|| chars.next_if(|next| *next == ' ' || Some(*next) == escape || quotes.contains(next)))
+                .flatten();
+            if let Some(next) = literal {
+                word.get_or_insert_with(Default::default).0.push(next);
+            } else if open == Some(ch) {
+                open = None;
+            } else if open.is_none() && quotes.contains(&ch) {
+                open = Some(ch);
+                word.get_or_insert_with(Default::default).1 = true;
+            } else if open.is_none() && matches!(ch, ' ' | '\t') {
+                words.extend(word.take());
+            } else if open.is_none() && ";|&(\n".contains(ch) {
+                words.clear();
+                word = None;
+            } else {
+                word.get_or_insert_with(Default::default).0.push(ch);
+            }
         }
-        if !before.ends_with([' ', '\t']) {
-            return false;
+        if let Some((word, _)) = word {
+            return (word.starts_with('-') && word.ends_with("latex=")).then_some(shell);
         }
-        let flag = matches!(last, "/c" | "/k" | "-command")
+        let last = words.pop()?.0.to_ascii_lowercase();
+        if matches!(last.as_str(), "eval" | "iex") {
+            return Some(shell);
+        }
+        let is_flag = matches!(last.as_str(), "/c" | "/k" | "-command")
             || last.strip_prefix('-').is_some_and(|f| f.len() <= 4 && f.ends_with('c') && f.bytes().all(|b| b.is_ascii_lowercase()));
-        matches!(last, "eval" | "iex")
-            || flag
-                && words.any(|word| {
-                    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-                    matches!(name.strip_suffix(".exe").unwrap_or(name), "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "cmd" | "pwsh" | "powershell")
-                })
+        if !is_flag {
+            return None;
+        }
+        words.iter().enumerate().find_map(|(at, (word, is_quoted))| {
+            let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
+            let name = name.strip_suffix(".exe").unwrap_or(&name);
+            let is_posix = matches!(name, "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish");
+            if !is_posix && !matches!(name, "cmd" | "pwsh" | "powershell") {
+                return None;
+            }
+            // A quoted word can be any argument: it must stand where a command does.
+            let first = words[..at].iter().find(|(word, _)| word.starts_with('-') || !word.contains('='));
+            if *is_quoted && (escape.is_none() || first.is_some_and(|(word, _)| !PREFIXES.contains(&word.as_str()))) {
+                return None;
+            }
+            // `bash build.sh -c "…"`: the flag is the script's.
+            let options = &words[at + 1..];
+            let is_script = |n: usize| {
+                let takes_value = n > 0 && (options[n - 1].0.starts_with("--") || options[n - 1].0.ends_with(['o', 'O']));
+                !options[n].0.starts_with(['-', '+']) && !takes_value
+            };
+            if is_posix && (0..options.len()).any(is_script) {
+                return None;
+            }
+            Some(match name {
+                // cmd.exe has one kind of quote for every program.
+                _ if escape.is_none() => shell,
+                "cmd" => shell,
+                "pwsh" | "powershell" => "pwsh",
+                _ => "sh",
+            })
+        })
     }
 
     /// `value` for a place inside the template's own `quote`, which stays open around it.
@@ -12788,6 +12987,152 @@ mod wave2a_fixes {
                 assert_eq!(String::from_utf8(output.stdout).unwrap(), expected, "{command}");
             }
         }
+    }
+
+    /// The lines `template` prints, one for each argument, run by a real `shell`.
+    #[cfg(unix)]
+    fn live_arguments(shell: &str, source: &str, out_dir: &str, template: &str) -> Vec<String> {
+        let command = WorkspaceModel::substitute_placeholders_for_source(source, template, out_dir, shell, true);
+        let folder = temp_dir("live-arguments");
+        let output = std::process::Command::new(shell)
+            .args(["-c", &command])
+            .current_dir(&folder)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && output.stderr.is_empty(), "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        std::fs::remove_dir(&folder).unwrap_or_else(|_| panic!("a name ran as code: {command}"));
+        String::from_utf8(output.stdout).unwrap().lines().map(str::to_string).collect()
+    }
+
+    /// Shells on this machine: `/bin/sh` is dash on Debian and bash elsewhere.
+    #[cfg(unix)]
+    const REAL_SHELLS: [&str; 2] = ["/bin/sh", "/bin/bash"];
+
+    /// A name reaches the compiler as one argument however the template
+    /// quotes it for the shell inside, and never runs as code.
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_shell_gets_each_name_as_one_argument() {
+        let names = [
+            "main", "my paper", "it's", "a $HOME", "a `touch ran`", "a $(touch ran)", "say \"hi\"", "a; touch ran; b",
+            "a'; touch ran; '", "a\"; touch ran; \"", "a'\"'; touch ran; '\"'", "a\\", "a\\' b", "a & b | c > ran", "(논문) [1] *", "'\\''",
+        ];
+        for shell in REAL_SHELLS {
+            for name in names {
+                let (file, folder) = (format!("my dir/{name}.tex"), format!(".pitex-live/{name}"));
+                let both = vec![folder.clone(), file.clone()];
+                let print = "printf '%s\\n'";
+                for template in [
+                    r#"SHELL -c "printf %s\\\\n {outdir} {file}""#,
+                    "SHELL -c 'printf %s\\\\n {outdir} {file}'",
+                    "SHELL -c 'printf \"%s\\n\" \"{outdir}\" \"{file}\"'",
+                    "SHELL -c 'printf \"%s\\n\" '\\''{outdir}'\\'' '\"'\"'{file}'\"'\"''",
+                    "SHELL -c \"printf '%s\\n' '{outdir}' '{file}'\"",
+                    "SHELL -c \"printf '%s\\n' \\\"{outdir}\\\" \\\"{file}\\\"\"",
+                    "\"SHELL\" -ec 'printf \"%s\\n\" {outdir} {file}'",
+                    "'SHELL' -ec \"printf '%s\\n' {outdir} {file}\"",
+                    "env A=1 \"SHELL\" -c \"printf '%s\\n' {outdir} {file}\"",
+                    "true && A=1 \"SHELL\" -c \"printf '%s\\n' {outdir} {file}\"",
+                    "SHELL -c 'SHELL -c \"printf %s\\\\\\\\n {outdir} {file}\"'",
+                    "SHELL -c \"SHELL -c 'printf \\\"%s\\n\\\" {outdir} {file}'\"",
+                    "SHELL -c \"SHELL -c \\\"printf '%s\\n' {outdir} \\\\\\\"{file}\\\\\\\"\\\"\"",
+                    "eval 'printf \"%s\\n\" {outdir} {file}'",
+                    "eval \"printf '%s\\n' {outdir} {file}\"",
+                    "SHELL -c 'printf \"%s\\n\" \"$(printf %s {outdir})\" {file}'",
+                    "SHELL -c 'printf \"%s\\n\" \"`printf %s {outdir}`\" {file}'",
+                    "SHELL -c \"printf '%s\\n' \\\"\\$(printf %s {outdir})\\\" {file}\"",
+                    "SHELL -c 'printf \"%s\\n\" {outdir}'; printf '%s\\n' \"{file}\"",
+                    "printf '%s\\n' \"$(printf %s \"{outdir}\")\" \"`printf %s {file}`\"",
+                    "SHELL -c 'printf \"%s\\n\" \"$1\" {file}' x {outdir}",
+                    "SHELL -o errexit -c 'printf \"%s\\n\" {outdir} {file}'",
+                ] {
+                    let template = template.replace("SHELL", shell);
+                    assert_eq!(live_arguments(shell, &file, &folder, &template), both, "{shell} {template}");
+                }
+                // Parts of a word, inside the inner shell's own quotes.
+                let template = format!("{shell} -c '{} \"{{outdir}}/a.pdf\" x={{filename}}'", print.replace('\'', "\""));
+                assert_eq!(
+                    live_arguments(shell, &file, &folder, &template),
+                    [format!("{folder}/a.pdf"), format!("x=my dir/{name}")],
+                    "{shell} {template}"
+                );
+            }
+        }
+    }
+
+    /// The outer shell runs a `$(…)` of its double quotes itself, and its text is the inner shell's code.
+    #[cfg(unix)]
+    #[test]
+    fn a_substitution_inside_a_command_string_belongs_to_the_shell_that_runs_it() {
+        for shell in REAL_SHELLS {
+            for name in ["my paper", "it's", "a $HOME `b`"] {
+                let template = format!("{shell} -c \"printf '%s\\n' $(printf '%s|' {{file}} | wc -l) '$(printf %s {{file}} | wc -c)' {{outdir}}\"");
+                let file = format!("{name}.tex");
+                assert_eq!(live_arguments(shell, &file, name, &template), ["0", &file.len().to_string(), name], "{template}");
+                let template = format!("{shell} -c \"printf '%s\\n' `printf %s {{file}} | wc -c` {{outdir}}\"");
+                assert_eq!(live_arguments(shell, &file, name, &template), [&file.len().to_string(), name], "{template}");
+            }
+        }
+    }
+
+    /// Only the shell a command starts opens a command string.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_named_elsewhere_does_not_change_the_quoting() {
+        for shell in REAL_SHELLS {
+            for (template, expected) in [
+                ("printf '%s\\n' \"bash\" -c \"{outdir}/a\"", vec!["bash", "-c", "my dir/a"]),
+                ("printf '%s\\n' '/bin/bash' -c '{outdir}/a'", vec!["/bin/bash", "-c", "my dir/a"]),
+                ("bash -c true; printf '%s\\n' -c \"{outdir}/a\"", vec!["-c", "my dir/a"]),
+                ("printf '%s\\n' \"a bash\" -c \"{outdir}/a\" '{outdir}/b'", vec!["a bash", "-c", "my dir/a", "my dir/b"]),
+            ] {
+                assert_eq!(live_arguments(shell, "my dir/main.tex", "my dir", template), expected, "{template}");
+            }
+        }
+        let script = WorkspaceModel::substitute_placeholders_for_source("a.tex", "bash build.sh -c \"{outdir}/a\"", "my dir", "/bin/sh", true);
+        assert_eq!(script, "bash build.sh -c \"\"'my dir'\"/a\"");
+    }
+
+    /// Git Bash from PowerShell, by a bare name and by a quoted path.
+    #[test]
+    fn a_quoted_shell_path_gets_the_quoting_of_a_bare_name() {
+        let line = |shell: &str, source: &str, template: &str| {
+            WorkspaceModel::substitute_placeholders_for_source(source, template, ".pitex-live/my paper", shell, true)
+        };
+        for (shell, program) in [
+            ("powershell.exe", "bash"),
+            ("powershell.exe", r#"& "C:\Program Files\Git\bin\bash.exe""#),
+            ("pwsh", r"& 'C:\Program Files\Git\bin\bash.exe'"),
+            ("bash", r#""/c/Program Files/Git/bin/bash.exe""#),
+            ("bash", r"/c/Program\ Files/Git/bin/bash.exe"),
+        ] {
+            assert_eq!(
+                line(shell, "my paper.tex", &format!("{program} -lc \"latexmk -outdir={{outdir}} {{file}}\"")),
+                format!("{program} -lc \"latexmk -outdir='.pitex-live/my paper' 'my paper.tex'\"")
+            );
+            let quote = if shell == "bash" { "'\\''" } else { "''" };
+            assert_eq!(
+                line(shell, "my paper.tex", &format!("{program} -lc 'latexmk {{file}}'")),
+                format!("{program} -lc 'latexmk {quote}my paper.tex{quote}'")
+            );
+        }
+        // PowerShell reads its own string first, then Bash.
+        assert_eq!(line("pwsh", "it's $(x).tex", "bash -c \"latexmk {file}\""), "bash -c \"latexmk 'it'\\''s `$(x).tex'\"");
+        assert_eq!(line("pwsh", "it's.tex", "pwsh -c 'P {file}'"), "pwsh -c 'P ''it''''s.tex'''");
+        // cmd.exe keeps its one way to quote.
+        assert_eq!(line("cmd.exe", "my paper.tex", r#""C:\Git\bin\bash.exe" -lc "latexmk {file}""#), r#""C:\Git\bin\bash.exe" -lc "latexmk my paper.tex""#);
+        assert_eq!(line("cmd.exe", "my paper.tex", "bash -c 'latexmk {file}'"), "bash -c 'latexmk \"my paper.tex\"'");
+    }
+
+    /// A manual command keeps `{file}` verbatim; `{outdir}` is quoted in every mode.
+    #[test]
+    fn a_manual_command_string_keeps_the_file_name_as_it_is() {
+        let line = |template: &str| WorkspaceModel::substitute_placeholders_for_source("my dir/a b.tex", template, "", "/bin/sh", false);
+        assert_eq!(line("bash -c 'latexmk {file}'"), "bash -c 'latexmk my dir/a b.tex'");
+        assert_eq!(line("bash -c 'latexmk \"{file}\"'"), "bash -c 'latexmk \"my dir/a b.tex\"'");
+        assert_eq!(line("bash -c \"latexmk '{file}'\""), "bash -c \"latexmk 'my dir/a b.tex'\"");
+        assert_eq!(line("bash -c \"latexmk {filename}\""), "bash -c \"latexmk my dir/a b\"");
+        assert_eq!(line("bash -c 'cd {outdir}'"), "bash -c 'cd '\\''my dir'\\'''");
     }
 
     #[test]
