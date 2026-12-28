@@ -1,4 +1,5 @@
 import Foundation
+import ProjectCore
 import ProjectFeature
 import XCTest
 
@@ -1907,5 +1908,89 @@ final class SubmissionBundleTests: XCTestCase {
         let listing = "\\begin{tcblisting}{}\n\\lstinputlisting{a} % b\n\\end{tcblisting}\n"
         XCTAssertEqual(SubmissionBundle.references(in: listing).listings, [])
         XCTAssertEqual(SubmissionBundle.stripComments(listing), listing)
+    }
+
+    /// The modification times of `names`, oldest first, a minute apart.
+    private func age(_ names: [String], in root: URL) throws {
+        for (index, name) in names.enumerated() {
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSinceNow: Double(index - names.count) * 60)],
+                ofItemAtPath: root.appendingPathComponent(name).path
+            )
+        }
+    }
+
+    /// R18M-06: a key the style's log calls a setting has no entry to miss;
+    /// any other cited key the `.bbl` lacks still makes it stale.
+    func testControlEntriesAreNoMissingCitations() throws {
+        let ieee = "This is BibTeX, Version 0.99d\nDatabase file #1: refs.bib\n** IEEEtran BST control entry \"ctl\" detected.\n"
+        let revtex = "This is BibTeX, Version 0.99d\ncontrol{REVTEX42Control}, control.key{N/A}, control.author{N/A}, \n"
+            + "control{ctl}, control.key{N/A}, control.author{08}, \n"
+        let bbl = "\\begin{thebibliography}{1}\n\\bibitem{a} Corrected by hand.\n\\end{thebibliography}\n"
+        for (log, cited, current) in [
+            (ieee, "ctl", true), (revtex, "ctl", true), (revtex, "ctl,REVTEX42Control", true),
+            (ieee, "ctl,b", false), (ieee, "b", false), ("This is BibTeX, Version 0.99d\n", "ctl", false),
+            ("This is BibTeX, Version 0.99d\nWarning--I didn't find a database entry for \"ctl\"\n", "ctl", false),
+            ("This is BibTeX, Version 0.99d\nWarning--control{ctl}, control.key{N/A}\n", "ctl", false), (nil, "ctl", false),
+        ] as [(String?, String, Bool)] {
+            let label = "\(cited) with \(log ?? "no log")"
+            let aux = "\\relax\n\\citation{\(cited)}\n\\citation{a}\n\\bibstyle{IEEEtran}\n\\bibdata{refs}\n\\gdef \\@abspage@last{1}\n"
+            let root = try project([("main.tex", "x\n"), ("refs.bib", "@misc{a}\n"), ("main.aux", aux), ("main.bbl", bbl), ("main.blg", log ?? ""),
+                                    ("sec.aux", aux), ("sec.bbl", bbl), ("sec.blg", log ?? ""), ("main.fls", "PWD .\n")])
+            if log == nil { for name in ["main.blg", "sec.blg"] { try FileManager.default.removeItem(at: root.appendingPathComponent(name)) } }
+            // The log, then the edit by hand, then a new text and TeX run.
+            try age(["refs.bib"] + (log == nil ? [] : ["main.blg", "sec.blg"]) + ["main.bbl", "sec.bbl", "main.tex", "main.aux", "sec.aux", "main.fls"], in: root)
+            let files = ["main.tex", "refs.bib"].map { root.appendingPathComponent($0) }
+            let shipped = try? SubmissionBundle.bblURL(main: files[0], root: root, files: files, path: "/nonexistent")
+            XCTAssertEqual(shipped?.lastPathComponent, current ? "main.bbl" : nil, label)
+            let second = root.appendingPathComponent("sec.bbl")
+            let outdated = SubmissionBundle.unusableToolOutputs(([second], []), recorder: root.appendingPathComponent("main.fls"), files: files, root: root).outdated
+            XCTAssertEqual(outdated, current ? [] : [second], label)
+        }
+    }
+
+    /// R18M-14: only the database BibTeX read makes a chapter's `.bbl` old,
+    /// not its namesake in another folder; in doubt either does.
+    func testAChapterBibliographyIsAsOldAsTheDatabaseItRead() throws {
+        let bbl = "\\begin{thebibliography}{1}\n\\bibitem{a} A.\n\\end{thebibliography}\n"
+        let digest = BibliographyProvenance.md5Hex(Data(bbl.utf8))
+        func rule(_ folder: String, reads: [String], md5: String, status: Int = 0) -> String {
+            let job = folder + "chapters/one"
+            return "# Fdb version 4\n[\"bibtex \(job)\"] 1 \"\(job).aux\" \"\(job).bbl\" \"\(job)\" 1 \(status)\n"
+                + reads.map { "  \"\($0)\" 1 1 0 \"\"\n" }.joined()
+                + "  \"\(job).aux\" 1 1 0 \"pdflatex\"\n[\"pdflatex\"] 1 \"main.tex\" \"main.pdf\" \"main\" 1 0\n"
+                + "  \"\(job).bbl\" 1 \(bbl.utf8.count) \(md5) \"bibtex \(job)\"\n"
+        }
+        let main = "refs.bib", chapter = "chapters/refs.bib", live = ".pitex-live/main/"
+        let style = "/usr/share/texlive/plain.bst"
+        for (label, folder, aux, fdb, old) in [
+            ("latexmk", "", "one.aux", rule("", reads: ["./refs.bib", style], md5: digest), [main]),
+            ("latexmk, the chapter's own", "", "one.aux", rule("", reads: ["chapters/refs.bib", style], md5: digest), [chapter]),
+            ("the live build", live, "one.aux", rule(live, reads: ["./refs.bib", style], md5: digest), [main]),
+            ("by hand from the main folder", "", "chapters/one.aux", "", [main]),
+            ("latexmk, then by hand", "", "chapters/one.aux", rule("", reads: ["chapters/refs.bib", style], md5: "0"), [main]),
+            // One log line for two folders, a failed rule, a changed `.bbl`, another database: in doubt.
+            ("no rule", "", "one.aux", "", [main, chapter]),
+            ("a failed rule", "", "one.aux", rule("", reads: ["./refs.bib", style], md5: digest, status: 2), [main, chapter]),
+            ("another output", "", "one.aux", rule("", reads: ["./refs.bib", style], md5: "0"), [main, chapter]),
+            ("another database", "", "one.aux", rule("", reads: ["./other.bib", style], md5: digest), [main, chapter]),
+            ("a database on the device", "", "one.aux", rule("", reads: ["/pitex-no-such-device/refs.bib", style], md5: digest), [main, chapter]),
+        ] as [(String, String, String, String, [String])] {
+            let job = folder + "chapters/one"
+            let root = try project([
+                ("main.tex", ""), (main, ""), (chapter, ""), (folder + "main.fls", ""), (folder + "main.fdb_latexmk", fdb), (job + ".bbl", bbl),
+                (job + ".aux", "\\citation{a}\n\\bibstyle{plain}\n\\bibdata{refs}\n"),
+                (job + ".blg", "This is BibTeX, Version 0.99d\nThe top-level auxiliary file: \(aux)\n"),
+            ])
+            let second = root.appendingPathComponent(job + ".bbl")
+            for edited in [main, chapter] {
+                try age([edited == main ? chapter : main, job + ".bbl", folder + "main.fls", folder + "main.fdb_latexmk", edited], in: root)
+                let outdated = SubmissionBundle.unusableToolOutputs(
+                    ([second], []), recorder: root.appendingPathComponent(folder + "main.fls"),
+                    files: ["main.tex", main, chapter].map { root.appendingPathComponent($0) }, root: root, mainDirectory: root
+                ).outdated
+                XCTAssertEqual(outdated, old.contains(edited) ? [second] : [], "\(label), \(edited) edited")
+            }
+        }
     }
 }

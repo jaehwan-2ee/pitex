@@ -234,6 +234,24 @@ public enum BibliographyProvenance {
         return true
     }
 
+    /// The `.bib` and `.bst` files, as latexmk names them from `mainDirectory`,
+    /// that the BibTeX rule of `fdb` (`.fdb_latexmk`) which wrote `bbl` read.
+    /// Nil when no succeeding rule recorded the `bbl` as it is now.
+    public static func bibtexInputs(of bbl: URL, fdb: URL, mainDirectory: URL) -> [String]? {
+        func file(_ path: String) -> String {
+            (path.hasPrefix("/") ? URL(fileURLWithPath: path) : mainDirectory.appendingPathComponent(path))
+                .resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        guard let fdbData = try? Data(contentsOf: fdb), fdbData.count <= maxProvenanceBytes,
+              let bblData = try? Data(contentsOf: bbl), bblData.count <= maxProvenanceBytes else { return nil }
+        let digest = md5Hex(bblData)
+        let target = file(bbl.path)
+        let rules = parseRules(String(decoding: fdbData, as: UTF8.self))
+        let written = Set(rules.flatMap(\.entries).filter { $0.md5 == digest && file($0.path) == target }.map(\.producer))
+        let rule = rules.first { $0.name.hasPrefix("bibtex ") && $0.header.hasSuffix(" 0") && written.contains($0.name) }
+        return rule?.entries.map(\.path).filter { [".bib", ".bst"].contains($0.suffix(4).lowercased()) }
+    }
+
     private static func parseRules(_ fdbText: String) -> [FDBRule] {
         var rules: [FDBRule] = []
         for rawLine in fdbText.split(whereSeparator: \.isNewline) {

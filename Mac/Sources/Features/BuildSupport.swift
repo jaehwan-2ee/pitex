@@ -711,7 +711,7 @@ struct TeXProjectResolver {
             }
         }
         if let url = recorder.recorder {
-            let unusable = SubmissionBundle.unusableToolOutputs(recorded, recorder: url, files: files, root: root)
+            let unusable = SubmissionBundle.unusableToolOutputs(recorded, recorder: url, files: files, root: root, mainDirectory: base)
             // Only separately generated tool outputs can be rebuilt from
             // the bundle. A missing recorder-only input must fail export.
             recorded.missing.filter { !unusable.absent.contains($0) }.forEach(push)

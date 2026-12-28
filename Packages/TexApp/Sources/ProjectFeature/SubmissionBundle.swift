@@ -143,28 +143,72 @@ public enum SubmissionBundle {
     /// does not fetch every one), and a secondary bibliography (multibib,
     /// chapterbib) whose relevant `.bib`/`.bst` sources changed after the
     /// `.bbl` itself was written or whose companion `.aux` names citations
-    /// missing from that `.bbl`.
+    /// missing from that `.bbl`. `mainDirectory` is the main file's folder,
+    /// where the build ran, beside the `recorder` unless given.
     public static func unusableToolOutputs(
-        _ read: (inputs: [URL], missing: [URL]), recorder: URL, files: [URL], root: URL? = nil
+        _ read: (inputs: [URL], missing: [URL]), recorder: URL, files: [URL], root: URL? = nil, mainDirectory: URL? = nil
     ) -> (absent: [URL], outdated: [URL]) {
         let absent = read.missing.filter { toolOutputExtensions.contains($0.pathExtension.lowercased()) }
         let bibFiles = files.filter { $0.pathExtension.lowercased() == "bib" }
         let bstFiles = files.filter { $0.pathExtension.lowercased() == "bst" }
-        let built = [recorder, recorder.deletingPathExtension().appendingPathExtension("fdb_latexmk")]
-            .compactMap(modified).max() ?? .distantPast
+        let fdb = recorder.deletingPathExtension().appendingPathExtension("fdb_latexmk")
+        let built = [recorder, fdb].compactMap(modified).max() ?? .distantPast
         let resolvedRoot = root?.resolvingSymlinksInPath().standardizedFileURL
         let recorderDir = recorder.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let mainDir = mainDirectory?.resolvingSymlinksInPath().standardizedFileURL ?? recorderDir
         let outdated = read.inputs.filter { bbl in
             guard bbl.pathExtension.lowercased() == "bbl" else { return false }
             let searchDirs = [bbl.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL, recorderDir, resolvedRoot]
                 .compactMap { $0 }
-            return isSecondaryBBLOutdated(bbl, built: built, bibFiles: bibFiles, bstFiles: bstFiles, searchDirs: searchDirs, root: resolvedRoot)
+            return isSecondaryBBLOutdated(
+                bbl, built: built, bibFiles: bibFiles, bstFiles: bstFiles, searchDirs: searchDirs, root: resolvedRoot,
+                recorded: BibliographyProvenance.bibtexInputs(of: bbl, fdb: fdb, mainDirectory: mainDir), mainDirectory: mainDir
+            )
         }
         return (absent, outdated)
     }
 
+    /// The log BibTeX wrote with `bbl`, unless it lies outside `root` or is no log's size.
+    private static func bibtexLog(of bbl: URL, root: URL?) -> String? {
+        let log = bbl.deletingPathExtension().appendingPathExtension("blg").resolvingSymlinksInPath().standardizedFileURL
+        if let root, !isInside(log, directory: root) { return nil }
+        return (try? RegularFile.read(log, maxBytes: BibliographyProvenance.maxProvenanceBytes)).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private static let controlEntryRegex = try? NSRegularExpression(
+        pattern: #"(?m)^(?:\*\* IEEEtran BST control entry "([^"\r\n]+)" detected\.|control\{([^{}\s]+)\}, control\.key\{)"#
+    )
+
+    /// The cited keys that are settings of the bibliography style, by what the
+    /// style wrote to BibTeX's `log`: IEEEtran's `\bstctlcite` and REVTeX's
+    /// own print no entry, so the `.bbl` does not name them (R18M-06).
+    private static func controlKeys(in log: String?) -> Set<String> {
+        guard let log, let controlEntryRegex else { return [] }
+        let ns = log as NSString
+        return Set(controlEntryRegex.matches(in: log, range: NSRange(location: 0, length: ns.length)).map { match in
+            ns.substring(with: match.range(at: match.range(at: 1).location == NSNotFound ? 2 : 1))
+        })
+    }
+
+    private static let topLevelAuxRegex = try? NSRegularExpression(pattern: #"(?m)^The top-level auxiliary file: ([^\r\n]+)"#)
+
+    /// The one folder of `directories` where BibTeX ran for `bbl`, by the
+    /// `.aux` its `log` names. Nil when that leaves a doubt: latexmk names
+    /// `one.aux` for `chapters/one` too, but has BibTeX search the main folder first.
+    private static func bibtexDirectory(of bbl: URL, log: String?, mainDirectory: URL, directories: [URL]) -> URL? {
+        guard let log, let match = topLevelAuxRegex?.firstMatch(in: log, range: NSRange(location: 0, length: log.utf16.count)) else { return nil }
+        let name = (log as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+        let aux = bbl.deletingPathExtension().appendingPathExtension("aux").resolvingSymlinksInPath().standardizedFileURL
+        guard !name.hasPrefix("/"), name.contains("/") || aux.deletingLastPathComponent().path == mainDirectory.path else { return nil }
+        let ran = Set(directories.filter {
+            $0.appendingPathComponent(name).resolvingSymlinksInPath().standardizedFileURL.path == aux.path
+        }.map(\.path))
+        return ran.count == 1 ? ran.first.map { URL(fileURLWithPath: $0, isDirectory: true) } : nil
+    }
+
     private static func isSecondaryBBLOutdated(
-        _ bbl: URL, built: Date, bibFiles: [URL], bstFiles: [URL], searchDirs: [URL], root: URL?
+        _ bbl: URL, built: Date, bibFiles: [URL], bstFiles: [URL], searchDirs: [URL], root: URL?,
+        recorded: [String]?, mainDirectory: URL
     ) -> Bool {
         let stem = bbl.deletingPathExtension()
         let auxURL = stem.appendingPathExtension("aux")
@@ -212,8 +256,32 @@ public enum SubmissionBundle {
 
         let declaredBibs = aux.map { captureLists(auxBibDataRegex, in: $0) } ?? []
         let declaredBsts = aux.map { captureLists(auxBibStyleRegex, in: $0) } ?? []
-        let relevantEntries = matching(bibFiles, names: declaredBibs, ext: "bib")
-            + matching(bstFiles, names: declaredBsts, ext: "bst")
+        let log = bibtexLog(of: bbl, root: root)
+        let ranIn = bibtexDirectory(of: bbl, log: log, mainDirectory: mainDirectory, directories: searchDirs + [mainDirectory])
+        /// `name` from `folder` under its own name, when the project has it.
+        func inProject(_ name: String, from folder: URL) -> URL? {
+            let file = (name.hasPrefix("/") ? URL(fileURLWithPath: name) : folder.appendingPathComponent(name)).standardizedFileURL
+            guard FileManager.default.isReadableFile(atPath: file.path), root.map({ isInside(file, directory: $0) }) ?? true else { return nil }
+            return file
+        }
+        // The files BibTeX read, not their namesakes in other folders (R18M-14).
+        // shortcut: a `BIBINPUTS` set by hand may put another folder first; only latexmk's rule tells.
+        func relevant(_ candidates: [URL], names: [String], ext: String) -> [URL] {
+            guard !names.isEmpty else { return candidates }
+            let files = names.map { $0.lowercased().hasSuffix(".\(ext)") ? $0 : "\($0).\(ext)" }
+            let read = files.compactMap { file in
+                recorded?.first {
+                    // A database that is gone, or on an SSH device, tells nothing; a style may be TeX's own.
+                    ($0 == file || $0.hasSuffix("/" + file)) && (ext == "bst" || inProject($0, from: mainDirectory) != nil)
+                }
+            }
+            if read.count == files.count { return read.compactMap { inProject($0, from: mainDirectory) } }
+            return zip(names, files).flatMap { name, file in
+                ranIn.flatMap { inProject(file, from: $0) }.map { [$0] } ?? matching(candidates, names: [name], ext: ext)
+            }
+        }
+        let relevantEntries = relevant(bibFiles, names: declaredBibs, ext: "bib")
+            + relevant(bstFiles, names: declaredBsts, ext: "bst")
         let bblMod = modified(bbl) ?? .distantPast
         // Files written together in one checkout, copy, or test fixture can
         // differ by a few milliseconds regardless of creation order; still
@@ -227,7 +295,8 @@ public enum SubmissionBundle {
         guard let aux else { return false }
         guard let bblData = try? Data(contentsOf: bbl) else { return true }
         let bblText = String(decoding: bblData, as: UTF8.self)
-        for key in captureLists(auxCitationRegex, in: aux) where key != "*" {
+        let control = controlKeys(in: log)
+        for key in captureLists(auxCitationRegex, in: aux) where key != "*" && !control.contains(key) {
             if !bblText.contains("{\(key)}") { return true }
         }
         if let auxAbxCiteRegex {
@@ -1433,13 +1502,14 @@ public enum SubmissionBundle {
         }
         guard let citeRegex = auxCitationRegex else { return false }
         let isBibLaTeXBBL = bblText.contains("\\entry{")
+        let control = controlKeys(in: bibtexLog(of: bbl, root: root))
         let nsAux = combinedAux as NSString
         for match in citeRegex.matches(in: combinedAux, range: NSRange(location: 0, length: nsAux.length)) {
             let keys = nsAux.substring(with: match.range(at: 1)).split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             for key in keys where !key.isEmpty {
                 if key == "*" { return false }
-                if isBibLaTeXBBL && key == "biblatex-control" { continue }
+                if (isBibLaTeXBBL && key == "biblatex-control") || control.contains(key) { continue }
                 if !bblText.contains("{\(key)}") { return false }
             }
         }
