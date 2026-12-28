@@ -1619,7 +1619,6 @@ impl RemoteSyncRules {
     /// clobber the other. Each group is sorted; groups are sorted too.
     /// R9W-12: paths under folders that differ only in case (`Sub/a.tex`,
     /// `sub/b.tex`) land in one local folder too, so they clash as a group.
-    #[cfg(any(windows, test))]
     pub fn case_clashing_groups<'a>(paths: impl Iterator<Item = &'a String>) -> Vec<Vec<String>> {
         let paths: Vec<&String> = paths.collect();
         let mut folder_spellings: HashMap<String, HashSet<&str>> = HashMap::new();
@@ -2657,7 +2656,7 @@ pub struct RemoteSync {
     /// the one it placed). A failed build puts the first back; that copy
     /// stands for the device's and is no edit to upload or to conflict.
     replaced_outputs: Arc<Mutex<ReplacedOutputs>>,
-    /// What went to the device's Trash since `take_restore_notice`.
+    /// What went to the device's Trash since `take_trashed_places`.
     trashed: Arc<Mutex<Vec<String>>>,
 }
 
@@ -3179,7 +3178,15 @@ impl RemoteSync {
             }
             sync.save_manifest(inner)
         })?;
-        mirrored_dirs.extend(unlisted.into_iter().filter(|(_, state)| *state == RemoteFileState::Unavailable).map(|(dir, _)| dir));
+        // A device that ignores letter case still finds a renamed folder by
+        // its old name; the listing has the one it goes by now.
+        let listed: HashSet<String> = remote_dirs.iter().map(|dir| fold_case_bmp(dir)).collect();
+        mirrored_dirs.extend(
+            unlisted
+                .into_iter()
+                .filter(|(dir, state)| *state == RemoteFileState::Unavailable && !listed.contains(&fold_case_bmp(dir)))
+                .map(|(dir, _)| dir),
+        );
         inner.device_dirs = mirrored_dirs;
         // Best effort: a lost cache only costs the next launch a rehash.
         if let Ok(bytes) = serde_json::to_vec(&inner.remote_stats) {
@@ -4189,12 +4196,14 @@ impl RemoteSync {
                 remove_prefix_from_map(&mut inner.manifest, &existing);
                 remove_prefix_from_set(&mut inner.conflicts, &existing);
                 remove_prefix_from_map(&mut inner.remote_stats, &existing);
+                remove_prefix_from_set(&mut inner.device_dirs, &existing);
                 remove_prefix_from_map(&mut lock(&sync.local_cache), &existing);
                 remove_prefix_from_map(&mut lock(&sync.replaced_outputs), &existing);
             }
             remap_manifest_prefix(&mut inner.manifest, from, to);
             remap_set_prefix(&mut inner.conflicts, from, to);
             remap_map_prefix(&mut inner.remote_stats, from, to);
+            remap_set_prefix(&mut inner.device_dirs, from, to);
             remap_map_prefix(&mut lock(&sync.local_cache), from, to);
             remap_map_prefix(&mut lock(&sync.replaced_outputs), from, to);
             sync.save_manifest(inner)
@@ -4300,6 +4309,7 @@ impl RemoteSync {
             remove_prefix_from_map(&mut inner.manifest, path);
             remove_prefix_from_set(&mut inner.conflicts, path);
             remove_prefix_from_map(&mut inner.remote_stats, path);
+            remove_prefix_from_set(&mut inner.device_dirs, path);
             remove_prefix_from_map(&mut lock(&sync.local_cache), path);
             remove_prefix_from_map(&mut lock(&sync.replaced_outputs), path);
             sync.save_manifest(inner)
@@ -4517,21 +4527,11 @@ impl RemoteSync {
         }
     }
 
-    /// Where the entries moved to the device's Trash since the last call
-    /// belong, for the user who restores one: the Trash cannot record it.
-    pub fn take_restore_notice(&self) -> Option<String> {
-        let trashed = std::mem::take(&mut *lock(&self.trashed));
-        let (device, root) = (self.device_name(), self.remote_root().trim_end_matches('/'));
-        match trashed.as_slice() {
-            [] => None,
-            [path] => Some(format!(
-                "To restore {path}, move it from the Trash on {device} to {root}/{path} yourself. The Trash recorded a temporary folder."
-            )),
-            paths => Some(format!(
-                "To restore {}, move them from the Trash on {device} back into {root} yourself. The Trash recorded temporary folders.",
-                name_some(paths)
-            )),
-        }
+    /// The device paths of the entries moved to the device's Trash since the
+    /// last call, for the user who restores one: the Trash cannot record them.
+    pub fn take_trashed_places(&self) -> Vec<String> {
+        let root = self.remote_root().trim_end_matches('/');
+        std::mem::take(&mut *lock(&self.trashed)).iter().map(|path| format!("{root}/{path}")).collect()
     }
 
     /// Inventory the actual directory entries. Sync exclusions, native names
@@ -4731,8 +4731,10 @@ impl RemoteSync {
     fn verify_staged_displaced_fragment() -> String {
         format!(
             "why() {{ (cd -- \"$o/$b\" && find . {prune} -o ! -type d \\( \
-               -type l -exec printf 'L/%s\\n' {{}} \\; -o ! -type f -exec printf 'X/%s\\n' {{}} \\; \
-               -o -size +{largest}c -exec printf 'B/%s\\n' {{}} \\; \\)) 2>/dev/null; }}; \
+               -type l -exec printf 'L/%s\\0' {{}} \\; -o ! -type f -exec printf 'X/%s\\0' {{}} \\; \
+               -o -size +{largest}c -exec printf 'B/%s\\0' {{}} \\; \\); \
+               find . {prune} -o -type f ! -size +{largest}c -exec sh -c \
+                 'for p do if [ -r \"$p\" ]; then k=F; else k=R; fi; printf \"$k/%s\\0\" \"$p\"; done' sh {{}} +) 2>/dev/null; }}; \
              if [ \"$mode\" = F ]; then \
                IFS= read -r eh || {{ rb; exit 18; }}; \
                [ -f \"$o/$b\" ] && [ ! -L \"$o/$b\" ] || {{ rb; exit 18; }}; \
@@ -4856,7 +4858,7 @@ impl RemoteSync {
             }),
             18 => Err(SshError::Remote {
                 status: 18,
-                message: match unsynced_children(&result.stdout_text()) {
+                message: match unsynced_children(&result.standard_output, cfg!(windows)) {
                     Some(held) => format!(
                         "{target} was left in place on {device}: it holds {held}. Pitex does not sync these. Move or delete them on {device}, then try again.",
                         device = self.device_name()
@@ -5551,33 +5553,49 @@ fn is_only_spelling(url: &Path) -> bool {
     })
 }
 
-/// The first three of `items`, and how many more there are.
-fn name_some(items: &[String]) -> String {
-    let shown = items[..items.len().min(3)].join(", ");
-    match items.len().saturating_sub(3) {
-        0 => shown,
-        more => format!("{shown} and {more} more"),
-    }
-}
-
 /// The children sync leaves out by rule, as the displacement scripts print
-/// them: another sync would not list them either.
-fn unsynced_children(output: &str) -> Option<String> {
-    let mut held: Vec<String> = output
-        .lines()
-        .filter_map(|line| {
-            let (kind, path) = line.split_once("/./")?;
+/// them (`kind/./path`, NUL after each): another sync would not bring them
+/// either. The first three, and how many more there are.
+fn unsynced_children(output: &[u8], windows_names: bool) -> Option<String> {
+    let entries: Vec<(char, String, bool)> = output
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let path = String::from_utf8_lossy(entry);
+            let (kind, path) = path.split_once("/./")?;
+            Some((kind.chars().next()?, path.to_string(), std::str::from_utf8(entry).is_ok()))
+        })
+        .collect();
+    let twins: HashSet<String> = if windows_names {
+        let files = entries.iter().filter(|(kind, ..)| *kind == 'F').map(|(_, path, _)| path);
+        RemoteSyncRules::case_clashing_groups(files).into_iter().flatten().collect()
+    } else {
+        HashSet::new()
+    };
+    let mut held: Vec<String> = entries
+        .iter()
+        .filter_map(|(kind, path, utf8)| {
             let reason = match kind {
-                "L" => "a link",
-                "B" => "50 MB or larger",
-                "X" => "not a regular file",
+                'L' => "a link",
+                'B' => "50 MB or larger",
+                'X' => "not a regular file",
+                _ if !utf8 => "its name is not valid UTF-8",
+                _ if !RemoteSyncRules::is_safe_relative_path(path) => "its name has a control character",
+                _ if windows_names && !RemoteSyncRules::is_supported_local_path(path) => "Windows can't hold its name",
+                _ if twins.contains(path) => "another name differs only in letter case",
+                'R' => "the SSH user can't read it",
                 _ => return None,
             };
-            Some(format!("{path} ({reason})"))
+            // A tab or line break would break up the message.
+            Some(format!("{} ({reason})", path.replace(char::is_control, "\u{FFFD}")))
         })
         .collect();
     held.sort();
-    (!held.is_empty()).then(|| name_some(&held))
+    let shown = held[..held.len().min(3)].join(", ");
+    match held.len() {
+        0 => None,
+        1..=3 => Some(shown),
+        more => Some(format!("{shown} and {} more", more - 3)),
+    }
 }
 
 fn item_exists(url: &Path) -> bool {
@@ -7520,6 +7538,20 @@ mod git_tests {
         assert!(!mirror.root().join("chapters/background.tex").exists());
         assert!(trash_dir.join("Trash/files").is_dir());
 
+        // The folders known on the device follow each move and Trash, or their
+        // old spelling hides the entry from the next Replace.
+        std::fs::create_dir_all(remote_root.join("figs/sub")).unwrap();
+        std::fs::create_dir_all(remote_root.join("other/Figs")).unwrap();
+        sync.pull().unwrap();
+        let known = || lock(&sync.inner).device_dirs.iter().cloned().collect::<Vec<_>>().join(" ");
+        assert_eq!(known(), "chapters docs docs/docs figs figs/sub other other/Figs");
+        sync.move_entry("figs", "pics", None).unwrap();
+        assert_eq!(known(), "chapters docs docs/docs other other/Figs pics pics/sub");
+        sync.move_entry("other/Figs", "pics", Some(&no_local_trash)).unwrap();
+        assert_eq!(known(), "chapters docs docs/docs other pics");
+        sync.trash_entry("docs", &no_local_trash).unwrap();
+        assert_eq!(known(), "chapters other pics");
+
         // Without gio/trash-put on PATH, trash_entry fails clearly and leaves the file intact.
         let fake_ssh_no_trash = base.join("fake-ssh-notrash");
         std::fs::write(
@@ -7683,6 +7715,19 @@ mod r14_unit_tests {
         let kept = std::fs::read_to_string(&figure).unwrap();
         std::fs::remove_dir_all(&store).unwrap();
         assert_eq!((fetched.ok(), kept.as_str()), (Some(Vec::new()), "figure"));
+    }
+
+    /// What another sync would not bring is named; a plain new file is not.
+    #[test]
+    fn unsynced_children_name_what_windows_cannot_hold() {
+        let output = b"F/./ok.tex\0F/./fig:1.pdf\0F/./sub/aux.tex\0F/./Main.tex\0F/./main.tex\0";
+        assert_eq!(unsynced_children(output, false), None);
+        assert_eq!(
+            unsynced_children(output, true).unwrap(),
+            "Main.tex (another name differs only in letter case), fig:1.pdf (Windows can't hold its name), \
+             main.tex (another name differs only in letter case) and 1 more"
+        );
+        assert_eq!(unsynced_children(b"F/./ok.tex\0F/./new.tex\0", true), None);
     }
 
     /// A build's `main.pdf` where `Main.pdf` was synced: a hard link stands

@@ -46,6 +46,8 @@ pub struct RemoteWorkspace {
     /// Last offline/partial-pull diagnostic preserved while `last_pull` is
     /// `None` so an intervening push/resolve does not mask the failure.
     pub(crate) pending_offline_reason: Option<String>,
+    /// Where on the device the entries trashed so far were.
+    pub(crate) trashed_places: Vec<String>,
 }
 
 /// Closing the project ends its SSH logins once no other window has the
@@ -69,6 +71,7 @@ impl RemoteWorkspace {
             conflicts: Vec::new(),
             last_pull: None,
             pending_offline_reason: None,
+            trashed_places: Vec::new(),
         }
     }
 

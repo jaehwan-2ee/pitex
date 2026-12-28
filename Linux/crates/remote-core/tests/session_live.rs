@@ -268,7 +268,7 @@ fn a_build_after_a_case_only_rename_downloads_its_pdf_or_names_the_clash() {
     };
     let root = base.run_checked("mktemp -d", &[], None, None).unwrap().stdout_text().trim().to_string();
     let shell = |script: &str| base.run_checked(&format!("cd -- \"$1\" && {script}"), &[root.clone()], None, None).unwrap();
-    shell("printf text > Main.tex; printf figure > Main.pdf; printf other > notes.pdf");
+    shell("printf text > Main.tex; printf figure > Main.pdf; printf other > notes.pdf; mkdir -p figs other/figs; printf 1 > figs/plot.pdf; printf 2 > other/figs/b.pdf; printf 3 > figs/fig:1.pdf");
     let store = LocalDir(std::env::temp_dir().join(format!("pitex-case-live-{}", std::process::id())));
     let mirror = RemoteMirror::prepare(RemoteProject::new(base.connection.clone(), root.clone()), &store.0).unwrap();
     let sync = Arc::new(RemoteSync::new(mirror.clone(), base.clone(), None));
@@ -293,12 +293,21 @@ fn a_build_after_a_case_only_rename_downloads_its_pdf_or_names_the_clash() {
     assert_eq!(run("single", "rm Main.pdf; printf built > main.pdf"), Ok(0));
     assert_eq!(local(), "built");
     let report = sync.pull().unwrap();
-    assert!(report.conflicts.is_empty() && !report.is_partial(), "{report:?}");
+    assert!(report.conflicts.is_empty() && report.failed == ["figs/fig:1.pdf"], "{report:?}");
     assert!(sync.push().unwrap().uploaded.is_empty());
     assert_eq!(shell("cat main.pdf notes.pdf").stdout_text(), "builtother");
     // Replace finds the synced entry behind another spelling; the device may
     // have no Trash tool.
     if let Err(error) = sync.trash_replaced_entry("NOTES.pdf", &|urls| Err(format!("unexpected local Trash: {urls:?}"))) {
+        assert!(error.to_string().contains("Move to Trash is unavailable"), "{error}");
+    }
+    // Windows cannot hold `fig:1.pdf`, so no sync brings it: it is named.
+    let error = sync.trash_entry("figs", &|_| Ok(())).unwrap_err().to_string();
+    assert!(error.contains("fig:1.pdf (Windows can't hold its name)"), "{error}");
+    shell("rm figs/fig:1.pdf");
+    // Also right after the folder changed its own letter case.
+    sync.move_entry("figs", "Figs", None).unwrap();
+    if let Err(error) = sync.move_entry("other/figs", "figs", Some(&|urls| Err(format!("unexpected local Trash: {urls:?}")))) {
         assert!(error.to_string().contains("Move to Trash is unavailable"), "{error}");
     }
     shell("rm -rf -- \"$1\"");

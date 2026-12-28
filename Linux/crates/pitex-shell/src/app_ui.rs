@@ -1243,10 +1243,20 @@ impl AppState {
     }
 
     pub fn toast(&self, message: &str) {
+        self.toast_with_button(message, None);
+    }
+
+    /// `button`: its label and the window action it runs.
+    pub(crate) fn toast_with_button(&self, message: &str, button: Option<(&str, &str)>) {
         #[cfg(test)]
         LAST_TOAST.set(message.to_string());
         if let Some(overlay) = UI.with(|ui| ui.toast_overlay.borrow().clone()) {
-            let toast = adw::Toast::new(message);
+            // The title is markup: a bare `&` or `<` would leave it empty.
+            let toast = adw::Toast::new(&glib::markup_escape_text(message));
+            if let Some((label, action)) = button {
+                toast.set_button_label(Some(label));
+                toast.set_action_name(Some(action));
+            }
             // Airspace: a WebView2 child HWND can't be overdrawn by the
             // in-surface toast layer — the preview hides while one is open.
             // Engines GTK composites itself ignore the hint.
@@ -14251,6 +14261,10 @@ fn build_chrome(
     }
     window.add_action(&clean_action);
     UI.with(|ui| ui.clean_action.replace(Some(clean_action.clone())));
+    let places_action = gio::SimpleAction::new("trashedplaces", None);
+    places_action.connect_activate(|_, _| with_app_state_mut(|st| st.present_trashed_places()));
+    window.add_action(&places_action);
+
     let comment_action = gio::SimpleAction::new("comment", None);
     {
         let state = state.clone();

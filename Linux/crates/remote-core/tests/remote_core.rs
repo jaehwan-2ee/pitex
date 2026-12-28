@@ -4454,7 +4454,16 @@ fn r15l_26_move_out_of_readonly_remote_dir_fails_and_cleans_up_link() {
 #[test]
 fn a_folder_kept_by_an_unsynced_child_names_that_child() {
     let limit = remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE;
-    for (tag, held) in [("plain", None), ("link", Some("sub/refs.bib (a link)")), ("large", Some("video.mp4 (50 MB or larger)")), ("new", None)] {
+    for (tag, held) in [
+        ("plain", None),
+        ("link", Some("sub/refs.bib (a link)")),
+        ("large", Some("video.mp4 (50 MB or larger)")),
+        ("unreadable", Some("sub/secret.tex (the SSH user can't read it)")),
+        ("tab", Some("x\u{FFFD}y.tex (its name has a control character)")),
+        ("newline", Some("x\u{FFFD}y.tex (its name has a control character)")),
+        ("bytes", Some("x\u{FFFD}.tex (its name is not valid UTF-8)")),
+        ("new", None),
+    ] {
         let directory = TempDir::new(&format!("unsynced-{tag}"));
         let (remote, trash) = (directory.join("remote"), directory.join("xdg"));
         std::fs::create_dir_all(&trash).unwrap();
@@ -4464,6 +4473,23 @@ fn a_folder_kept_by_an_unsynced_child_names_that_child() {
         match tag {
             "link" => std::os::unix::fs::symlink("../../shared.bib", remote.join("figs/sub/refs.bib")).unwrap(),
             "large" => std::fs::File::create(remote.join("figs/video.mp4")).unwrap().set_len(limit).unwrap(),
+            "unreadable" => {
+                use std::os::unix::fs::PermissionsExt;
+                let secret = remote.join("figs/sub/secret.tex");
+                write(&secret, "secret");
+                std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+                if std::fs::read(&secret).is_ok() {
+                    continue; // root reads everything
+                }
+            }
+            "tab" => write(&remote.join("figs/x\ty.tex"), "x"),
+            "newline" => write(&remote.join("figs/x\ny.tex"), "x"),
+            "bytes" => {
+                use std::os::unix::ffi::OsStrExt;
+                if std::fs::write(remote.join("figs").join(std::ffi::OsStr::from_bytes(b"x\xff.tex")), "x").is_err() {
+                    continue; // macOS holds no such name
+                }
+            }
             _ => {}
         }
         let client = local_shell_client_with_trash(&directory, &trash);
@@ -4494,7 +4520,7 @@ fn a_folder_kept_by_an_unsynced_child_names_that_child() {
             assert_eq!(read(&mirror.root().join("figs/a.tex")).as_deref(), Some("a"));
         }
         assert!(!trash.join("Trash/files").exists());
-        assert_eq!(sync.take_restore_notice(), None);
+        assert!(sync.take_trashed_places().is_empty());
     }
 }
 
@@ -4506,7 +4532,7 @@ fn a_trashed_device_entry_reports_where_it_belongs() {
     let directory = TempDir::new("restore-notice");
     let (remote, trash) = (directory.join("remote"), directory.join("xdg"));
     std::fs::create_dir_all(&trash).unwrap();
-    for (path, text) in [("chapters/intro.tex", "intro"), ("chapters/b.tex", "b"), ("src.tex", "source"), ("c.tex", "c")] {
+    for (path, text) in [("chapters/intro.tex", "intro"), ("chapters/b.tex", "b"), ("src.tex", "source"), ("c.tex", "c"), ("c1/intro.tex", "1"), ("c2/intro.tex", "2"), ("c3/intro.tex", "3")] {
         write(&remote.join(path), text);
     }
     let client = local_shell_client_with_trash(&directory, &trash);
@@ -4519,23 +4545,25 @@ fn a_trashed_device_entry_reports_where_it_belongs() {
     if let Some(record) = read(&trash.join("Trash/info/intro.tex.trashinfo")) {
         assert!(!record.contains("/chapters/intro.tex"), "the Trash records the place itself, drop the notice: {record}");
     }
-    let notice = sync.take_restore_notice().unwrap();
-    assert!(notice.contains(remote.join("chapters/intro.tex").to_str().unwrap()), "{notice}");
-    assert_eq!(sync.take_restore_notice(), None);
+    let place = |path: &str| remote.join(path).to_str().unwrap().to_string();
+    assert_eq!(sync.take_trashed_places(), [place("chapters/intro.tex")]);
+    assert!(sync.take_trashed_places().is_empty());
 
-    // A replaced entry, and one after it: both are named.
+    // A replaced entry and the ones after it: every one is named.
     sync.move_entry("src.tex", "chapters/b.tex", Some(&no_local_trash)).unwrap();
+    for name in ["c1", "c2", "c3"] {
+        sync.trash_entry(&format!("{name}/intro.tex"), &no_local_trash).unwrap();
+    }
     assert_eq!(read(&remote.join("chapters/b.tex")).as_deref(), Some("source"));
     // A concurrent edit is refused and put back, so there is nothing to restore.
     write(&remote.join("c.tex"), "edited on the device");
     assert!(sync.trash_entry("c.tex", &no_local_trash).is_err());
     assert_eq!(read(&remote.join("c.tex")).as_deref(), Some("edited on the device"));
-    let notice = sync.take_restore_notice().unwrap();
-    assert!(notice.contains("chapters/b.tex") && !notice.contains("c.tex"), "{notice}");
+    assert_eq!(sync.take_trashed_places(), ["chapters/b.tex", "c1/intro.tex", "c2/intro.tex", "c3/intro.tex"].map(place));
     // Moving to a free name trashes nothing.
     sync.pull().unwrap();
     sync.move_entry("c.tex", "d.tex", Some(&no_local_trash)).unwrap();
-    assert_eq!(sync.take_restore_notice(), None);
+    assert!(sync.take_trashed_places().is_empty());
 }
 
 /// A folder that ignores letter case: `PITEX_TEST_CASEFOLD_DIR` or a
@@ -4682,10 +4710,14 @@ fn case_only_different_name_replaces_the_existing_entry() {
             ("sub/Main.tex", "new main"),
             ("Data/a.csv", "old data"),
             ("sub/data/b.csv", "new data"),
+            ("Pics/0.png", "0"),
+            ("one/pics/1.png", "1"),
+            ("two/PICS/2.png", "2"),
             ("notes.tex", "notes"),
         ] {
             write(&remote.join(path), text);
         }
+        std::fs::create_dir(remote.join("Empty")).unwrap();
         let mirror = RemoteMirror::prepare(
             RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
             &folder.join(&format!("store{index}")),
@@ -4706,7 +4738,7 @@ fn case_only_different_name_replaces_the_existing_entry() {
         sync.move_entry("sub/Main.tex", "Main.tex", Some(&no_local_trash)).unwrap();
         sync.move_entry("sub/data", "data", Some(&no_local_trash)).unwrap();
         for root in [&remote, &mirror.root()] {
-            assert_eq!(names_in(root), ["Main.tex", "data", "figures", "notes.tex", "sub"]);
+            assert_eq!(names_in(root), ["Empty", "Main.tex", "Pics", "data", "figures", "notes.tex", "one", "sub", "two"]);
             assert_eq!(read(&root.join("Main.tex")).as_deref(), Some("new main"));
             assert_eq!(names_in(&root.join("data")), ["b.csv"]);
         }
@@ -4714,6 +4746,24 @@ fn case_only_different_name_replaces_the_existing_entry() {
         assert_eq!(read(&bin.join("Data/a.csv")).as_deref(), Some("old data"));
         let report = sync.pull().unwrap();
         assert!(!report.changed_locally() && report.conflicts.is_empty() && !report.is_partial(), "{report:?}");
+
+        // Twice in a row, each time in another spelling.
+        for (from, to) in [("one/pics", "pics"), ("two/PICS", "PICS")] {
+            sync.move_entry(from, to, Some(&no_local_trash)).unwrap();
+        }
+        for root in [&remote, &mirror.root()] {
+            assert_eq!(names_in(&root.join("PICS")), ["2.png"]);
+        }
+        assert_eq!((names_in(&bin.join("Pics")), names_in(&bin.join("pics"))), (vec!["0.png".into()], vec!["1.png".to_string()]));
+        // After a pull that found the folder renamed on the device.
+        std::fs::rename(remote.join("Empty"), remote.join("tmp")).unwrap();
+        std::fs::rename(remote.join("tmp"), remote.join("empty")).unwrap();
+        sync.pull().unwrap();
+        sync.move_entry("one", "EMPTY", Some(&no_local_trash)).unwrap();
+        assert!(bin.join("empty").is_dir(), "{:?}", names_in(&bin));
+        for spare in ["EMPTY", "two", "PICS"] {
+            sync.trash_entry(spare, &no_local_trash).unwrap();
+        }
 
         // An edit that never reached the device is still refused.
         write(&mirror.root().join("notes.tex"), "my edit");
