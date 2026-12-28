@@ -6458,7 +6458,19 @@ final class WorkspaceModel: ObservableObject {
             in: root,
             remote: remote != nil
         )
-        let failed = BuildOutputCleaner.clean(targets, in: root)
+        var failed = BuildOutputCleaner.clean(targets, in: root)
+        // R18M-03: the compiler preview's own auxiliaries, always on this Mac;
+        // a stale .aux or .bbl there fails every later live build. The folder
+        // is never in `targets`, which the device also gets.
+        if liveScheduler.active == nil {
+            let liveFolder = { (Self.livePDFPath(forSourcePath: $0) as NSString).deletingLastPathComponent }
+            failed += BuildOutputCleaner.clean(
+                [liveFolder(relative) + "/"], in: root,
+                keeping: sources.filter { $0.lowercased().hasSuffix(".tex") }.map(liveFolder)
+            )
+        } else {
+            terminalSession.feed("\u{001B}[33mkept the live preview files: a build is running. Clean again when it ends.\u{001B}[0m\r\n")
+        }
         if let sync = remote?.sync {
             Task {
                 do {

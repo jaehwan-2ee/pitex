@@ -154,9 +154,11 @@ public enum BuildOutputCleaner {
     /// real folder: a link or a different kind of entry with an output's name
     /// is the user's, and so is anything reached through a linked folder.
     /// A root, or a folder on the way, that exists but cannot be opened
-    /// fails the targets under it.
+    /// fails the targets under it. A folder in `keeping` stays when a folder
+    /// target holds it: the live output of `paper/main.tex` is inside that of
+    /// `paper.tex`.
     @discardableResult
-    public static func clean(_ targets: [String], in root: URL) -> [String] {
+    public static func clean(_ targets: [String], in root: URL, keeping folders: [String] = []) -> [String] {
         let rootDescriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard rootDescriptor >= 0 else { return errno == ENOENT ? [] : targets }
         close(rootDescriptor)
@@ -168,6 +170,8 @@ public enum BuildOutputCleaner {
         let generatedBibliographies: Set<String> = Set(targets.filter { target in
             !target.hasSuffix("/") && target.lowercased().hasSuffix(".bbl") && isGeneratedBibliography(target, in: root)
         })
+        // Case is folded as on a Mac volume; at worst one more cache stays.
+        let kept = Set(folders.map { $0.lowercased() })
         var failed: [String] = []
         for target in targets {
             let isFolder = target.hasSuffix("/")
@@ -192,7 +196,7 @@ public enum BuildOutputCleaner {
                proven.st_ino != info.st_ino || proven.st_size != info.st_size || modifiedTime(proven) != modifiedTime(info) { continue }
             let kind = info.st_mode & S_IFMT
             if isFolder, kind == S_IFDIR {
-                if !removeFolder(Array(parent.name.utf8CString), in: parent.descriptor) { failed.append(target) }
+                if !removeFolder(Array(parent.name.utf8CString), in: parent.descriptor, at: String(target.dropLast()).lowercased(), keeping: kept) { failed.append(target) }
             } else if !isFolder, kind == S_IFREG, unlinkat(parent.descriptor, parent.name, 0) != 0 {
                 failed.append(target)
             }
@@ -240,8 +244,9 @@ public enum BuildOutputCleaner {
     }
 
     /// Removes the folder `name` inside `parent` and everything in it,
-    /// removing a link inside it rather than what it points to.
-    private static func removeFolder(_ name: [CChar], in parent: Int32) -> Bool {
+    /// removing a link inside it rather than what it points to. `path` is its
+    /// lowercased path from the project root; folders in `kept` stay.
+    private static func removeFolder(_ name: [CChar], in parent: Int32, at path: String, keeping kept: Set<String>) -> Bool {
         let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else { return false }
         guard let folder = fdopendir(fd) else {
@@ -259,11 +264,14 @@ public enum BuildOutputCleaner {
         for child in children {
             var info = stat()
             if fstatat(fd, child, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFDIR {
-                removed = removeFolder(child, in: fd) && removed
+                let childPath = path + "/" + String(decoding: child.dropLast().map(UInt8.init(bitPattern:)), as: UTF8.self).lowercased()
+                if kept.contains(childPath) { continue }
+                removed = removeFolder(child, in: fd, at: childPath, keeping: kept) && removed
             } else if unlinkat(fd, child, 0) != 0 {
                 removed = false
             }
         }
-        return unlinkat(parent, name, AT_REMOVEDIR) == 0 && removed
+        if unlinkat(parent, name, AT_REMOVEDIR) == 0 { return removed }
+        return errno == ENOTEMPTY && kept.contains { $0.hasPrefix(path + "/") } && removed
     }
 }

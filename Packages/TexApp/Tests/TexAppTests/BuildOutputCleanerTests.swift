@@ -509,4 +509,41 @@ final class BuildOutputCleanerTests: XCTestCase {
         XCTAssertFalse(remoteTargets.contains("main.bbl"))
         XCTAssertTrue(remoteTargets.contains("main.aux"))
     }
+
+    /// R18M-03: Clean empties the compiler preview's folder of this main,
+    /// nested chapters included, and keeps those of the other mains, one of
+    /// which may be inside it.
+    func testCleanRemovesOnlyThisMainsLiveOutput() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("clean-live-\(UUID().uuidString)")
+        let outside = fm.temporaryDirectory.appendingPathComponent("clean-live-outside-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root); try? fm.removeItem(at: outside) }
+        let removed = [".pitex-live/Paper/Paper.aux", ".pitex-live/Paper/Paper.bbl", ".pitex-live/Paper/chapters/ch1.aux"]
+        let kept = [".pitex-live/.gitignore", ".pitex-live/Paper/메모/main/main.pdf", ".pitex-live/other/other.aux", "Paper.tex", "Paper/메모/main.tex"]
+        for path in removed + kept {
+            let url = root.appendingPathComponent(path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: url)
+        }
+        let others = [".pitex-live/Paper", ".pitex-live/paper/메모/main".decomposedStringWithCanonicalMapping, ".pitex-live/other"]
+        XCTAssertEqual(BuildOutputCleaner.clean([".pitex-live/Paper/"], in: root, keeping: others), [])
+        for path in removed { XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(path).path), path) }
+        for path in kept { XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent(path).path), path) }
+
+        // With no other main inside, the whole folder goes.
+        XCTAssertEqual(BuildOutputCleaner.clean([".pitex-live/Paper/"], in: root, keeping: [".pitex-live/Paper", ".pitex-live/other"]), [])
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(".pitex-live/Paper").path))
+
+        // A linked live folder leads elsewhere.
+        try fm.moveItem(at: root.appendingPathComponent(".pitex-live"), to: outside)
+        try fm.createSymbolicLink(at: root.appendingPathComponent(".pitex-live"), withDestinationURL: outside)
+        XCTAssertEqual(BuildOutputCleaner.clean([".pitex-live/other/"], in: root), [])
+        XCTAssertTrue(fm.fileExists(atPath: outside.appendingPathComponent("other/other.aux").path))
+
+        // The device never hears of the live folder.
+        for remote in [false, true] {
+            XCTAssertFalse(BuildOutputCleaner.targets(stem: "Paper", extensions: ["aux"], sources: ["Paper.tex"], remote: remote)
+                .contains { $0.hasPrefix(".pitex-live") })
+        }
+    }
 }
