@@ -16,7 +16,6 @@ struct AgentPanel: View {
     @ObservedObject var coordinator: AgentCoordinator
     @ObservedObject var settings: SettingsStore
     @ObservedObject private var subscriptionUsage = SubscriptionUsageStore.shared
-    @State private var draft = ""
     /// The composer's caret, so an `@` mention can sit anywhere in the draft.
     /// Code that replaces `draft` resets this to nil (end of draft), so it never indexes an old string.
     @State private var draftSelection: TextSelection?
@@ -400,7 +399,7 @@ struct AgentPanel: View {
             .accessibilityLabel(Text("assistant.attach_help"))
             .accessibilityIdentifier("pitex.assistant.attach")
 
-            TextField("assistant.message_placeholder", text: $draft, selection: $draftSelection, axis: .vertical)
+            TextField("assistant.message_placeholder", text: $coordinator.draft, selection: $draftSelection, axis: .vertical)
                 .font(.system(size: settings.aiFontSize))
                 .textFieldStyle(.roundedBorder)
                 // Grows with content up to 8 visible lines, then scrolls.
@@ -853,6 +852,11 @@ struct AgentPanel: View {
         return "\(file):\(selection.startLine)–\(selection.endLine)"
     }
 
+    private var draft: String {
+        get { coordinator.draft }
+        nonmutating set { coordinator.draft = newValue }
+    }
+
     private var canSend: Bool {
         coordinator.connection != .piMissing && !coordinator.isBranching
             && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !coordinator.draftImages.isEmpty)
@@ -860,7 +864,7 @@ struct AgentPanel: View {
 
     private func sendDraft(now: Bool = false) {
         guard canSend else { return }
-        coordinator.send(prompt: draft, now: now)
+        guard coordinator.send(prompt: draft, now: now) else { return }
         draft = ""
         draftSelection = nil
         // Sending follows the transcript again.

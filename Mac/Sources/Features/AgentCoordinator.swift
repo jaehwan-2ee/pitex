@@ -164,6 +164,8 @@ final class AgentCoordinator: ObservableObject {
     private var noticeAfterReload: String?
     /// Messages typed while a turn runs, sent one per agent_end.
     @Published private(set) var queue = AgentMessageQueue()
+    /// The composer's text. Kept here: another console tab or a hidden console removes the panel.
+    @Published var draft = ""
     /// Images attached to the draft, shown as chips above the composer.
     @Published var draftImages: [AgentImage] = []
     /// The text of a message that could not go out, once, for the composer (its images are in `draftImages`).
@@ -1044,40 +1046,37 @@ final class AgentCoordinator: ObservableObject {
     // MARK: - Send / stop / session
 
     /// Return (`now` false) or Cmd+Return (`now` true) with the draft's images:
-    /// send, steer the running turn, or queue (`AgentComposer.route`).
-    func send(prompt: String, now: Bool = false) {
+    /// send, steer the running turn, or queue (`AgentComposer.route`). False when it was refused
+    /// here: the text then stays in the composer. A later refusal brings it back through `returnedDraft`.
+    func send(prompt: String, now: Bool = false) -> Bool {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         // Images alone are a message too.
-        guard !trimmed.isEmpty || !draftImages.isEmpty, !isBranching else { return }
+        guard !retired, !trimmed.isEmpty || !draftImages.isEmpty, !isBranching else { return false }
         switch connection {
         case .piMissing:
             statusMessage = String(localized: "assistant.pi_missing")
-            return
+            return false
         default:
             break
         }
         // pi's own /resume is an interactive TUI picker; here it opens the
         // panel's history list instead. /clear is a new chat, so the panel and
         // the backend's context agree. Either way the attached images stay.
-        if trimmed == "/resume" {
-            showSessionHistory()
-            return
-        }
-        if trimmed == "/clear" {
-            newSession()
-            return
-        }
+        if trimmed == "/resume" { return showSessionHistory() }
+        if trimmed == "/clear" { return newSession() }
         if let request = AgentComposer.compactRequest(trimmed),
            commands.contains(where: { $0.name == "compact" && $0.source == "pitex" }) {
             if isRunning || drainRequest != nil {
                 statusMessage = "Wait for the reply to finish, then compact."
-            } else if let process, process.isRunning {
-                statusMessage = nil
-                try? process.send(.compact(customInstructions: request.instructions))
-            } else {
-                statusMessage = "The agent is not running."
+                return false
             }
-            return
+            guard let process, process.isRunning,
+                  (try? process.send(.compact(customInstructions: request.instructions))) != nil else {
+                statusMessage = "The agent is not running."
+                return false
+            }
+            statusMessage = nil
+            return true
         }
         let images = draftImages
         draftImages = []
@@ -1090,6 +1089,7 @@ final class AgentCoordinator: ObservableObject {
         case .steer: dispatch(trimmed, images: images, steer: true)
         case .queue: queue.enqueue(trimmed, images: images)
         }
+        return true
     }
 
     /// "Send now" on a queued row is offered: steer into a running turn, or send
@@ -1395,8 +1395,10 @@ final class AgentCoordinator: ObservableObject {
         try? process.send(.abort)
     }
 
-    func newSession() {
-        guard !isBranching, pendingPromptDispatches == 0 else { return }
+    /// False when it cannot start now.
+    @discardableResult
+    func newSession() -> Bool {
+        guard !isBranching, pendingPromptDispatches == 0 else { return false }
         denyQueuedApprovals()
         clearTranscript()
         pendingResume = nil
@@ -1404,10 +1406,11 @@ final class AgentCoordinator: ObservableObject {
         guard let process, (try? process.send(.newSession, id: id)) != nil else {
             // No agent (crashed, starting or off): the next one starts a new chat, not the one that was on screen.
             sessionFile = nil
-            return
+            return true
         }
         newChatRequest = id
         drainAfterReload = true
+        return true
     }
 
     /// Answers card `id` with a button, question answers, or feedback. A card
@@ -1691,14 +1694,17 @@ final class AgentCoordinator: ObservableObject {
 
     /// Opens the history list. A bridge backend first mirrors sessions the
     /// CLI started elsewhere (`refresh_sessions`); the list opens on its reply.
-    func showSessionHistory() {
-        guard !isRunning, pendingPromptDispatches == 0 else { return }
+    /// False while a turn runs.
+    @discardableResult
+    func showSessionHistory() -> Bool {
+        guard !isRunning, pendingPromptDispatches == 0 else { return false }
         if Self.bridgeAdapterID(sessionBackend) != nil, let process, process.isRunning {
             let id = UUID().uuidString
             refreshRequestID = id
-            if (try? process.send(.refreshSessions, id: id)) != nil { return }
+            if (try? process.send(.refreshSessions, id: id)) != nil { return true }
         }
         listPastSessions()
+        return true
     }
 
     private func listPastSessions() {

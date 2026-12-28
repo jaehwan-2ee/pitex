@@ -1,0 +1,54 @@
+import AppPorts
+import Foundation
+import XCTest
+
+/// `AgentCoordinator` and `AgentPanel` are app sources this package cannot link, so these read them.
+final class AgentCoordinatorWiringTests: XCTestCase {
+    /// R18M-11: switching console tabs, or a refused /compact, lost what was typed.
+    func testTheDraftOutlivesThePanelAndIsClearedOnlyWhenTheSendIsAccepted() throws {
+        let panel = try source("AgentPanel.swift"), coordinator = try source("AgentCoordinator.swift")
+        XCTAssertTrue(coordinator.contains("@Published var draft = \"\""))
+        XCTAssertFalse(panel.contains("@State private var draft ="))
+        XCTAssertTrue(panel.contains("text: $coordinator.draft,"))
+        try assertOrder(function("sendDraft", in: panel), [
+            "guard coordinator.send(prompt: draft, now: now) else { return }", "draft = \"\"",
+        ])
+
+        let send = try function("send", in: coordinator)
+        XCTAssertTrue(send.contains("-> Bool {"))
+        try assertOrder(send, ["Wait for the reply to finish, then compact.", "return false", "let images = draftImages", "return true"])
+    }
+
+    /// R18M-11: a message refused later comes back once, before what was typed since.
+    func testAReturnedMessageMergesOnce() {
+        var draft = "typed since"
+        var returned: String? = "sent"
+        for _ in 0..<2 {
+            if let text = returned { draft = AgentComposer.returned(text, to: draft) }
+            returned = nil
+        }
+        XCTAssertEqual(draft, "sent\ntyped since")
+        XCTAssertEqual(AgentComposer.returned("", to: draft), draft, "an image-only message brings no text")
+    }
+
+    private func assertOrder(_ text: String, _ parts: [String], file: StaticString = #filePath, line: UInt = #line) throws {
+        var rest = text[...]
+        for part in parts {
+            let hit = try XCTUnwrap(rest.range(of: part), "missing, or out of order: \(part)", file: file, line: line)
+            rest = rest[hit.upperBound...]
+        }
+    }
+
+    /// `name`'s declaration up to its closing brace, which is indented as the declaration is.
+    private func function(_ name: String, in text: String) throws -> String {
+        let start = try XCTUnwrap(text.range(of: "func \(name)("), name)
+        let end = try XCTUnwrap(text.range(of: "\n    }\n", range: start.upperBound..<text.endIndex), name)
+        return String(text[start.lowerBound..<end.lowerBound])
+    }
+
+    private func source(_ file: String) throws -> String {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        return try String(contentsOf: url.appendingPathComponent("Mac/Sources/Features/\(file)"), encoding: .utf8)
+    }
+}
