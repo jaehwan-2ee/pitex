@@ -112,6 +112,24 @@ mod fake_tools {
         );
     }
 
+    /// chktex exits 0 when it cannot open the file, which is not a clean document.
+    #[test]
+    fn a_file_chktex_cannot_open_is_a_failure() {
+        let (bin, document, environment) = fixture("chktex-open");
+        tool(&bin, "lacheck", "exit 1");
+        let message = "chktex: WARNING -- Unable to open the TeX file `x.tex'.";
+        tool(&bin, "chktex", &format!("echo \"{}\" >&2", message.replace('`', "\\`")));
+        assert_eq!(
+            lint("a\n", &document, "main.tex", &environment),
+            Err(WritingToolFailure::Failed { tool: "chktex".into(), detail: message.into() })
+        );
+        // Any other note on stderr leaves the result as it is.
+        for (status, output, count) in [(0, "", 0), (2, "1:1:Warning:1:x", 1), (3, "1:1:Error:1:x", 1)] {
+            tool(&bin, "chktex", &format!("echo 'WARNING -- Could not find global resource file.' >&2; echo '{output}'; exit {status}"));
+            assert_eq!(lint("a\n", &document, "main.tex", &environment).map(|issues| issues.len()), Ok(count), "{status}");
+        }
+    }
+
     #[test]
     fn chktex_columns_land_on_the_flagged_character() {
         let (bin, document, environment) = fixture("columns");
