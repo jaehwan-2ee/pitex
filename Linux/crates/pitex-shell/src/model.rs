@@ -1354,6 +1354,18 @@ macro_rules! addplot {
     };
 }
 
+/// etoolbox's tests, which take their branches as arguments and end without
+/// a `\fi`. Any other `\if…` word may be a real conditional.
+const ETOOLBOX_TESTS: &[&str] = &[
+    "ifblank", "ifbool", "ifboolexpe", "ifboolexpr", "ifcscounter", "ifcsdef", "ifcsdimen", "ifcsempty",
+    "ifcsequal", "ifcslength", "ifcsltxprotect", "ifcsmacro", "ifcsparam", "ifcsprefix", "ifcsprotected",
+    "ifcsstrequal", "ifcsstring", "ifcsundef", "ifcsvoid", "ifdef", "ifdefcounter", "ifdefdimen", "ifdefempty",
+    "ifdefequal", "ifdeflength", "ifdefltxprotect", "ifdefmacro", "ifdefparam", "ifdefprefix", "ifdefprotected",
+    "ifdefstrequal", "ifdefstring", "ifdefvoid", "ifdimcomp", "ifdimequal", "ifdimgreater", "ifdimless",
+    "ifinlist", "ifinlistcs", "ifltxcounter", "ifnumcomp", "ifnumequal", "ifnumgreater", "ifnumless", "ifnumodd",
+    "ifpatchable", "ifrmnum", "ifstrempty", "ifstrequal", "iftoggle", "ifundef",
+];
+
 #[derive(Clone)]
 pub struct TeXProjectResolver {
     /// Parsed files with the disk stamp taken before the read (`None` for
@@ -2490,8 +2502,17 @@ impl TeXProjectResolver {
     /// nothing; none when the braces do not balance, as after printed text
     /// the scan does not know.
     fn document_end(source: &str) -> Option<usize> {
-        let mark =
-            regex::Regex::new(r"^\\(?:(begin|end)\s*\{([^{}]*)\}|newif\s*\\[A-Za-z@]+|([A-Za-z@]+))").unwrap();
+        // `\let`, `\ifdefined`, `\ifx` and etoolbox's `\ifdef` only name the
+        // conditional after them: it opens nothing.
+        let mark = regex::Regex::new(concat!(
+            r"^\\(?:(begin|end)\s*\{([^{}]*)\}|newif\s*\\[A-Za-z@]+",
+            r"|let\s*(?:\\csname[^{}\r\n]*?\\endcsname|\\[A-Za-z@]+)(?:\s*=?\s*\\(?:if|fi)[A-Za-z@]*)?",
+            r"|if(?:un)?def(?:empty|void|macro|param|prefix|protected|ltxprotect|string|strequal|equal|counter|length|dimen)?\s*\\if[A-Za-z@]*",
+            r"|(ifdefined)\s*\\[A-Za-z@]+",
+            r"|(ifx)\s*(?:\\csname[^{}\r\n]*?\\endcsname|\\[A-Za-z@]+)(?:\s*\\(?:if|fi)[A-Za-z@]*)?",
+            r"|([A-Za-z@]+))",
+        ))
+        .unwrap();
         let bytes = source.as_bytes();
         let (mut depth, mut begun, mut end, mut at) = (0usize, false, None, 0);
         // Conditionals open here, and the environments outside them.
@@ -2522,11 +2543,11 @@ impl TeXProjectResolver {
                                     open.pop();
                                 }
                             }
-                            None => match found.get(3).map_or("", |word| word.as_str()) {
+                            None => match found.get(3).or(found.get(4)).or(found.get(5)).map_or("", |word| word.as_str()) {
                                 "fi" => ifs = ifs.saturating_sub(1),
                                 // `\iff` is a symbol, `\ifthenelse{…}{…}{…}` has no `\fi`.
-                                word @ ("iff" | "ifthenelse" | "iftoggle" | "ifbool" | "ifblank" | "ifstrempty" | "ifstrequal")
-                                    if !source.contains(&format!("\\newif\\{word}")) => {}
+                                word if (matches!(word, "iff" | "ifthenelse") || ETOOLBOX_TESTS.contains(&word))
+                                    && !source.contains(&format!("\\newif\\{word}")) => {}
                                 word if word.starts_with("if") => ifs += 1,
                                 _ => {}
                             },

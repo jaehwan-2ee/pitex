@@ -2766,3 +2766,66 @@ fn export_names_the_citations_an_unchanged_biber_list_misses() {
     let report = export(&dir.0, &main, &dir.0.join("out.zip")).unwrap();
     assert_eq!(report.missing_figures, ["\\cite{lost}", "\\cite{gone too}"]);
 }
+
+fn paper(preamble: &str, body: &str) -> String {
+    format!("\\documentclass{{article}}\n{preamble}\\begin{{document}}\n{body}\n\\end{{document}}\n")
+}
+
+/// R18L-14: a conditional a command only names, or an etoolbox test, does not
+/// hide the `\end{document}` that ends the paper.
+#[test]
+fn export_ends_the_paper_after_a_preamble_that_only_names_conditionals() {
+    let etoolbox = "\\usepackage{etoolbox}\n";
+    for preamble in [
+        "\\newif\\ifdraft\n\\drafttrue\n",
+        "\\let\\ifdraft\\iftrue\n",
+        "\\let\\ifdraft = \\iffalse\n",
+        "\\let\\ifdraft\\undefined\n",
+        "\\expandafter\\let\\csname ifdraft\\endcsname\\iffalse\n",
+        "\\ifdefined\\ifpdf\\else\\newif\\ifpdf\\fi\n",
+        "\\ifx\\ifpdf\\undefined\\newif\\ifpdf\\fi\n",
+        "\\expandafter\\ifx\\csname ifpdf\\endcsname\\relax\\newif\\ifpdf\\fi\n",
+        &format!("{etoolbox}\\ifdef{{\\chapter}}{{}}{{}}\n"),
+        &format!("{etoolbox}\\ifdef\\ifpdf{{}}{{}}\n"),
+        &format!("{etoolbox}\\newcommand{{\\foo}}{{}}\\ifdefempty{{\\foo}}{{}}{{}}\n"),
+        &format!("{etoolbox}\\ifcsdef{{chapter}}{{}}{{}}\\ifnumcomp{{1}}{{<}}{{2}}{{}}{{}}\n"),
+    ] {
+        let text = format!("{}{}", paper(preamble, "Public"), paper("", "\\includegraphics{secret}\n\\input{notes}"));
+        let (dir, main) = project("named-if", &[("main.tex", &text), ("notes.tex", "UNPUBLISHED\n"), ("secret.pdf", "x")]);
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert_eq!(read.keys().collect::<Vec<_>>(), ["main.tex"], "{preamble}");
+        assert!(!String::from_utf8_lossy(&read["main.tex"]).contains("UNPUBLISHED"), "{preamble}");
+        if let Some(printed) = compiled_text(&read) {
+            assert!(printed.contains("Public"), "{preamble}: {printed}");
+        }
+    }
+}
+
+/// R18L-14: a real conditional still hides an end, whatever stands around it.
+#[test]
+fn export_keeps_what_the_paper_reads_after_an_end_in_a_real_conditional() {
+    for (preamble, hidden) in [
+        ("", "\\iffalse{}\n\\end{document}\n\\fi"),
+        ("\\def\\tokenA{x}\n", "\\expandafter\\iffalse\\tokenA\n\\end{document}\n\\fi"),
+        ("\\let\\ifshort\\iffalse\n", "\\ifshort{}\n\\end{document}\n\\fi"),
+        ("\\newif\\ifshort\n", "\\ifshort\n\\end{document}\n\\fi"),
+        ("", "\\ifx\\undefined\\relax\n\\iftrue\n\\end{document}\n\\fi\n\\end{document}\n\\fi"),
+        ("\\newif\\ifblank\n", "\\ifblank\n\\end{document}\n\\fi"),
+        ("", "\\ifdefined\\iftrue\\else\n\\end{document}\n\\fi"),
+    ] {
+        let (dir, main) = project("real-if", &[
+            ("main.tex", &paper(preamble, &format!("Start\n{hidden}\n\\input{{late}}"))),
+            ("late.tex", "Lateword\n"),
+        ]);
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(read.values().any(|bytes| String::from_utf8_lossy(bytes).contains("Lateword")), "{hidden}");
+        // TeX counts the `\iftrue` it skips over, so that one paper never ends.
+        if let Some(printed) = (!hidden.contains("\\ifdefined")).then(|| compiled_text(&read)).flatten() {
+            assert!(printed.contains("Lateword"), "{hidden}: {printed}");
+        }
+    }
+}
