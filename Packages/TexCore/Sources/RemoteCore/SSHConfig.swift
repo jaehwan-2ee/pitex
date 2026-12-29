@@ -159,26 +159,89 @@ public enum SSHConfigParser {
         !alias.isEmpty && !alias.contains(where: { "*?!".contains($0) })
     }
 
-    /// Include paths: `~` expands, relative paths are under `~/.ssh`, and a
-    /// `*`/`?` glob in the last component matches files in that directory.
+    /// Include paths: `~` expands, relative paths are under `~/.ssh`, and
+    /// `*`/`?`/`[...]` globs expand component by component like OpenSSH's
+    /// `glob(3)` (a leading `.` requires an explicit `.` in the pattern).
     static func expandInclude(_ argument: String) -> [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         var path = argument
-        if path.hasPrefix("~/") { path = home.path + String(path.dropFirst(1)) }
-        if !path.hasPrefix("/") { path = home.appendingPathComponent(".ssh").path + "/" + path }
-        let url = URL(fileURLWithPath: path)
-        let pattern = url.lastPathComponent
-        guard pattern.contains(where: { "*?".contains($0) }) else { return [url] }
-        let directory = url.deletingLastPathComponent()
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        return names.sorted().filter { matches(pattern, $0) }.map { directory.appendingPathComponent($0) }
+        if path == "~" {
+            path = home.path
+        } else if path.hasPrefix("~/") {
+            path = home.path + String(path.dropFirst(1))
+        }
+        if !path.hasPrefix("/") {
+            path = home.appendingPathComponent(".ssh").path + "/" + path
+        }
+        guard hasGlob(path) else { return [URL(fileURLWithPath: path)] }
+        let components = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        var candidates = [URL(fileURLWithPath: "/")]
+        let fm = FileManager.default
+        for (index, comp) in components.enumerated() {
+            let isLast = index == components.count - 1
+            var next: [URL] = []
+            if hasGlob(comp) {
+                for dir in candidates {
+                    guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { continue }
+                    for name in names.sorted() {
+                        if name.hasPrefix("."), !comp.hasPrefix(".") { continue }
+                        guard matches(comp, name) else { continue }
+                        let child = dir.appendingPathComponent(name)
+                        if !isLast {
+                            var isDir: ObjCBool = false
+                            guard fm.fileExists(atPath: child.path, isDirectory: &isDir), isDir.boolValue else { continue }
+                        }
+                        next.append(child)
+                    }
+                }
+            } else {
+                for dir in candidates {
+                    let child = dir.appendingPathComponent(comp)
+                    if isLast {
+                        if fm.fileExists(atPath: child.path) { next.append(child) }
+                    } else {
+                        var isDir: ObjCBool = false
+                        if fm.fileExists(atPath: child.path, isDirectory: &isDir), isDir.boolValue {
+                            next.append(child)
+                        }
+                    }
+                }
+            }
+            candidates = next
+            if candidates.isEmpty { break }
+        }
+        return candidates
     }
 
-    /// `*` / `?` wildcard match (no character classes — ssh configs rarely
-    /// use them in Include).
+    private static func hasGlob(_ text: String) -> Bool {
+        text.contains(where: { "*?[".contains($0) })
+    }
+
+    /// `*` / `?` / `[...]` wildcard match matching POSIX `fnmatch` / `glob(3)`.
     static func matches(_ pattern: String, _ name: String) -> Bool {
         let p = Array(pattern), n = Array(name)
         var memo = [[Bool?]](repeating: [Bool?](repeating: nil, count: n.count + 1), count: p.count + 1)
+        func matchClass(_ start: Int, _ ch: Character) -> (matched: Bool, nextIndex: Int)? {
+            var k = start + 1
+            guard k < p.count else { return nil }
+            let negated = p[k] == "!" || p[k] == "^"
+            if negated { k += 1 }
+            let first = k
+            var hit = false
+            while k < p.count {
+                if p[k] == "]", k > first {
+                    return (negated ? !hit : hit, k + 1)
+                }
+                if k + 2 < p.count, p[k + 1] == "-", p[k + 2] != "]" {
+                    if ch >= p[k] && ch <= p[k + 2] { hit = true }
+                    k += 3
+                } else {
+                    if ch == p[k] { hit = true }
+                    k += 1
+                }
+            }
+            return nil
+        }
         func match(_ i: Int, _ j: Int) -> Bool {
             if let known = memo[i][j] { return known }
             let result: Bool
@@ -186,6 +249,8 @@ public enum SSHConfigParser {
                 result = j == n.count
             } else if p[i] == "*" {
                 result = match(i + 1, j) || (j < n.count && match(i, j + 1))
+            } else if p[i] == "[", j < n.count, let cls = matchClass(i, n[j]) {
+                result = cls.matched && match(cls.nextIndex, j + 1)
             } else {
                 result = j < n.count && (p[i] == "?" || p[i] == n[j]) && match(i + 1, j + 1)
             }

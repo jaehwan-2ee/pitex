@@ -291,12 +291,19 @@ public struct BuildLogParser: Sendable {
 
     private mutating func parseLine(_ data: Data) -> [BuildIssueRecord] {
         let line = Self.text(data)
-        guard let warning = pendingWarning else { return parse(line, data: data) }
+        guard var warning = pendingWarning else { return parse(line, data: data) }
         pendingWarning = nil
-        guard line.hasPrefix("--line "), let place = bibliographyPlace(line.dropFirst(7)) else {
-            return [makeRecord(warning)] + parse(line, data: data)
+        if line.hasPrefix("--line "), let place = bibliographyPlace(line.dropFirst(7)) {
+            return [makeRecord(PendingIssue(severity: warning.severity, message: warning.message, file: place.file, line: place.line, column: nil))]
         }
-        return [makeRecord(PendingIssue(severity: warning.severity, message: warning.message, file: place.file, line: place.line, column: nil))]
+        if let text = Self.continuedWarning(warning.message, line: line) {
+            let lineNum = firstPositiveInteger(after: "on input line ", in: text) ?? warning.line
+            let combined = (warning.message + " " + text).trimmingCharacters(in: .whitespaces)
+            warning = PendingIssue(severity: warning.severity, message: combined, file: warning.file, line: lineNum, column: warning.column)
+            pendingWarning = warning
+            return parse(line, data: data)
+        }
+        return [makeRecord(warning)] + parse(line, data: data)
     }
 
     private mutating func parse(_ line: String, data: Data) -> [BuildIssueRecord] {
@@ -477,7 +484,7 @@ public struct BuildLogParser: Sendable {
             return issues.map { makeRecord($0) }
         }
         if let diagnostic = parseToolDiagnostic(trimmed, locationFile: locationFile) {
-            if trimmed.hasPrefix("Warning--") {
+            if trimmed.hasPrefix("Warning--") || Self.warningPackage(trimmed) != nil {
                 pendingWarning = diagnostic
                 return []
             }
@@ -644,6 +651,33 @@ public struct BuildLogParser: Sendable {
     private func severity(for message: String) -> BuildIssueSeverity {
         let lower = message.lowercased()
         return lower.contains("warning") || lower.contains("overfull") || lower.contains("underfull") ? .warning : .error
+    }
+
+    /// The package or class whose own warning `line` starts: `Package hyperref Warning: …`.
+    private static func warningPackage(_ line: String) -> Substring? {
+        let rest: Substring
+        if line.hasPrefix("Package ") {
+            rest = line.dropFirst("Package ".count)
+        } else if line.hasPrefix("Class ") {
+            rest = line.dropFirst("Class ".count)
+        } else {
+            return nil
+        }
+        guard let range = rest.range(of: " Warning:") else { return nil }
+        let name = rest[..<range.lowerBound]
+        guard !name.isEmpty, !name.contains(where: \.isWhitespace) else { return nil }
+        return name
+    }
+
+    /// The text of a `line` continuing a package/class warning:
+    /// `(hyperref)                removing `math shift' on input line 5.`
+    private static func continuedWarning(_ warning: String, line: String) -> String? {
+        guard let pkg = warningPackage(warning) else { return nil }
+        let prefix = "(\(pkg))"
+        guard line.hasPrefix(prefix) else { return nil }
+        let rest = line.dropFirst(prefix.count)
+        guard rest.isEmpty || rest.first == " " else { return nil }
+        return rest.trimmingCharacters(in: .whitespaces)
     }
 
     private func firstPositiveInteger(after marker: String, in text: String) -> Int? {

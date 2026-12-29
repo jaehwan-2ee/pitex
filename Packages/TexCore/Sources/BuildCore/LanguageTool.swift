@@ -96,7 +96,8 @@ public enum LanguageTool {
                 if afterText {
                     if hasBlankLine(cursor, start) {
                         markupItem["interpretAs"] = "\n\n"
-                    } else if isASCIIWhitespace(bytes[cursor]) || isASCIIWhitespace(bytes[start - 1]) {
+                    } else if (isASCIIWhitespace(bytes[cursor]) || isASCIIWhitespace(bytes[start - 1])),
+                              !Self.noPrecedingSpacePunctuation.contains(bytes[start]) {
                         markupItem["interpretAs"] = " "
                     }
                 }
@@ -115,6 +116,8 @@ public enum LanguageTool {
         let data = try JSONSerialization.data(withJSONObject: ["annotation": items], options: [])
         return String(decoding: data, as: UTF8.self)
     }
+
+    private static let noPrecedingSpacePunctuation: Set<UInt8> = Set(".,;:!?)]".utf8)
 
     /// Builds the `application/x-www-form-urlencoded` POST body.
     public static func formBody(language: String, annotationJSON: String) -> Data {

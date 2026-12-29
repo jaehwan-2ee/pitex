@@ -442,7 +442,7 @@ extension WorkspaceModel {
                     closeGitDiff()
                 }
                 var snapshotStatus = snapshot.status
-                if remoteSync != nil, snapshotStatus.hasCommittableChanges {
+                if remoteSync != nil {
                     let repoRoot = URL(fileURLWithPath: snapshotStatus.root)
                     if case let .ok(heads) = await GitSupport.readInProgressHeads(
                         in: snapshotStatus.root, isRemote: true,
@@ -451,7 +451,7 @@ extension WorkspaceModel {
                         snapshotStatus.inProgressHeads = heads
                     }
                     guard !Task.isCancelled, projectGeneration == generation, gitRuntime.refreshID == request else { return }
-                    if !snapshotStatus.hasCommittableStagedChanges,
+                    if !snapshotStatus.commitsIndexOnly, snapshotStatus.hasCommittableChanges,
                        case let .ok(fp) = await GitSupport.commitWorktreeFingerprint(
                            for: snapshotStatus, in: repoRoot, isRemote: true,
                            run: { await GitRunner.run($0, in: repoRoot, remote: remoteSync, timeout: .seconds(30)) }
@@ -597,8 +597,20 @@ extension WorkspaceModel {
     }
 
     func resolveGitConflict(_ change: GitChange, ours: Bool) {
-        let checkout = ours ? GitSupport.checkoutOursArgs(change.path) : GitSupport.checkoutTheirsArgs(change.path)
-        gitRowOperation(change, [checkout, GitSupport.stageArgs(change.path)])
+        let remoteSync = remote?.sync
+        runGit(pullRemoteChanges: true) { root in
+            let probe = await GitRunner.run(GitSupport.rowProbeArgs(change), in: root, remote: remoteSync)
+            guard probe.code == 0 else { return probe.errorText }
+            if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout, rewritesWorktree: true) {
+                return refusal
+            }
+            let unmerged = await GitRunner.run(GitSupport.unmergedArgs(change.path), in: root, remote: remoteSync)
+            guard unmerged.code == 0 else { return unmerged.errorText }
+            guard let steps = GitSupport.resolveConflictSteps(change.path, ours: ours, unmergedOutput: unmerged.stdout) else {
+                return "'\(change.path)' changed since the list was shown. Refresh and try again."
+            }
+            return await GitRunner.runSteps(steps, rollback: nil, in: root, remote: remoteSync)
+        }
     }
 
     func dismissLineBlame() {
@@ -712,7 +724,7 @@ extension WorkspaceModel {
     }
 
     func stageGit(_ change: GitChange) {
-        gitRowOperation(change, [GitSupport.stageArgs(change.path)])
+        gitRowOperation(change, [GitSupport.stageChangeArgs(change)])
     }
 
     func unstageGit(_ change: GitChange) {
@@ -782,7 +794,7 @@ extension WorkspaceModel {
                 let staged = await GitRunner.run(GitSupport.stagedHashesArgs, in: root, remote: remoteSync, timeout: .seconds(30))
                 guard staged.code == 0 else { return staged.errorText }
                 freshStatus.stagedHashes = GitSupport.parseStagedHashes(staged.stdout)
-            } else if freshStatus.hasCommittableChanges {
+            } else if !freshStatus.commitsIndexOnly, freshStatus.hasCommittableChanges {
                 switch await GitSupport.commitWorktreeFingerprint(
                     for: freshStatus, in: root, isRemote: remoteSync != nil,
                     run: { await GitRunner.run($0, in: root, remote: remoteSync, timeout: .seconds(30)) }
@@ -842,6 +854,13 @@ extension WorkspaceModel {
             guard probe.code == 0 else { return probe.errorText }
             if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout, rewritesWorktree: true) {
                 return refusal
+            }
+            if change.kind == .untracked, change.path.hasSuffix("/") {
+                let snap = await GitRunner.run(GitSupport.snapshotStatusArgs(change), in: root, remote: remoteSync)
+                guard snap.code == 0 else { return snap.errorText }
+                if let refusal = GitSupport.nestedRepositoryRefusal(change, snapshotStatus: snap.stdout) {
+                    return refusal
+                }
             }
             if let expectedSnapshot {
                 switch await GitRunner.rowSnapshot(change, in: root, remote: remoteSync) {
@@ -1238,7 +1257,7 @@ extension WorkspaceModel {
                 }
             }
             let root = URL(fileURLWithPath: status.root)
-            let staged = status.hasCommittableStagedChanges
+            let staged = status.commitsIndexOnly
             // Remote diffs read the last explicitly saved device state.
             let diff = await GitRunner.run(GitSupport.diffArgs(staged: staged), in: root, remote: remoteSync)
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.suggestID == request else { return }
