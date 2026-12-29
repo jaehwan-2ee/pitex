@@ -107,7 +107,7 @@ pub(crate) fn set_map_view(map: &sourceview5::Map, view: &sourceview5::View) {
     }
 }
 
-fn offers_primary(clipboard: &gtk4::gdk::Clipboard, buffer: &sourceview5::Buffer) -> bool {
+pub(crate) fn offers_primary(clipboard: &gtk4::gdk::Clipboard, buffer: &sourceview5::Buffer) -> bool {
     clipboard.content().and_downcast::<SelectedText>().is_some_and(|content| {
         content.imp().0.upgrade().as_ref() == Some(buffer.upcast_ref())
     })

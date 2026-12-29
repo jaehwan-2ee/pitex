@@ -108,7 +108,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Windows/src/main.rs",
-   "sha256": "2680a827fed909e6680542a85b45535e31cb7a6f6d8ad8827cd27b4b276e28a7"
+   "sha256": "186cc3ae4368c871a7a89aaeecadea4bf609630cb53902925c4abcaeff5a7339"
   },
   {
    "license_in_file": "none-in-file",
@@ -120,7 +120,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Windows/src/synctex.rs",
-   "sha256": "cd8b427378a86b563e978707e3e96d1317366488246133ee0e408a34c26d28b1"
+   "sha256": "3e34e7ed69ae5d83ffd2020d5b18127bf9f58957423b4e8cf0c73f2e5ef11b31"
   },
   {
    "license_in_file": "none-in-file",

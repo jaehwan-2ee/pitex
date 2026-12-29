@@ -996,6 +996,7 @@ impl BuildLogParser {
             && self.pending_warning.is_none()
             && is_full
             && (starts_like_path(line)
+                || (line.starts_with('"') && !line[1..].contains('"'))
                 || !line.contains(char::is_whitespace) && !line.starts_with(['!', '<', '(', '[', '{', ')']))
         {
             self.cut_line = Some(data.to_vec());
@@ -1181,12 +1182,17 @@ impl BuildLogParser {
                 search = after_colon;
                 continue;
             }
-            let file: String = chars[..colon].iter().collect();
+            let raw_file: String = chars[..colon].iter().collect();
+            // MiKTeX wraps file-line-error paths containing spaces in double quotes.
+            let file = raw_file
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&raw_file);
             let digits: String = chars[after_colon..digits_end].iter().collect();
             let line_number: i64 = digits.parse().unwrap_or(0);
             let mut message_start = digits_end + 1;
             let is_spaced = chars.get(message_start).is_some_and(|c| c.is_whitespace());
-            if line_number <= 0 || !is_file_name(&file, is_spaced) {
+            if line_number <= 0 || !is_file_name(file, is_spaced) {
                 search = after_colon;
                 continue;
             }
@@ -1211,7 +1217,7 @@ impl BuildLogParser {
             return Some(PendingIssue {
                 severity: severity_for(&message),
                 message,
-                file: self.normalized_display_path(Some(&file)),
+                file: self.normalized_display_path(Some(file)),
                 line: Some(line_number),
                 // TeX/latexmk `file:line:column:` diagnostics are 1-based;
                 // editor jumps and underline ranges use 0-based columns.
@@ -2549,14 +2555,62 @@ impl<'a> OutputSequencer<'a> {
 }
 
 #[cfg(unix)]
-fn read_fd_into(fd: i32, channel: ProcessOutputChannel, sequencer: &OutputSequencer) -> Vec<u8> {
+fn read_fd_into(
+    fd: i32,
+    channel: ProcessOutputChannel,
+    sequencer: &OutputSequencer,
+    control: &ProcessControl,
+) -> Vec<u8> {
     let mut collected = Vec::new();
     let mut buffer = [0u8; 4096];
+    let mut quiet = std::time::Instant::now();
+    let mut exited_at: Option<std::time::Instant> = None;
+    let quiet_limit = control.grace_period + Duration::from_millis(250);
+    // Hard cap after child exit so a detached viewer (e.g. `latexmk -pv`) that
+    // keeps printing cannot reset the quiet timer and wedge the build forever.
+    let hard_drain_limit = control.grace_period + Duration::from_secs(2);
     loop {
+        if control.is_exited() {
+            let since_exit = *exited_at.get_or_insert_with(std::time::Instant::now);
+            if since_exit.elapsed() >= hard_drain_limit {
+                break;
+            }
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, 100) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
+            if control.is_exited() {
+                let since_exit = *exited_at.get_or_insert_with(std::time::Instant::now);
+                if (since_exit.elapsed() >= quiet_limit && quiet.elapsed() >= quiet_limit)
+                    || since_exit.elapsed() >= hard_drain_limit
+                {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (poll.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+            if (poll.revents & libc::POLLNVAL) != 0 {
+                break;
+            }
+            continue;
+        }
         let count = unsafe {
             libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len())
         };
         if count > 0 {
+            quiet = std::time::Instant::now();
             let bytes = buffer[..count as usize].to_vec();
             collected.extend_from_slice(&bytes);
             sequencer.emit(channel, bytes);
@@ -2705,10 +2759,42 @@ impl ProcessRunner {
 
         std::thread::scope(|scope| {
             let stdout_reader = scope.spawn(|| {
-                read_fd_into(spawned.standard_output, ProcessOutputChannel::StandardOutput, &sequencer)
+                #[cfg(unix)]
+                {
+                    read_fd_into(
+                        spawned.standard_output,
+                        ProcessOutputChannel::StandardOutput,
+                        &sequencer,
+                        &control,
+                    )
+                }
+                #[cfg(windows)]
+                {
+                    read_fd_into(
+                        spawned.standard_output,
+                        ProcessOutputChannel::StandardOutput,
+                        &sequencer,
+                    )
+                }
             });
             let stderr_reader = scope.spawn(|| {
-                read_fd_into(spawned.standard_error, ProcessOutputChannel::StandardError, &sequencer)
+                #[cfg(unix)]
+                {
+                    read_fd_into(
+                        spawned.standard_error,
+                        ProcessOutputChannel::StandardError,
+                        &sequencer,
+                        &control,
+                    )
+                }
+                #[cfg(windows)]
+                {
+                    read_fd_into(
+                        spawned.standard_error,
+                        ProcessOutputChannel::StandardError,
+                        &sequencer,
+                    )
+                }
             });
             if let Some(duration) = timeout {
                 let control = Arc::clone(&control);
@@ -3256,7 +3342,10 @@ fn showable_prefix(bytes: &[u8]) -> usize {
 fn output_text(bytes: &[u8]) -> String {
     #[cfg(windows)]
     {
-        let code_page = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+        let code_page = system_code_page(
+            windows_sys::Win32::Globalization::LOCALE_IDEFAULTCODEPAGE,
+        )
+        .unwrap_or(65001);
         bytes
             .split_inclusive(|&byte| byte == b'\n')
             .map(|line| match std::str::from_utf8(line) {
@@ -3301,6 +3390,11 @@ fn code_page_text(bytes: &[u8], code_page: u32) -> String {
 /// `bytes` a Windows program such as pdfTeX, makeindex or kpsewhich wrote in
 /// the system's ANSI code page. `None` unless they are that text exactly: a
 /// best-fit or replacement character would name another file.
+#[cfg(windows)]
+fn system_ansi_code_page() -> Option<u32> {
+    system_code_page(windows_sys::Win32::Globalization::LOCALE_IDEFAULTANSICODEPAGE)
+}
+
 pub fn ansi_text(bytes: &[u8]) -> Option<String> {
     #[cfg(windows)]
     return exact_code_page_text(bytes, system_ansi_code_page()?);
@@ -3329,25 +3423,26 @@ pub fn recorded_path(
     }
 }
 
-/// The code page of programs without a manifest. `GetACP` says UTF-8 here:
-/// pitex.exe asks for that in its own manifest.
+/// The code page of programs without a manifest (`LOCALE_IDEFAULTANSICODEPAGE`
+/// or `LOCALE_IDEFAULTCODEPAGE`). `GetACP` and `GetOEMCP` both return UTF-8
+/// when `pitex.exe` requests UTF-8 in its manifest.
 #[cfg(windows)]
-fn system_ansi_code_page() -> Option<u32> {
+fn system_code_page(kind: u32) -> Option<u32> {
     use windows_sys::Win32::Globalization::{
-        GetLocaleInfoW, LOCALE_IDEFAULTANSICODEPAGE, LOCALE_RETURN_NUMBER, LOCALE_SYSTEM_DEFAULT,
+        GetLocaleInfoW, LOCALE_RETURN_NUMBER, LOCALE_SYSTEM_DEFAULT,
     };
     let mut code_page = 0u32;
     // As a number, the answer fills two UTF-16 units.
     let written = unsafe {
         GetLocaleInfoW(
             LOCALE_SYSTEM_DEFAULT,
-            LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+            kind | LOCALE_RETURN_NUMBER,
             (&mut code_page as *mut u32).cast(),
             2,
         )
     };
-    // 0 is a locale without an ANSI code page.
-    (written > 0 && code_page != 0).then_some(code_page)
+    // 0 and 1 indicate Unicode-only locales with no legacy ANSI/OEM code page.
+    (written > 0 && code_page > 1).then_some(code_page)
 }
 
 /// `bytes` in `code_page`, when encoding the text again gives them back.
@@ -4647,7 +4742,7 @@ fn mirror_tex_subdirectories(root: &Path, output_url: &Path) -> Result<(), Build
                 }
                 continue;
             }
-            if path.extension().map(|e| e == "tex") != Some(true) || mirrored {
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) || mirrored {
                 continue;
             }
             mirrored = true;
@@ -6272,5 +6367,95 @@ mod windows_command_tests {
         dir.read("Latexmk: Changing directory to 'c:\\users\\alice\\paper\\sub'");
         assert!(dir.is_known);
         assert_eq!(dir.current, Path::new(r"c:\users\alice\paper\sub"));
+    }
+
+    #[test]
+    fn quoted_miktex_file_line_error_parses() {
+        let root = std::env::temp_dir().join(format!("pitex-ws07-{}", std::process::id()));
+        let mut parser = BuildLogParser::with_base_directory(&root, &root);
+        let issues = parser.consume(
+            "\"my dir\\two.tex\":3: Undefined control sequence.\n\"my dir/three.tex\":7:12: Missing $ inserted.\n",
+            BuildLogChannel::StandardOutput,
+        );
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert_eq!(issues[0].line, Some(3));
+        assert!(
+            issues[0].file.as_deref().is_some_and(|f| f.ends_with("two.tex")),
+            "{:?}",
+            issues[0].file
+        );
+        assert_eq!(issues[1].line, Some(7));
+        assert_eq!(issues[1].column, Some(11));
+        assert_eq!(issues[1].file.as_deref(), Some("my dir/three.tex"));
+    }
+
+    #[test]
+    fn mirror_tex_subdirectories_matches_uppercase_tex_extension() {
+        let root = std::env::temp_dir().join(format!("pitex-r19w09-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ch_upper")).unwrap();
+        std::fs::create_dir_all(root.join("ch_mixed")).unwrap();
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("ch_upper/one.TEX"), "x").unwrap();
+        std::fs::write(root.join("ch_mixed/two.TeX"), "x").unwrap();
+        std::fs::write(root.join("assets/img.png"), "x").unwrap();
+        let out = root.join(".pitex-live/main");
+        std::fs::create_dir_all(&out).unwrap();
+
+        mirror_tex_subdirectories(&root, &out).unwrap();
+        assert!(out.join("ch_upper").is_dir());
+        assert!(out.join("ch_mixed").is_dir());
+        assert!(!out.join("assets").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_silent_and_chatty_children_do_not_wedge_process_runner() {
+        let root = std::env::temp_dir().join(format!("pitex-r19l24-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let runner = ProcessRunner::new(Duration::from_millis(150));
+
+        // Silent detached grandchild in its own session keeping stdout/stderr open for 10s.
+        let silent_plan = LoginShellCommandPlan::new(
+            "/bin/sh",
+            "echo build-ok; setsid sh -c 'sleep 10' &",
+            WorkingDirectoryPolicy::ProjectRoot,
+            EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+            ShellAuthority::new(ShellAuthoritySource::BuiltIn, true, "test").unwrap(),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let result = runner
+            .run_login_shell(&silent_plan, &root, None, None, None, None)
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "silent detached viewer wedged runner for {:?}",
+            started.elapsed()
+        );
+        assert!(String::from_utf8_lossy(&result.standard_output).contains("build-ok"));
+
+        // Chatty detached grandchild printing every 20ms must hit the hard post-exit drain cap.
+        let chatty_plan = LoginShellCommandPlan::new(
+            "/bin/sh",
+            "echo build-chatty; setsid sh -c 'i=0; while [ $i -lt 500 ]; do echo noise; sleep 0.02; i=$((i+1)); done' &",
+            WorkingDirectoryPolicy::ProjectRoot,
+            EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+            ShellAuthority::new(ShellAuthoritySource::BuiltIn, true, "test").unwrap(),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let result = runner
+            .run_login_shell(&chatty_plan, &root, None, None, None, None)
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "chatty detached viewer wedged runner for {:?}",
+            started.elapsed()
+        );
+        assert!(String::from_utf8_lossy(&result.standard_output).contains("build-chatty"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

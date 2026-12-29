@@ -306,8 +306,8 @@ struct Running {
     /// The TeX pass this run is, or precedes when it is the bibliography tool.
     pass: u8,
     bibliography: bool,
-    /// The contents lists as this run found them.
-    lists: [Vec<u8>; 3],
+    /// The contents lists and `.aux` values as this run found them.
+    lists: BTreeMap<String, Vec<u8>>,
     /// The `.tex` files the paper wrote before this run.
     inputs: BTreeMap<String, Vec<u8>>,
     started: Instant,
@@ -729,13 +729,15 @@ impl Session {
     }
 
     fn spawn(&mut self, mut command: Command, generation: u64, pass: u8, bibliography: bool, total_started: Instant) -> io::Result<()> {
+        let lists = self.contents_lists();
+        let inputs = self.written_inputs();
         self.running = Some(Running {
             tree: ProcessTree::spawn(&mut command)?,
             generation,
             pass,
             bibliography,
-            lists: self.contents_lists(),
-            inputs: self.written_inputs(),
+            lists,
+            inputs,
             started: Instant::now(),
             total_started,
         });
@@ -903,10 +905,48 @@ impl Session {
         self.build.join(name)
     }
 
-    /// LaTeX does not say when these changed, so a pass that wrote them anew
-    /// has printed the old ones. A missing list prints like an empty one.
-    fn contents_lists(&self) -> [Vec<u8>; 3] {
-        ["toc", "lof", "lot"].map(|extension| fs::read(self.artifact(extension)).unwrap_or_default())
+    /// What the next pass reads and may print differently: the `.aux` values
+    /// and the lists `\@writefile` fills. LaTeX does not warn when packages
+    /// update `.aux` values or custom lists, nor when a label/citation changes
+    /// alongside a duplicate label. A missing list prints like an empty one.
+    fn contents_lists(&self) -> BTreeMap<String, Vec<u8>> {
+        const KNOWN: [&[u8]; 7] = [
+            b"\\relax",
+            b"\\providecommand",
+            b"\\citation",
+            b"\\bibstyle",
+            b"\\bibdata",
+            b"\\@input",
+            b"\\gdef \\@abspage@last",
+        ];
+        let mut found = BTreeMap::new();
+        let mut values = Vec::new();
+        for line in self.bibliography_aux().split_inclusive(|&byte| byte == b'\n') {
+            if let Some(rest) = line.strip_prefix(b"\\@writefile{") {
+                let extension = rest.split(|&byte| byte == b'}').next().unwrap_or_default();
+                if let Ok(extension) = std::str::from_utf8(extension) {
+                    if !extension.is_empty()
+                        && !extension.contains(['/', '\\'])
+                        && !found.contains_key(extension)
+                    {
+                        found.insert(
+                            extension.to_owned(),
+                            fs::read(self.artifact(extension)).unwrap_or_default(),
+                        );
+                    }
+                }
+            } else if line.starts_with(b"\\") && !KNOWN.iter().any(|known| line.starts_with(known)) {
+                values.extend_from_slice(line);
+            }
+        }
+        for extension in ["toc", "lof", "lot"] {
+            found
+                .entry(extension.to_owned())
+                .or_insert_with(|| fs::read(self.artifact(extension)).unwrap_or_default());
+        }
+        found.insert(".aux".into(), values);
+        found.retain(|_, bytes| !bytes.is_empty());
+        found
     }
 
     fn written_inputs(&self) -> BTreeMap<String, Vec<u8>> {
@@ -1020,8 +1060,27 @@ impl Session {
             return;
         };
         if run.started.elapsed() > PASS_TIMEOUT {
-            let generation = run.generation;
+            let (generation, started, later, bibliography) = (
+                run.generation,
+                run.total_started,
+                run.pass > 1 && !run.bibliography,
+                run.bibliography,
+            );
             self.running = None;
+            // Pass 1 already produced a valid PDF: publish it instead of
+            // discarding it when a later pass or bibliography tool times out.
+            let recovered = if later {
+                self.restore_finished().unwrap_or(false)
+            } else if bibliography {
+                self.artifact("pdf").is_file()
+            } else {
+                false
+            };
+            if recovered {
+                self.warm = None;
+                self.completed = Some((generation, started));
+                return;
+            }
             self.failed(
                 generation,
                 "stuck",
@@ -1685,5 +1744,105 @@ mod tests {
         let left = ["refs.bib", "sub/written.BIB", "local.Bst", "main.bbl", "sub/gen.TeX", "main.aux"].map(|name| build.join(name).exists());
         std::fs::remove_dir_all(&build).unwrap();
         assert_eq!(left, [false, false, false, true, false, true]);
+    }
+
+    #[test]
+    fn contents_lists_tracks_writefile_lists_and_filtered_aux_values() {
+        let (base, _root, session) = test_session("r19w02-lists");
+        std::fs::create_dir_all(&session.build).unwrap();
+        std::fs::write(
+            session.artifact("aux"),
+            "\\relax \n\\citation{a}\n\\@writefile{lol}{\\contentsline {lstlisting}{Quicksort}{1}{}}\n\\newlabel{eq}{{1}{1}}\n\\gdef \\@abspage@last{1}\n",
+        )
+        .unwrap();
+        std::fs::write(session.artifact("lol"), "\\contentsline {lstlisting}{Quicksort}{1}{}\n").unwrap();
+
+        let before = session.contents_lists();
+        assert!(before.contains_key("lol"));
+        assert!(before.contains_key(".aux"));
+
+        // Ignored lines (citations, last page) do not trigger another pass.
+        std::fs::write(
+            session.artifact("aux"),
+            "\\relax \n\\citation{a}\n\\citation{b}\n\\@writefile{lol}{\\contentsline {lstlisting}{Quicksort}{1}{}}\n\\newlabel{eq}{{1}{1}}\n\\gdef \\@abspage@last{2}\n",
+        )
+        .unwrap();
+        assert_eq!(before, session.contents_lists());
+
+        // A changed bibcite/newlabel or custom list entry does trigger a rerun.
+        std::fs::write(
+            session.artifact("aux"),
+            "\\relax \n\\@writefile{lol}{\\contentsline {lstlisting}{Quicksort}{1}{}}\n\\newlabel{eq}{{1}{1}}\n\\bibcite{a}{1}\n",
+        )
+        .unwrap();
+        assert_ne!(before, session.contents_lists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn timeout_recovers_pass_one_pdf_on_later_pass_and_bibliography() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let spawn_sleeper = || {
+            let mut cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.args(["/C", "ping -n 10 127.0.0.1 >nul"]);
+                c
+            } else {
+                let mut c = Command::new("sleep");
+                c.arg("10");
+                c
+            };
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            super::ProcessTree::spawn(&mut cmd).unwrap()
+        };
+
+        // Case 1: pass 2 times out after set_finished_aside -> restores pass 1 PDF and clears warm.
+        let (base, _root, mut session) = test_session("r19w08-pass2-timeout");
+        std::fs::create_dir_all(&session.build).unwrap();
+        std::fs::write(session.artifact("pdf"), b"%PDF-1.4\npass1").unwrap();
+        std::fs::write(session.artifact("log"), "Output written on main.pdf (1 page).\n").unwrap();
+        session.set_finished_aside().unwrap();
+        assert!(!session.artifact("pdf").is_file());
+        session.warm = Some("pdflatex".into());
+        session.running = Some(super::Running {
+            tree: spawn_sleeper(),
+            generation: 7,
+            pass: 2,
+            bibliography: false,
+            lists: Default::default(),
+            inputs: Default::default(),
+            started: Instant::now() - super::PASS_TIMEOUT - Duration::from_secs(1),
+            total_started: Instant::now(),
+        });
+        session.tick();
+        assert!(session.running.is_none());
+        assert!(session.warm.is_none());
+        assert_eq!(session.completed.map(|(g, _)| g), Some(7));
+        assert_eq!(std::fs::read(session.artifact("pdf")).unwrap(), b"%PDF-1.4\npass1");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Case 2: bibliography tool times out -> publishes pass 1 PDF still in build and clears warm.
+        let (base, _root, mut session) = test_session("r19w08-bib-timeout");
+        std::fs::create_dir_all(&session.build).unwrap();
+        std::fs::write(session.artifact("pdf"), b"%PDF-1.4\nbib-pass1").unwrap();
+        session.warm = Some("pdflatex".into());
+        session.running = Some(super::Running {
+            tree: spawn_sleeper(),
+            generation: 9,
+            pass: 2,
+            bibliography: true,
+            lists: Default::default(),
+            inputs: Default::default(),
+            started: Instant::now() - super::PASS_TIMEOUT - Duration::from_secs(1),
+            total_started: Instant::now(),
+        });
+        session.tick();
+        assert!(session.running.is_none());
+        assert!(session.warm.is_none());
+        assert_eq!(session.completed.map(|(g, _)| g), Some(9));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
