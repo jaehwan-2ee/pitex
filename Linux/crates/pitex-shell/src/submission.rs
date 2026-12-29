@@ -1395,6 +1395,1391 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
     })
 }
 
+/// Blank comments, inline literals and verbatim environments (including
+/// declared custom verbatim environments), preserving offsets and line breaks.
+fn blank_inert_with_declarations(text: &str, decl_lines: &[String]) -> String {
+    if decl_lines.is_empty() {
+        return language_core::blank_inert(text);
+    }
+    let mut prefix = decl_lines.join("\n");
+    prefix.push('\n');
+    let offset = prefix.len();
+    prefix.push_str(text);
+    let mut bytes = text.as_bytes().to_vec();
+    for range in language_core::inert_ranges(&prefix) {
+        if range.end <= offset {
+            continue;
+        }
+        let start = range.start.saturating_sub(offset);
+        let end = (range.end - offset).min(bytes.len());
+        for b in &mut bytes[start..end] {
+            if *b != b'\n' && *b != b'\r' {
+                *b = b' ';
+            }
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// True when any project source or loaded class/package redefines
+/// `\bibliography`, so `latexpand --expand-bbl` would bypass it (R19L-40).
+fn redefines_bibliography(layout: &Layout, decl_lines: &[String], path_env: &str) -> bool {
+    const KNOWN_REDEFINING: &[&str] = &["curve", "multibbl", "bibunits", "chapterbib", "multibib"];
+    const STANDARD_SAFE: &[&str] = &[
+        "article.cls", "report.cls", "book.cls", "beamer.cls", "standalone.cls", "minimal.cls",
+        "graphicx.sty", "amsmath.sty", "amssymb.sty", "amsthm.sty", "hyperref.sty", "xcolor.sty",
+        "fontspec.sty", "inputenc.sty", "fontenc.sty", "babel.sty", "geometry.sty", "listings.sty",
+        "verbatim.sty", "natbib.sty", "cite.sty", "microtype.sty", "booktabs.sty", "url.sty",
+        "tikz.sty", "pgfplots.sty", "siunitx.sty", "cleveref.sty", "subcaption.sty", "caption.sty",
+        "enumitem.sty", "fancyhdr.sty", "setspace.sty", "float.sty", "multirow.sty", "tabularx.sty",
+    ];
+    let redef_re = regex::Regex::new(
+        r"\\(?:[egx]?def|renewcommand\*?|DeclareRobustCommand\*?|(?:Renew|Declare)DocumentCommand|let|apptocmd|pretocmd|patchcmd)\s*\{?\s*\\bibliography\b",
+    )
+    .unwrap();
+    let cls_re = regex::Regex::new(
+        r"\\(?:documentclass|LoadClass(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}",
+    )
+    .unwrap();
+    let pkg_re = regex::Regex::new(
+        r"\\(?:usepackage|RequirePackage(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}",
+    )
+    .unwrap();
+
+    let text_redefines = |text: &str, decls: &[String]| -> bool {
+        if !text.contains("\\bibliography") {
+            return false;
+        }
+        let active = blank_inert_with_declarations(text, decls);
+        // Ensure `\bibliography` is not followed by `@` (e.g. `\bibliography@latex`).
+        redef_re.find_iter(&active).any(|m| {
+            active.as_bytes().get(m.end()) != Some(&b'@')
+        })
+    };
+
+    let mut external_styles: Vec<String> = Vec::new();
+    let mut seen_external: HashSet<String> = HashSet::new();
+    for (name, target) in &layout.members {
+        if !has_extension(Path::new(name), &["tex", "sty", "cls"]) {
+            continue;
+        }
+        let Ok(bytes) = read_file(target) else { continue };
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        if text_redefines(text, decl_lines) {
+            return true;
+        }
+        let active = blank_inert_with_declarations(text, decl_lines);
+        for (re, ext) in [(&cls_re, "cls"), (&pkg_re, "sty")] {
+            for cap in re.captures_iter(&active) {
+                for raw in cap[1].split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let base = raw.rsplit('/').next().unwrap_or(raw);
+                    let lower = base.to_ascii_lowercase();
+                    let suffix = format!(".{ext}");
+                    let stem = lower.strip_suffix(&suffix).unwrap_or(&lower);
+                    if KNOWN_REDEFINING.contains(&stem) {
+                        return true;
+                    }
+                    let file_name = if lower.ends_with(&suffix) {
+                        base.to_string()
+                    } else {
+                        format!("{base}.{ext}")
+                    };
+                    if !STANDARD_SAFE.contains(&file_name.to_ascii_lowercase().as_str())
+                        && !file_name.starts_with('-')
+                        && seen_external.insert(file_name.clone())
+                    {
+                        external_styles.push(file_name);
+                    }
+                }
+            }
+        }
+    }
+    if external_styles.is_empty() {
+        return false;
+    }
+    let mut cmd = Command::new("kpsewhich");
+    cmd.arg("-format=tex")
+        .args(&external_styles)
+        .current_dir(std::env::temp_dir())
+        .env("PATH", path_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let Ok(output) = cmd.output() else { return false };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let p = line.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Ok(bytes) = read_file(Path::new(p)) {
+            if bytes.len() <= 1_048_576 {
+                let text = String::from_utf8_lossy(&bytes);
+                if text_redefines(&text, &[]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+struct StaticTexInclude {
+    target: String,
+    is_input: bool,
+    in_body: bool,
+    in_frame: bool,
+    brace_depth: usize,
+    preceded_by_control_word: bool,
+    preceded_by_inline_text: bool,
+    preceded_by_non_space_inline: bool,
+    followed_by_joinable: bool,
+}
+
+/// Scans active (comment- and verbatim-blanked) `text` for static `\input` /
+/// `\include` directives, `\endinput` safety (R19M-01), non-main document
+/// markers (R19M-02), join hazards (R19M-03), and frame/brace nesting (R19M-07).
+fn scan_static_tex_includes(
+    text: &str,
+    is_main: bool,
+    decl_lines: &[String],
+) -> (Vec<StaticTexInclude>, bool, bool) {
+    let active = blank_inert_with_declarations(text, decl_lines);
+    let bytes = active.as_bytes();
+    let n = bytes.len();
+
+    let is_word = |b: u8| b.is_ascii_alphabetic() || b == b'@';
+    let line_break_len = |p: usize| -> usize {
+        if p >= n {
+            0
+        } else if bytes[p] == b'\n' {
+            1
+        } else if bytes[p] == b'\r' {
+            if bytes.get(p + 1) == Some(&b'\n') { 2 } else { 1 }
+        } else {
+            0
+        }
+    };
+    let read_braced = |start: usize| -> Option<(String, usize)> {
+        let mut p = start;
+        while p < n && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p >= n || bytes[p] != b'{' {
+            return None;
+        }
+        p += 1;
+        let begin = p;
+        let mut depth = 1usize;
+        while p < n && depth > 0 {
+            match bytes[p] {
+                b'\\' => p += 2,
+                b'{' => {
+                    depth += 1;
+                    p += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let mut raw = active[begin..p].trim().to_string();
+                        if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+                            raw = raw[1..raw.len() - 1].to_string();
+                        }
+                        return Some((raw, p + 1));
+                    }
+                    p += 1;
+                }
+                _ => p += 1,
+            }
+        }
+        None
+    };
+    let skip_env = |start: usize| -> Option<(&str, usize)> {
+        let mut p = start;
+        while p < n && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if p >= n || bytes[p] != b'{' {
+            return None;
+        }
+        p += 1;
+        let begin = p;
+        while p < n && !matches!(bytes[p], b'}' | b'\n' | b'\r') {
+            p += 1;
+        }
+        if p < n && bytes[p] == b'}' {
+            Some((active[begin..p].trim(), p + 1))
+        } else {
+            None
+        }
+    };
+    let followed_by_joinable = |mut p: usize| -> bool {
+        let mut breaks = 0usize;
+        while p < n {
+            if matches!(bytes[p], b' ' | b'\t') {
+                p += 1;
+                continue;
+            }
+            let br = line_break_len(p);
+            if br > 0 {
+                breaks += 1;
+                if breaks >= 2 {
+                    return false;
+                }
+                p += br;
+                continue;
+            }
+            break;
+        }
+        if p >= n || bytes[p] == b'}' {
+            return false;
+        }
+        if bytes[p] == b'\\' {
+            let mut e = p + 1;
+            while e < n && is_word(bytes[e]) {
+                e += 1;
+            }
+            let next_cmd = &active[p + 1..e];
+            if next_cmd == "par" {
+                return false;
+            }
+            if next_cmd == "end" && skip_env(e).is_some_and(|(env, _)| env == "document") {
+                return false;
+            }
+        }
+        true
+    };
+    let preceded_by_control_word = |pos: usize| -> bool {
+        if pos == 0 || !is_word(bytes[pos - 1]) {
+            return false;
+        }
+        let mut q = pos - 1;
+        while q > 0 && is_word(bytes[q - 1]) {
+            q -= 1;
+        }
+        if q == 0 || bytes[q - 1] != b'\\' {
+            return false;
+        }
+        let mut bs = 0usize;
+        let mut r = q - 1;
+        loop {
+            bs += 1;
+            if r == 0 || bytes[r - 1] != b'\\' {
+                break;
+            }
+            r -= 1;
+        }
+        bs % 2 == 1
+    };
+    let preceded_by_inline_text = |pos: usize| -> bool {
+        let mut q = pos;
+        while q > 0 && !matches!(bytes[q - 1], b'\n' | b'\r') {
+            q -= 1;
+        }
+        bytes[q..pos].iter().any(|&b| !matches!(b, b' ' | b'\t' | b'{'))
+    };
+
+    const NO_FI: &[&str] = &[
+        "iff", "ifthenelse", "iftoggle", "ifbool", "ifblank", "ifstrempty", "ifstrequal",
+        "ifdef", "ifundef", "ifdefempty", "ifdefvoid", "ifdefmacro", "ifdefparam",
+        "ifdefprefix", "ifdefprotected", "ifdefstring", "ifdefstrequal", "ifdefequal",
+        "ifdefcounter", "ifdefdimen", "ifdeflength",
+    ];
+    let mut includes = Vec::new();
+    let mut unsafe_endinput = false;
+    let mut has_doc_markers = false;
+    let mut in_body = !is_main;
+    let mut brace_depth = 0usize;
+    let mut frame_depth = 0usize;
+    let mut conditionals = 0usize;
+    let mut i = 0usize;
+
+    while i < n {
+        match bytes[i] {
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b'\\' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        let cmd_start = i;
+        let mut end = i + 1;
+        while end < n && is_word(bytes[end]) {
+            end += 1;
+        }
+        if end == i + 1 {
+            i = (i + 2).min(n);
+            continue;
+        }
+        let cmd = &active[i + 1..end];
+        let mut p = end;
+        match cmd {
+            "documentclass" => {
+                has_doc_markers = true;
+                i = end;
+            }
+            "begin" => {
+                if let Some((env, next)) = skip_env(p) {
+                    if env == "document" {
+                        has_doc_markers = true;
+                        in_body = true;
+                    } else if env == "frame" || env == "frame*" {
+                        frame_depth += 1;
+                    }
+                    i = next;
+                } else {
+                    i = end;
+                }
+            }
+            "end" => {
+                if let Some((env, next)) = skip_env(p) {
+                    if env == "frame" || env == "frame*" {
+                        frame_depth = frame_depth.saturating_sub(1);
+                    }
+                    i = next;
+                } else {
+                    i = end;
+                }
+            }
+            "endinput" => {
+                let mut line_start = cmd_start;
+                while line_start > 0 && !matches!(bytes[line_start - 1], b'\n' | b'\r') {
+                    line_start -= 1;
+                }
+                let mut line_end = end;
+                while line_end < n && !matches!(bytes[line_end], b'\n' | b'\r') {
+                    line_end += 1;
+                }
+                let clean_before = bytes[line_start..cmd_start].iter().all(|b| matches!(b, b' ' | b'\t'));
+                let clean_after = bytes[end..line_end].iter().all(|b| matches!(b, b' ' | b'\t'));
+                if clean_before && clean_after && conditionals == 0 {
+                    break;
+                }
+                unsafe_endinput = true;
+                i = end;
+            }
+            "newif" | "string" | "noexpand" => {
+                while p < n && matches!(bytes[p], b' ' | b'\t') {
+                    p += 1;
+                }
+                if p < n && bytes[p] == b'\\' {
+                    p += 1;
+                    while p < n && is_word(bytes[p]) {
+                        p += 1;
+                    }
+                }
+                i = p;
+            }
+            "let" => {
+                while p < n && matches!(bytes[p], b' ' | b'\t') {
+                    p += 1;
+                }
+                if p < n && bytes[p] == b'\\' {
+                    p += 1;
+                    while p < n && is_word(bytes[p]) {
+                        p += 1;
+                    }
+                }
+                while p < n && matches!(bytes[p], b' ' | b'\t' | b'=') {
+                    p += 1;
+                }
+                if p < n && bytes[p] == b'\\' {
+                    p += 1;
+                    while p < n && is_word(bytes[p]) {
+                        p += 1;
+                    }
+                }
+                i = p;
+            }
+            "ifdefined" | "ifx" => {
+                conditionals += 1;
+                let count = if cmd == "ifx" { 2 } else { 1 };
+                for _ in 0..count {
+                    while p < n && matches!(bytes[p], b' ' | b'\t') {
+                        p += 1;
+                    }
+                    if p < n && bytes[p] == b'\\' {
+                        p += 1;
+                        while p < n && is_word(bytes[p]) {
+                            p += 1;
+                        }
+                    }
+                }
+                i = p;
+            }
+            "fi" => {
+                conditionals = conditionals.saturating_sub(1);
+                i = end;
+            }
+            _ if cmd.starts_with("if") && !NO_FI.contains(&cmd) => {
+                let mut probe = end;
+                while probe < n && matches!(bytes[probe], b' ' | b'\t') {
+                    probe += 1;
+                }
+                if bytes.get(probe) != Some(&b'{') {
+                    conditionals += 1;
+                }
+                i = end;
+            }
+            "input" | "include" => {
+                let is_input = cmd == "input";
+                let mut target = None;
+                let mut after = end;
+                if let Some((arg, next)) = read_braced(p) {
+                    target = Some(arg);
+                    after = next;
+                } else if is_input {
+                    while p < n && matches!(bytes[p], b' ' | b'\t') {
+                        p += 1;
+                    }
+                    let begin = p;
+                    while p < n && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'%' | b'{' | b'}') {
+                        p += 1;
+                    }
+                    if p > begin {
+                        target = Some(active[begin..p].to_string());
+                        after = p;
+                    }
+                }
+                if let Some(target) = target.filter(|t| !t.is_empty()) {
+                    includes.push(StaticTexInclude {
+                        target,
+                        is_input,
+                        in_body,
+                        in_frame: frame_depth > 0,
+                        brace_depth,
+                        preceded_by_control_word: preceded_by_control_word(cmd_start),
+                        preceded_by_inline_text: preceded_by_inline_text(cmd_start),
+                        preceded_by_non_space_inline: cmd_start > 0
+                            && !matches!(bytes[cmd_start - 1], b' ' | b'\t' | b'\n' | b'\r')
+                            && preceded_by_inline_text(cmd_start),
+                        followed_by_joinable: followed_by_joinable(after),
+                    });
+                    i = after;
+                } else {
+                    i = end;
+                }
+            }
+            _ => i = end,
+        }
+    }
+    (includes, unsafe_endinput, has_doc_markers)
+}
+
+/// Resolves a static `\input`/`\include` target relative to `main_rel_dir` against staged `.tex` names.
+fn resolve_staged_tex_name<'a>(
+    target: &str,
+    main_rel_dir: &Path,
+    known: &HashSet<&'a str>,
+) -> Option<&'a str> {
+    if target.is_empty() || target.contains('\\') || target.contains('#') {
+        return None;
+    }
+    let candidates: Vec<String> = if target.to_ascii_lowercase().ends_with(".tex") {
+        vec![target.to_string()]
+    } else {
+        vec![format!("{target}.tex"), target.to_string()]
+    };
+    for cand in candidates {
+        let joined = if main_rel_dir.as_os_str().is_empty() {
+            PathBuf::from(&cand)
+        } else {
+            main_rel_dir.join(&cand)
+        };
+        let normalized = crate::workspace_ops::lexical_normalize(&joined)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some(&hit) = known.get(normalized.as_str()) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// True when `text` is empty or contains verbatim environments (including
+/// custom declared ones), inline verbatim commands (`\verb`, `\Verb`,
+/// `\lstinline`, `\mintinline`, `\mint`, `\SaveVerb`), blank lines, or `\par`
+/// (unsafe to flatten inside braces, R19M-07).
+fn contains_brace_unsafe_content(text: &str, decl_lines: &[String]) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let stripped = strip_comments_with_declarations(text, decl_lines);
+    let (combined, offset) = if decl_lines.is_empty() {
+        (std::borrow::Cow::Borrowed(stripped.as_str()), 0usize)
+    } else {
+        let mut prefix = decl_lines.join("\n");
+        prefix.push('\n');
+        let len = prefix.len();
+        prefix.push_str(&stripped);
+        (std::borrow::Cow::Owned(prefix), len)
+    };
+    for range in language_core::inert_ranges(&combined) {
+        if range.end <= offset {
+            continue;
+        }
+        let span = &combined[range.start.max(offset)..range.end];
+        if span.starts_with('%')
+            || span.starts_with("\\url")
+            || span.starts_with("\\href")
+            || span.starts_with("\\path")
+            || span.starts_with("\\nolinkurl")
+            || span.starts_with("\\doi")
+        {
+            continue;
+        }
+        return true;
+    }
+    let bytes = stripped.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    // Start at 1 so a leading blank line (`\n...` or `   \n...`) also triggers `\par`.
+    let mut consecutive_breaks = 1usize;
+    while i < n {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            consecutive_breaks += 1;
+            if consecutive_breaks >= 2 {
+                return true;
+            }
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+            continue;
+        }
+        consecutive_breaks = 0;
+        if bytes[i] == b'%' {
+            while i < n && !matches!(bytes[i], b'\n' | b'\r') {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < n && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        if end == i + 1 {
+            i = (i + 2).min(n);
+            continue;
+        }
+        if &stripped[i + 1..end] == "par" {
+            return true;
+        }
+        i = end;
+    }
+    false
+}
+
+/// True when `stripped` starts with a blank line (only spaces/tabs before the first line break).
+fn starts_with_blank_line(stripped: &str) -> bool {
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i < bytes.len() && matches!(bytes[i], b'\n' | b'\r')
+}
+
+/// True when `raw` is non-empty and stripping comments leaves only whitespace.
+fn is_comment_only(raw: &str, stripped: &str) -> bool {
+    !raw.is_empty() && stripped.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+/// Returns the static `\input` target if `bytes[..end]` ends with `\input{target}`
+/// or primitive `\input target` on its final line.
+fn trailing_static_input_target(bytes: &[u8], end: usize) -> Option<String> {
+    if end == 0 {
+        return None;
+    }
+    let has_input_prefix = |idx: usize| -> bool {
+        const TOKEN: &[u8] = b"\\input";
+        if idx < TOKEN.len() {
+            return false;
+        }
+        let start = idx - TOKEN.len();
+        if &bytes[start..idx] != TOKEN {
+            return false;
+        }
+        let mut bs = 0usize;
+        let mut r = start;
+        loop {
+            bs += 1;
+            if r == 0 || bytes[r - 1] != b'\\' {
+                break;
+            }
+            r -= 1;
+        }
+        bs % 2 == 1
+    };
+    if bytes[end - 1] == b'}' {
+        let mut q = end - 1;
+        while q > 0 && !matches!(bytes[q - 1], b'{' | b'\n' | b'\r') {
+            q -= 1;
+        }
+        if q == 0 || bytes[q - 1] != b'{' {
+            return None;
+        }
+        let target = std::str::from_utf8(&bytes[q..end - 1]).ok()?.trim();
+        let mut cmd_end = q - 1;
+        while cmd_end > 0 && matches!(bytes[cmd_end - 1], b' ' | b'\t') {
+            cmd_end -= 1;
+        }
+        if has_input_prefix(cmd_end) && !target.is_empty() {
+            return Some(target.to_string());
+        }
+        return None;
+    }
+    let mut arg_start = end;
+    while arg_start > 0 && !matches!(bytes[arg_start - 1], b' ' | b'\t' | b'\n' | b'\r' | b'%' | b'{' | b'}') {
+        arg_start -= 1;
+    }
+    if arg_start >= end {
+        return None;
+    }
+    let mut cmd_end = arg_start;
+    while cmd_end > 0 && matches!(bytes[cmd_end - 1], b' ' | b'\t') {
+        cmd_end -= 1;
+    }
+    if cmd_end >= arg_start || !has_input_prefix(cmd_end) {
+        return None;
+    }
+    let target = std::str::from_utf8(&bytes[arg_start..end]).ok()?.trim();
+    if target.is_empty() { None } else { Some(target.to_string()) }
+}
+
+/// True when stripping comments leaves a file whose last line ends in an
+/// unspaced `%` (`93.2%`), a control word (`the \TeX`), or transitively a
+/// trailing `\input` whose target ends in such a hazard (R19M-03).
+fn ends_with_join_hazard_recursive<'a>(
+    name: &'a str,
+    main_rel_dir: &Path,
+    known: &HashSet<&'a str>,
+    tex_by_name: &BTreeMap<&'a str, &'a str>,
+    decl_lines: &[String],
+    seen: &mut HashSet<&'a str>,
+) -> bool {
+    if !seen.insert(name) {
+        return false;
+    }
+    let Some(&text) = tex_by_name.get(name) else {
+        return false;
+    };
+    let stripped = strip_comments_with_declarations(text, decl_lines);
+    let bytes = stripped.as_bytes();
+    let mut end = bytes.len();
+    // latexpand stops at a lone start-of-line `\endinput`, so nothing on or after it joins.
+    for (start, content_end, _) in tex_domain::line_end::lines_with_breaks(&stripped) {
+        if stripped[start..content_end].trim_matches([' ', '\t']) == "\\endinput" {
+            end = start;
+            break;
+        }
+    }
+    if end >= 2 && bytes[end - 2] == b'\r' && bytes[end - 1] == b'\n' {
+        end -= 2;
+    } else if end >= 1 && matches!(bytes[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    if end == 0 || matches!(bytes[end - 1], b'\n' | b'\r') {
+        return false;
+    }
+    let mut p = end;
+    while p > 0 && matches!(bytes[p - 1], b' ' | b'\t') {
+        p -= 1;
+    }
+    if p == 0 {
+        return false;
+    }
+    if bytes[p - 1] == b'%' {
+        let mut bs = 0usize;
+        let mut q = p - 1;
+        while q > 0 && bytes[q - 1] == b'\\' {
+            bs += 1;
+            q -= 1;
+        }
+        if bs % 2 == 0 {
+            if p >= 2 && matches!(bytes[p - 2], b' ' | b'\t') {
+                return false;
+            }
+            return true;
+        }
+    }
+    let is_word = |b: u8| b.is_ascii_alphabetic() || b == b'@';
+    if is_word(bytes[p - 1]) {
+        let mut q = p - 1;
+        while q > 0 && is_word(bytes[q - 1]) {
+            q -= 1;
+        }
+        if q > 0 && bytes[q - 1] == b'\\' {
+            let mut bs = 0usize;
+            let mut r = q - 1;
+            loop {
+                bs += 1;
+                if r == 0 || bytes[r - 1] != b'\\' {
+                    break;
+                }
+                r -= 1;
+            }
+            if bs % 2 == 1 {
+                return true;
+            }
+        }
+    }
+    if let Some(child) = trailing_static_input_target(bytes, p) {
+        if let Some(child_name) = resolve_staged_tex_name(&child, main_rel_dir, known) {
+            return ends_with_join_hazard_recursive(
+                child_name,
+                main_rel_dir,
+                known,
+                tex_by_name,
+                decl_lines,
+                seen,
+            );
+        }
+    }
+    false
+}
+
+/// Blanks `\iffalse ... \fi` inactive branches (preserving line breaks and byte
+/// offsets) so export-time scanners never read dead conditional branches.
+fn blank_inactive_branches(text: &str) -> String {
+    let Ok(parsed) = language_core::LanguageFileSnapshot::parse_structure(
+        "submission.tex",
+        0,
+        text,
+        language_core::TeXDialect::Latex,
+    ) else {
+        return text.to_string();
+    };
+    if parsed.inactive_branches.is_empty() {
+        return text.to_string();
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    for range in &parsed.inactive_branches {
+        let start = (range.utf8_offset.max(0) as usize).min(bytes.len());
+        let end = (range.end_utf8_offset().max(0) as usize).min(bytes.len());
+        if start < end {
+            for b in &mut bytes[start..end] {
+                if !matches!(*b, b'\n' | b'\r') {
+                    *b = b' ';
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Byte offset where TeX stops reading `cleaned` (already blanked for inactive
+/// branches, comments, and verbatim): top-level `\endinput` (end of line) or,
+/// for `is_main`, the `\end{document}` ending the paper.
+fn active_export_cutoff(cleaned: &str, is_main: bool) -> usize {
+    let bytes = cleaned.as_bytes();
+    let n = bytes.len();
+    let is_word = |b: u8| b.is_ascii_alphabetic() || b == b'@';
+    let skip_hspace = |mut p: usize| -> usize {
+        while p < n && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        p
+    };
+    let skip_cs_operand = |pos: usize| -> usize {
+        let p = skip_hspace(pos);
+        if p >= n {
+            return p;
+        }
+        if bytes[p] == b'\\' {
+            let mut e = p + 1;
+            while e < n && is_word(bytes[e]) {
+                e += 1;
+            }
+            if e == p + 1 {
+                return (p + 2).min(n);
+            }
+            if &cleaned[p + 1..e] == "csname" {
+                if let Some(rel) = cleaned[e..].find("\\endcsname") {
+                    return e + rel + "\\endcsname".len();
+                }
+                return n;
+            }
+            return e;
+        }
+        p + 1
+    };
+    let skip_env = |start: usize| -> Option<(&str, usize)> {
+        let mut p = skip_hspace(start);
+        if p >= n || bytes[p] != b'{' {
+            return None;
+        }
+        p += 1;
+        let begin = p;
+        while p < n && !matches!(bytes[p], b'}' | b'\n' | b'\r') {
+            p += 1;
+        }
+        if p < n && bytes[p] == b'}' {
+            Some((cleaned[begin..p].trim(), p + 1))
+        } else {
+            None
+        }
+    };
+    const NO_FI: &[&str] = &[
+        "iff", "ifthenelse", "iftoggle", "ifbool", "ifblank", "ifstrempty", "ifstrequal",
+        "ifdef", "ifundef", "ifdefempty", "ifdefvoid", "ifdefmacro", "ifdefparam",
+        "ifdefprefix", "ifdefprotected", "ifdefltxprotect", "ifdefstring", "ifdefstrequal",
+        "ifdefequal", "ifdefcounter", "ifdefdimen", "ifdeflength",
+    ];
+    let mut brace_depth = 0usize;
+    let mut conditionals = 0usize;
+    let mut begun = false;
+    let mut open: Vec<&str> = Vec::new();
+    let mut doc_end: Option<usize> = None;
+    let mut i = 0usize;
+    while i < n {
+        match bytes[i] {
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b'\\' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        let mut end = i + 1;
+        while end < n && is_word(bytes[end]) {
+            end += 1;
+        }
+        if end == i + 1 {
+            i = (i + 2).min(n);
+            continue;
+        }
+        let cmd = &cleaned[i + 1..end];
+        match cmd {
+            "endinput" if brace_depth == 0 && conditionals == 0 => {
+                let mut line_end = end;
+                while line_end < n && !matches!(bytes[line_end], b'\n' | b'\r') {
+                    line_end += 1;
+                }
+                return doc_end.map_or(line_end, |d| d.min(line_end));
+            }
+            "begin" if brace_depth == 0 => {
+                if let Some((env, next)) = skip_env(end) {
+                    if env == "document" {
+                        begun = true;
+                    }
+                    if conditionals == 0 {
+                        open.push(env);
+                    }
+                    i = next;
+                } else {
+                    i = end;
+                }
+            }
+            "end" if brace_depth == 0 => {
+                if let Some((env, next)) = skip_env(end) {
+                    if is_main && env == "document" && begun {
+                        doc_end = Some(next);
+                        let rest = cleaned[next..].split(['\n', '\r']).next().unwrap_or("");
+                        if conditionals == 0 && open == ["document"] && rest.trim().is_empty() {
+                            return next;
+                        }
+                    }
+                    if conditionals == 0 && open != ["document"] && open.last() == Some(&env) {
+                        open.pop();
+                    }
+                    i = next;
+                } else {
+                    i = end;
+                }
+            }
+            "let" => {
+                let mut p = skip_cs_operand(end);
+                p = skip_hspace(p);
+                if p < n && bytes[p] == b'=' {
+                    p += 1;
+                }
+                i = skip_cs_operand(p);
+            }
+            "ifx" => {
+                conditionals += 1;
+                let p = skip_cs_operand(end);
+                i = skip_cs_operand(p);
+            }
+            "ifdefined" => {
+                conditionals += 1;
+                i = skip_cs_operand(end);
+            }
+            "newif" | "string" | "noexpand" | "ifdef" | "ifundef" | "ifdefempty"
+            | "ifdefvoid" | "ifdefmacro" | "ifdefparam" | "ifdefprefix" | "ifdefprotected"
+            | "ifdefltxprotect" | "ifdefstring" | "ifdefstrequal" | "ifdefequal"
+            | "ifdefcounter" | "ifdeflength" | "ifdefdimen" => {
+                i = skip_cs_operand(end);
+            }
+            "fi" => {
+                conditionals = conditionals.saturating_sub(1);
+                i = end;
+            }
+            _ if cmd.starts_with("if") && !NO_FI.contains(&cmd) => {
+                let probe = skip_hspace(end);
+                if bytes.get(probe) != Some(&b'{') {
+                    conditionals += 1;
+                }
+                i = end;
+            }
+            _ => i = end,
+        }
+    }
+    if is_main {
+        doc_end.unwrap_or(n)
+    } else {
+        n
+    }
+}
+
+/// Returns the active (executable) portion of `text`: `\iffalse ... \fi`
+/// branches, comments, and verbatim environments blanked, and everything after
+/// `\end{document}` (on `main`) or top-level `\endinput` truncated.
+fn active_export_source(text: &str, is_main: bool, decl_lines: &[String]) -> String {
+    let after_inactive = blank_inactive_branches(text);
+    let cleaned = blank_inert_with_declarations(&after_inactive, decl_lines);
+    let cutoff = active_export_cutoff(&cleaned, is_main);
+    cleaned[..cutoff].to_string()
+}
+
+/// Parses `fontspec` font-loading commands and `\defaultfontfeatures` in
+/// `source` outside comments/verbatim to return only explicitly referenced
+/// local font files under `Path=` and any macro-containing `Path=` / names (R19M-05).
+fn fontspec_fonts(source: &str, decl_lines: &[String]) -> (Vec<Vec<String>>, Vec<String>) {
+    if !source.contains("Path") && !source.contains("path") {
+        return (Vec::new(), Vec::new());
+    }
+    let cleaned = blank_inert_with_declarations(source, decl_lines);
+    let bytes = cleaned.as_bytes();
+    let n = bytes.len();
+
+    let skip_ws = |p: &mut usize| {
+        while *p < n && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+    let read_group = |p: &mut usize, open: u8, close: u8| -> Option<String> {
+        let mut q = *p;
+        skip_ws(&mut q);
+        if q >= n || bytes[q] != open {
+            return None;
+        }
+        q += 1;
+        let start = q;
+        let mut brace_depth = 0usize;
+        while q < n {
+            let b = bytes[q];
+            if b == b'\\' && q + 1 < n {
+                q += 2;
+                continue;
+            }
+            if open == b'{' {
+                if b == b'{' {
+                    brace_depth += 1;
+                } else if b == b'}' {
+                    if brace_depth == 0 {
+                        *p = q + 1;
+                        return Some(cleaned[start..q].to_string());
+                    }
+                    brace_depth -= 1;
+                }
+            } else if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' && brace_depth > 0 {
+                brace_depth -= 1;
+            } else if b == close && brace_depth == 0 {
+                *p = q + 1;
+                return Some(cleaned[start..q].to_string());
+            }
+            q += 1;
+        }
+        None
+    };
+    let strip_outer_braces = |raw: &str| -> String {
+        let mut s = raw.trim().to_string();
+        while s.starts_with('{') && s.ends_with('}') && s.len() >= 2 {
+            let mut depth = 0usize;
+            let mut wraps_all = true;
+            for (idx, b) in s.bytes().enumerate() {
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 && idx + 1 < s.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+            }
+            if wraps_all {
+                s = s[1..s.len() - 1].trim().to_string();
+            } else {
+                break;
+            }
+        }
+        s
+    };
+    let parse_options = |raw: &str| -> Vec<(String, String)> {
+        let mut items = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0usize;
+        for ch in raw.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    items.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(ch),
+            }
+        }
+        if !cur.is_empty() {
+            items.push(cur);
+        }
+        let mut pairs = Vec::new();
+        for item in items {
+            if let Some((k, v)) = item.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    pairs.push((key, strip_outer_braces(v)));
+                }
+            }
+        }
+        pairs
+    };
+
+    const FONT_CMDS: &[&str] = &[
+        "setmainfont", "setsansfont", "setmonofont", "setromanfont", "setmathfont", "fontspec",
+        "newfontfamily", "renewfontfamily", "providefontfamily",
+        "newfontface", "renewfontface", "providefontface",
+    ];
+    const MACRO_FONT_CMDS: &[&str] = &[
+        "newfontfamily", "renewfontfamily", "providefontfamily",
+        "newfontface", "renewfontface", "providefontface",
+    ];
+    const FONT_EXTS: &[&str] = &["otf", "ttf", "ttc", "otc"];
+
+    let mut default_path: Option<String> = None;
+    let mut default_ext: Option<String> = None;
+    let mut referenced: Vec<Vec<String>> = Vec::new();
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < n && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        if end == i + 1 {
+            i = (i + 2).min(n);
+            continue;
+        }
+        let cmd = &cleaned[i + 1..end];
+        let mut p = end;
+        if bytes.get(p) == Some(&b'*') {
+            p += 1;
+        }
+        if cmd == "defaultfontfeatures" {
+            let target_font = read_group(&mut p, b'[', b']');
+            if let Some(opts_raw) = read_group(&mut p, b'{', b'}') {
+                if target_font.as_deref().map_or(true, |s| s.trim().is_empty()) {
+                    for (k, v) in parse_options(&opts_raw) {
+                        if k == "path" {
+                            default_path = (!v.is_empty()).then_some(v);
+                        } else if k == "extension" {
+                            default_ext = (!v.is_empty()).then_some(v);
+                        }
+                    }
+                }
+                i = p;
+                continue;
+            }
+            i = end;
+            continue;
+        }
+        if !FONT_CMDS.contains(&cmd) {
+            i = end;
+            continue;
+        }
+        if MACRO_FONT_CMDS.contains(&cmd) {
+            skip_ws(&mut p);
+            if bytes.get(p) == Some(&b'{') {
+                let _ = read_group(&mut p, b'{', b'}');
+            } else if bytes.get(p) == Some(&b'\\') {
+                p += 1;
+                while p < n && (bytes[p].is_ascii_alphabetic() || bytes[p] == b'@') {
+                    p += 1;
+                }
+            }
+        }
+        let opts_before = read_group(&mut p, b'[', b']');
+        let Some(font_arg) = read_group(&mut p, b'{', b'}') else {
+            i = end;
+            continue;
+        };
+        let opts_after = read_group(&mut p, b'[', b']');
+        i = p;
+
+        let mut pairs = Vec::new();
+        if let Some(raw) = opts_before {
+            pairs.extend(parse_options(&raw));
+        }
+        if let Some(raw) = opts_after {
+            pairs.extend(parse_options(&raw));
+        }
+        let mut path_opt = default_path.clone();
+        let mut ext_opt = default_ext.clone();
+        let mut has_upright = false;
+        let mut variants = Vec::new();
+        for (k, v) in pairs {
+            if k == "path" {
+                path_opt = (!v.is_empty()).then_some(v);
+            } else if k == "extension" {
+                ext_opt = (!v.is_empty()).then_some(v);
+            } else if k.ends_with("font") && k != "font" && !v.is_empty() {
+                if k == "uprightfont" {
+                    has_upright = true;
+                }
+                variants.push(v);
+            }
+        }
+        let Some(raw_path) = path_opt.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if raw_path.contains(['\\', '#']) {
+            if !unresolved.contains(&raw_path) {
+                unresolved.push(raw_path);
+            }
+            continue;
+        }
+        if raw_path.starts_with('/')
+            || raw_path.starts_with('~')
+            || raw_path.as_bytes().get(1) == Some(&b':')
+        {
+            continue;
+        }
+        let dir = if raw_path.ends_with('/') {
+            raw_path
+        } else {
+            format!("{raw_path}/")
+        };
+        let base_name = strip_outer_braces(&font_arg);
+        let mut names = Vec::new();
+        if !has_upright && !base_name.is_empty() {
+            names.push(base_name.clone());
+        }
+        for v in variants {
+            let expanded = v.replace('*', &base_name);
+            if !expanded.is_empty() && !names.contains(&expanded) {
+                names.push(expanded);
+            }
+        }
+        for name in names {
+            if name.contains(['\\', '#']) {
+                let label = format!("{dir}{name}");
+                if !unresolved.contains(&label) {
+                    unresolved.push(label);
+                }
+                continue;
+            }
+            let has_font_ext = Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| FONT_EXTS.iter().any(|fe| e.eq_ignore_ascii_case(fe)));
+            let candidates = if has_font_ext {
+                vec![format!("{dir}{name}")]
+            } else if let Some(ext) = ext_opt
+                .as_deref()
+                .filter(|e| !e.is_empty() && !e.contains(['\\', '#']))
+            {
+                let dot = if ext.starts_with('.') {
+                    ext.to_string()
+                } else {
+                    format!(".{ext}")
+                };
+                vec![format!("{dir}{name}{dot}"), format!("{dir}{name}")]
+            } else {
+                vec![
+                    format!("{dir}{name}"),
+                    format!("{dir}{name}.otf"),
+                    format!("{dir}{name}.ttf"),
+                    format!("{dir}{name}.ttc"),
+                    format!("{dir}{name}.otc"),
+                ]
+            };
+            referenced.push(candidates);
+        }
+    }
+    (referenced, unresolved)
+}
+
+/// `.aux` files referenced by `xr` / `xr-hyper` / `zref-xr`
+/// `\externaldocument`, `\externalcitedocument`, and `\zexternaldocument` (R19M-09).
+fn external_documents(source: &str, decl_lines: &[String]) -> Vec<String> {
+    if !source.contains("externaldocument") && !source.contains("externalcitedocument") {
+        return Vec::new();
+    }
+    let cleaned = blank_inert_with_declarations(source, decl_lines);
+    let bytes = cleaned.as_bytes();
+    let n = bytes.len();
+    let mut results = Vec::new();
+
+    let skip_ws = |p: &mut usize| {
+        while *p < n && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+    let skip_bracket = |p: &mut usize| -> bool {
+        let mut q = *p;
+        skip_ws(&mut q);
+        if q >= n || bytes[q] != b'[' {
+            return false;
+        }
+        q += 1;
+        let mut depth = 0usize;
+        while q < n {
+            match bytes[q] {
+                b'\\' if q + 1 < n => q += 2,
+                b'{' => {
+                    depth += 1;
+                    q += 1;
+                }
+                b'}' => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    q += 1;
+                }
+                b']' if depth == 0 => {
+                    *p = q + 1;
+                    return true;
+                }
+                _ => q += 1,
+            }
+        }
+        false
+    };
+    let read_braced = |p: &mut usize| -> Option<String> {
+        let mut q = *p;
+        skip_ws(&mut q);
+        if q >= n || bytes[q] != b'{' {
+            return None;
+        }
+        q += 1;
+        let start = q;
+        let mut depth = 1usize;
+        while q < n && depth > 0 {
+            match bytes[q] {
+                b'\\' if q + 1 < n => q += 2,
+                b'{' => {
+                    depth += 1;
+                    q += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        *p = q + 1;
+                        return Some(cleaned[start..q].trim().to_string());
+                    }
+                    q += 1;
+                }
+                _ => q += 1,
+            }
+        }
+        None
+    };
+
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < n && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        if end == i + 1 {
+            i = (i + 2).min(n);
+            continue;
+        }
+        let cmd = &cleaned[i + 1..end];
+        if !matches!(cmd, "externaldocument" | "externalcitedocument" | "zexternaldocument") {
+            i = end;
+            continue;
+        }
+        let mut p = end;
+        if bytes.get(p) == Some(&b'*') {
+            p += 1;
+        }
+        while skip_bracket(&mut p) {}
+        if let Some(raw) = read_braced(&mut p) {
+            if !raw.is_empty()
+                && !raw.contains(['\\', '#'])
+                && !Path::new(&raw).is_absolute()
+            {
+                let aux = if raw.to_ascii_lowercase().ends_with(".aux") {
+                    raw
+                } else {
+                    format!("{raw}.aux")
+                };
+                if !results.contains(&aux) {
+                    results.push(aux);
+                }
+            }
+            let _ = skip_bracket(&mut p);
+            i = p;
+        } else {
+            i = end;
+        }
+    }
+    results
+}
+
 /// Runs `latexpand --keep-comments [--expand-bbl <bbl>] <main>` inside a
 /// private staging directory that holds the `.tex` members of `layout` under
 /// their archive names, with `TEXINPUTS=.` so external files cannot be read.
@@ -1448,16 +2833,138 @@ pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<St
         }
         staged_tex.push((name, bytes));
     }
+
+    // Check R19M-01 (`\endinput`), R19M-02 (non-main `\documentclass`/`\begin{document}`),
+    // R19M-03 (join hazards), and R19M-07 (frame / brace-unsafe `\input`) across inlined sources.
+    let known_tex_names: HashSet<&str> = staged_tex.iter().map(|(name, _)| *name).collect();
+    let tex_by_name: BTreeMap<&str, &str> = staged_tex
+        .iter()
+        .filter_map(|(name, bytes)| Some((*name, std::str::from_utf8(bytes).ok()?)))
+        .collect();
+    let mut scans: BTreeMap<&str, (Vec<StaticTexInclude>, bool, bool)> = BTreeMap::new();
+    for (&name, &text) in &tex_by_name {
+        if name != layout.main_name && layout.unflattened.contains(name) {
+            continue;
+        }
+        let scan = scan_static_tex_includes(text, name == layout.main_name, &decl_lines);
+        if scan.1 {
+            // R19M-01: unsafe `\endinput` outside comments/verbatim.
+            return None;
+        }
+        if name != layout.main_name && scan.2 {
+            // R19M-02: non-main source with `\documentclass` or `\begin{document}`.
+            return None;
+        }
+        scans.insert(name, scan);
+    }
+    fn subtree_has_brace_unsafe<'a>(
+        start: &'a str,
+        main_rel_dir: &Path,
+        known: &HashSet<&'a str>,
+        tex_by_name: &BTreeMap<&'a str, &'a str>,
+        scans: &BTreeMap<&'a str, (Vec<StaticTexInclude>, bool, bool)>,
+        decl_lines: &[String],
+        seen: &mut HashSet<&'a str>,
+    ) -> bool {
+        if !seen.insert(start) {
+            return false;
+        }
+        let Some(&text) = tex_by_name.get(start) else {
+            return false;
+        };
+        if contains_brace_unsafe_content(text, decl_lines) {
+            return true;
+        }
+        if let Some((children, _, _)) = scans.get(start) {
+            for child in children {
+                let Some(next) = resolve_staged_tex_name(&child.target, main_rel_dir, known) else {
+                    return true;
+                };
+                if subtree_has_brace_unsafe(next, main_rel_dir, known, tex_by_name, scans, decl_lines, seen) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    for (includes, _, _) in scans.values() {
+        for inc in includes {
+            // R19M-07: `\input` inside Beamer `frame` or inside braces with verbatim/\verb/blank lines.
+            if inc.in_frame {
+                return None;
+            }
+            if inc.brace_depth > 0 {
+                let Some(target_name) = resolve_staged_tex_name(&inc.target, main_rel_dir, &known_tex_names) else {
+                    return None;
+                };
+                let mut seen = HashSet::new();
+                if subtree_has_brace_unsafe(
+                    target_name,
+                    main_rel_dir,
+                    &known_tex_names,
+                    &tex_by_name,
+                    &scans,
+                    &decl_lines,
+                    &mut seen,
+                ) {
+                    return None;
+                }
+            }
+            if inc.is_input {
+                // R19M-03: control word directly before `\input` merges tokens.
+                if inc.preceded_by_control_word {
+                    return None;
+                }
+                if let Some(target_name) = resolve_staged_tex_name(&inc.target, main_rel_dir, &known_tex_names) {
+                    if let Some(&target_text) = tex_by_name.get(target_name) {
+                        if inc.preceded_by_inline_text {
+                            if target_text.is_empty()
+                                || matches!(target_text.as_bytes().first(), Some(b' ' | b'\t'))
+                            {
+                                return None;
+                            }
+                            let stripped_target = strip_comments_with_declarations(target_text, &decl_lines);
+                            if starts_with_blank_line(&stripped_target) {
+                                return None;
+                            }
+                            if inc.followed_by_joinable
+                                && inc.preceded_by_non_space_inline
+                                && is_comment_only(target_text, &stripped_target)
+                            {
+                                return None;
+                            }
+                        }
+                        if inc.in_body && inc.followed_by_joinable {
+                            let mut seen_join = HashSet::new();
+                            if ends_with_join_hazard_recursive(
+                                target_name,
+                                main_rel_dir,
+                                &known_tex_names,
+                                &tex_by_name,
+                                &decl_lines,
+                                &mut seen_join,
+                            ) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // multibib counts the entries of the main bibliography in `\bibliography`
     // itself. A `.bbl` with a `%` inside a line (an address: BibTeX may put it
     // on the line after its `\href`) is not stripped with the flattened text
     // either (R12M-06).
+    // R19L-40: skip `--expand-bbl` when the class or a package redefines `\bibliography`.
     let percent_in_line = regex::Regex::new(r"(?m)^[ \t]*(?:[^\\%\s]|\\.)(?:[^\\%\r\n]|\\.)*%[ \t]*\S").unwrap();
     let mut bbl = bbl.filter(|bytes| {
         other_bbls.is_empty()
             && !uses_biblatex
             && is_bibtex_bbl(bytes)
             && !percent_in_line.is_match(&String::from_utf8_lossy(bytes))
+            && !redefines_bibliography(layout, &decl_lines, path_env)
     });
     let bibliography = regex::Regex::new(r"\\(?:bibliography|bibselect)\{").unwrap();
     for (name, bytes) in &mut staged_tex {
@@ -1594,12 +3101,22 @@ pub fn bundle_entries(
         if flattened.is_some() && is_tex && !layout.unflattened.contains(name) {
             continue;
         }
-        let member = if is_tex && !decl_lines.is_empty() {
+        let is_main = name == &layout.main_name;
+        let member = if is_tex && (!decl_lines.is_empty() || !is_main) {
             let bytes = read_file(target)
                 .map_err(|e| ExportError::Failed(format!("{name}: {e}")))?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| ExportError::Failed(format!("{name}: not UTF-8 text")))?;
-            Member::Bytes(strip_comments_with_declarations(&text, &decl_lines).into_bytes())
+            let mut stripped = strip_comments_with_declarations(&text, &decl_lines);
+            // R19M-42: a comment-only included `.tex` file must not become 0 bytes (TeX reads 0 bytes as `\par`).
+            if !is_main && stripped.is_empty() && !text.is_empty() {
+                stripped = "%\n".to_string();
+            }
+            if decl_lines.is_empty() && stripped != "%\n" {
+                Member::Tex(target.clone())
+            } else {
+                Member::Bytes(stripped.into_bytes())
+            }
         } else if is_tex {
             Member::Tex(target.clone())
         } else {
@@ -2179,6 +3696,107 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
             inputs.sources.push(path.clone());
         }
         inputs.files.push(path);
+    }
+    // R19M-05 (fontspec `Path=` referenced fonts) & R19M-09 (`xr` `\externaldocument` `.aux`).
+    {
+        let root_canon = std::fs::canonicalize(root)
+            .map(standardize)
+            .unwrap_or_else(|_| standardize(root.to_path_buf()));
+        let main_canon = std::fs::canonicalize(main)
+            .map(standardize)
+            .unwrap_or_else(|_| standardize(main.to_path_buf()));
+        let main_dir = main_canon.parent().unwrap_or(&root_canon);
+        let mut decl_lines = Vec::new();
+        for src in &inputs.sources {
+            if let Ok(bytes) = read_file(src) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let src_canon = std::fs::canonicalize(src)
+                        .map(standardize)
+                        .unwrap_or_else(|_| standardize(src.clone()));
+                    let active_for_decls = active_export_source(text, src_canon == main_canon, &[]);
+                    for line in active_for_decls.lines() {
+                        if [
+                            "\\lstnewenvironment",
+                            "\\DefineVerbatimEnvironment",
+                            "\\RecustomVerbatimEnvironment",
+                            "\\newtcblisting",
+                            "\\renewtcblisting",
+                            "\\NewTCBListing",
+                            "\\RenewTCBListing",
+                            "\\ProvideTCBListing",
+                            "\\DeclareTCBListing",
+                            "\\newminted",
+                        ]
+                        .iter()
+                        .any(|cmd| line.contains(cmd))
+                        {
+                            decl_lines.push(line.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut existing_canon: HashSet<PathBuf> = inputs
+            .files
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).map(standardize).ok())
+            .collect();
+        let sources_snapshot = inputs.sources.clone();
+        for src in &sources_snapshot {
+            let Ok(bytes) = read_file(src) else { continue };
+            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+            let src_canon = std::fs::canonicalize(src)
+                .map(standardize)
+                .unwrap_or_else(|_| standardize(src.clone()));
+            let active = active_export_source(text, src_canon == main_canon, &decl_lines);
+            let (font_refs, font_unresolved) = fontspec_fonts(&active, &decl_lines);
+            for candidates in font_refs {
+                let mut found = None;
+                for cand in &candidates {
+                    let path = crate::workspace_ops::lexical_normalize(&main_dir.join(cand));
+                    if let Ok(canon) = std::fs::canonicalize(&path).map(standardize) {
+                        if canon.is_file() && canon.starts_with(&root_canon) {
+                            found = Some((path, canon));
+                            break;
+                        }
+                    }
+                }
+                if let Some((path, canon)) = found {
+                    if existing_canon.insert(canon) {
+                        inputs.files.push(path);
+                    }
+                } else if let Some(label) = candidates.first() {
+                    if !inputs.missing_figures.contains(label) {
+                        inputs.missing_figures.push(label.clone());
+                    }
+                }
+            }
+            for label in font_unresolved {
+                if !inputs.missing_figures.contains(&label) {
+                    inputs.missing_figures.push(label);
+                }
+            }
+            let src_dir = src.parent().unwrap_or(main_dir);
+            for aux_name in external_documents(&active, &decl_lines) {
+                let mut found = None;
+                for dir in [main_dir, src_dir] {
+                    let path = crate::workspace_ops::lexical_normalize(&dir.join(&aux_name));
+                    if let Ok(canon) = std::fs::canonicalize(&path).map(standardize) {
+                        if canon.is_file() && canon.starts_with(&root_canon) {
+                            found = Some((path, canon));
+                            break;
+                        }
+                    }
+                }
+                if let Some((path, canon)) = found {
+                    if existing_canon.insert(canon) {
+                        inputs.files.push(path);
+                    }
+                } else if !inputs.missing_figures.contains(&aux_name) {
+                    inputs.missing_figures.push(aux_name);
+                }
+            }
+        }
     }
     let env = build_core::augmented_environment(&std::collections::HashMap::new());
     let path_env = env

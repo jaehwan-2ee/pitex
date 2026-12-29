@@ -318,7 +318,7 @@ struct TeXProjectResolver {
         pattern: #"\\documentclass\s*\[([^\]]+)\]\s*\{subfiles\}"#
     )
     private static let subfileRegex = try? NSRegularExpression(
-        pattern: #"\\subfile\s*\{([^}]+)\}"#
+        pattern: #"\\subfile(?:include)?\s*\{([^}]+)\}"#
     )
     private static let inputIfFileExistsRegex = try? NSRegularExpression(
         pattern: #"\\InputIfFileExists\*?\s*\{([^}]+)\}"#
@@ -565,7 +565,7 @@ struct TeXProjectResolver {
                         parsed = Self.parseFileInfo(file: file, text: String(decoding: bytes, as: UTF8.self), verbatimEnvironments: declaredVerbatim)
                     }
                 }
-                sources.append((file, lookup, parsed, example != nil))
+                sources.append((file, directories, parsed, example != nil))
                 guard let info = parsed else { continue }
                 let declarations = SubmissionBundle.blankingLiteralsAndVerbatim(
                     SubmissionBundle.stripComments(info.snapshot.source, verbatimEnvironments: declaredVerbatim),
@@ -708,12 +708,49 @@ struct TeXProjectResolver {
                 case .inherited where file == main && !isExample: [[]]
                 case .inherited, .unknown: graphicsPaths
                 }
-                let targets = graphicFiles(graphic.name, base: base, graphicsPaths: lists, directories: directories)
+                // R19M-24: search chapter folder only after main dir and `\graphicspath` entries fail.
+                let targets = graphicFiles(
+                    graphic.name,
+                    base: base,
+                    graphicsPaths: lists,
+                    directories: directories,
+                    fallbackDirectory: canonical(file).deletingLastPathComponent()
+                )
                 if !targets.isEmpty {
                     targets.forEach(push)
                 } else if !missing.contains(graphic.name),
                           !(isStyle && (graphic.name.contains("#") || graphic.name.contains("\\"))) {
                     missing.append(graphic.name)
+                }
+            }
+            // R19M-05: bundle only explicitly referenced local `fontspec` `Path=` font files.
+            let fontspec = SubmissionBundle.fontspecFonts(in: info.snapshot.source, verbatimEnvironments: declaredVerbatim)
+            for candidates in fontspec.referenced {
+                var foundFont: URL? = nil
+                for candidate in candidates {
+                    if let target = namedTarget(candidate, ext: (candidate as NSString).pathExtension, in: [base]),
+                       canonical(target).path.hasPrefix(rootPath) {
+                        foundFont = target
+                        break
+                    }
+                }
+                if let foundFont {
+                    push(foundFont)
+                } else if let label = candidates.first, !missing.contains(label) {
+                    missing.append(label)
+                }
+            }
+            for unresolvedFont in fontspec.unresolved where !missing.contains(unresolvedFont) {
+                missing.append(unresolvedFont)
+            }
+            // R19M-09: bundle `xr` `\externaldocument` `.aux` files (or report missing).
+            let lookupDirs = directories + [canonical(file).deletingLastPathComponent()]
+            for auxName in SubmissionBundle.externalDocuments(in: info.snapshot.source, verbatimEnvironments: declaredVerbatim) {
+                if let target = namedTarget(auxName, ext: "aux", in: lookupDirs),
+                   canonical(target).path.hasPrefix(rootPath) {
+                    push(target)
+                } else if !missing.contains(auxName) {
+                    missing.append(auxName)
                 }
             }
         }
@@ -753,31 +790,51 @@ struct TeXProjectResolver {
         case .inherited where isMain: [String]()
         case .inherited, .unknown: mainGraphicsPath
         }
+        // R19M-24: search chapter folder only after main dir and `\graphicspath` entries fail.
         return graphicFiles(graphic.name, base: base, graphicsPaths: [list],
-                            directories: [file.deletingLastPathComponent()]).first.map { canonical($0) }
+                            directories: [], fallbackDirectory: file.deletingLastPathComponent()).first.map { canonical($0) }
     }
 
     /// The files TeX may read for `\includegraphics{name}` with the main
     /// document in `base`, in TeX's order (`TeXLookupOrder`), under the name it
     /// reads them by: a link keeps its own name, which a flattened paper
-    /// still uses. `directories` (import paths, the including file's folder)
-    /// are passed via `searchPrefixes` so they are searched before `base` and
-    /// `\graphicspath` entries.
-    private func graphicFiles(_ name: String, base: URL, graphicsPaths: [[String]], directories: [URL]) -> [URL] {
-        let prefixes = directories.filter { $0.standardizedFileURL != base.standardizedFileURL }.map { directory in
+    /// still uses. `directories` (import paths) are passed via `searchPrefixes`
+    /// so they are searched before `base` and `\graphicspath` entries;
+    /// `fallbackDirectory` (the chapter's own folder) is checked only after
+    /// main dir and `\graphicspath` entries fail (R19M-24).
+    private func graphicFiles(
+        _ name: String, base: URL, graphicsPaths: [[String]], directories: [URL], fallbackDirectory: URL? = nil
+    ) -> [URL] {
+        func relativePrefix(_ directory: URL) -> String {
             let from = base.standardizedFileURL.pathComponents
             let to = directory.standardizedFileURL.pathComponents
             let common = zip(from, to).prefix { $0 == $1 }.count
             return (Array(repeating: "..", count: from.count - common) + to.dropFirst(common)).map { $0 + "/" }.joined()
         }
+        let prefixes = directories.filter { $0.standardizedFileURL != base.standardizedFileURL }.map(relativePrefix)
         var seen = Set<String>()
         let unique = prefixes.filter { seen.insert($0).inserted }
+        let mainDirPath = String(base.standardizedFileURL.path.dropFirst())
+        let fileName = Self.fileName(name)
         // Paths relative to `/`, the root TeXLookupOrder keeps candidates under.
-        return SubmissionBundle.graphicFiles(
-            Self.fileName(name),
-            mainDirectory: String(base.standardizedFileURL.path.dropFirst()),
+        let primary = SubmissionBundle.graphicFiles(
+            fileName,
+            mainDirectory: mainDirPath,
             graphicsPaths: graphicsPaths,
             searchPrefixes: unique,
+            exists: { Self.isReadableFile(URL(fileURLWithPath: "/" + $0)) }
+        ).map { URL(fileURLWithPath: "/" + $0) }
+        if !primary.isEmpty { return primary }
+        guard let fallback = fallbackDirectory?.standardizedFileURL,
+              fallback != base.standardizedFileURL,
+              !directories.contains(where: { $0.standardizedFileURL == fallback }) else {
+            return primary
+        }
+        return SubmissionBundle.graphicFiles(
+            fileName,
+            mainDirectory: String(fallback.path.dropFirst()),
+            graphicsPaths: [[]],
+            searchPrefixes: [],
             exists: { Self.isReadableFile(URL(fileURLWithPath: "/" + $0)) }
         ).map { URL(fileURLWithPath: "/" + $0) }
     }
@@ -963,7 +1020,35 @@ struct TeXProjectResolver {
             snapshots.append(parsed)
         }
         guard let index = try? ProjectLanguageIndex(snapshots: snapshots) else { return nil }
+        // R19M-25: when any include in the root tree cannot be statically resolved
+        // (macro-driven includes, `\input@path`, `\foreach`, unresolved `\import`, etc.),
+        // mark `isProject` false so missing-label/citation diagnostics are suppressed
+        // without touching `PitexApp.swift`.
+        if isProject, hasUnresolvedOrDynamicIncludes(in: files, main: root) {
+            isProject = false
+        }
         return (index, root.path, isProject)
+    }
+
+    /// True when any `.tex` file in `files` has an active include whose target
+    /// cannot be statically resolved (e.g. via `\input@path`, an invoked reader
+    /// macro, `\foreach`, or unresolved `\import`) (R19M-25).
+    private mutating func hasUnresolvedOrDynamicIncludes(in files: [URL], main: URL) -> Bool {
+        let base = main.deletingLastPathComponent()
+        let fileSet = Set(files)
+        var resolvedFiles: [URL] = []
+        var sources: [(text: String, isMain: Bool, inactiveBranches: [Range<Int>])] = []
+        for file in files {
+            guard let info = fileInfo(file) else { continue }
+            resolvedFiles.append(file)
+            sources.append((info.snapshot.source, file == main, info.snapshot.inactiveBranches))
+        }
+        return SubmissionBundle.hasUnresolvedOrDynamicIncludes(sources: sources) { idx, target in
+            guard let hit = linkTarget(of: target, ext: "tex", in: resolvedFiles[idx], base: base) else {
+                return false
+            }
+            return fileSet.contains(hit)
+        }
     }
 
     /// Prose words over `main` (else `active`) and the .tex files it reaches
