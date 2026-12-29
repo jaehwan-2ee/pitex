@@ -1030,108 +1030,25 @@ struct TeXProjectResolver {
         return (index, root.path, isProject)
     }
 
-    private static let dynamicIncludeRegex = try? NSRegularExpression(
-        pattern: #"\\(?:(?:sub)?(?:import|includefrom|inputfrom)\*?\s*\{([^}]*)\}\s*\{([^}]*)\}|(?:input|include|subfile|subfileinclude)\b\*?\s*(?:\{([^}]*)\}|([^\s{}%]+)))"#
-    )
-    private static let macroDefRegex = try? NSRegularExpression(
-        pattern: #"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|(?:New|Renew|Provide|Declare)DocumentCommand|[egx]?def)\b\*?\s*(?:\{\s*)?\\([A-Za-z@]+)(?:\s*\})?(?:\s*\[(?:[^\[\]{}]|\{[^{}]*\})*\])*"#
-    )
-
     /// True when any `.tex` file in `files` has an active include whose target
-    /// cannot be statically resolved (e.g. via `\input@path`, a invoked reader
-    /// macro, `\foreach`, or macro-containing `\import`) (R19M-25).
+    /// cannot be statically resolved (e.g. via `\input@path`, an invoked reader
+    /// macro, `\foreach`, or unresolved `\import`) (R19M-25).
     private mutating func hasUnresolvedOrDynamicIncludes(in files: [URL], main: URL) -> Bool {
         let base = main.deletingLastPathComponent()
-        var activeTexts: [(file: URL, text: String)] = []
+        let fileSet = Set(files)
+        var resolvedFiles: [URL] = []
+        var sources: [(text: String, isMain: Bool, inactiveBranches: [Range<Int>])] = []
         for file in files {
             guard let info = fileInfo(file) else { continue }
-            var bytes = Array(info.snapshot.source.utf8)
-            for range in info.snapshot.inactiveBranches.reversed() where range.upperBound <= bytes.count {
-                bytes.removeSubrange(range)
+            resolvedFiles.append(file)
+            sources.append((info.snapshot.source, file == main, info.snapshot.inactiveBranches))
+        }
+        return SubmissionBundle.hasUnresolvedOrDynamicIncludes(sources: sources) { idx, target in
+            guard let hit = linkTarget(of: target, ext: "tex", in: resolvedFiles[idx], base: base) else {
+                return false
             }
-            let active = SubmissionBundle.blankingLiteralsAndVerbatim(
-                SubmissionBundle.stripComments(String(decoding: bytes, as: UTF8.self))
-            )
-            activeTexts.append((file, active))
+            return fileSet.contains(hit)
         }
-        let allActive = activeTexts.map(\.text).joined(separator: "\n")
-
-        func enclosingMacroName(in text: String, at offset: Int) -> String? {
-            guard let macroDefRegex = Self.macroDefRegex else { return nil }
-            let bytes = Array(text.utf8)
-            let prefix = String(decoding: bytes.prefix(offset), as: UTF8.self)
-            let ns = prefix as NSString
-            var holder: String? = nil
-            for match in macroDefRegex.matches(in: prefix, range: NSRange(location: 0, length: ns.length)) {
-                let name = ns.substring(with: match.range(at: 1))
-                var p = prefix.utf8.distance(from: prefix.startIndex, to: Range(match.range, in: prefix)!.upperBound)
-                while p < bytes.count, bytes[p] != 0x7B { p += 1 }
-                guard p < bytes.count, bytes[p] == 0x7B else { continue }
-                let bodyStart = p + 1
-                var depth = 1
-                p += 1
-                while p < bytes.count, depth > 0 {
-                    if bytes[p] == 0x5C { p += 2; continue }
-                    if bytes[p] == 0x7B { depth += 1 }
-                    else if bytes[p] == 0x7D { depth -= 1 }
-                    p += 1
-                }
-                if depth == 0, offset >= bodyStart, offset < p {
-                    holder = name
-                }
-            }
-            return holder
-        }
-
-        func macroIsInvoked(_ name: String) -> Bool {
-            guard let useRegex = try? NSRegularExpression(pattern: #"\\"# + NSRegularExpression.escapedPattern(for: name) + #"(?![A-Za-z@])"#) else {
-                return true
-            }
-            let defHead = #"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|(?:New|Renew|Provide|Declare)DocumentCommand|[egx]?def)\b\*?\s*(?:\{\s*)?\\"#
-                + NSRegularExpression.escapedPattern(for: name) + #"(?![A-Za-z@])"#
-            let defRegex = try? NSRegularExpression(pattern: defHead)
-            let ns = allActive as NSString
-            let full = NSRange(location: 0, length: ns.length)
-            let defCount = defRegex?.numberOfMatches(in: allActive, range: full) ?? 0
-            let useCount = useRegex.numberOfMatches(in: allActive, range: full)
-            return useCount > defCount
-        }
-
-        func stem(_ name: String) -> String {
-            name.lowercased().hasSuffix(".tex") ? String(name.dropLast(4)) : name
-        }
-
-        for (file, active) in activeTexts {
-            guard let dynamicIncludeRegex = Self.dynamicIncludeRegex else { continue }
-            let optional = Set(SubmissionBundle.references(in: active).conditionals.map(stem))
-            let ns = active as NSString
-            for match in dynamicIncludeRegex.matches(in: active, range: NSRange(location: 0, length: ns.length)) {
-                let rawRange = Range(match.range, in: active)!
-                let offset = active.utf8.distance(from: active.startIndex, to: rawRange.lowerBound)
-                let target: String
-                if match.range(at: 1).location != NSNotFound {
-                    let dir = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let name = ns.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
-                    target = dir.isEmpty || dir.hasSuffix("/") ? dir + name : dir + "/" + name
-                } else {
-                    let idx = match.range(at: 3).location != NSNotFound ? 3 : 4
-                    target = ns.substring(with: match.range(at: idx)).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                guard !target.isEmpty else { continue }
-                if target.contains("\\") || target.contains("#") {
-                    if let macro = enclosingMacroName(in: active, at: offset) {
-                        if macroIsInvoked(macro) { return true }
-                    } else {
-                        return true
-                    }
-                    continue
-                }
-                if !optional.contains(stem(target)), linkTarget(of: target, ext: "tex", in: file, base: base) == nil {
-                    return true
-                }
-            }
-        }
-        return false
     }
 
     /// Prose words over `main` (else `active`) and the .tex files it reaches

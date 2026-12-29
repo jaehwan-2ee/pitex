@@ -2214,4 +2214,98 @@ final class SubmissionBundleTests: XCTestCase {
             XCTAssertEqual(error as? SubmissionBundle.CaseCollisionError, SubmissionBundle.CaseCollisionError(collisions: [["Figs", "figs"]]))
         }
     }
+
+    func testRound19Stage3DynamicIncludeExclusionsUnicodeCollisionsAndJoinEdges() throws {
+        // BLOCK-1 (R19M-25): standard non-label inputs, `\let\oldinput\input`, post-`\end{document}`,
+        // unused reader macros, and cross-file custom verbatim blocks must NOT trigger fallback.
+        let benignCases: [(String, [(String, Bool)])] = [
+            ("glyphtounicode", [("\\documentclass{article}\n\\input{glyphtounicode}\n\\pdfgentounicode=1\n\\begin{document}\nSee \\ref{sec:typo}.\n\\end{document}\n", true)]),
+            ("input_main_bbl", [("\\documentclass{article}\n\\begin{document}\n\\input{main.bbl}\nSee \\ref{sec:typo}.\n\\end{document}\n", true)]),
+            ("input_jobname_bbl", [("\\documentclass{article}\n\\begin{document}\n\\input{\\jobname.bbl}\nSee \\ref{sec:typo}.\n\\end{document}\n", true)]),
+            ("input_pdf_tex_and_pgf", [("\\documentclass{article}\n\\begin{document}\n\\input{diagram.pdf_tex}\n\\input{plot.pgf}\n\\input{fig.eps_tex}\n\\end{document}\n", true)]),
+            ("let_oldinput_newline", [("\\documentclass{article}\n\\let\\oldinput\\input\n\\begin{document}\nSee \\ref{sec:typo}.\n\\end{document}\n", true)]),
+            ("let_oldinput_eq_same_line", [("\\documentclass{article}\n\\let\\oldinput=\\input \\ifx\\input\\undefined\\fi \\string\\input \\noexpand\\input\n\\begin{document}\nSee \\ref{sec:typo}.\n\\end{document}\n", true)]),
+            ("after_end_document", [("\\documentclass{article}\n\\begin{document}\nSee \\ref{sec:typo}.\n\\end{document}\n\\input{removed_chapter}\n", true)]),
+            ("unused_newcommand_reader", [("\\documentclass{article}\n\\newcommand{\\chap}[1]{\\input{chapters/#1}}\n\\begin{document}\nSee \\ref{sec:typo}.\n\\end{document}\n", true)]),
+            ("unused_newdocumentcommand_reader", [("\\documentclass{article}\n\\NewDocumentCommand{\\chap}{m}{\\input{chapters/#1}}\n\\begin{document}\nSee \\ref{sec:typo}.\n\\end{document}\n", true)]),
+            ("optional_iffileexists", [("\\documentclass{article}\n\\begin{document}\n\\IfFileExists{opt.tex}{\\input{opt.tex}}{}\n\\end{document}\n", true)]),
+            ("cross_file_custom_verbatim", [
+                ("\\documentclass{article}\n\\input{preamble}\n\\begin{document}\n\\begin{mycode}\n\\input{fake_example}\n\\end{mycode}\n\\end{document}\n", true),
+                ("\\DefineVerbatimEnvironment{mycode}{Verbatim}{}\n", false),
+            ]),
+        ]
+        for (label, docs) in benignCases {
+            let sources = docs.map { (text: $0.0, isMain: $0.1, inactiveBranches: [Range<Int>]()) }
+            let result = SubmissionBundle.hasUnresolvedOrDynamicIncludes(sources: sources) { _, target in
+                target == "preamble"
+            }
+            XCTAssertFalse(result, "benign case \(label) must keep isProject=true")
+        }
+
+        // BLOCK-1 positive cases: genuine dynamic/unresolved includes MUST return true.
+        let dynamicCases: [(String, String)] = [
+            ("invoked_newcommand_reader", "\\documentclass{article}\n\\newcommand{\\chap}[1]{\\input{chapters/#1}}\n\\begin{document}\n\\chap{intro}\n\\end{document}\n"),
+            ("invoked_newdocumentcommand_reader", "\\documentclass{article}\n\\NewDocumentCommand{\\chap}{m}{\\input{chapters/#1}}\n\\begin{document}\n\\chap{intro}\n\\end{document}\n"),
+            ("input_at_path", "\\documentclass{article}\n\\makeatletter\\def\\input@path{{sections/}}\\makeatother\n\\begin{document}\n\\input{intro}\n\\end{document}\n"),
+            ("foreach_dynamic_input", "\\documentclass{article}\n\\begin{document}\n\\foreach \\x in {a,b}{\\input{\\x}}\n\\end{document}\n"),
+            ("unresolved_subfileinclude", "\\documentclass{article}\n\\begin{document}\n\\subfileinclude{missing_chap}\n\\end{document}\n"),
+        ]
+        for (label, text) in dynamicCases {
+            let result = SubmissionBundle.hasUnresolvedOrDynamicIncludes(
+                sources: [(text: text, isMain: true, inactiveBranches: [])]
+            ) { _, _ in false }
+            XCTAssertTrue(result, "dynamic case \(label) must set isProject=false")
+        }
+
+        // DEF-1 (MS-01): Unicode NFC vs NFD directory spellings collide on APFS.
+        let nfc = "Caf\u{00E9}/a.pdf"
+        let nfd = "Cafe\u{0301}/b.pdf"
+        let collisions = SubmissionBundle.caseCollidingDirectorySpellings(in: [nfc, nfd, "main.tex"])
+        XCTAssertEqual(collisions.count, 1, "NFC/NFD collision must be detected: \(collisions)")
+        XCTAssertEqual(collisions.first?.map { Array($0.utf8) }, [Array("Cafe\u{0301}".utf8), Array("Caf\u{00E9}".utf8)])
+        XCTAssertEqual(SubmissionBundle.caseCollidingDirectorySpellings(in: ["Caf\u{00E9}/a.pdf", "Caf\u{00E9}/b.pdf"]), [])
+
+        // DEF-2 (R19M-03): remaining join-hazard edges disable flattening.
+        func project(_ files: [(String, String)]) throws -> URL {
+            let root = try fixture()
+            for (rel, content) in files {
+                let url = root.appendingPathComponent(rel)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try content.write(to: url, atomically: true, encoding: .utf8)
+            }
+            return root
+        }
+        let joinEdgeCases: [(String, [(String, String)])] = [
+            ("comment_only_inline", [
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nBefore\\input{part} after.\n\\end{document}\n"),
+                ("part.tex", "% only comment\n"),
+            ]),
+            ("transitive_trailing_percent", [
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nAccuracy is \\input{a} on the test set.\n\\end{document}\n"),
+                ("a.tex", "\\input{b}\n"),
+                ("b.tex", "93.2%"),
+            ]),
+            ("inline_empty", [
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\everypar{[P]}Before \\input{empty} after.\n\\end{document}\n"),
+                ("empty.tex", ""),
+            ]),
+            ("inline_leading_blank", [
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nBefore \\input{lead} after.\n\\end{document}\n"),
+                ("lead.tex", "\nHello.\n"),
+            ]),
+            ("braced_empty", [
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\textbf{\\input{empty}}\n\\end{document}\n"),
+                ("empty.tex", ""),
+            ]),
+        ]
+        for (label, files) in joinEdgeCases {
+            let root = try project(files)
+            let bin = try fakeLatexpand("cat main.tex", in: root)
+            let urls = files.map { root.appendingPathComponent($0.0) }
+            XCTAssertNil(
+                SubmissionBundle.flatten(root: root, main: urls[0], files: urls, bbl: nil, path: bin),
+                "DEF-2 case \(label) must disable flattening"
+            )
+        }
+    }
 }

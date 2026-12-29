@@ -3400,3 +3400,100 @@ fn r19_export_fontspec_xr_comment_only_listings_and_curve_bibliography() {
         );
     }
 }
+
+#[test]
+fn r19_stage3_export_ignores_inactive_and_post_end_document_fonts_and_xr_and_guards_joins() {
+    // BLOCK-2a: fontspec and xr references behind `\end{document}` must neither ship nor report missing.
+    let (dir, main) = project(
+        "r19-s3-after-end",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\begin{document}\nPublic.\n\\end{document}\n\\setmainfont{Secret.otf}[Path=fonts/]\n\\setmainfont{MissingOld.otf}[Path=fonts/]\n\\externaldocument{secret}\n\\externaldocument{missingold}\n",
+            ),
+            ("fonts/Secret.otf", "SECRET-FONT"),
+            ("secret.aux", "\\relax\n\\newlabel{sec:priv}{{1}{1}}\n"),
+        ],
+    );
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(report.missing_figures.is_empty(), "dead post-end refs leaked into missing: {report:?}");
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(read.keys().cloned().collect::<Vec<_>>(), vec!["main.tex".to_string()]);
+
+    // BLOCK-2b: fontspec, `\defaultfontfeatures`, and xr inside `\iffalse ... \fi` must neither leak nor corrupt active `Path=`.
+    let (dir, main) = project(
+        "r19-s3-iffalse",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\usepackage{fontspec}\n\\usepackage{xr}\n\\iffalse\n\\defaultfontfeatures{Path=old/}\n\\setmainfont{Secret.otf}[Path=fonts/]\n\\setmainfont{MissingOld.otf}[Path=fonts/]\n\\externaldocument{secret}\n\\externaldocument{missingold}\n\\fi\n\\setmainfont{Active.otf}[Path=live/]\n\\begin{document}\nPublic.\n\\end{document}\n",
+            ),
+            ("fonts/Secret.otf", "SECRET-FONT"),
+            ("old/Active.otf", "OLD-FONT"),
+            ("live/Active.otf", "LIVE-FONT"),
+            ("secret.aux", "\\relax\n\\newlabel{sec:priv}{{1}{1}}\n"),
+        ],
+    );
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(report.missing_figures.is_empty(), "iffalse refs leaked into missing: {report:?}");
+    let Some(read) = read_zip(&zip) else { return };
+    let keys: Vec<_> = read.keys().cloned().collect();
+    assert_eq!(keys, vec!["live/Active.otf".to_string(), "main.tex".to_string()]);
+
+    // DEF-2: remaining R19M-03 join-hazard edge cases disable flattening and match pdflatex output.
+    for (tag, files) in [
+        (
+            "r19-s3-comment-inline",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nBefore\\input{part} after.\n\\end{document}\n"),
+                ("part.tex", "% only comment\n"),
+            ],
+        ),
+        (
+            "r19-s3-transitive-percent",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nAccuracy is \\input{a} on the test set.\n\\end{document}\n"),
+                ("a.tex", "\\input{b}\n"),
+                ("b.tex", "93.2%"),
+            ],
+        ),
+        (
+            "r19-s3-inline-empty",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\everypar{[P]}Before \\input{empty} after.\n\\end{document}\n"),
+                ("empty.tex", ""),
+            ],
+        ),
+        (
+            "r19-s3-inline-leading-blank",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nBefore \\input{lead} after.\n\\end{document}\n"),
+                ("lead.tex", "\nHello.\n"),
+            ],
+        ),
+    ] {
+        let (dir, main) = project(tag, &files);
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(!report.latexpand, "{tag} must disable flattening");
+        let Some(read) = read_zip(&zip) else { return };
+        if run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "-halt-on-error", "main.tex"]).is_some() {
+            let paper = pdf_text(&dir.0.join("main.pdf"));
+            assert_eq!(compiled_text(&read).unwrap(), paper, "{tag}");
+        }
+    }
+
+    // DEF-2 braced empty file also disables flattening.
+    let (dir, main) = project(
+        "r19-s3-braced-empty",
+        &[
+            ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\textbf{\\input{empty}}\n\\end{document}\n"),
+            ("empty.tex", ""),
+        ],
+    );
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(!report.latexpand, "braced empty file must disable flattening");
+}

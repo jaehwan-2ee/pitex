@@ -57,9 +57,10 @@ public enum SubmissionBundle {
     }
 
     /// Groups of distinct directory spellings in `paths` that collide under
-    /// APFS case- and normalization-insensitive matching (e.g. `["Figs", "figs"]`).
+    /// APFS case- and normalization-insensitive matching (e.g. `["Figs", "figs"]`
+    /// or NFC vs NFD Unicode spellings).
     public static func caseCollidingDirectorySpellings(in paths: [String]) -> [[String]] {
-        var byFolded: [String: Set<String>] = [:]
+        var byFolded: [String: [[UInt8]: String]] = [:]
         for path in paths {
             let parts = path.split(separator: "/")
             guard parts.count > 1 else { continue }
@@ -67,13 +68,16 @@ public enum SubmissionBundle {
             for dir in parts.dropLast() {
                 prefix = prefix.isEmpty ? String(dir) : prefix + "/" + dir
                 let folded = prefix.precomposedStringWithCanonicalMapping.lowercased()
-                byFolded[folded, default: []].insert(prefix)
+                let rawBytes = Array(prefix.utf8)
+                byFolded[folded, default: [:]][rawBytes] = prefix
             }
         }
         return byFolded.values
             .filter { $0.count > 1 }
-            .map { $0.sorted() }
-            .sorted { ($0.first ?? "") < ($1.first ?? "") }
+            .map { $0.sorted { $0.key.lexicographicallyPrecedes($1.key) }.map(\.value) }
+            .sorted {
+                Array(($0.first ?? "").utf8).lexicographicallyPrecedes(Array(($1.first ?? "").utf8))
+            }
     }
 
     /// What TeX itself writes, and the index and bibliography logs.
@@ -2382,6 +2386,439 @@ public enum SubmissionBundle {
         return false
     }
 
+    /// True when any active source in `sources` has an include whose target
+    /// cannot be statically resolved (e.g. invoked reader macro, `\input@path`,
+    /// `\foreach`, unresolved `\import`/`\subfileinclude`), excluding TeX-tree,
+    /// generated `.bbl`, and drawing wrapper inputs that hold no labels, as well
+    /// as non-executing control-sequence references (`\let\oldinput\input`,
+    /// `\ifx`, `\ifdefined`, `\string`, `\noexpand`) and text after `\end{document}`
+    /// (R19M-25).
+    public static func hasUnresolvedOrDynamicIncludes(
+        sources: [(text: String, isMain: Bool, inactiveBranches: [Range<Int>])],
+        resolves: (Int, String) -> Bool
+    ) -> Bool {
+        func stripInactive(_ text: String, branches: [Range<Int>]) -> String {
+            guard !branches.isEmpty else { return text }
+            var bytes = Array(text.utf8)
+            for range in branches.reversed() where range.upperBound <= bytes.count {
+                bytes.removeSubrange(range)
+            }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
+        // Collect project-wide custom verbatim declarations across active sources first.
+        var declaredVerbatim: Set<String> = []
+        let afterInactive = sources.map { stripInactive($0.text, branches: $0.inactiveBranches) }
+        for text in afterInactive {
+            let cleaned = blankingLiteralsAndVerbatim(stripComments(text))
+            declaredVerbatim.formUnion(declaredVerbatimEnvironments(in: cleaned))
+        }
+
+        // Strip post-`\end{document}` ranges on main, then strip comments and verbatim spans.
+        var activeTexts: [String] = []
+        var optionals: [Set<String>] = []
+        func stem(_ name: String) -> String {
+            name.lowercased().hasSuffix(".tex") ? String(name.dropLast(4)) : name
+        }
+        for (idx, text) in afterInactive.enumerated() {
+            var live = text
+            let unread = unreadRanges(
+                in: live,
+                isMain: sources[idx].isMain,
+                verbatimEnvironments: declaredVerbatim,
+                tested: { _ in .unknown }
+            )
+            if !unread.isEmpty {
+                var bytes = Array(live.utf8)
+                for range in unread.reversed() where range.upperBound <= bytes.count {
+                    bytes.removeSubrange(range)
+                }
+                live = String(decoding: bytes, as: UTF8.self)
+            }
+            let active = blankingLiteralsAndVerbatim(
+                stripComments(live, verbatimEnvironments: declaredVerbatim),
+                verbatimEnvironments: declaredVerbatim
+            )
+            activeTexts.append(active)
+            optionals.append(Set(references(in: active, verbatimEnvironments: declaredVerbatim).conditionals.map(stem)))
+        }
+
+        // Mirrors Rust `holds_no_label`: TeX-tree helpers, generated `.bbl`, and drawing wrappers.
+        func holdsNoLabel(_ target: String) -> Bool {
+            let trimmed = target.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            let baseName = (trimmed as NSString).lastPathComponent.lowercased()
+            return baseName.hasPrefix("glyphtounicode")
+                || baseName.hasSuffix(".bbl")
+                || baseName.hasSuffix(".pdf_tex")
+                || baseName.hasSuffix(".pgf")
+                || baseName.hasSuffix(".eps_tex")
+                || baseName.hasSuffix(".pstex_t")
+                || baseName.hasSuffix(".pspdftex")
+        }
+
+        func isWord(_ b: UInt8) -> Bool {
+            (0x41...0x5A).contains(b) || (0x61...0x7A).contains(b) || b == 0x40
+        }
+
+        let macroDefCmds: Set<String> = [
+            "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand",
+            "NewDocumentCommand", "RenewDocumentCommand", "ProvideDocumentCommand", "DeclareDocumentCommand",
+            "def", "edef", "gdef", "xdef",
+        ]
+        let docCmds: Set<String> = [
+            "NewDocumentCommand", "RenewDocumentCommand", "ProvideDocumentCommand", "DeclareDocumentCommand",
+        ]
+        let importCmds: Set<String> = [
+            "import", "subimport", "includefrom", "subincludefrom", "inputfrom", "subinputfrom",
+        ]
+        let bracedIncludeCmds: Set<String> = ["include", "subfile", "subfileinclude"]
+        let nameOnlyOneArg: Set<String> = [
+            "newif", "string", "noexpand", "meaning", "show",
+            "ifdef", "ifundef", "ifdefempty", "ifdefvoid", "ifdefmacro", "ifdefparam",
+            "ifdefprefix", "ifdefprotected", "ifdefltxprotect", "ifdefstring", "ifdefstrequal",
+            "ifdefequal", "ifdefcounter", "ifdeflength", "ifdefdimen",
+        ]
+        let noFiConditionals: Set<String> = [
+            "iff", "ifthenelse", "iftoggle", "ifbool", "ifblank", "ifstrempty", "ifstrequal",
+            "ifdef", "ifundef", "ifdefempty", "ifdefvoid", "ifdefmacro", "ifdefparam",
+            "ifdefprefix", "ifdefprotected", "ifdefltxprotect", "ifdefstring", "ifdefstrequal",
+            "ifdefequal", "ifdefcounter", "ifdeflength", "ifdefdimen",
+        ]
+
+        var invokedCommands: Set<String> = []
+        var candidates: [(fileIndex: Int, target: String, enclosingMacro: String?)] = []
+
+        for (fileIndex, active) in activeTexts.enumerated() {
+            var code = Array(active.utf8)
+            let n = code.count
+            // Mask remaining trailing `%` comment characters so they never confuse token scanning.
+            var k = 0
+            while k < n {
+                if code[k] == 0x25 {
+                    let end = TeXSourceScan.contentEnd(code, from: k)
+                    for j in k..<end where code[j] < 0x80 { code[j] = 0x20 }
+                    k = end
+                } else {
+                    k += code[k] == 0x5C ? 2 : 1
+                }
+            }
+
+            func skipHSpace(_ pos: Int) -> Int {
+                var p = pos
+                while p < n, code[p] == 0x20 || code[p] == 0x09 { p += 1 }
+                return p
+            }
+
+            func skipSpaceNoBlank(_ pos: Int) -> Int {
+                var p = pos
+                var breaks = 0
+                while p < n {
+                    if code[p] == 0x20 || code[p] == 0x09 { p += 1; continue }
+                    let br = TeXSourceScan.lineBreakLength(code, at: p)
+                    if br > 0 {
+                        breaks += 1
+                        if breaks >= 2 { break }
+                        p += br
+                        continue
+                    }
+                    break
+                }
+                return p
+            }
+
+            func readBraced(_ pos: Int) -> (String, Int)? {
+                let p = skipSpaceNoBlank(pos)
+                guard p < n, code[p] == 0x7B else { return nil }
+                var depth = 1
+                var cur = p + 1
+                while cur < n, depth > 0 {
+                    if code[cur] == 0x5C { cur = min(cur + 2, n); continue }
+                    if code[cur] == 0x7B { depth += 1 }
+                    else if code[cur] == 0x7D { depth -= 1 }
+                    cur += 1
+                }
+                guard depth == 0 else { return nil }
+                let content = String(decoding: code[(p + 1)..<(cur - 1)], as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return (content, cur)
+            }
+
+            func skipBracketed(_ pos: Int) -> Int {
+                var p = skipSpaceNoBlank(pos)
+                while p < n, code[p] == 0x5B {
+                    var depth = 1
+                    var brace = 0
+                    p += 1
+                    while p < n, depth > 0 {
+                        if code[p] == 0x5C { p = min(p + 2, n); continue }
+                        if code[p] == 0x7B { brace += 1 }
+                        else if code[p] == 0x7D { brace = max(0, brace - 1) }
+                        else if brace == 0 {
+                            if code[p] == 0x5B { depth += 1 }
+                            else if code[p] == 0x5D { depth -= 1 }
+                        }
+                        p += 1
+                    }
+                    p = skipSpaceNoBlank(p)
+                }
+                return p
+            }
+
+            /// Skips a single control sequence (or `\csname...\endcsname`) operand.
+            func skipControlSequenceOperand(_ pos: Int) -> Int {
+                var p = skipSpaceNoBlank(pos)
+                while p + 12 <= n,
+                      String(decoding: code[p..<(p + 12)], as: UTF8.self) == "\\expandafter",
+                      (p + 12 == n || !isWord(code[p + 12])) {
+                    p = skipSpaceNoBlank(p + 12)
+                }
+                guard p < n else { return p }
+                if code[p] == 0x5C {
+                    var e = p + 1
+                    while e < n, isWord(code[e]) { e += 1 }
+                    if e == p + 1 { return min(p + 2, n) }
+                    let name = String(decoding: code[(p + 1)..<e], as: UTF8.self)
+                    if name == "csname" {
+                        let endToken = Array("\\endcsname".utf8)
+                        var scan = e
+                        while scan + endToken.count <= n {
+                            if (0..<endToken.count).allSatisfy({ code[scan + $0] == endToken[$0] }),
+                               (scan + endToken.count == n || !isWord(code[scan + endToken.count])) {
+                                return scan + endToken.count
+                            }
+                            scan += 1
+                        }
+                        return n
+                    }
+                    return e
+                }
+                return p + 1
+            }
+
+            var braceDepth = 0
+            var conditionals = 0
+            var macroStack: [(depth: Int, name: String)] = []
+            var pendingMacroBody: String? = nil
+            var i = 0
+
+            while i < n {
+                let b = code[i]
+                if b == 0x7B {
+                    braceDepth += 1
+                    if let name = pendingMacroBody {
+                        macroStack.append((braceDepth, name))
+                        pendingMacroBody = nil
+                    }
+                    i += 1
+                    continue
+                }
+                if b == 0x7D {
+                    if let top = macroStack.last, top.depth == braceDepth {
+                        macroStack.removeLast()
+                    }
+                    braceDepth = max(0, braceDepth - 1)
+                    i += 1
+                    continue
+                }
+                guard b == 0x5C else { i += 1; continue }
+                var end = i + 1
+                while end < n, isWord(code[end]) { end += 1 }
+                if end == i + 1 {
+                    i = min(i + 2, n)
+                    continue
+                }
+                let cmd = String(decoding: code[(i + 1)..<end], as: UTF8.self)
+                let enclosing = macroStack.last?.name
+
+                if cmd == "endinput", braceDepth == 0, conditionals == 0 {
+                    break
+                }
+
+                if macroDefCmds.contains(cmd) {
+                    var p = end
+                    if p < n, code[p] == 0x2A { p += 1 } // optional `*`
+                    p = skipSpaceNoBlank(p)
+                    var defName: String? = nil
+                    if p < n, code[p] == 0x7B {
+                        if let (inside, next) = readBraced(p) {
+                            let stripped = inside.hasPrefix("\\") ? String(inside.dropFirst()) : inside
+                            if !stripped.isEmpty { defName = stripped }
+                            p = next
+                        }
+                    } else if p < n, code[p] == 0x5C {
+                        var e = p + 1
+                        while e < n, isWord(code[e]) { e += 1 }
+                        if e > p + 1 {
+                            defName = String(decoding: code[(p + 1)..<e], as: UTF8.self)
+                            p = e
+                        }
+                    }
+                    if ["def", "edef", "gdef", "xdef"].contains(cmd) {
+                        var breaks = 0
+                        while p < n, code[p] != 0x7B {
+                            let br = TeXSourceScan.lineBreakLength(code, at: p)
+                            if br > 0 {
+                                breaks += 1
+                                if breaks >= 2 { break }
+                                p += br
+                                continue
+                            }
+                            if code[p] == 0x5C { p = min(p + 2, n); continue }
+                            p += 1
+                        }
+                    } else {
+                        p = skipBracketed(p)
+                        if docCmds.contains(cmd), let (_, next) = readBraced(p) {
+                            p = skipSpaceNoBlank(next)
+                        }
+                    }
+                    if p < n, code[p] == 0x7B, let defName {
+                        pendingMacroBody = defName
+                    }
+                    i = p
+                    continue
+                }
+
+                if cmd == "let" {
+                    var p = skipControlSequenceOperand(end)
+                    p = skipSpaceNoBlank(p)
+                    if p < n, code[p] == 0x3D { p += 1 } // optional `=`
+                    p = skipControlSequenceOperand(p)
+                    i = p
+                    continue
+                }
+                if cmd == "ifx" {
+                    conditionals += 1
+                    var p = skipControlSequenceOperand(end)
+                    p = skipControlSequenceOperand(p)
+                    i = p
+                    continue
+                }
+                if cmd == "ifdefined" {
+                    conditionals += 1
+                    i = skipControlSequenceOperand(end)
+                    continue
+                }
+                if nameOnlyOneArg.contains(cmd) {
+                    i = skipControlSequenceOperand(end)
+                    continue
+                }
+                if cmd == "fi" {
+                    conditionals = max(0, conditionals - 1)
+                    i = end
+                    continue
+                }
+                if cmd.hasPrefix("if"), !noFiConditionals.contains(cmd) {
+                    let probe = skipHSpace(end)
+                    if probe >= n || code[probe] != 0x7B {
+                        conditionals += 1
+                    }
+                }
+
+                if cmd != enclosing {
+                    invokedCommands.insert(cmd)
+                }
+
+                if importCmds.contains(cmd) {
+                    var p = end
+                    if p < n, code[p] == 0x2A { p += 1 }
+                    if let (dir, afterDir) = readBraced(p), let (name, afterName) = readBraced(afterDir) {
+                        let target = dir.isEmpty || dir.hasSuffix("/") ? dir + name : dir + "/" + name
+                        if !target.isEmpty {
+                            candidates.append((fileIndex, target, enclosing))
+                        }
+                        i = afterName
+                        continue
+                    }
+                    i = end
+                    continue
+                }
+
+                if bracedIncludeCmds.contains(cmd) {
+                    var p = end
+                    if p < n, code[p] == 0x2A { p += 1 }
+                    if let (target, after) = readBraced(p) {
+                        if !target.isEmpty {
+                            candidates.append((fileIndex, target, enclosing))
+                        }
+                        i = after
+                        continue
+                    }
+                    i = end
+                    continue
+                }
+
+                if cmd == "input" {
+                    var p = end
+                    if p < n, code[p] == 0x2A { p += 1 }
+                    if let (target, after) = readBraced(p) {
+                        if !target.isEmpty {
+                            candidates.append((fileIndex, target, enclosing))
+                        }
+                        i = after
+                        continue
+                    }
+                    // TeX primitive unbraced `\input filename`: must stay on the same line.
+                    let afterSpace = skipHSpace(p)
+                    if afterSpace < n,
+                       code[afterSpace] != 0x0A,
+                       code[afterSpace] != 0x0D,
+                       code[afterSpace] != 0x25,
+                       code[afterSpace] != 0x7B,
+                       code[afterSpace] != 0x7D,
+                       (afterSpace > p || code[afterSpace] == 0x5C) {
+                        var cur = afterSpace
+                        let target: String
+                        if code[cur] == 0x22 {
+                            cur += 1
+                            let start = cur
+                            while cur < n, code[cur] != 0x22, code[cur] != 0x0A, code[cur] != 0x0D { cur += 1 }
+                            target = String(decoding: code[start..<cur], as: UTF8.self)
+                            if cur < n, code[cur] == 0x22 { cur += 1 }
+                        } else {
+                            let start = cur
+                            while cur < n,
+                                  ![0x20, 0x09, 0x0A, 0x0D, 0x25, 0x7B, 0x7D].contains(code[cur]) {
+                                cur += 1
+                            }
+                            target = String(decoding: code[start..<cur], as: UTF8.self)
+                        }
+                        if !target.isEmpty {
+                            candidates.append((fileIndex, target, enclosing))
+                            i = cur
+                            continue
+                        }
+                    }
+                    i = end
+                    continue
+                }
+
+                i = end
+            }
+        }
+
+        for (fileIndex, target, enclosingMacro) in candidates {
+            if holdsNoLabel(target) { continue }
+            let isDynamic = target.contains("\\") || target.contains("#")
+            if isDynamic {
+                if let macro = enclosingMacro {
+                    if invokedCommands.contains(macro) { return true }
+                } else {
+                    return true
+                }
+                continue
+            }
+            if !optionals[fileIndex].contains(stem(target)), !resolves(fileIndex, target) {
+                if let macro = enclosingMacro {
+                    if invokedCommands.contains(macro) { return true }
+                } else {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private struct StaticTeXInclude {
         let target: String
         let isInput: Bool
@@ -2390,6 +2827,7 @@ public enum SubmissionBundle {
         let braceDepth: Int
         let precededByControlWord: Bool
         let precededByInlineText: Bool
+        let precededByNonSpaceInline: Bool
         let followedByJoinableContent: Bool
     }
 
@@ -2648,6 +3086,7 @@ public enum SubmissionBundle {
                         braceDepth: braceDepth,
                         precededByControlWord: precededByControlWord(before: cmdStart),
                         precededByInlineText: precededByInlineText(before: cmdStart),
+                        precededByNonSpaceInline: cmdStart > 0 && code[cmdStart - 1] != 0x20 && code[cmdStart - 1] != 0x09 && code[cmdStart - 1] != 0x0A && code[cmdStart - 1] != 0x0D && precededByInlineText(before: cmdStart),
                         followedByJoinableContent: followedByJoinable(after: after)
                     ))
                     i = after
@@ -2697,16 +3136,19 @@ public enum SubmissionBundle {
         return inlined
     }
 
-    /// True when `text` contains verbatim environments, inline literal commands,
-    /// blank lines, or `\par` (unsafe to flatten inside braces, R19M-07).
+    /// True when `text` is empty or contains verbatim environments, inline
+    /// literal commands, blank lines, or `\par` (unsafe to flatten inside
+    /// braces, R19M-07).
     private static func containsBraceUnsafeContent(_ text: String, verbatimEnvironments: Set<String>) -> Bool {
+        if text.isEmpty { return true }
         let stripped = stripComments(text, verbatimEnvironments: verbatimEnvironments)
         let bytes = Array(stripped.utf8)
         let n = bytes.count
         let inlineVerbCmds: Set<String> = ["verb", "Verb", "lstinline", "mintinline", "mint", "SaveVerb"]
 
         var i = 0
-        var consecutiveBreaks = 0
+        // Start at 1 so a leading blank line (`\n...` or `   \n...`) also triggers `\par`.
+        var consecutiveBreaks = 1
         while i < n {
             let br = TeXSourceScan.lineBreakLength(bytes, at: i)
             if br > 0 {
@@ -2745,11 +3187,73 @@ public enum SubmissionBundle {
         return false
     }
 
+    /// True when `stripped` starts with a blank line (only spaces/tabs before the first line break).
+    private static func startsWithBlankLine(_ stripped: String) -> Bool {
+        let bytes = Array(stripped.utf8)
+        var i = 0
+        while i < bytes.count, bytes[i] == 0x20 || bytes[i] == 0x09 { i += 1 }
+        return i < bytes.count && (bytes[i] == 0x0A || bytes[i] == 0x0D)
+    }
+
+    /// True when `raw` is non-empty and stripping comments leaves only whitespace.
+    private static func isCommentOnly(raw: String, stripped: String) -> Bool {
+        !raw.isEmpty && stripped.utf8.allSatisfy { [0x20, 0x09, 0x0A, 0x0D].contains($0) }
+    }
+
+    /// Returns the static `\input` target if `bytes[0..<end]` ends with `\input{target}`
+    /// or primitive `\input target` on its final line.
+    private static func trailingStaticInputTarget(in bytes: [UInt8], end: Int) -> String? {
+        guard end > 0 else { return nil }
+        func hasInputPrefix(endingAt idx: Int) -> Bool {
+            let token = Array("\\input".utf8)
+            guard idx >= token.count else { return false }
+            let start = idx - token.count
+            guard (0..<token.count).allSatisfy({ bytes[start + $0] == token[$0] }) else { return false }
+            var bs = 0
+            var r = start
+            while true {
+                bs += 1
+                if r == 0 || bytes[r - 1] != 0x5C { break }
+                r -= 1
+            }
+            return bs % 2 == 1
+        }
+        if bytes[end - 1] == 0x7D {
+            var q = end - 1
+            while q > 0, bytes[q - 1] != 0x7B, bytes[q - 1] != 0x0A, bytes[q - 1] != 0x0D { q -= 1 }
+            guard q > 0, bytes[q - 1] == 0x7B else { return nil }
+            let target = String(decoding: bytes[q..<(end - 1)], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            var cmdEnd = q - 1
+            while cmdEnd > 0, bytes[cmdEnd - 1] == 0x20 || bytes[cmdEnd - 1] == 0x09 { cmdEnd -= 1 }
+            if hasInputPrefix(endingAt: cmdEnd), !target.isEmpty { return target }
+            return nil
+        }
+        var argStart = end
+        while argStart > 0,
+              ![0x20, 0x09, 0x0A, 0x0D, 0x25, 0x7B, 0x7D].contains(bytes[argStart - 1]) {
+            argStart -= 1
+        }
+        guard argStart < end else { return nil }
+        var cmdEnd = argStart
+        while cmdEnd > 0, bytes[cmdEnd - 1] == 0x20 || bytes[cmdEnd - 1] == 0x09 { cmdEnd -= 1 }
+        guard cmdEnd < argStart, hasInputPrefix(endingAt: cmdEnd) else { return nil }
+        let target = String(decoding: bytes[argStart..<end], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+        return target.isEmpty ? nil : target
+    }
+
     /// True when stripping comments leaves a file whose last line ends in an
-    /// unspaced `%` (`93.2%`) or a control word (`the \TeX`), which eats the
-    /// following space after `latexpand` joins the files (R19M-03).
+    /// unspaced `%` (`93.2%`), a control word (`the \TeX`), or transitively
+    /// a trailing `\input` whose target ends in such a hazard (R19M-03).
     /// Files ending in spaced comments (`Intro text % note`) stay safe.
-    private static func endsWithJoinHazard(_ text: String, verbatimEnvironments: Set<String>) -> Bool {
+    private static func endsWithJoinHazard(
+        _ url: URL,
+        texByPath: [String: (url: URL, rel: String, text: String, data: Data)],
+        mainDir: URL,
+        knownTexURLs: [String: URL],
+        verbatimEnvironments: Set<String>,
+        seen: inout Set<URL>
+    ) -> Bool {
+        guard seen.insert(url).inserted, let text = texByPath[url.path]?.text else { return false }
         let stripped = stripComments(text, verbatimEnvironments: verbatimEnvironments)
         let bytes = Array(stripped.utf8)
         var end = bytes.count
@@ -2810,6 +3314,18 @@ public enum SubmissionBundle {
                 }
                 if bs % 2 == 1 { return true }
             }
+        }
+        // Case 3: transitive trailing `\input{child}` (`a.tex = "\input{b}"`, `b.tex = "93.2%"`).
+        if let child = trailingStaticInputTarget(in: bytes, end: p),
+           let childURL = resolveStagedTeX(child, mainDir: mainDir, known: knownTexURLs) {
+            return endsWithJoinHazard(
+                childURL,
+                texByPath: texByPath,
+                mainDir: mainDir,
+                knownTexURLs: knownTexURLs,
+                verbatimEnvironments: verbatimEnvironments,
+                seen: &seen
+            )
         }
         return false
     }
@@ -2911,14 +3427,30 @@ public enum SubmissionBundle {
                     if inc.precededByControlWord { return nil }
                     if let targetURL = resolveStagedTeX(inc.target, mainDir: mainDir, known: knownTexURLs),
                        let targetItem = texByPath[targetURL.path] {
-                        if inc.precededByInlineText,
-                           let first = targetItem.text.utf8.first,
-                           first == 0x20 || first == 0x09 {
-                            return nil
+                        if inc.precededByInlineText {
+                            if targetItem.text.isEmpty { return nil }
+                            if let first = targetItem.text.utf8.first, first == 0x20 || first == 0x09 {
+                                return nil
+                            }
+                            let strippedTarget = stripComments(targetItem.text, verbatimEnvironments: environments)
+                            if startsWithBlankLine(strippedTarget) { return nil }
+                            if inc.followedByJoinableContent && inc.precededByNonSpaceInline
+                                && isCommentOnly(raw: targetItem.text, stripped: strippedTarget) {
+                                return nil
+                            }
                         }
-                        if inc.inBody && inc.followedByJoinableContent
-                            && endsWithJoinHazard(targetItem.text, verbatimEnvironments: environments) {
-                            return nil
+                        if inc.inBody && inc.followedByJoinableContent {
+                            var seenJoin = Set<URL>()
+                            if endsWithJoinHazard(
+                                targetURL,
+                                texByPath: texByPath,
+                                mainDir: mainDir,
+                                knownTexURLs: knownTexURLs,
+                                verbatimEnvironments: environments,
+                                seen: &seenJoin
+                            ) {
+                                return nil
+                            }
                         }
                     }
                 }

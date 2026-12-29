@@ -1536,6 +1536,7 @@ struct StaticTexInclude {
     brace_depth: usize,
     preceded_by_control_word: bool,
     preceded_by_inline_text: bool,
+    preceded_by_non_space_inline: bool,
     followed_by_joinable: bool,
 }
 
@@ -1863,6 +1864,9 @@ fn scan_static_tex_includes(
                         brace_depth,
                         preceded_by_control_word: preceded_by_control_word(cmd_start),
                         preceded_by_inline_text: preceded_by_inline_text(cmd_start),
+                        preceded_by_non_space_inline: cmd_start > 0
+                            && !matches!(bytes[cmd_start - 1], b' ' | b'\t' | b'\n' | b'\r')
+                            && preceded_by_inline_text(cmd_start),
                         followed_by_joinable: followed_by_joinable(after),
                     });
                     i = after;
@@ -1906,11 +1910,14 @@ fn resolve_staged_tex_name<'a>(
     None
 }
 
-/// True when `text` contains verbatim environments (including custom declared
-/// ones), inline verbatim commands (`\verb`, `\Verb`, `\lstinline`,
-/// `\mintinline`, `\mint`, `\SaveVerb`), blank lines, or `\par` (unsafe to
-/// flatten inside braces, R19M-07).
+/// True when `text` is empty or contains verbatim environments (including
+/// custom declared ones), inline verbatim commands (`\verb`, `\Verb`,
+/// `\lstinline`, `\mintinline`, `\mint`, `\SaveVerb`), blank lines, or `\par`
+/// (unsafe to flatten inside braces, R19M-07).
 fn contains_brace_unsafe_content(text: &str, decl_lines: &[String]) -> bool {
+    if text.is_empty() {
+        return true;
+    }
     let stripped = strip_comments_with_declarations(text, decl_lines);
     let (combined, offset) = if decl_lines.is_empty() {
         (std::borrow::Cow::Borrowed(stripped.as_str()), 0usize)
@@ -1940,7 +1947,8 @@ fn contains_brace_unsafe_content(text: &str, decl_lines: &[String]) -> bool {
     let bytes = stripped.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
-    let mut consecutive_breaks = 0usize;
+    // Start at 1 so a leading blank line (`\n...` or `   \n...`) also triggers `\par`.
+    let mut consecutive_breaks = 1usize;
     while i < n {
         if bytes[i] == b'\n' || bytes[i] == b'\r' {
             consecutive_breaks += 1;
@@ -1985,10 +1993,100 @@ fn contains_brace_unsafe_content(text: &str, decl_lines: &[String]) -> bool {
     false
 }
 
+/// True when `stripped` starts with a blank line (only spaces/tabs before the first line break).
+fn starts_with_blank_line(stripped: &str) -> bool {
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i < bytes.len() && matches!(bytes[i], b'\n' | b'\r')
+}
+
+/// True when `raw` is non-empty and stripping comments leaves only whitespace.
+fn is_comment_only(raw: &str, stripped: &str) -> bool {
+    !raw.is_empty() && stripped.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+}
+
+/// Returns the static `\input` target if `bytes[..end]` ends with `\input{target}`
+/// or primitive `\input target` on its final line.
+fn trailing_static_input_target(bytes: &[u8], end: usize) -> Option<String> {
+    if end == 0 {
+        return None;
+    }
+    let has_input_prefix = |idx: usize| -> bool {
+        const TOKEN: &[u8] = b"\\input";
+        if idx < TOKEN.len() {
+            return false;
+        }
+        let start = idx - TOKEN.len();
+        if &bytes[start..idx] != TOKEN {
+            return false;
+        }
+        let mut bs = 0usize;
+        let mut r = start;
+        loop {
+            bs += 1;
+            if r == 0 || bytes[r - 1] != b'\\' {
+                break;
+            }
+            r -= 1;
+        }
+        bs % 2 == 1
+    };
+    if bytes[end - 1] == b'}' {
+        let mut q = end - 1;
+        while q > 0 && !matches!(bytes[q - 1], b'{' | b'\n' | b'\r') {
+            q -= 1;
+        }
+        if q == 0 || bytes[q - 1] != b'{' {
+            return None;
+        }
+        let target = std::str::from_utf8(&bytes[q..end - 1]).ok()?.trim();
+        let mut cmd_end = q - 1;
+        while cmd_end > 0 && matches!(bytes[cmd_end - 1], b' ' | b'\t') {
+            cmd_end -= 1;
+        }
+        if has_input_prefix(cmd_end) && !target.is_empty() {
+            return Some(target.to_string());
+        }
+        return None;
+    }
+    let mut arg_start = end;
+    while arg_start > 0 && !matches!(bytes[arg_start - 1], b' ' | b'\t' | b'\n' | b'\r' | b'%' | b'{' | b'}') {
+        arg_start -= 1;
+    }
+    if arg_start >= end {
+        return None;
+    }
+    let mut cmd_end = arg_start;
+    while cmd_end > 0 && matches!(bytes[cmd_end - 1], b' ' | b'\t') {
+        cmd_end -= 1;
+    }
+    if cmd_end >= arg_start || !has_input_prefix(cmd_end) {
+        return None;
+    }
+    let target = std::str::from_utf8(&bytes[arg_start..end]).ok()?.trim();
+    if target.is_empty() { None } else { Some(target.to_string()) }
+}
+
 /// True when stripping comments leaves a file whose last line ends in an
-/// unspaced `%` (`93.2%`) or a control word (`the \TeX`), which eats the
-/// following space after `latexpand` joins the files (R19M-03).
-fn ends_with_join_hazard(text: &str, decl_lines: &[String]) -> bool {
+/// unspaced `%` (`93.2%`), a control word (`the \TeX`), or transitively a
+/// trailing `\input` whose target ends in such a hazard (R19M-03).
+fn ends_with_join_hazard_recursive<'a>(
+    name: &'a str,
+    main_rel_dir: &Path,
+    known: &HashSet<&'a str>,
+    tex_by_name: &BTreeMap<&'a str, &'a str>,
+    decl_lines: &[String],
+    seen: &mut HashSet<&'a str>,
+) -> bool {
+    if !seen.insert(name) {
+        return false;
+    }
+    let Some(&text) = tex_by_name.get(name) else {
+        return false;
+    };
     let stripped = strip_comments_with_declarations(text, decl_lines);
     let bytes = stripped.as_bytes();
     let mut end = bytes.len();
@@ -2049,7 +2147,232 @@ fn ends_with_join_hazard(text: &str, decl_lines: &[String]) -> bool {
             }
         }
     }
+    if let Some(child) = trailing_static_input_target(bytes, p) {
+        if let Some(child_name) = resolve_staged_tex_name(&child, main_rel_dir, known) {
+            return ends_with_join_hazard_recursive(
+                child_name,
+                main_rel_dir,
+                known,
+                tex_by_name,
+                decl_lines,
+                seen,
+            );
+        }
+    }
     false
+}
+
+/// Blanks `\iffalse ... \fi` inactive branches (preserving line breaks and byte
+/// offsets) so export-time scanners never read dead conditional branches.
+fn blank_inactive_branches(text: &str) -> String {
+    let Ok(parsed) = language_core::LanguageFileSnapshot::parse_structure(
+        "submission.tex",
+        0,
+        text,
+        language_core::TeXDialect::Latex,
+    ) else {
+        return text.to_string();
+    };
+    if parsed.inactive_branches.is_empty() {
+        return text.to_string();
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    for range in &parsed.inactive_branches {
+        let start = (range.utf8_offset.max(0) as usize).min(bytes.len());
+        let end = (range.end_utf8_offset().max(0) as usize).min(bytes.len());
+        if start < end {
+            for b in &mut bytes[start..end] {
+                if !matches!(*b, b'\n' | b'\r') {
+                    *b = b' ';
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Byte offset where TeX stops reading `cleaned` (already blanked for inactive
+/// branches, comments, and verbatim): top-level `\endinput` (end of line) or,
+/// for `is_main`, the `\end{document}` ending the paper.
+fn active_export_cutoff(cleaned: &str, is_main: bool) -> usize {
+    let bytes = cleaned.as_bytes();
+    let n = bytes.len();
+    let is_word = |b: u8| b.is_ascii_alphabetic() || b == b'@';
+    let skip_hspace = |mut p: usize| -> usize {
+        while p < n && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        p
+    };
+    let skip_cs_operand = |pos: usize| -> usize {
+        let p = skip_hspace(pos);
+        if p >= n {
+            return p;
+        }
+        if bytes[p] == b'\\' {
+            let mut e = p + 1;
+            while e < n && is_word(bytes[e]) {
+                e += 1;
+            }
+            if e == p + 1 {
+                return (p + 2).min(n);
+            }
+            if &cleaned[p + 1..e] == "csname" {
+                if let Some(rel) = cleaned[e..].find("\\endcsname") {
+                    return e + rel + "\\endcsname".len();
+                }
+                return n;
+            }
+            return e;
+        }
+        p + 1
+    };
+    let skip_env = |start: usize| -> Option<(&str, usize)> {
+        let mut p = skip_hspace(start);
+        if p >= n || bytes[p] != b'{' {
+            return None;
+        }
+        p += 1;
+        let begin = p;
+        while p < n && !matches!(bytes[p], b'}' | b'\n' | b'\r') {
+            p += 1;
+        }
+        if p < n && bytes[p] == b'}' {
+            Some((cleaned[begin..p].trim(), p + 1))
+        } else {
+            None
+        }
+    };
+    const NO_FI: &[&str] = &[
+        "iff", "ifthenelse", "iftoggle", "ifbool", "ifblank", "ifstrempty", "ifstrequal",
+        "ifdef", "ifundef", "ifdefempty", "ifdefvoid", "ifdefmacro", "ifdefparam",
+        "ifdefprefix", "ifdefprotected", "ifdefltxprotect", "ifdefstring", "ifdefstrequal",
+        "ifdefequal", "ifdefcounter", "ifdefdimen", "ifdeflength",
+    ];
+    let mut brace_depth = 0usize;
+    let mut conditionals = 0usize;
+    let mut begun = false;
+    let mut open: Vec<&str> = Vec::new();
+    let mut doc_end: Option<usize> = None;
+    let mut i = 0usize;
+    while i < n {
+        match bytes[i] {
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b'\\' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        let mut end = i + 1;
+        while end < n && is_word(bytes[end]) {
+            end += 1;
+        }
+        if end == i + 1 {
+            i = (i + 2).min(n);
+            continue;
+        }
+        let cmd = &cleaned[i + 1..end];
+        match cmd {
+            "endinput" if brace_depth == 0 && conditionals == 0 => {
+                let mut line_end = end;
+                while line_end < n && !matches!(bytes[line_end], b'\n' | b'\r') {
+                    line_end += 1;
+                }
+                return doc_end.map_or(line_end, |d| d.min(line_end));
+            }
+            "begin" if brace_depth == 0 => {
+                if let Some((env, next)) = skip_env(end) {
+                    if env == "document" {
+                        begun = true;
+                    }
+                    if conditionals == 0 {
+                        open.push(env);
+                    }
+                    i = next;
+                } else {
+                    i = end;
+                }
+            }
+            "end" if brace_depth == 0 => {
+                if let Some((env, next)) = skip_env(end) {
+                    if is_main && env == "document" && begun {
+                        doc_end = Some(next);
+                        let rest = cleaned[next..].split(['\n', '\r']).next().unwrap_or("");
+                        if conditionals == 0 && open == ["document"] && rest.trim().is_empty() {
+                            return next;
+                        }
+                    }
+                    if conditionals == 0 && open != ["document"] && open.last() == Some(&env) {
+                        open.pop();
+                    }
+                    i = next;
+                } else {
+                    i = end;
+                }
+            }
+            "let" => {
+                let mut p = skip_cs_operand(end);
+                p = skip_hspace(p);
+                if p < n && bytes[p] == b'=' {
+                    p += 1;
+                }
+                i = skip_cs_operand(p);
+            }
+            "ifx" => {
+                conditionals += 1;
+                let p = skip_cs_operand(end);
+                i = skip_cs_operand(p);
+            }
+            "ifdefined" => {
+                conditionals += 1;
+                i = skip_cs_operand(end);
+            }
+            "newif" | "string" | "noexpand" | "ifdef" | "ifundef" | "ifdefempty"
+            | "ifdefvoid" | "ifdefmacro" | "ifdefparam" | "ifdefprefix" | "ifdefprotected"
+            | "ifdefltxprotect" | "ifdefstring" | "ifdefstrequal" | "ifdefequal"
+            | "ifdefcounter" | "ifdeflength" | "ifdefdimen" => {
+                i = skip_cs_operand(end);
+            }
+            "fi" => {
+                conditionals = conditionals.saturating_sub(1);
+                i = end;
+            }
+            _ if cmd.starts_with("if") && !NO_FI.contains(&cmd) => {
+                let probe = skip_hspace(end);
+                if bytes.get(probe) != Some(&b'{') {
+                    conditionals += 1;
+                }
+                i = end;
+            }
+            _ => i = end,
+        }
+    }
+    if is_main {
+        doc_end.unwrap_or(n)
+    } else {
+        n
+    }
+}
+
+/// Returns the active (executable) portion of `text`: `\iffalse ... \fi`
+/// branches, comments, and verbatim environments blanked, and everything after
+/// `\end{document}` (on `main`) or top-level `\endinput` truncated.
+fn active_export_source(text: &str, is_main: bool, decl_lines: &[String]) -> String {
+    let after_inactive = blank_inactive_branches(text);
+    let cleaned = blank_inert_with_declarations(&after_inactive, decl_lines);
+    let cutoff = active_export_cutoff(&cleaned, is_main);
+    cleaned[..cutoff].to_string()
 }
 
 /// Parses `fontspec` font-loading commands and `\defaultfontfeatures` in
@@ -2594,16 +2917,35 @@ pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<St
                 }
                 if let Some(target_name) = resolve_staged_tex_name(&inc.target, main_rel_dir, &known_tex_names) {
                     if let Some(&target_text) = tex_by_name.get(target_name) {
-                        if inc.preceded_by_inline_text
-                            && matches!(target_text.as_bytes().first(), Some(b' ' | b'\t'))
-                        {
-                            return None;
+                        if inc.preceded_by_inline_text {
+                            if target_text.is_empty()
+                                || matches!(target_text.as_bytes().first(), Some(b' ' | b'\t'))
+                            {
+                                return None;
+                            }
+                            let stripped_target = strip_comments_with_declarations(target_text, &decl_lines);
+                            if starts_with_blank_line(&stripped_target) {
+                                return None;
+                            }
+                            if inc.followed_by_joinable
+                                && inc.preceded_by_non_space_inline
+                                && is_comment_only(target_text, &stripped_target)
+                            {
+                                return None;
+                            }
                         }
-                        if inc.in_body
-                            && inc.followed_by_joinable
-                            && ends_with_join_hazard(target_text, &decl_lines)
-                        {
-                            return None;
+                        if inc.in_body && inc.followed_by_joinable {
+                            let mut seen_join = HashSet::new();
+                            if ends_with_join_hazard_recursive(
+                                target_name,
+                                main_rel_dir,
+                                &known_tex_names,
+                                &tex_by_name,
+                                &decl_lines,
+                                &mut seen_join,
+                            ) {
+                                return None;
+                            }
                         }
                     }
                 }
@@ -3368,7 +3710,11 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         for src in &inputs.sources {
             if let Ok(bytes) = read_file(src) {
                 if let Ok(text) = std::str::from_utf8(&bytes) {
-                    for line in text.lines() {
+                    let src_canon = std::fs::canonicalize(src)
+                        .map(standardize)
+                        .unwrap_or_else(|_| standardize(src.clone()));
+                    let active_for_decls = active_export_source(text, src_canon == main_canon, &[]);
+                    for line in active_for_decls.lines() {
                         if [
                             "\\lstnewenvironment",
                             "\\DefineVerbatimEnvironment",
@@ -3399,7 +3745,11 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         for src in &sources_snapshot {
             let Ok(bytes) = read_file(src) else { continue };
             let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-            let (font_refs, font_unresolved) = fontspec_fonts(text, &decl_lines);
+            let src_canon = std::fs::canonicalize(src)
+                .map(standardize)
+                .unwrap_or_else(|_| standardize(src.clone()));
+            let active = active_export_source(text, src_canon == main_canon, &decl_lines);
+            let (font_refs, font_unresolved) = fontspec_fonts(&active, &decl_lines);
             for candidates in font_refs {
                 let mut found = None;
                 for cand in &candidates {
@@ -3427,7 +3777,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
                 }
             }
             let src_dir = src.parent().unwrap_or(main_dir);
-            for aux_name in external_documents(text, &decl_lines) {
+            for aux_name in external_documents(&active, &decl_lines) {
                 let mut found = None;
                 for dir in [main_dir, src_dir] {
                     let path = crate::workspace_ops::lexical_normalize(&dir.join(&aux_name));
