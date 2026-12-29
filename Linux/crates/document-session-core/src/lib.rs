@@ -970,6 +970,8 @@ pub enum DocumentSaveOutcome {
     Saved(PersistedDocument),
     StaleBaseline(DocumentPersistenceConflict),
     PermissionFailure { path: String },
+    /// Another process holds the file open without delete sharing (Windows TeX/AV lock).
+    Locked { path: String },
     InterruptedWrite { path: String },
     /// Over `MAX_DOCUMENT_BYTES`: nothing was written, since the store
     /// could not read the file back.
@@ -1034,6 +1036,8 @@ pub struct AtomicDocumentStore;
 
 enum StoreError {
     Permission,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Locked,
     InvalidUtf8,
     Other,
 }
@@ -1102,6 +1106,9 @@ impl AtomicDocumentStore {
             Err(StoreError::Permission) => DocumentSaveOutcome::PermissionFailure {
                 path: shown.to_string_lossy().into_owned(),
             },
+            Err(StoreError::Locked) => DocumentSaveOutcome::Locked {
+                path: shown.to_string_lossy().into_owned(),
+            },
             Err(_) => DocumentSaveOutcome::InterruptedWrite {
                 path: shown.to_string_lossy().into_owned(),
             },
@@ -1128,6 +1135,10 @@ impl AtomicDocumentStore {
             Ok(_) => Ok(()),
             Err(StoreError::Permission) => Err(format!(
                 "The file {} could not be saved because access was denied.",
+                shown.display()
+            )),
+            Err(StoreError::Locked) => Err(format!(
+                "The file {} could not be saved because another program is using it.",
                 shown.display()
             )),
             Err(_) => Err(format!("The file {} could not be saved.", shown.display())),
@@ -1233,11 +1244,11 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
             file.write_all(bytes).map_err(classify_io)?;
             file.sync_all().map_err(classify_io)?;
         }
-        let absent = match destination {
+        let absent = match &destination {
             Destination::Chosen => false,
             Destination::Baseline(expected) => {
                 let observed = observe(url)?;
-                if observed.as_ref().map(|disk| disk.hash) != expected {
+                if observed.as_ref().map(|disk| disk.hash) != *expected {
                     return Ok(Replaced::Stale(observed));
                 }
                 observed.is_none()
@@ -1251,8 +1262,42 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
                 set_access_list(&temporary, &mut list).map_err(classify_io)?;
             }
         }
-        if !publish(&temporary, url, absent)? {
-            return Ok(Replaced::Stale(observe(url)?));
+        // On Windows, a reader without `FILE_SHARE_DELETE` (such as TeX) blocks
+        // atomic rename with a sharing violation (or `ERROR_ACCESS_DENIED` on
+        // older NTFS/Wine). Retry briefly for transient locks while keeping the
+        // save atomic; never fall back to non-atomic in-place truncation.
+        #[cfg(windows)]
+        const LOCK_RETRY_DELAYS_MS: [u64; 5] = [25, 50, 100, 150, 200];
+        #[cfg(windows)]
+        let mut attempt = 0usize;
+        loop {
+            match publish(&temporary, url, absent) {
+                Ok(true) => break,
+                Ok(false) => return Ok(Replaced::Stale(observe(url)?)),
+                #[cfg(windows)]
+                Err(error)
+                    if matches!(error, StoreError::Locked)
+                        || (matches!(error, StoreError::Permission)
+                            && !absent
+                            && !replacing_symlink
+                            && is_sharing_locked(url)) =>
+                {
+                    if attempt >= LOCK_RETRY_DELAYS_MS.len() {
+                        return Err(StoreError::Locked);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        LOCK_RETRY_DELAYS_MS[attempt],
+                    ));
+                    attempt += 1;
+                    if let Destination::Baseline(expected) = &destination {
+                        let observed = observe(url)?;
+                        if observed.as_ref().map(|disk| disk.hash) != *expected {
+                            return Ok(Replaced::Stale(observed));
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         synchronize_directory(&parent)?;
         Ok(Replaced::Done)
@@ -1883,8 +1928,34 @@ fn read_document(url: &Path) -> Result<PersistedDocument, StoreError> {
     Ok(PersistedDocument::new(text, None))
 }
 
+/// Whether another handle holds `url` open without `FILE_SHARE_DELETE`,
+/// distinguishing transient TeX/AV sharing locks from ACL/read-only denials.
+#[cfg(windows)]
+fn is_sharing_locked(url: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const SHARE_ALL: u32 = 1 | 2 | 4;
+    matches!(
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE_ALL)
+            .open(url)
+            .err()
+            .and_then(|error| error.raw_os_error()),
+        Some(32 | 33)
+    )
+}
+
 fn classify_io(error: std::io::Error) -> StoreError {
     use std::io::ErrorKind;
+    #[cfg(windows)]
+    match error.raw_os_error() {
+        // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+        Some(32 | 33) => return StoreError::Locked,
+        // ERROR_ACCESS_DENIED / ERROR_WRITE_PROTECT
+        Some(5 | 19) => return StoreError::Permission,
+        _ => {}
+    }
     match error.kind() {
         ErrorKind::PermissionDenied => StoreError::Permission,
         _ => match error.raw_os_error() {
@@ -1892,10 +1963,6 @@ fn classify_io(error: std::io::Error) -> StoreError {
             Some(code) if code == libc::EACCES || code == libc::EPERM || code == libc::EROFS => {
                 StoreError::Permission
             }
-            // ERROR_ACCESS_DENIED / WRITE_PROTECT / SHARING_VIOLATION /
-            // LOCK_VIOLATION — the raw codes PermissionDenied already maps.
-            #[cfg(windows)]
-            Some(code) if matches!(code, 5 | 19 | 32 | 33) => StoreError::Permission,
             _ => StoreError::Other,
         },
     }
@@ -2112,5 +2179,80 @@ mod tests {
             matches!(result, Err(StoreError::Permission)),
             "expected Permission error on FIFO in 0o555 dir"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_lock_retries_and_distinguishes_locked_from_permission() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // classify_io separates sharing/lock violations (32, 33) from access denied (5, 19).
+        assert!(matches!(
+            classify_io(std::io::Error::from_raw_os_error(32)),
+            StoreError::Locked
+        ));
+        assert!(matches!(
+            classify_io(std::io::Error::from_raw_os_error(33)),
+            StoreError::Locked
+        ));
+        assert!(matches!(
+            classify_io(std::io::Error::from_raw_os_error(5)),
+            StoreError::Permission
+        ));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pitex-r19w01-lock-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.tex");
+        std::fs::write(&path, "old\n").unwrap();
+
+        // Persistent reader lock without FILE_SHARE_DELETE -> Locked (not PermissionFailure),
+        // and the file on disk stays untouched (no non-atomic in-place truncation).
+        let held = std::fs::File::options()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&path)
+            .unwrap();
+        let outcome = AtomicDocumentStore::new().save(
+            "new\n",
+            &path,
+            Some(DiskContentHash::hashing("old\n")),
+        );
+        assert!(
+            matches!(outcome, DocumentSaveOutcome::Locked { .. }),
+            "expected Locked, got {outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+        drop(held);
+
+        // Transient lock released within the retry window -> atomic Saved.
+        let held = std::fs::File::options()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&path)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(held);
+        });
+        let outcome = AtomicDocumentStore::new().save(
+            "updated\n",
+            &path,
+            Some(DiskContentHash::hashing("old\n")),
+        );
+        releaser.join().unwrap();
+        assert!(
+            matches!(outcome, DocumentSaveOutcome::Saved(_)),
+            "expected Saved after transient lock release, got {outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "updated\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -441,6 +441,7 @@ pub enum WorkspaceOpenError {
     OutsideProject,
     ChangedWhileOpening,
     SavePermissionDenied(String),
+    SaveLocked(String),
     SaveInterrupted(String),
     /// Over `MAX_TEXT_BYTES`: nothing written, the draft kept.
     SaveTooLarge(String),
@@ -480,6 +481,10 @@ impl std::fmt::Display for WorkspaceOpenError {
             Self::SavePermissionDenied(path) => write!(
                 f,
                 "The source could not be saved because access was denied: {path}"
+            ),
+            Self::SaveLocked(path) => write!(
+                f,
+                "The source could not be saved because another program is using it: {path}"
             ),
             Self::SaveInterrupted(path) => {
                 write!(f, "The atomic save did not complete: {path}")
@@ -714,6 +719,7 @@ pub enum SaveResult {
     /// recorded on the session.
     Conflict,
     PermissionFailure(String),
+    Locked(String),
     InterruptedWrite(String),
     /// Over `MAX_TEXT_BYTES`; nothing was written.
     TooLarge(String),
@@ -908,6 +914,10 @@ impl SessionWrites {
             DocumentSaveOutcome::PermissionFailure { path } => {
                 restore_own();
                 SaveResult::PermissionFailure(path)
+            }
+            DocumentSaveOutcome::Locked { path } => {
+                restore_own();
+                SaveResult::Locked(path)
             }
             DocumentSaveOutcome::InterruptedWrite { path } => {
                 restore_own();
@@ -3539,7 +3549,9 @@ impl QuoteLevel<'_> {
                 _ => {
                     let mut escaped = String::with_capacity(text.len());
                     for ch in text.chars() {
-                        if matches!(ch, '\\' | '$' | '`') || ch == '"' && quote == '"' {
+                        if matches!(ch, '\\' | '$' | '`')
+                            || ch == '"' && matches!(quote, '"' | QUOTED_BACKQUOTE)
+                        {
                             escaped.push('\\');
                         }
                         escaped.push(ch);
@@ -3551,6 +3563,9 @@ impl QuoteLevel<'_> {
         text
     }
 }
+
+/// The layer of a backquote inside double quotes, which also takes `\"`.
+const QUOTED_BACKQUOTE: char = '\u{1}';
 
 /// The quotes of `shell` and its escape character.
 fn quote_rules(shell: &str) -> (&'static [char], Option<char>) {
@@ -3575,7 +3590,7 @@ fn next_unit(text: &str, layers: &[(char, &str)]) -> Option<(char, usize)> {
         (WindowsShell::PowerShell, _) => &["''"],
         // The usual ways to write a `'` in a single-quoted string.
         (_, '\'') => &["'\\''", "'\"'\"'"],
-        (_, '"') => &["\\\"", "\\$", "\\`", "\\\\"],
+        (_, '"' | QUOTED_BACKQUOTE) => &["\\\"", "\\$", "\\`", "\\\\"],
         _ => &["\\$", "\\`", "\\\\"],
     };
     for escape in escapes {
@@ -3828,6 +3843,12 @@ pub struct WorkspaceModel {
     writes: Arc<SessionWrites>,
     /// Save workers still writing — `close()` and quit wait for them.
     pending_writes: Vec<std::thread::JoinHandle<()>>,
+    /// Sessions whose save hit a sharing lock during a build and should flush once it finishes.
+    deferred_saves: Vec<NormalizedRelativePath>,
+    /// In-flight saves initiated by autosave (so transient lock retries avoid modal spam).
+    pending_autosave_paths: HashSet<NormalizedRelativePath>,
+    /// Bounded lock-retry counter per path for external (non-build) reader locks.
+    autosave_lock_retries: HashMap<NormalizedRelativePath, u8>,
     /// Jump-to-line requested by inverse sync while activation was in flight.
     pending_jump: Option<(usize, usize)>,
     /// The latest activation request and the file it reads while in
@@ -3988,6 +4009,9 @@ impl WorkspaceModel {
             event_sink: None,
             writes: Arc::default(),
             pending_writes: Vec::new(),
+            deferred_saves: Vec::new(),
+            pending_autosave_paths: HashSet::new(),
+            autosave_lock_retries: HashMap::new(),
             pending_jump: None,
             activation_generation: 0,
             activating: None,
@@ -4507,6 +4531,14 @@ impl WorkspaceModel {
     // ── Save / conflict ──
 
     pub fn save(&mut self) {
+        self.save_active(false);
+    }
+
+    pub fn save_from_autosave(&mut self) {
+        self.save_active(true);
+    }
+
+    fn save_active(&mut self, from_autosave: bool) {
         if !self.can_save() {
             return;
         }
@@ -4516,15 +4548,25 @@ impl WorkspaceModel {
         ) else {
             return;
         };
+        let path = snapshot.path.clone();
+        self.save_session_at(&path, url, from_autosave);
+    }
+
+    fn save_session_at(&mut self, path: &NormalizedRelativePath, url: PathBuf, from_autosave: bool) {
         let Some(session) = self
             .registered_sessions
             .iter()
-            .find(|s| s.path() == &snapshot.path)
+            .find(|s| s.path() == path)
             .cloned()
         else {
             return;
         };
-        let path = snapshot.path.clone();
+        if from_autosave {
+            self.pending_autosave_paths.insert(path.clone());
+        } else {
+            self.pending_autosave_paths.remove(path);
+        }
+        let path = path.clone();
         let writes = self.writes.clone();
         // The write (two fsyncs) runs off the main thread; the result comes
         // back through `apply_save_finished`. Without an event loop (tests)
@@ -4548,24 +4590,48 @@ impl WorkspaceModel {
     /// state (edits typed during the write included), so the active
     /// document simply re-reads it.
     pub fn apply_save_finished(&mut self, path: &NormalizedRelativePath, result: SaveResult) {
+        const MAX_AUTOSAVE_LOCK_RETRIES: u8 = 6;
+        let from_autosave = self.pending_autosave_paths.remove(path);
         let Some(session) = self.registered_sessions.iter().find(|s| s.path() == path).cloned()
         else {
             return;
         };
-        // Autosave does not retry a failed write until the next edit: it
-        // would only fail, and say so, every few seconds.
-        let failed = matches!(
+        let mut retry_locked = false;
+        let mut show_lock_error = false;
+        if let SaveResult::Locked(_) = &result {
+            if self.is_building() || self.active_run.is_some() {
+                if !self.deferred_saves.contains(path) {
+                    self.deferred_saves.push(path.clone());
+                }
+                retry_locked = true;
+            } else {
+                let retries = self.autosave_lock_retries.entry(path.clone()).or_insert(0);
+                *retries = retries.saturating_add(1);
+                retry_locked = *retries <= MAX_AUTOSAVE_LOCK_RETRIES;
+                show_lock_error = !from_autosave || !retry_locked;
+            }
+        } else if matches!(result, SaveResult::Saved | SaveResult::Skipped) {
+            self.deferred_saves.retain(|p| p != path);
+            self.autosave_lock_retries.remove(path);
+        }
+        // Autosave does not retry a permanent failure until the next edit or
+        // build completion; transient sharing locks may still retry.
+        let suppress_autosave = matches!(
             result,
             SaveResult::PermissionFailure(_)
                 | SaveResult::InterruptedWrite(_)
                 | SaveResult::TooLarge(_)
                 | SaveResult::CommitFailed(_)
-        );
-        let autosave = if failed { self.on_autosave_schedule.take() } else { None };
+        ) || (matches!(result, SaveResult::Locked(_)) && !retry_locked);
+        let autosave = if suppress_autosave {
+            self.on_autosave_schedule.take()
+        } else {
+            None
+        };
         if self.document_snapshot.as_ref().is_some_and(|s| &s.path == path) {
             self.set_snapshot(session.snapshot());
         }
-        if failed {
+        if suppress_autosave {
             self.on_autosave_schedule = autosave;
         }
         match result {
@@ -4577,6 +4643,11 @@ impl WorkspaceModel {
             }
             SaveResult::PermissionFailure(path) => {
                 self.save_failure = Some(WorkspaceOpenError::SavePermissionDenied(path).to_string())
+            }
+            SaveResult::Locked(path) => {
+                if show_lock_error {
+                    self.save_failure = Some(WorkspaceOpenError::SaveLocked(path).to_string());
+                }
             }
             SaveResult::InterruptedWrite(path) => {
                 self.save_failure = Some(WorkspaceOpenError::SaveInterrupted(path).to_string())
@@ -5294,6 +5365,9 @@ impl WorkspaceModel {
         // workspace. Only local writes may still need to finish here.
         self.wait_for_pending_writes();
         self.writes.own().clear();
+        self.deferred_saves.clear();
+        self.pending_autosave_paths.clear();
+        self.autosave_lock_retries.clear();
         // While the executor still reaches the device the build runs on.
         self.cancel_build();
         self.pending_disk_uploads.clear();
@@ -5781,6 +5855,9 @@ impl WorkspaceModel {
 
     fn persist_matching(&mut self, keep: impl Fn(&Path) -> bool) -> Option<String> {
         let root = self.project_url.clone()?;
+        // Save every document that can be saved; report the first problem so
+        // callers such as build or agent start still abort when any save fails.
+        let mut problem: Option<String> = None;
         for session in self.registered_sessions.clone() {
             let snapshot = session.snapshot();
             if snapshot.save_state == DocumentSaveState::Clean {
@@ -5791,47 +5868,64 @@ impl WorkspaceModel {
                 continue;
             }
             if snapshot.save_state == DocumentSaveState::Conflicted {
-                return Some(format!(
-                    "The file {} has an unresolved external-change conflict. Resolve it before saving.",
-                    snapshot.path.raw_value()
-                ));
+                problem.get_or_insert_with(|| {
+                    format!(
+                        "The file {} has an unresolved external-change conflict. Resolve it before saving.",
+                        snapshot.path.raw_value()
+                    )
+                });
+                continue;
             }
             if snapshot.save_state != DocumentSaveState::Dirty {
                 continue;
             }
             if !self.read_write {
-                return Some(READ_ONLY_PROJECT.into());
+                return problem.or_else(|| Some(READ_ONLY_PROJECT.into()));
             }
             // Synchronous — builds and agent runs need the files on disk
             // before they start — but serialized behind any in-flight save.
             match self.writes.write(&session, &file_url, false) {
-                SaveResult::CommitFailed(error) => return Some(error),
+                SaveResult::CommitFailed(error) => {
+                    problem.get_or_insert(error);
+                }
                 SaveResult::Saved | SaveResult::Skipped => {
                     if session.snapshot().save_state == DocumentSaveState::Conflicted {
-                        return Some(format!(
-                            "The file {} has an unresolved external-change conflict. Resolve it before saving.",
-                            snapshot.path.raw_value()
-                        ));
+                        problem.get_or_insert_with(|| {
+                            format!(
+                                "The file {} has an unresolved external-change conflict. Resolve it before saving.",
+                                snapshot.path.raw_value()
+                            )
+                        });
                     }
                 }
                 SaveResult::Conflict => {
-                    return Some(format!(
-                        "The file {} changed on disk while saving. Resolve the conflict first.",
-                        snapshot.path.raw_value()
-                    ));
+                    problem.get_or_insert_with(|| {
+                        format!(
+                            "The file {} changed on disk while saving. Resolve the conflict first.",
+                            snapshot.path.raw_value()
+                        )
+                    });
                 }
                 SaveResult::TooLarge(_) => {
-                    return Some(WorkspaceOpenError::SaveTooLarge(snapshot.path.raw_value().to_string()).to_string());
+                    problem.get_or_insert_with(|| {
+                        WorkspaceOpenError::SaveTooLarge(snapshot.path.raw_value().to_string())
+                            .to_string()
+                    });
+                }
+                SaveResult::Locked(path) => {
+                    problem.get_or_insert_with(|| WorkspaceOpenError::SaveLocked(path).to_string());
                 }
                 SaveResult::PermissionFailure(_) | SaveResult::InterruptedWrite(_) => {
-                    return Some(format!(
-                        "The file {} could not be saved.",
-                        snapshot.path.raw_value()
-                    ));
+                    problem.get_or_insert_with(|| {
+                        format!(
+                            "The file {} could not be saved.",
+                            snapshot.path.raw_value()
+                        )
+                    });
                 }
             }
         }
-        None
+        problem
     }
 
     /// `refreshAfterAgentActivity` — adopt agent edits and rescan the tree.
@@ -6369,11 +6463,21 @@ impl WorkspaceModel {
                     .is_some_and(|u| Some(u) == active_url)
         });
         if let Some(current) = current {
+            let text = self.document_snapshot.as_ref().map(|s| s.text.as_str());
+            let here_at = |issue: &&&BuildIssueRecord| {
+                let pos = at(issue);
+                match text {
+                    Some(text) => clamped_issue_position(text, pos),
+                    None => pos,
+                }
+            };
             let here = issues.iter().filter(|i| i.file.as_deref() == files[current]);
             let nearest = if forward {
-                here.filter(|i| at(i) > caret).min_by_key(at)
+                here.filter(|i| here_at(i) > caret)
+                    .min_by_key(|i| (here_at(i), at(i)))
             } else {
-                here.filter(|i| at(i) < caret).max_by_key(at)
+                here.filter(|i| here_at(i) < caret)
+                    .max_by_key(|i| (here_at(i), at(i)))
             };
             if let Some(issue) = nearest {
                 return Some((*issue).clone());
@@ -8911,7 +9015,11 @@ impl WorkspaceModel {
                     if ch == '$' {
                         length += next.map_or(0, |(_, length)| length);
                     } else {
-                        inside.layers.push(('`', inside.shell));
+                        let quoted = outer.is_some() || level.open == Some('"');
+                        inside.layers.push((
+                            if quoted { QUOTED_BACKQUOTE } else { '`' },
+                            inside.shell,
+                        ));
                     }
                     result.push_str(&rest[..length]);
                     i += length;
@@ -9007,7 +9115,7 @@ impl WorkspaceModel {
             use crate::compat::WindowsShell;
             return Some(match crate::compat::windows_shell(Some(shell)) {
                 WindowsShell::PowerShell if cfg!(windows) => "cmd",
-                WindowsShell::Posix if cfg!(windows) && quote == '\'' => "cmd",
+                WindowsShell::Posix if cfg!(windows) => "cmd",
                 WindowsShell::PowerShell => "sh",
                 _ => shell,
             });
@@ -10002,6 +10110,32 @@ impl WorkspaceModel {
             None
         };
         self.dispatch_live_requests(follow_up, store, language);
+        if !self.is_building() {
+            self.autosave_lock_retries.clear();
+            let deferred = std::mem::take(&mut self.deferred_saves);
+            if let Some(root) = self.project_url.clone() {
+                for path in deferred {
+                    let is_dirty = self
+                        .registered_sessions
+                        .iter()
+                        .find(|s| s.path() == &path)
+                        .is_some_and(|s| s.snapshot().save_state == DocumentSaveState::Dirty);
+                    if is_dirty && self.read_write {
+                        let url = root.join(path.raw_value());
+                        self.save_session_at(&path, url, false);
+                    }
+                }
+            }
+            if self
+                .document_snapshot
+                .as_ref()
+                .is_some_and(|s| s.save_state == DocumentSaveState::Dirty)
+            {
+                if let Some(cb) = &mut self.on_autosave_schedule {
+                    cb();
+                }
+            }
+        }
         if !self.is_building()
             && self.remote.is_some()
             && (!self.pending_disk_uploads.is_empty() || !self.pending_save_as_verifications.is_empty())
@@ -10712,6 +10846,30 @@ impl WorkspaceModel {
 }
 
 // ─── Free helpers ────────────────────────────────────────────────────────────
+
+/// 1-based `(line, char_column)` where `jump_to` places the caret for `pos`
+/// inside `text` (matching `line_col_to_utf16`), clamping both lines past EOF
+/// and columns past a shortened line's length.
+fn clamped_issue_position(text: &str, pos: (i64, i64)) -> (i64, i64) {
+    if pos.0 <= 0 {
+        return pos;
+    }
+    let mut lines = 0i64;
+    let mut last = None;
+    for (start, content_end, end) in tex_domain::line_end::lines_with_breaks(text) {
+        lines += 1;
+        if lines == pos.0 {
+            let len = text[start..content_end].chars().count() as i64;
+            return (lines, pos.1.clamp(0, len));
+        }
+        last = Some((start, content_end, end));
+    }
+    match last {
+        None => (1, 0),
+        Some((_, content_end, end)) if end > content_end => (lines + 1, 0),
+        Some((start, content_end, _)) => (lines, text[start..content_end].chars().count() as i64),
+    }
+}
 
 fn file_len(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|meta| meta.len())
@@ -12995,7 +13153,12 @@ mod wave2a_fixes {
             "cmd /c \"latexmk -outdir=\"my draft\" -x=\"my draft\" \"my draft/main.tex\"\" \"my draft/a\""
         );
         assert_eq!(line("pwsh.exe", "my draft/main.tex", "pwsh -c \"P {file}\""), "pwsh -c \"P 'my draft/main.tex'\"");
-        assert_eq!(line("/bin/sh", "my draft/main.tex", "latexmk -pdflatex=\"pdflatex %O {file}\" -c \"{outdir}/a\""), "latexmk -pdflatex=\"pdflatex %O 'my draft/main.tex'\" -c \"\"'my draft'\"/a\"");
+        let expected_pdflatex = if cfg!(windows) {
+            "latexmk -pdflatex=\"pdflatex %O \\\"my draft/main.tex\\\"\" -c \"\"'my draft'\"/a\""
+        } else {
+            "latexmk -pdflatex=\"pdflatex %O 'my draft/main.tex'\" -c \"\"'my draft'\"/a\""
+        };
+        assert_eq!(line("/bin/sh", "my draft/main.tex", "latexmk -pdflatex=\"pdflatex %O {file}\" -c \"{outdir}/a\""), expected_pdflatex);
         assert_eq!(line("pwsh.exe", "my draft/main.tex", "x \"$(Split-Path {file})/{outdir}\""), "x \"$(Split-Path 'my draft/main.tex')/my draft\"");
         assert_eq!(line("/bin/sh", "my draft/main.tex", "\"`cat {file}`/{outdir}\""), "\"`cat 'my draft/main.tex'`/\"'my draft'\"\"");
         assert_eq!(line("pwsh.exe", "a $b/main.tex", "x \"$env:A/{outdir}\" '{outdir}/y'"), "x \"$env:A/a `$b\" 'a $b/y'");
@@ -14060,5 +14223,214 @@ mod wave2a_fixes {
             crate::remote::RemoteStatus::Synced
         ));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r19l27_persist_dirty_sessions_saves_remaining_tabs_behind_conflict() {
+        let root = temp_dir("r19l27-save-all");
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        model.read_write = true;
+        for name in ["a.tex", "b.tex", "c.tex"] {
+            std::fs::write(root.join(name), "saved\n").unwrap();
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new(name.trim_end_matches(".tex")).unwrap(),
+                path: tex_domain::NormalizedRelativePath::new(name).unwrap(),
+            };
+            let session = DocumentSession::new(&file, "saved\n".into(), None);
+            session.apply(DocumentMutation::ReplaceText(format!("edited {name}\n")), 0).unwrap();
+            model.registered_sessions.push(session);
+        }
+        std::fs::write(root.join("a.tex"), "external\n").unwrap();
+
+        let problem = model.persist_dirty_sessions();
+        assert!(problem.is_some(), "conflicted file must still report a problem");
+        assert_eq!(std::fs::read_to_string(root.join("a.tex")).unwrap(), "external\n");
+        assert_eq!(std::fs::read_to_string(root.join("b.tex")).unwrap(), "edited b.tex\n");
+        assert_eq!(std::fs::read_to_string(root.join("c.tex")).unwrap(), "edited c.tex\n");
+        assert_eq!(model.registered_sessions[1].snapshot().save_state, DocumentSaveState::Clean);
+        assert_eq!(model.registered_sessions[2].snapshot().save_state, DocumentSaveState::Clean);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r19m45_step_issue_advances_past_shortened_document() {
+        let root = temp_dir("r19m45-step");
+        let main = root.join("main.tex");
+        let one = root.join("one.tex");
+        std::fs::write(&main, "line 1\nline 2\nline 3\nline 4\n").unwrap();
+        std::fs::write(&one, "chapter\n").unwrap();
+
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        model.active_document_url = Some(main.clone());
+        model.project_files = vec![main.clone(), one.clone()];
+        let main_file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let session = DocumentSession::new(&main_file, "line 1\nline 2\nline 3\nline 4\n".into(), None);
+        model.document_snapshot = Some(session.snapshot());
+        model.registered_sessions.push(session);
+        model.build_issues = vec![
+            build_core::BuildIssueRecord {
+                sequence: 1,
+                severity: build_core::BuildIssueSeverity::Error,
+                message: "stale line".into(),
+                file: Some("main.tex".into()),
+                line: Some(15),
+                column: None,
+            },
+            build_core::BuildIssueRecord {
+                sequence: 2,
+                severity: build_core::BuildIssueSeverity::Error,
+                message: "next file".into(),
+                file: Some("one.tex".into()),
+                line: Some(1),
+                column: None,
+            },
+        ];
+
+        // From line 1, Next Issue visits main.tex:15 (clamped to EOF (5, 0)).
+        let first = model.step_issue((1, 0), true).unwrap();
+        assert_eq!(first.file.as_deref(), Some("main.tex"));
+        // Once caret lands at EOF (5, 0), Next Issue must advance to one.tex instead of looping.
+        let second = model.step_issue((5, 0), true).unwrap();
+        assert_eq!(second.file.as_deref(), Some("one.tex"));
+
+        // An interior line whose column exceeds the shortened line length also advances cleanly.
+        model.build_issues.insert(
+            0,
+            build_core::BuildIssueRecord {
+                sequence: 0,
+                severity: build_core::BuildIssueSeverity::Error,
+                message: "stale column".into(),
+                file: Some("main.tex".into()),
+                line: Some(2),
+                column: Some(50),
+            },
+        );
+        let at_line2_end = model.step_issue((2, 6), true).unwrap();
+        assert_eq!(at_line2_end.line, Some(15));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r19l38_placeholder_in_escaped_quotes_inside_backquotes_inside_double_quotes() {
+        let root = temp_dir("r19l38-quote");
+        let show = root.join("show");
+        std::fs::write(&show, "#!/bin/sh\nprintf '<%s>' \"$@\"\n").unwrap();
+        assert!(std::process::Command::new("chmod").arg("+x").arg(&show).status().unwrap().success());
+        let run = |template: &str, source: &str| {
+            let cmd = WorkspaceModel::substitute_placeholders_for_source(source, template, "out", "bash", true);
+            let out = std::process::Command::new("/bin/bash")
+                .current_dir(&root)
+                .arg("-c")
+                .arg(&cmd)
+                .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let template = r#"printf %s "`show \"{file}\"`""#;
+        assert_eq!(run(template, "my paper.tex"), "<my paper.tex>");
+        assert_eq!(run(template, "a`touch ran`.tex"), "<a`touch ran`.tex>");
+        assert!(!root.join("ran").exists(), "backquotes in filename must not execute");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r19w01_deferred_save_flushes_and_reschedules_autosave_when_build_finishes() {
+        let root = temp_dir("r19w01-defer");
+        let main = root.join("main.tex");
+        std::fs::write(&main, "old\n").unwrap();
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let session = DocumentSession::new(&file, "old\n".into(), None);
+        session.apply(DocumentMutation::ReplaceText("new\n".into()), 0).unwrap();
+
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        model.active_document_url = Some(main.clone());
+        model.read_write = true;
+        model.document_snapshot = Some(session.snapshot());
+        model.registered_sessions.push(session);
+        let scheduled = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let scheduled_cb = scheduled.clone();
+        model.on_autosave_schedule = Some(Box::new(move || {
+            scheduled_cb.set(scheduled_cb.get() + 1);
+        }));
+
+        // Simulate an active build when a sharing-locked save result arrives.
+        let build_id = build_core::BuildID::new("r19w01-build").unwrap();
+        model.build_state = WorkspaceBuildState::Building;
+        model.active_run = Some(ActiveRun {
+            build: build_id.clone(),
+            token: LiveRunToken {
+                id: 1,
+                kind: LiveRunKind::Manual,
+                generation: 1,
+            },
+            live: None,
+            source: "main.tex".into(),
+        });
+        model.apply_save_finished(
+            &file.path,
+            SaveResult::Locked(main.to_string_lossy().into_owned()),
+        );
+        assert!(model.save_failure.is_none(), "build-time lock should defer quietly");
+        assert!(model.deferred_saves.contains(&file.path));
+
+        // Finishing the build flushes the deferred save to disk cleanly.
+        let store = SettingsStore::new(crate::settings::Preferences::standard());
+        model.apply_build_finished(build_id, Err("stopped".into()), "", &store, "en");
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "new\n");
+        assert!(model.deferred_saves.is_empty());
+
+        // Even if a non-deferred failure left the active doc dirty during a build,
+        // build completion must reschedule autosave so it never stays dead.
+        let rev = model.registered_sessions[0].snapshot().revision;
+        model.registered_sessions[0]
+            .apply(DocumentMutation::ReplaceText("newer\n".into()), rev)
+            .unwrap();
+        model.document_snapshot = Some(model.registered_sessions[0].snapshot());
+        let build_id2 = build_core::BuildID::new("r19w01-build-2").unwrap();
+        model.build_state = WorkspaceBuildState::Building;
+        model.active_run = Some(ActiveRun {
+            build: build_id2.clone(),
+            token: LiveRunToken {
+                id: 2,
+                kind: LiveRunKind::Manual,
+                generation: 2,
+            },
+            live: None,
+            source: "main.tex".into(),
+        });
+        let before_count = scheduled.get();
+        model.apply_build_finished(build_id2, Err("stopped".into()), "", &store, "en");
+        assert!(
+            scheduled.get() > before_count,
+            "build completion must reschedule autosave for dirty documents"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r19w11_git_bash_double_quoted_pdflatex_uses_cmd_quotes() {
+        let cmd = WorkspaceModel::substitute_placeholders_for_source(
+            "my paper.tex",
+            "latexmk -pdf -pdflatex=\"pdflatex -output-directory={outdir} %O %S\" {file}",
+            ".pitex-live/my paper",
+            r"C:\Program Files\Git\bin\bash.exe",
+            true,
+        );
+        assert_eq!(
+            cmd,
+            "latexmk -pdf -pdflatex=\"pdflatex -output-directory=\\\".pitex-live/my paper\\\" %O %S\" 'my paper.tex'"
+        );
     }
 }

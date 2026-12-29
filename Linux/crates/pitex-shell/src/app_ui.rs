@@ -2167,7 +2167,7 @@ impl AppState {
             return;
         }
         if self.origin_is_active(origin) {
-            self.model.save();
+            self.model.save_from_autosave();
             self.refresh_after_document_change();
             return;
         }
@@ -9424,6 +9424,11 @@ impl AppState {
                 self.finish_remote_build_wait();
                 // Disk edits made during the build upload now.
                 self.model.push_remote();
+                // Always reschedule autosave once a build completes so a save
+                // blocked by a TeX reader lock never leaves autosave dead.
+                if !self.model.is_building() {
+                    self.rearm_autosaves();
+                }
                 // A completed run may leave a newer pending edit waiting
                 // for its deadline.
                 self.arm_live_timer();
@@ -9632,6 +9637,9 @@ impl AppState {
                 self.refresh_build_ui();
                 self.refresh_console_visibility();
                 self.finish_remote_build_wait();
+                if !self.model.is_building() {
+                    self.rearm_autosaves();
+                }
                 self.arm_live_timer();
             }
             WorkspaceMessage::GitRefreshed { context, request, result } => {
@@ -11492,6 +11500,20 @@ fn install_paste_line_break(view: &sourceview5::View) {
         gesture.set_state(gtk4::EventSequenceState::Claimed);
         view.grab_focus();
         let at = iter_at_point(&view, x, y);
+        // GTK does not paste an editor selection over itself; external primary
+        // selections still replace the selected text.
+        let inside = view
+            .buffer()
+            .selection_bounds()
+            .is_some_and(|(start, end)| at >= start && at <= end);
+        if inside
+            && view
+                .buffer()
+                .downcast_ref::<sourceview5::Buffer>()
+                .is_some_and(|buffer| crate::fold::offers_primary(&view.primary_clipboard(), buffer))
+        {
+            return;
+        }
         paste_with_line_break(&view, &view.primary_clipboard(), Some(&at));
     });
     view.add_controller(middle);

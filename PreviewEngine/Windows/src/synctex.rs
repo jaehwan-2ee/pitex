@@ -318,6 +318,16 @@ pub fn rewrite_from<'a>(
                 .is_some_and(|rest| rest.starts_with('/'))
         })
     };
+    // Generated files the paper wrote and read back live beside `sources` in `<session>/build/`.
+    let in_session_build = |candidate: &str| {
+        prefixes.iter().any(|prefix| {
+            prefix
+                .rsplit_once('/')
+                .and_then(|(session, _)| candidate.strip_prefix(session))
+                .and_then(|rest| rest.strip_prefix("/build/"))
+                .is_some_and(|tail| !tail.is_empty())
+        })
+    };
     let mut rewritten = String::with_capacity(text.len());
     for line in text.lines() {
         if let Some((tag, path)) = line.strip_prefix("Input:").and_then(|s| s.split_once(':')) {
@@ -339,6 +349,7 @@ pub fn rewrite_from<'a>(
                 // An ANSI alias can identify several source names. Returning
                 // no SyncTeX is safer than attaching coordinates to one of them.
                 Some(None) => return None,
+                None if in_session_build(&key) => rewritten.push_str(line),
                 None if (had_parent && (is_relative || in_snapshot(&pre_normalized)))
                     || in_snapshot(&key) =>
                 {
@@ -608,11 +619,30 @@ mod tests {
             "Input:1:/private/미리보기/sources/./../outside.tex\n",
             "Input:1:/private/????/sources/../outside.tex\n",
             "Input:1:/other/../private/미리보기/sources/missing.tex\n",
+            "Input:1:/private/미리보기/sources/../build\n",
+            "Input:1:/private/미리보기/sources/../build-other/gen.tex\n",
+            "Input:1:/private/미리보기/sources/../build/../outside.tex\n",
         ] {
             assert!(
                 rewrite_from(escape, work, &cwd, root, files, lossy).is_none(),
                 "expected None for {escape:?}"
             );
         }
+    }
+
+    #[test]
+    fn generated_input_in_session_build_keeps_synctex() {
+        let work = Path::new("/private/미리보기/sources");
+        let cwd = work.join("tex");
+        let root = Path::new("/project");
+        let files = [Path::new("tex/main.tex")];
+        let text = "SyncTeX Version:1\nInput:1:/private/미리보기/sources/tex/main.tex\nInput:2:/private/미리보기/sources/./../build/gen.tex\nInput:3:../../build/sub/gen2.tex\nContent:\n";
+        let got = rewrite_from(text, work, &cwd, root, files, lossy).unwrap();
+        assert!(got.contains("Input:1:/project/tex/main.tex\n"), "{got}");
+        assert!(
+            got.contains("Input:2:/private/미리보기/sources/./../build/gen.tex\n"),
+            "{got}"
+        );
+        assert!(got.contains("Input:3:../../build/sub/gen2.tex\n"), "{got}");
     }
 }

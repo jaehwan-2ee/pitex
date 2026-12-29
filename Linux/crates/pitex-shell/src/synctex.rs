@@ -184,9 +184,8 @@ fn input_records(metadata: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-/// The path each recorded `Input:` stands for in metadata that is not all
-/// UTF-8. One that `ansi` cannot read exactly, or that reads as two files, is
-/// left out.
+/// The path each recorded `Input:` stands for when decoded with `ansi`.
+/// One that `ansi` cannot read exactly, or that reads as two files, is left out.
 fn ansi_input_paths(
     metadata: &[u8],
     source_root: &Path,
@@ -198,6 +197,27 @@ fn ansi_input_paths(
             Some((path.to_vec(), build_core::recorded_path(path, &ansi, exists)?))
         })
         .collect()
+}
+
+/// Resolves `Input:` records on Windows when an engine recorded paths in the
+/// system ANSI code page rather than UTF-8. Returns `Some(map)` ONLY when at
+/// least one `Input:` path is non-UTF-8 or `recorded_path` selects an ANSI
+/// spelling that differs from its UTF-8 interpretation — keeping the fast
+/// in-process index for UTF-8 engines (LuaLaTeX, UTF-8 XeLaTeX).
+fn resolve_ansi_input_paths(
+    metadata: &[u8],
+    source_root: &Path,
+    ansi: impl Fn(&[u8]) -> Option<String>,
+) -> Option<HashMap<Vec<u8>, String>> {
+    if !input_records(metadata).any(|(_, path)| !path.is_ascii()) {
+        return None;
+    }
+    let resolved = ansi_input_paths(metadata, source_root, ansi);
+    let needs_ansi = input_records(metadata).any(|(_, path)| match std::str::from_utf8(path) {
+        Err(_) => true,
+        Ok(utf8) => resolved.get(path).is_some_and(|chosen| chosen != utf8),
+    });
+    needs_ansi.then_some(resolved)
 }
 
 /// Detects cyclic SyncTeX form references (`<tag` transitively referencing
@@ -309,17 +329,19 @@ impl SyncTeXRunner {
         // so the file is read again only when the parse left no index. An
         // index parsed from a file that changed under us would answer for
         // another build; drop it and let the CLI path validate.
+        // The directory the engine was invoked in — `.` components
+        // normalized, `..` kept only where they can't escape the root.
+        let source_root = standardize(root.join(
+            Path::new(main_relative)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ));
         let raw_index = SyncTeXIndex::open(&pdf);
         let open_failed = raw_index.is_none();
         let fingerprint_unchanged = self.synctex_fingerprint(&pdf).ok() == Some(fingerprint);
         let mut index = raw_index.filter(|_| fingerprint_unchanged);
-        let mut metadata = index.as_ref().and_then(SyncTeXIndex::input_lines);
-        // The index takes and returns UTF-8 paths. Windows engines may record
-        // them in the ANSI code page; the CLI then answers through aliases.
-        if cfg!(windows) && metadata.as_deref().is_some_and(|m| std::str::from_utf8(m).is_err()) {
-            (index, metadata) = (None, None);
-        }
-        let metadata = match metadata {
+        let metadata = match index.as_ref().and_then(SyncTeXIndex::input_lines) {
             Some(metadata) => metadata,
             None => read_metadata(&pdf).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::InvalidData {
@@ -332,16 +354,18 @@ impl SyncTeXRunner {
         if open_failed && fingerprint_unchanged {
             refuse_unsafe_cli_fallback(&pdf, &metadata)?;
         }
-        // The directory the engine was invoked in — `.` components
-        // normalized, `..` kept only where they can't escape the root.
-        let source_root = standardize(root.join(
-            Path::new(main_relative)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        ));
-        let ansi_inputs = (cfg!(windows) && std::str::from_utf8(&metadata).is_err())
-            .then(|| ansi_input_paths(&metadata, &source_root, build_core::ansi_text));
+        // The in-process index takes and returns UTF-8 paths. Drop it ONLY
+        // when Windows ANSI decoding actually selects a path differing from
+        // UTF-8 (or raw bytes are not UTF-8), so LuaLaTeX / UTF-8 XeLaTeX keep
+        // the fast in-process index without requiring the `synctex` CLI.
+        let ansi_inputs = if cfg!(windows) {
+            resolve_ansi_input_paths(&metadata, &source_root, build_core::ansi_text)
+        } else {
+            None
+        };
+        if ansi_inputs.is_some() {
+            index = None;
+        }
         // Parse inputs line by line — one malformed or unresolvable entry
         // (a relative path with a leading `..`, an empty path) is skipped
         // rather than discarding the whole metadata file.
@@ -1560,5 +1584,39 @@ mod digest_cache_tests {
         assert_ne!(original, runner.file_digest(&path).unwrap());
         std::fs::remove_file(&path).unwrap();
         assert!(runner.file_digest(&path).is_err());
+    }
+
+    #[test]
+    fn resolve_ansi_inputs_drops_index_only_when_ansi_differs_from_utf8() {
+        let dir = temp_file("r19w06");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.tex"), "main").unwrap();
+        std::fs::write(dir.join("표1.tex"), "korean").unwrap();
+
+        // Mock CP949 decoder for `표1.tex` (`\xc7\xa51.tex`, which is also valid UTF-8 `ǥ1.tex`).
+        let mock_cp949 = |bytes: &[u8]| -> Option<String> {
+            if bytes == b"main.tex" {
+                Some("main.tex".into())
+            } else if bytes == b"\xc7\xa51.tex" {
+                Some("표1.tex".into())
+            } else {
+                None
+            }
+        };
+
+        // Case 1: CP949 bytes that are also valid UTF-8 (`표1.tex` vs `ǥ1.tex`) -> selects ANSI.
+        let ansi_meta = b"Input:1:main.tex\nInput:2:\xc7\xa51.tex\n";
+        let map = resolve_ansi_input_paths(ansi_meta, &dir, mock_cp949)
+            .expect("CP949 bytes matching 표1.tex on disk must select ANSI map");
+        assert_eq!(map.get(&b"\xc7\xa51.tex"[..]).map(String::as_str), Some("표1.tex"));
+
+        // Case 2: UTF-8 bytes (`표1.tex`, as LuaLaTeX writes) -> keeps in-process index (`None`).
+        let utf8_meta = "Input:1:main.tex\nInput:2:표1.tex\n".as_bytes();
+        assert!(
+            resolve_ansi_input_paths(utf8_meta, &dir, mock_cp949).is_none(),
+            "UTF-8 non-ASCII inputs must keep the in-process SyncTeX index"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

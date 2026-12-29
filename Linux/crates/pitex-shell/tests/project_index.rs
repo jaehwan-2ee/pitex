@@ -364,13 +364,17 @@ fn next_and_previous_issue_reach_a_file_listed_between_two_of_main() {
         let mut caret = (1, 0);
         let main = p.main.clone();
         let show = |p: &mut Project, file: &str| {
-            let url = if file == "main.tex" { main.clone() } else { p.chapter.clone() };
+            let (url, text) = if file == "main.tex" {
+                (main.clone(), MAIN)
+            } else {
+                (p.chapter.clone(), CHAPTER)
+            };
             let file = ProjectFile {
                 document_id: StableDocumentID::new("issue-walk").unwrap(),
                 path: NormalizedRelativePath::new(file).unwrap(),
             };
             p.model.active_document_url = Some(url);
-            p.model.document_snapshot = Some(DocumentSession::new(&file, String::new(), None).snapshot());
+            p.model.document_snapshot = Some(DocumentSession::new(&file, text.into(), None).snapshot());
         };
         show(p, "main.tex");
         for _ in 0..4 {
