@@ -254,7 +254,8 @@ public struct ExactEquationRenderer: Sendable {
         var overrides = environment
         let inherited = overrides["TEXINPUTS"] ?? ProcessInfo.processInfo.environment["TEXINPUTS"]
         var mainIsDirectory: ObjCBool = false
-        let useMainWorkingDirectory = files.fileExists(atPath: mainDirectory.path, isDirectory: &mainIsDirectory)
+        let useMainWorkingDirectory = profile.shellEscape != .enabled
+            && files.fileExists(atPath: mainDirectory.path, isDirectory: &mainIsDirectory)
             && mainIsDirectory.boolValue
         // Run from the main document's directory with -output-directory in the
         // private request folder so explicitly relative preamble inputs

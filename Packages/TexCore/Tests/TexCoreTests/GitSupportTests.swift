@@ -366,30 +366,31 @@ final class GitSupportTests: XCTestCase {
 
     func testWorkingFileDiffArgs() {
         let unified = "--unified=\(GitSupport.diffContextLines)"
+        let opts = ["--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
         // Unstaged tracked: index ↔ worktree.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "a.tex", originalPath: nil, kind: .modified, staged: false)),
-            ["diff", "--no-color", "--no-ext-diff", unified, "--", ":(literal)a.tex"])
+            ["diff"] + opts + [unified, "--", ":(literal)a.tex"])
         // Unstaged deleted is the same form.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "gone.tex", originalPath: nil, kind: .deleted, staged: false)),
-            ["diff", "--no-color", "--no-ext-diff", unified, "--", ":(literal)gone.tex"])
+            ["diff"] + opts + [unified, "--", ":(literal)gone.tex"])
         // Staged: HEAD ↔ index.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "a.tex", originalPath: nil, kind: .modified, staged: true)),
-            ["diff", "--no-color", "--no-ext-diff", "--staged", unified, "--", ":(literal)a.tex"])
+            ["diff"] + opts + ["--staged", unified, "--", ":(literal)a.tex"])
         // Staged renames list both paths so git pairs them.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "new.tex", originalPath: "old.tex", kind: .renamed, staged: true)),
-            ["diff", "--no-color", "--no-ext-diff", "--staged", unified, "--", ":(literal)old.tex", ":(literal)new.tex"])
-        // Conflicted: two-way diff against --ours instead of combined diff --cc.
+            ["diff"] + opts + ["--staged", unified, "--", ":(literal)old.tex", ":(literal)new.tex"])
+        // Conflicted: two-way diff against HEAD instead of combined diff --cc or --ours.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "main.tex", originalPath: nil, kind: .conflicted, staged: false)),
-            ["diff", "--no-color", "--no-ext-diff", "--ours", unified, "--", ":(literal)main.tex"])
+            ["diff"] + opts + ["HEAD", unified, "--", ":(literal)main.tex"])
         // Untracked: --no-index against /dev/null (exits 1 on differences).
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "new.tex", originalPath: nil, kind: .untracked, staged: false)),
-            ["diff", "--no-color", "--no-ext-diff", "--no-index", unified, "--", "/dev/null", "new.tex"])
+            ["diff"] + opts + ["--no-index", unified, "--", "/dev/null", "new.tex"])
     }
 
     /// Temporary repository driven by the argv the Changes rows run.
