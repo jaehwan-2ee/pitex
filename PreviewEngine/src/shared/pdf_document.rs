@@ -35,7 +35,7 @@ pub struct Document {
     names: BTreeMap<String, String>,
     name_trees: BTreeMap<String, BTreeMap<Vec<u8>, (String, String)>>,
     ctm: [f64; 6],
-    graphics_stack: Vec<[f64; 6]>,
+    graphics_stack: Vec<([f64; 6], f64, f64)>,
     outlines: Vec<Outline>,
     /// Set while the specials between the last page and the postamble run.
     pub after_last_page: bool,
@@ -218,12 +218,16 @@ impl Document {
     }
     pub unsafe fn save(c: *mut conv_ctx) {
         let doc = &mut *(*c).document;
-        doc.graphics_stack.push(doc.ctm);
+        let t = cur(c);
+        doc.graphics_stack.push((doc.ctm, (*t).literal_x, (*t).literal_y));
     }
     pub unsafe fn restore(c: *mut conv_ctx) {
         let doc = &mut *(*c).document;
-        if let Some(matrix) = doc.graphics_stack.pop() {
+        if let Some((matrix, lx, ly)) = doc.graphics_stack.pop() {
             doc.ctm = matrix;
+            let t = cur(c);
+            (*t).literal_x = lx;
+            (*t).literal_y = ly;
         }
     }
     pub unsafe fn concat(c: *mut conv_ctx, m: [f64; 6]) {
@@ -463,7 +467,7 @@ impl Document {
     }
     pub unsafe fn reset_colors(c:*mut conv_ctx) {
         (*(*c).document).color_stacks.clear();
-        let mut main=PitexColorStack::default();main.page=true;
+        let mut main=PitexColorStack::default();main.page=true;main.direct=true;
         (*(*c).document).color_stacks.push(main);
     }
     pub unsafe fn restore_colors(c:*mut conv_ctx) {

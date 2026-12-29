@@ -24891,7 +24891,7 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
             pitex_append_global_special(&format!("pdf:pdftexcatalog << {}{} >>", body, open_action));
         }
         105 => pitex_append_special("pdf:literal q"),
-        106 => pitex_append_special("pdf:literal Q"),
+        106 => pitex_append_special("pdf:literal direct Q"),
         107 => {
             let body = pitex_scan_pdf_text();
             pitex_append_special(&format!("pdf:pdftexmatrix {}", body));

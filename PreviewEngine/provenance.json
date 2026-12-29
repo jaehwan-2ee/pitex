@@ -599,7 +599,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/xdv2pdf.rs",
-   "sha256": "e8d4aef999225fb64c854679ff43056256da47d86bf17a7f9d0aaa025f881761",
+   "sha256": "091fca6c7b496d660201df48d2c2f750d2916f08133be3b2c282fb42796b9a6d",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/xdv2pdf.c",
@@ -948,7 +948,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/xetex/engine/xetex_xetex0.rs",
-   "sha256": "10c1e391e52374f9cfd0c0659022e9848f26f5002b7a9101b02f39a8b20a9f6f",
+   "sha256": "8dfc756d8f0513a2b85d6709b2c08421b74b0d278a3499002e53760907d03d67",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/engine/xetex-xetex0.c",
@@ -1208,7 +1208,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/xdv2pdf.rs",
-   "sha256": "60262154e676949cbfb4d50bbb8cdb7f34b29df6e90f8ac38d1e53139719819e",
+   "sha256": "3bd9ab2b4d6a53671dd1dd668471d9b5391e09a82830fea6f942328cdf8107ac",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/xdv2pdf.c",
@@ -1557,7 +1557,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/xetex/engine/xetex_xetex0.rs",
-   "sha256": "233d05cd36d16a04e904bbbc97d7e175ba569e73711412a72ff676df0e4e4fd2",
+   "sha256": "e28cee21901d7797aa6552071ede4d12eaf4003f8e7520cb77215a754cd9886b",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/engine/xetex-xetex0.c",
@@ -1874,7 +1874,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/pdf_document.rs",
-   "sha256": "33c32899de14538722940403ac82a1b36c91c22cfb64c62ab15d17c7730fb32e"
+   "sha256": "02f0c165398142a8818edffa6c72faa047161335ab68dddb95db76159a0b3082"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",

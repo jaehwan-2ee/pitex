@@ -1139,11 +1139,21 @@ unsafe extern "C" fn set_origin(
         return;
     }
     let t = cur(c);
-    let (dx, dy) = (x - (*t).literal_x, y - (*t).literal_y);
-    if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
+    let digits = if (*c).document.is_null() {
+        3
+    } else {
+        (*(*c).document).backend.integer("pdfdecimaldigits")
+    };
+    let dx = backend_options::coordinate(x - (*t).literal_x, digits)
+        .parse::<f64>()
+        .unwrap_or(0.);
+    let dy = backend_options::coordinate(y - (*t).literal_y, digits)
+        .parse::<f64>()
+        .unwrap_or(0.);
+    if dx != 0. || dy != 0. {
         emit_cm_untracked(c, mat_translate(dx, dy));
-        (*t).literal_x = x;
-        (*t).literal_y = y;
+        (*t).literal_x += dx;
+        (*t).literal_y += dy;
     }
 }
 unsafe extern "C" fn emit_q(mut c: *mut conv_ctx) {
@@ -1171,8 +1181,6 @@ unsafe extern "C" fn emit_Q(mut c: *mut conv_ctx) {
         );
         (*c).q_depth -= 1;
         pdf_document::Document::restore(c);
-        (*cur(c)).literal_x = 0.;
-        (*cur(c)).literal_y = 0.;
     }
 }
 unsafe extern "C" fn emit_cm(mut c: *mut conv_ctx, mut m: mat) {
