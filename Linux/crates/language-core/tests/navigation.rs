@@ -422,6 +422,16 @@ fn label_key_ranges_are_the_keys_a_rename_replaces() {
 }
 
 #[test]
+fn r19m28_rename_label_and_token_preserve_commas_in_single_key_refs() {
+    let source = "\\begin{equation}\\label{eq:1,2}x\\end{equation} See \\ref{eq:1,2}.";
+    let (renamed, count) = ProjectLanguageIndex::rename_label(source, "eq:1,2", "eq:new");
+    assert_eq!(count, 2);
+    assert_eq!(renamed, "\\begin{equation}\\label{eq:new}x\\end{equation} See \\ref{eq:new}.");
+    let ref_offset = source.find("\\ref{eq:1,2}").unwrap() + 6;
+    assert_eq!(ReferenceToken::at(source, ref_offset).map(|t| t.key), Some("eq:1,2".to_string()));
+}
+
+#[test]
 fn valid_label_names() {
     for valid in ["sec:intro", "fig-1_a", "eq.2", "소개"] {
         assert!(ProjectLanguageIndex::is_valid_label(valid), "{valid}");

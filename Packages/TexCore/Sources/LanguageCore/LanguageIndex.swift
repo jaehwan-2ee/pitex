@@ -597,7 +597,7 @@ enum LanguageParser {
         ("ifthenelse", 1), ("IfFileExists", 1), ("ifstrequal", 2),
     ]
 
-    private static let multiKeyReferenceCommands: Set<String> = [
+    static let multiKeyReferenceCommands: Set<String> = [
         "cref", "Cref", "cpageref", "Cpageref", "labelcref", "labelcpageref",
         "namecref", "nameCref", "lcnamecref", "namecrefs", "nameCrefs", "lcnamecrefs",
         "zcref", "zcpageref",

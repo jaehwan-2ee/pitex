@@ -754,9 +754,7 @@ final class LanguageIndexTests: XCTestCase {
         for test in [#"\ifnum1=1"#, #"\ifnum1=1\relax"#] {
             XCTAssertEqual(try hidden(test), [#"\input{no}"#], test)
         }
-        for test in [#"\ifnum0=1"#] {
-            XCTAssertEqual(try hidden(test), ["\n\\input{yes}"])
-        }
+        XCTAssertEqual(try hidden(#"\ifnum0=1"#), ["\n\\input{yes}"])
     }
 
     /// R19M-26: text after `\end{document}` or `\endinput` is ignored, `\iftoggle` branches are alternatives,

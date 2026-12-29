@@ -761,5 +761,10 @@ extension BibliographyImportTests {
             response: "@misc{k, title = {a &lt;b&gt; c}}", for: id, existingKeys: []
         ))
         XCTAssertTrue(lone.bibtex.contains("a <b> c"))
+        // CSL-JSON fallback (e.g. RECOVERY group paper whose BibTeX omits title/author).
+        let csl = #"{"type":"article-journal","title":"Dexamethasone in <i>COVID-19</i>","author":[{"literal":"RECOVERY Collaborative Group"}],"container-title":"NEJM","issued":{"date-parts":[[2021]]},"DOI":"10.1056/NEJMoa2021436"}"#
+        let fromCSL = try XCTUnwrap(BibliographyImport.importedEntry(response: csl, for: id, existingKeys: []))
+        XCTAssertTrue(fromCSL.bibtex.contains("title = {Dexamethasone in \\textit{COVID-19}}"))
+        XCTAssertTrue(fromCSL.bibtex.contains("author = {{RECOVERY Collaborative Group}}"))
     }
 }

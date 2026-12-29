@@ -109,6 +109,8 @@ public enum BibliographyImport {
         let entry: (type: String, fields: [(name: String, value: String)])?
         if case .isbn(let isbn) = id {
             entry = openLibraryBook(response, isbn: isbn)
+        } else if response.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+            entry = cslJSONEntry(response)
         } else {
             entry = bibTeXEntry(response).map { entry in
                 let fields: [(name: String, value: String)] = entry.fields.compactMap { field in
@@ -501,6 +503,64 @@ public enum BibliographyImport {
             if depth < 0 { return false }
         }
         return depth == 0
+    }
+
+    /// Parses a CSL-JSON object (e.g. `Accept: application/vnd.citationstyles.csl+json`
+    /// fallback when doi.org BibTeX omits title/author) into BibTeX fields.
+    private static func cslJSONEntry(_ response: String) -> (type: String, fields: [(name: String, value: String)])? {
+        guard let record = try? JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any] else { return nil }
+        let rawTitle = (record["title"] as? String)
+            ?? (record["title"] as? [Any])?.compactMap({ $0 as? String }).first
+        guard let rawTitle, !rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let cslType = (record["type"] as? String ?? "").lowercased()
+        let bibType: String
+        switch cslType {
+        case "article-journal", "article-magazine", "article-newspaper", "article": bibType = "article"
+        case "book", "monograph": bibType = "book"
+        case "paper-conference": bibType = "inproceedings"
+        case "chapter": bibType = "incollection"
+        case "thesis": bibType = "phdthesis"
+        case "report": bibType = "techreport"
+        default: bibType = "misc"
+        }
+        func formatAuthor(_ obj: [String: Any]) -> String? {
+            if let literal = obj["literal"] as? String, !literal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "{\(literal.trimmingCharacters(in: .whitespacesAndNewlines))}"
+            }
+            let family = (obj["family"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let given = (obj["given"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !family.isEmpty && !given.isEmpty { return "\(family), \(given)" }
+            if !family.isEmpty { return family }
+            if !given.isEmpty { return given }
+            return nil
+        }
+        let authors = (record["author"] as? [[String: Any]] ?? []).compactMap(formatAuthor).joined(separator: " and ")
+        let container = (record["container-title"] as? String)
+            ?? (record["container-title"] as? [Any])?.compactMap({ $0 as? String }).first
+        let year: String? = ((record["issued"] as? [String: Any])?["date-parts"] as? [[Any]])?.first?.first.map { "\($0)" }
+        let volume = record["volume"].flatMap { $0 is NSNull ? nil : "\($0)" }
+        let number = record["issue"].flatMap { $0 is NSNull ? nil : "\($0)" }
+        let pages = record["page"] as? String
+        let doi = record["DOI"] as? String
+        let url = record["URL"] as? String
+        let rawFields: [(String, String?)] = [
+            ("author", authors.isEmpty ? nil : authors),
+            ("title", rawTitle),
+            (bibType == "inproceedings" || bibType == "incollection" ? "booktitle" : "journal", container),
+            ("year", year),
+            ("volume", volume),
+            ("number", number),
+            ("pages", pages),
+            ("doi", doi),
+            ("url", url),
+        ]
+        let fields: [(name: String, value: String)] = rawFields.compactMap { name, val in
+            guard let val = val?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty else { return nil }
+            let decoded = decodingEntities(val)
+            let formatted = verbatimFields.contains(name) ? decoded : convertPairedHTMLTags(escapingSpecials(decoded))
+            return (name, "{\(formatted)}")
+        }
+        return fields.isEmpty ? nil : (bibType, fields)
     }
 
     /// An Open Library `jscmd=data` record as `@book` fields, values braced

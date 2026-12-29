@@ -619,4 +619,9 @@ fn r19m54_converts_paired_html_tags_and_drops_empty_authors() {
     assert!(bibtex.contains("author = {Prusti, T. and de Bruijne, J. H. J.}"), "{bibtex}");
     let (_, lone) = BibliographyImport::imported_entry("@misc{k, title = {a &lt;b&gt; c}}", &id, &set(&[])).unwrap();
     assert!(lone.contains("a <b> c"), "{lone}");
+    // CSL-JSON fallback (e.g. group paper whose BibTeX omits title/author).
+    let csl = r#"{"type":"article-journal","title":"Dexamethasone in <i>COVID-19</i>","author":[{"literal":"RECOVERY Collaborative Group"}],"container-title":"NEJM","issued":{"date-parts":[[2021]]},"DOI":"10.1056/NEJMoa2021436"}"#;
+    let (_, from_csl) = BibliographyImport::imported_entry(csl, &id, &set(&[])).unwrap();
+    assert!(from_csl.contains("title = {Dexamethasone in \\textit{COVID-19}}"), "{from_csl}");
+    assert!(from_csl.contains("author = {{RECOVERY Collaborative Group}}"), "{from_csl}");
 }

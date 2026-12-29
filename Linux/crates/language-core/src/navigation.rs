@@ -36,8 +36,12 @@ impl ReferenceTokenKind {
         })
     }
 
-    fn is_list(self) -> bool {
-        matches!(self, Self::Reference | Self::Citation | Self::Bibliography)
+    fn splits_on_comma(self, command: &str) -> bool {
+        match self {
+            Self::Citation | Self::Bibliography => true,
+            Self::Reference => crate::MULTI_KEY_REFERENCE_COMMANDS.contains(&command),
+            _ => false,
+        }
     }
 }
 
@@ -197,7 +201,8 @@ impl Command {
             groups.push((index, close));
             index = close + 1;
         }
-        let spans = groups.iter().flat_map(|&(open, close)| key_spans(bytes, open + 1, close, kind.is_list())).collect();
+        let splits_on_comma = kind.splits_on_comma(name);
+        let spans = groups.iter().flat_map(|&(open, close)| key_spans(bytes, open + 1, close, splits_on_comma)).collect();
         Some(Self { kind, name: name.to_string(), name_end, groups, spans })
     }
 

@@ -42,8 +42,8 @@ public enum TeXLookupOrder {
         extensions: [String],
         searchPrefixes: [String] = []
     ) -> [String] {
-        // Inside `\import`, `import.sty` searches the import folder(s), then
-        // `\graphicspath`, then the main document's folder last.
+        // Inside `\import`, `import.sty` puts the import folder(s) before
+        // `\graphicspath` in `\Ginput@path`, and checks the main document's folder last.
         let prefixes = searchPrefixes.isEmpty ? [""] + graphicsPaths : searchPrefixes + graphicsPaths + [""]
         var names: [String] = []
         if !(name as NSString).pathExtension.isEmpty { names.append(name) }

@@ -5497,4 +5497,23 @@ mod tests {
         assert!(updated.contains("\\subfileinclude{chapters/two}"), "{updated}");
         assert!(updated.contains("\\externaldocument{appendix}"), "{updated}");
     }
+
+    #[test]
+    fn r19m38_tikz_files_are_rewritten_when_passed() {
+        let dir = TempDir::new("r19m38-tikz");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        let diagram = root.join("figs/diagram.tikz");
+        write(&root.join("data/new.csv"), "x,y\n1,2\n");
+        let main_text = "\\documentclass{article}\n\\begin{document}\n\\input{figs/diagram.tikz}\n\\end{document}\n";
+        let tikz_text = "\\addplot table {data/old.csv};\n";
+        let moves = [(root.join("data/old.csv"), root.join("data/new.csv"))];
+        let plan = plan_reference_updates(
+            &moves,
+            &root,
+            &[(main, main_text.to_string()), (diagram.clone(), tikz_text.to_string())],
+        );
+        let upd = plan.updates.iter().find(|u| u.file == diagram).expect("diagram.tikz update");
+        assert_eq!(upd.updated_text, "\\addplot table {data/new.csv};\n");
+    }
 }

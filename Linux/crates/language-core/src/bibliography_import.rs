@@ -84,6 +84,7 @@ impl BibliographyImport {
     ) -> Option<(String, String)> {
         let (entry_type, fields) = match id {
             ReferenceIdentifier::Isbn(isbn) => ("book".to_string(), open_library_fields(response, isbn)?),
+            _ if response.trim_start().starts_with('{') => csl_json_entry(response)?,
             _ => {
                 let (entry_type, fields) = bibtex_fields(&decode_entities(response))?;
                 let fields = fields
@@ -686,6 +687,99 @@ fn split_bibtex_names(text: &str) -> Vec<&str> {
     }
     parts.push(&text[start..]);
     parts
+}
+
+/// Parses a CSL-JSON object (e.g. `Accept: application/vnd.citationstyles.csl+json`
+/// fallback when doi.org BibTeX omits title/author) into BibTeX fields.
+fn csl_json_entry(response: &str) -> Option<(String, Vec<(String, String)>)> {
+    let record: serde_json::Value = serde_json::from_str(response).ok()?;
+    let obj = record.as_object()?;
+    let raw_title = obj.get("title").and_then(|v| {
+        v.as_str()
+            .or_else(|| v.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()))
+    })?;
+    if raw_title.trim().is_empty() {
+        return None;
+    }
+    let bib_type = match obj.get("type").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "article-journal" | "article-magazine" | "article-newspaper" | "article" => "article",
+        "book" | "monograph" => "book",
+        "paper-conference" => "inproceedings",
+        "chapter" => "incollection",
+        "thesis" => "phdthesis",
+        "report" => "techreport",
+        _ => "misc",
+    };
+    let authors: Vec<String> = obj
+        .get("author")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let a = item.as_object()?;
+            if let Some(lit) = a.get("literal").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(format!("{{{lit}}}"));
+            }
+            let family = a.get("family").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            let given = a.get("given").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+            match (!family.is_empty(), !given.is_empty()) {
+                (true, true) => Some(format!("{family}, {given}")),
+                (true, false) => Some(family.to_string()),
+                (false, true) => Some(given.to_string()),
+                (false, false) => None,
+            }
+        })
+        .collect();
+    let container = obj.get("container-title").and_then(|v| {
+        v.as_str()
+            .or_else(|| v.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()))
+    });
+    let year = obj
+        .get("issued")
+        .and_then(|v| v.get("date-parts"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)));
+    let as_string = |k: &str| {
+        obj.get(k).and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+    };
+    let venue_key = if matches!(bib_type, "inproceedings" | "incollection") { "booktitle" } else { "journal" };
+    let author_joined = (!authors.is_empty()).then(|| authors.join(" and "));
+    let raw_fields: [(&str, Option<String>); 9] = [
+        ("author", author_joined),
+        ("title", Some(raw_title.to_string())),
+        (venue_key, container.map(str::to_string)),
+        ("year", year),
+        ("volume", as_string("volume")),
+        ("number", as_string("issue")),
+        ("pages", as_string("page")),
+        ("doi", as_string("DOI")),
+        ("url", as_string("URL")),
+    ];
+    let fields: Vec<(String, String)> = raw_fields
+        .into_iter()
+        .filter_map(|(name, val)| {
+            let val = val?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let decoded = decode_entities(trimmed);
+            let formatted = if VERBATIM_FIELDS.contains(&name) {
+                decoded
+            } else {
+                convert_paired_html_tags(&escape_specials(&decoded))
+            };
+            Some((name.to_string(), format!("{{{formatted}}}")))
+        })
+        .collect();
+    (!fields.is_empty()).then(|| (bib_type.to_string(), fields))
 }
 
 /// A field value without its braces, quotes, and TeX formatting command

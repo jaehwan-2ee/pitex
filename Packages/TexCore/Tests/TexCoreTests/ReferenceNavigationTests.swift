@@ -394,6 +394,24 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertEqual(ProjectLanguageIndex.labelKeyRanges(in: source, key: "zzz"), [])
     }
 
+    /// BLOCK-2 (R19M-28) & BLOCK-3 (R19M-26): Rename Label and Go to Definition keep
+    /// commas inside single-key `\label`/`\ref` and cover `\linelabel`/`\nllabel`.
+    func testR19RenameLabelCommaKeysAndLineLabels() {
+        let commaSrc = "\\begin{equation}\\label{eq:1,2}x\\end{equation} See \\ref{eq:1,2}."
+        let commaRenamed = ProjectLanguageIndex.renameLabel(in: commaSrc, from: "eq:1,2", to: "eq:new")
+        XCTAssertEqual(commaRenamed.count, 2)
+        XCTAssertEqual(commaRenamed.text, "\\begin{equation}\\label{eq:new}x\\end{equation} See \\ref{eq:new}.")
+        let refOffset = commaSrc.utf8.distance(from: commaSrc.startIndex, to: commaSrc.range(of: "\\ref{eq:1,2}")!.lowerBound) + 6
+        XCTAssertEqual(ReferenceToken.at(source: commaSrc, utf8Offset: refOffset)?.key, "eq:1,2")
+
+        let lineSrc = "A line.\\linelabel{ln:c} See \\ref{ln:c}."
+        let lineRenamed = ProjectLanguageIndex.renameLabel(in: lineSrc, from: "ln:c", to: "ln:new")
+        XCTAssertEqual(lineRenamed.count, 2)
+        XCTAssertEqual(lineRenamed.text, "A line.\\linelabel{ln:new} See \\ref{ln:new}.")
+        let labelOffset = lineSrc.utf8.distance(from: lineSrc.startIndex, to: lineSrc.range(of: "\\linelabel{ln:c}")!.lowerBound) + 12
+        XCTAssertEqual(ReferenceToken.at(source: lineSrc, utf8Offset: labelOffset)?.key, "ln:c")
+    }
+
     func testValidLabelNames() {
         for valid in ["sec:intro", "fig-1_a", "eq.2", "소개"] {
             XCTAssertTrue(ProjectLanguageIndex.isValidLabel(valid), valid)

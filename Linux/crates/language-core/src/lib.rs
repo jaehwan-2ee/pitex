@@ -103,6 +103,11 @@ pub struct LanguageToken {
     pub range: SourceRange,
 }
 
+pub(crate) const MULTI_KEY_REFERENCE_COMMANDS: &[&str] = &[
+    "cref", "Cref", "cpageref", "Cpageref", "namecref", "nameCref",
+    "labelcref", "labelcpageref", "zcref", "zcpageref",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TeXDialect {
@@ -2213,17 +2218,12 @@ mod language_parser {
                 continue;
             }
             if reference_command || citation_command {
-                const MULTI_KEY_REFERENCE_COMMANDS: &[&str] = &[
-                    "cref", "Cref", "cpageref", "Cpageref", "labelcref", "labelcpageref",
-                    "namecref", "nameCref", "lcnamecref", "namecrefs", "nameCrefs", "lcnamecrefs",
-                    "zcref", "zcpageref",
-                ];
                 let kind = if citation_command {
                     ReferenceKind::Citation
                 } else {
                     ReferenceKind::Reference
                 };
-                let ref_keys: Vec<String> = if citation_command || MULTI_KEY_REFERENCE_COMMANDS.contains(&command) {
+                let ref_keys: Vec<String> = if citation_command || crate::MULTI_KEY_REFERENCE_COMMANDS.contains(&command) {
                     split_keys
                 } else if range_command {
                     std::iter::once(value)

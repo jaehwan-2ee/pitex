@@ -1568,7 +1568,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         )
         XCTAssertTrue(p13.updates.contains { $0.updatedText.contains("\\includegraphics{figs/plot}") })
 
-        // R19M-14: `\import` lookup order (import dir -> `\graphicspath` -> main dir).
+        // R19M-14: `\import` lookup order (import dir -> import+`\graphicspath` -> `\graphicspath` -> main dir).
         let p14 = TeXReferencePlan(
             files: [
                 "main.tex": "\\documentclass{article}\n\\usepackage{graphicx,import}\n\\graphicspath{{figs/}}\n\\begin{document}\n\\import{ch/}{one}\n\\end{document}\n",
@@ -1579,6 +1579,21 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             buildRootDirectory: "", buildSourcePath: "main.tex"
         )
         XCTAssertTrue(p14.updates.isEmpty)
+        XCTAssertNil(p14.unwritableNotice)
+
+        // R19M-14 case 2 (BLOCK-1): moving an imported chapter out of `ch/` that holds `ch/figs/plot.pdf`
+        // preserves `ch/figs/plot.pdf` instead of silently switching to root `figs/plot.pdf`.
+        let p14Move = TeXReferencePlan(
+            files: [
+                "main.tex": "\\documentclass{article}\n\\usepackage{graphicx,import}\n\\graphicspath{{figs/}}\n\\begin{document}\n\\import{ch/}{one}\n\\end{document}\n",
+                "ch/one.tex": "Chapter \\includegraphics{plot}\n",
+            ],
+            moves: [("ch/one.tex", "parts/one.tex", false)],
+            existingPaths: ["main.tex", "ch/one.tex", "ch/figs/plot.pdf", "figs/plot.pdf"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(p14Move.updates.contains { $0.fileRelativePath == "ch/one.tex" && $0.updatedText.contains("\\includegraphics{ch/figs/plot}") })
+        XCTAssertNil(p14Move.unwritableNotice)
 
         // R19M-15: shadowed `\graphicspath` rename rewrites to direct path `figs/new`; truly unrewritable rename emits notice.
         let p15 = TeXReferencePlan(

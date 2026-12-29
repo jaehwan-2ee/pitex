@@ -814,23 +814,43 @@ public enum TeXReferenceUpdater {
                 let imported = folders.compactMap { folder in stem(target, folder).map { (folder: folder, stem: $0) } }
                 let lists = graphicsPaths.map { list in
                     list.compactMap { entry -> (entry: String, stem: String)? in
-                        guard dirExists(entry) else { return nil }
-                        return stem(entry + target, baseDir).map { (entry: entry, stem: $0) }
+                        guard dirExists(entry), let s = stem(entry + target, baseDir) else { return nil }
+                        return (entry: entry, stem: s)
                     }
                 }
                 guard own != nil || !imported.isEmpty || lists.contains(where: { !$0.isEmpty }) else { return [] }
-                let key = FigureLookup(step: step, exact: exact, own: own, imported: imported.map(\.stem), hasImport: !folders.isEmpty, lists: lists.map { $0.map(\.stem) })
+                let importedListStems = folders.flatMap { folder in
+                    graphicsPaths.flatMap { list in list.compactMap { entry in stem(entry + target, folder) } }
+                }
+                let key = FigureLookup(step: step, exact: exact, own: own, imported: imported.map(\.stem) + importedListStems, hasImport: !folders.isEmpty, lists: lists.map { $0.map(\.stem) })
                 if let known = figureLookups[key] { return known }
                 let searchPrefixes = folders.map { folder -> String in
                     if folder == baseDir { return "" }
                     let rel = WorkspacePathRules.relativePath(fromDirectory: baseDir, to: folder)
                     return rel == "." ? "" : rel + "/"
                 }
-                let found = SubmissionBundle.graphicFiles(
+                // Once `graphics.sty` resolves a figure via `\graphicspath` (relative to
+                // `baseDir`), `pdftex.def` calls `\IfFileExists` which `import.sty`
+                // redirects through `\input@path` (the active import folder(s)) first.
+                let rawFound = SubmissionBundle.graphicFiles(
                     target, mainDirectory: baseDir, graphicsPaths: lists.map { $0.map(\.entry) },
                     searchPrefixes: searchPrefixes,
                     exists: { onDisk($0) != nil }
                 ).compactMap(onDisk)
+                let found: [String] = rawFound.map { matched in
+                    guard !folders.isEmpty else { return matched }
+                    let relToMain = baseDir.isEmpty ? matched : WorkspacePathRules.relativePath(fromDirectory: baseDir, to: matched)
+                    guard !relToMain.hasPrefix(".."),
+                          !searchPrefixes.contains(where: { !$0.isEmpty && relToMain.hasPrefix($0) }) else {
+                        return matched
+                    }
+                    for folder in folders {
+                        if let redirected = resolve(relToMain, relativeTo: folder).flatMap(onDisk) {
+                            return redirected
+                        }
+                    }
+                    return matched
+                }
                 figureLookups[key] = found
                 return found
             case .directFile, .tableFile, .unspacedFile, .csvTable, .mintedFile, .keyValueFile:
@@ -1206,8 +1226,27 @@ public enum TeXReferenceUpdater {
                         // `\graphicspath` folders start at the main source, so none apply in an import folder.
                         let folder = folders.first { !read.isEmpty && reads(target, kind, before: 0, baseDir: $0[0], paths: [[]]) == read }
                         let next = rewrite(target, kind, baseDirs: folder ?? reader.mainDirs, paths: folder == nil ? paths : [[]])
-                        // Another file must not take the name in a folder that LaTeX looks in first.
-                        if !expected.isEmpty, found(next ?? target, moves.count).contains(where: { !expected.contains(folded($0)) }) {
+                        // Another file must not take the name in a folder that LaTeX looks in first,
+                        // and moving an imported chapter away from its `ch/figs/` must keep the same figure.
+                        if !expected.isEmpty, found(next ?? target, moves.count).map(folded) != expected {
+                            if kind == .graphics, let expFile = read.first.map({ moves.reduce($0) { moved($0, by: $1, folding: caseInsensitive) ?? $0 } }) {
+                                let dotSlash = target.hasPrefix("./")
+                                let fullRel = formatReplacement(expFile, relativeTo: reader.mainDirs[moves.count], dotSlash: dotSlash)
+                                var candidates: [String] = []
+                                if let dot = fullRel.lastIndex(of: "."), !fullRel[dot...].contains("/") {
+                                    let withoutExt = String(fullRel[..<dot])
+                                    if !target.lowercased().hasSuffix(fullRel[dot...].lowercased()) {
+                                        candidates.append(withoutExt)
+                                    }
+                                }
+                                candidates.append(fullRel)
+                                let lostChars = target.contains(" ") ? kind.lost.filter { $0 != " " } : kind.lost
+                                if let best = candidates.first(where: {
+                                    found($0, moves.count).map(folded) == expected && WorkspacePathRules.isTeXArgument($0, lost: lostChars)
+                                }) {
+                                    return best == target ? nil : best
+                                }
+                            }
                             foundUnwritable = true
                             return nil
                         }
