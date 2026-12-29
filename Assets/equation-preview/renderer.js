@@ -166,8 +166,9 @@
     try {
       const node = await MathJax.tex2svgPromise(source, {
         ...MathJax.getMetricsFor(measure, displayMode),
-        // The hidden metric box is narrow; never let it drive layout.
-        containerWidth: 1e6,
+        // Match the 720px popover minus 24px horizontal padding so fill-width
+        // environments (multline, flalign) fit instead of stretching to 1e6 px.
+        containerWidth: 696,
         display: displayMode,
       });
       const svg = node.querySelector('svg');

@@ -25,6 +25,20 @@ enum FindMatches {
         return (wash, current)
     }
 
+    /// Counts literal matches with AppKit `NSTextFinder.MatchingType` semantics:
+    /// `1` (startsWith) and `2` (fullWord) require the match to start a word,
+    /// `2` (fullWord) and `3` (endsWith) require it to end a word.
+    static func ranges(of query: String, in text: String, caseInsensitive: Bool, matchingType: Int) -> [NSRange] {
+        guard !query.isEmpty else { return [] }
+        var pattern = NSRegularExpression.escapedPattern(for: query)
+        if matchingType == 1 || matchingType == 2 { pattern = "(?<!\\w)(?=\\w)" + pattern }
+        if matchingType == 2 || matchingType == 3 { pattern += "(?<=\\w)(?!\\w)" }
+        var flags: NSRegularExpression.Options = [.useUnicodeWordBoundaries]
+        if caseInsensitive { flags.insert(.caseInsensitive) }
+        let regex = try? NSRegularExpression(pattern: pattern, options: flags)
+        return regex?.matches(in: text, range: NSRange(location: 0, length: text.utf16.count)).map(\.range) ?? []
+    }
+
     private static func firstIndex(endingAfter offset: Int, in matches: [NSRange]) -> Int {
         var low = 0, high = matches.count
         while low < high {
@@ -159,14 +173,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
                 try? await Task.sleep(for: .milliseconds(60))
                 guard !Task.isCancelled else { return }
                 let found = await Task.detached(priority: .userInitiated) {
-                    guard !query.isEmpty else { return [NSRange]() }
-                    var pattern = NSRegularExpression.escapedPattern(for: query)
-                    if kind == 1 || kind == 2 { pattern = "\\b" + pattern }
-                    if kind == 2 || kind == 3 { pattern += "\\b" }
-                    var flags: NSRegularExpression.Options = [.useUnicodeWordBoundaries]
-                    if insensitive { flags.insert(.caseInsensitive) }
-                    let regex = try? NSRegularExpression(pattern: pattern, options: flags)
-                    return regex?.matches(in: text, range: NSRange(location: 0, length: text.utf16.count)).map(\.range) ?? []
+                    FindMatches.ranges(of: query, in: text, caseInsensitive: insensitive, matchingType: kind)
                 }.value
                 guard !Task.isCancelled, let self, generation == self.countGeneration else { return }
                 self.counting = false

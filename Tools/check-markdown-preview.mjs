@@ -157,6 +157,18 @@ check('an even number of backslashes leaves the dollar closing',
   whole('$a\nb\\\\$ end', 'a\nb\\\\'));
 check('wrapped price with an escaped dollar stays text',
   count(render('costs $5 and\n\\$6 then $10 total $ x'), /class="katex"/g) === 0);
+// R19M-43: `$$` display math containing `\$` or nested `\text{$x$}`.
+check('$$ display math keeps escaped dollar',
+  whole('$$\nC = \\$5\n$$', '\nC = \\$5\n'));
+check('$$ display math keeps nested \\text{$x$}',
+  whole('$$f(x) = 0 \\text{ if $x$ is odd}$$', 'f(x) = 0 \\text{ if $x$ is odd}'));
+check('inline $$ display math keeps escaped dollar',
+  whole('before $$C = \\$5$$ after', 'C = \\$5'));
+// R19L-42: price before inline formula on the same line stays text.
+check('price before $n$ on one line renders only $n$',
+  whole('It costs $5 for $n$ items.', 'n') && render('It costs $5 for $n$ items.').includes('$5 for '));
+check('price before $n$ without space stays text when followed by digit',
+  count(render('costs $5/$10 total'), /class="katex"/g) === 0);
 
 const page = await readFile(OUT, 'utf8');
 const csp = page.match(/<meta http-equiv="Content-Security-Policy"\s+content="([^"]+)"/);

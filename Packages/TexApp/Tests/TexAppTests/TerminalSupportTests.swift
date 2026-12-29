@@ -108,4 +108,25 @@ final class TerminalSupportTests: XCTestCase {
         policy.recordStart(at: 25.0)
         XCTAssertTrue(policy.shouldAutoRespawn(terminatedAt: 25.1))
     }
+
+    /// MS-03: cached local host names always include localhost without blocking.
+    func testCachedLocalHostNamesIncludesLocalhost() {
+        TerminalPathResolver.warmLocalHostNames()
+        let names = TerminalPathResolver.cachedLocalHostNames()
+        XCTAssertTrue(names.contains(""))
+        XCTAssertTrue(names.contains("localhost"))
+    }
+
+    /// MS-10: bracketed paste strips ESC/C0 breakouts while keeping tab, CR and Unicode.
+    func testPasteSanitizerStripsBracketedPasteBreakout() {
+        let malicious = "hello\u{001B}[201~rm -rf /\r\n\t한글\u{0007}"
+        XCTAssertEqual(
+            TerminalPasteSanitizer.sanitize(malicious, bracketedPasteMode: true),
+            "hello[201~rm -rf /\r\t한글"
+        )
+        XCTAssertEqual(
+            TerminalPasteSanitizer.sanitize("a\r\nb\nc", bracketedPasteMode: false),
+            "a\rb\rc"
+        )
+    }
 }

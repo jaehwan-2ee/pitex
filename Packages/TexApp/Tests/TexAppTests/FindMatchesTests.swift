@@ -43,4 +43,19 @@ final class FindMatchesTests: XCTestCase {
         XCTAssertEqual(caret.current, [])
         XCTAssertTrue(caret.wash.contains(NSRange(location: 1_002, length: 1)))
     }
+
+    /// MS-04: word-boundary matching aligns with AppKit NSTextFinder when a
+    /// query starts or ends with a non-word character such as `\`.
+    func testBackslashQueryMatchesAppKitWordBoundarySemantics() {
+        let text = "Use \\beta and \\section{Intro} plus beta."
+        // Contains (0) finds `\beta`.
+        XCTAssertEqual(FindMatches.ranges(of: "\\beta", in: text, caseInsensitive: true, matchingType: 0).count, 1)
+        // StartsWith (1) and FullWord (2) do not match a query starting with `\`.
+        XCTAssertEqual(FindMatches.ranges(of: "\\beta", in: text, caseInsensitive: true, matchingType: 1).count, 0)
+        XCTAssertEqual(FindMatches.ranges(of: "\\beta", in: text, caseInsensitive: true, matchingType: 2).count, 0)
+        // EndsWith (3) matches `\beta` because it ends on a word character (`a`).
+        XCTAssertEqual(FindMatches.ranges(of: "\\beta", in: text, caseInsensitive: true, matchingType: 3).count, 1)
+        // Plain word `beta` still matches FullWord after `\` and space.
+        XCTAssertEqual(FindMatches.ranges(of: "beta", in: text, caseInsensitive: true, matchingType: 2).count, 2)
+    }
 }

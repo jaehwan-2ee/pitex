@@ -1813,8 +1813,16 @@ final class GhostCompletionCoordinator {
     func accept() -> Bool {
         guard let suggestion, let textView, textView.isEditable, !textView.hasMarkedText() else { dismiss(); return false }
         dismiss()
-        textView.insertText(suggestion, replacementRange: textView.selectedRange())
+        let normalized = Self.normalizeLineEndings(suggestion, matching: textView.string)
+        textView.insertText(normalized, replacementRange: textView.selectedRange())
         return true
+    }
+
+    private static func normalizeLineEndings(_ text: String, matching document: String) -> String {
+        let lf = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return document.contains("\r\n") ? lf.replacingOccurrences(of: "\n", with: "\r\n") : lf
     }
 
     /// Esc/typing/caret move/setting-off — hide the ghost only; superseding

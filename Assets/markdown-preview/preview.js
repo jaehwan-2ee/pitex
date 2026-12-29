@@ -18,9 +18,14 @@ const pitexMd = markdownit({ html: true, linkify: true });
     round.rex = /\\\((?!\\\))([^\\\n]*(?:\\[^)\n][^\\\n]*)*)\\\)/gy;
     numbered.rex = /\\\[(?!\\\])([^\\]*(?:\\[^\]][^\\]*)*)\\\][ \t]*?\(([^)$\r\n]+?)\)(?=[ \t]*$)/gmy;
     plain.rex = /\\\[(?!\\\])([^\\]*(?:\\[^\]][^\\]*)*)\\\](?=[ \t]*$)/gmy;
+    // Allow `\$` and single `$` (e.g. `\text{$x$}`) inside `$$…$$`, and keep
+    // inline `$…$` from crossing an unescaped `$` (e.g. `$5 for $n$`).
+    const { inline: [doubleDollar, singleDollar], block: [dollarEqno, dollarBlock] } = texmath.rules.dollars;
+    doubleDollar.rex = /\${2}(?!\$\$)([^\\$]*(?:(?:\\[\s\S]|\$(?!\$))[^\\$]*)*)\${2}/gy;
+    singleDollar.rex = /\$(?!\$|\s)((?:[^\\$\n]|\\[^\n])[^\\$\n]*(?:\\[^\n][^\\$\n]*)*)(?<!\s)\$(?!\d)/gy;
     // An equation number stands on the display's last line: `(…)` further down is text.
-    for (const rule of texmath.rules.dollars.block)
-        rule.rex = new RegExp(rule.rex.source.replace('\\s*?\\(', '[ \\t]*?\\(') + '(?=[ \\t]*$)', 'gmy');
+    dollarEqno.rex = /\${2}(?!\$\$)([^\\$]*(?:(?:\\[\s\S]|\$(?!\$))[^\\$]*)*)\${2}[ \t]*?\(([^)$\r\n]+?)\)(?=[ \t]*$)/gmy;
+    dollarBlock.rex = /\${2}(?!\$\$)([^\\$]*(?:(?:\\[\s\S]|\$(?!\$))[^\\$]*)*)\${2}(?=[ \t]*$)/gmy;
 }
 
 pitexMd.use(texmath, {

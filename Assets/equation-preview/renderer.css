@@ -57,3 +57,17 @@ body {
 #display svg * {
   pointer-events: none;
 }
+
+#display svg [data-frame], #display svg [data-line] {
+  stroke-width: 70px;
+  fill: none;
+}
+
+#display svg .mjx-dashed {
+  stroke-dasharray: 140;
+}
+
+#display svg .mjx-dotted {
+  stroke-linecap: round;
+  stroke-dasharray: 0, 140;
+}

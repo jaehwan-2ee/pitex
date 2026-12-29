@@ -4,6 +4,58 @@ import Foundation
 /// (e.g. `file://hostname/Users/me/project` or plain local paths), rejecting
 /// remote hostnames, non-file URLs, and nonexistent directories.
 public enum TerminalPathResolver {
+    private final class HostNameCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: Set<String>?
+        private var warming = false
+
+        func warm() {
+            lock.lock()
+            let shouldStart = cached == nil && !warming
+            if shouldStart { warming = true }
+            lock.unlock()
+            guard shouldStart else { return }
+            DispatchQueue.global(qos: .utility).async { [self] in
+                let names = TerminalPathResolver.defaultLocalHostNames()
+                self.lock.lock()
+                self.cached = names
+                self.warming = false
+                self.lock.unlock()
+            }
+        }
+
+        func current() -> Set<String> {
+            lock.lock()
+            let existing = cached
+            let shouldStart = existing == nil && !warming
+            if shouldStart { warming = true }
+            lock.unlock()
+            if let existing { return existing }
+            if shouldStart {
+                DispatchQueue.global(qos: .utility).async { [self] in
+                    let names = TerminalPathResolver.defaultLocalHostNames()
+                    self.lock.lock()
+                    self.cached = names
+                    self.warming = false
+                    self.lock.unlock()
+                }
+            }
+            return ["", "localhost"]
+        }
+    }
+
+    private static let hostNameCache = HostNameCache()
+
+    /// Starts resolving `ProcessInfo.processInfo.hostName` off the main thread.
+    public static func warmLocalHostNames() {
+        hostNameCache.warm()
+    }
+
+    /// Returns cached local host names without blocking the caller on DNS.
+    public static func cachedLocalHostNames() -> Set<String> {
+        hostNameCache.current()
+    }
+
     public static func defaultLocalHostNames() -> Set<String> {
         let full = ProcessInfo.processInfo.hostName.lowercased()
         var names: Set<String> = ["", "localhost"]
@@ -86,6 +138,22 @@ public enum TerminalEnvironment {
                 .first { isDirectory("/usr/share/locale/" + $0) } ?? "en_US.UTF-8"
         }
         return variables
+    }
+}
+
+/// Sanitizes pasted clipboard text before sending it to the terminal PTY.
+public enum TerminalPasteSanitizer {
+    /// Normalizes CRLF/LF to CR and, in bracketed-paste mode, strips C0 control
+    /// characters (including ESC, which could inject `ESC [201~` to break out of
+    /// bracketed paste) while preserving tab and Enter, matching Rust `#295`.
+    public static func sanitize(_ text: String, bracketedPasteMode: Bool) -> String {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: "\r")
+        guard bracketedPasteMode else { return normalized }
+        return String(normalized.unicodeScalars.filter { scalar in
+            scalar.value >= 0x20 || scalar.value == 0x09 || scalar.value == 0x0D
+        })
     }
 }
 

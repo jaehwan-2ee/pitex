@@ -101,12 +101,12 @@ public struct AgentToolDetail: Equatable, Sendable {
         var added = 0
         var removed = 0
         var inHunk = false
-        for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
-            if line.hasPrefix("@@") {
+        for line in diff.utf8.split(separator: 0x0A, omittingEmptySubsequences: false) {
+            if line.starts(with: "@@".utf8) {
                 inHunk = true
-            } else if inHunk, line.hasPrefix("+") {
+            } else if inHunk, line.first == 0x2B {
                 added += 1
-            } else if inHunk, line.hasPrefix("-") {
+            } else if inHunk, line.first == 0x2D {
                 removed += 1
             }
         }
@@ -195,7 +195,11 @@ public struct AgentToolDetail: Equatable, Sendable {
     static func boundedDiff(_ diff: String) -> String {
         guard diff.utf16.count > diffCap else { return diff }
         let prefix = String(decoding: diff.utf16.prefix(diffCap), as: UTF16.self)
-        let cut = prefix.lastIndex(of: "\n").map { String(prefix[..<$0]) } ?? prefix
+        let cut = prefix.utf8.lastIndex(of: 0x0A).map { idx -> String in
+            var slice = prefix.utf8[..<idx]
+            if slice.last == 0x0D { slice = slice.dropLast() }
+            return String(decoding: slice, as: UTF8.self)
+        } ?? prefix
         return cut + "\n\\ diff truncated"
     }
 }

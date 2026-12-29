@@ -189,7 +189,7 @@ public final class TerminalSession: ObservableObject {
 
     private func makeTerminalView(frame: NSRect) -> LocalProcessTerminalView {
         let initialFrame = frame.isEmpty ? NSRect(x: 0, y: 0, width: 480, height: 160) : frame
-        let view = LocalProcessTerminalView(
+        let view = SanitizingLocalProcessTerminalView(
             frame: initialFrame,
             font: font,
             options: TerminalOptions()
@@ -236,9 +236,11 @@ public final class TerminalSession: ObservableObject {
     }
 
     private func startShell(in view: LocalProcessTerminalView, directory: URL?) {
+        TerminalPathResolver.warmLocalHostNames()
         let resolvedDirectory = TerminalPathResolver.resolveOSC7Directory(
             directory?.path,
-            fallback: projectDirectory
+            fallback: projectDirectory,
+            localHostNames: TerminalPathResolver.cachedLocalHostNames()
         )
         currentDirectory = resolvedDirectory
         shellProject = projectDirectory
@@ -266,7 +268,8 @@ public final class TerminalSession: ObservableObject {
         guard source === terminalView else { return }
         currentDirectory = TerminalPathResolver.resolveOSC7Directory(
             raw,
-            fallback: currentDirectory ?? projectDirectory
+            fallback: currentDirectory ?? projectDirectory,
+            localHostNames: TerminalPathResolver.cachedLocalHostNames()
         )
     }
 
@@ -299,6 +302,7 @@ public final class TerminalSession: ObservableObject {
         nonisolated func hostCurrentDirectoryUpdate(
             source: TerminalView, directory: String?
         ) {
+            TerminalPathResolver.warmLocalHostNames()
             Task { @MainActor [weak self] in
                 self?.session?.handleDirectoryUpdate(directory, from: source)
             }
@@ -379,6 +383,29 @@ public struct TerminalShellView: NSViewRepresentable {
     @MainActor
     public final class Coordinator {
         var session: TerminalSession?
+    }
+}
+
+/// Sanitizes pasted clipboard text before sending to the PTY so an embedded
+/// `ESC [201~` (or other C0 control) cannot break out of bracketed-paste mode.
+@MainActor
+private final class SanitizingLocalProcessTerminalView: LocalProcessTerminalView {
+    private static let bracketedPasteStart: [UInt8] = [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e]
+    private static let bracketedPasteEnd: [UInt8] = [0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]
+
+    override func paste(_ sender: Any) {
+        guard let raw = NSPasteboard.general.string(forType: .string), !raw.isEmpty else {
+            return
+        }
+        let bracketed = terminal.bracketedPasteMode
+        let sanitized = TerminalPasteSanitizer.sanitize(raw, bracketedPasteMode: bracketed)
+        if bracketed {
+            send(data: Self.bracketedPasteStart[...])
+            send(txt: sanitized)
+            send(data: Self.bracketedPasteEnd[...])
+        } else {
+            send(txt: sanitized)
+        }
     }
 }
 #endif

@@ -264,7 +264,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         lock.unlock()
     }
 
-    private func resetUsage() {
+    fileprivate func resetUsage() {
         lock.lock()
         estimatedTokens = 0
         latestSnapshotBytes = 0
@@ -625,6 +625,13 @@ enum AppleFMGeneration {
             }
         } catch is CancellationError {
             host.closeTurn(stopReason: "error", errorMessage: "The turn was cancelled.", token: token)
+        } catch let error as LanguageModelSession.GenerationError {
+            if case .exceededContextWindowSize = error {
+                box.session = nil
+                store.reset()
+                host.resetUsage()
+            }
+            host.closeTurn(stopReason: "error", errorMessage: error.localizedDescription, token: token)
         } catch {
             host.closeTurn(stopReason: "error", errorMessage: error.localizedDescription, token: token)
         }

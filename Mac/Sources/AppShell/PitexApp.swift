@@ -710,11 +710,43 @@ final class WorkspaceModel: ObservableObject {
     /// Build issues followed by static ones, lint results, and grammar matches.
     var allIssues: [BuildIssueRecord] { buildIssues + staticIssues + lintIssues + grammarIssues }
 
+    /// Resolves a build/lint issue's relative path to the canonical project
+    /// relative path (matching APFS case-mismatched spellings and symlinks).
+    private func canonicalRelativePath(for issueFile: String, root: URL) -> String? {
+        let url = root.appendingPathComponent(issueFile).standardizedFileURL
+        if let matched = matchingProjectFile(for: url),
+           let rel = try? Self.relativePath(for: matched, root: root).rawValue {
+            return rel
+        }
+        if let active = activeDocumentURL?.standardizedFileURL {
+            if url == active {
+                return try? Self.relativePath(for: active, root: root).rawValue
+            }
+            var targetStat = stat()
+            var activeStat = stat()
+            if stat(url.path, &targetStat) == 0, stat(active.path, &activeStat) == 0,
+               targetStat.st_dev == activeStat.st_dev, targetStat.st_ino == activeStat.st_ino {
+                return try? Self.relativePath(for: active, root: root).rawValue
+            }
+        }
+        return nil
+    }
+
     /// A document's issues that name a line, for the editor's gutter dots and underlines.
     func issues(for url: URL?) -> [BuildIssueRecord] {
         guard let url, let root = projectURL,
               let path = try? Self.relativePath(for: url, root: root).rawValue else { return [] }
-        return allIssues.filter { $0.file == path && ($0.line ?? 0) > 0 }
+        var resolvedCache: [String: String] = [:]
+        return allIssues.filter { issue in
+            guard (issue.line ?? 0) > 0, let file = issue.file else { return false }
+            if file == path { return true }
+            let canonical = resolvedCache[file] ?? {
+                let found = canonicalRelativePath(for: file, root: root) ?? file
+                resolvedCache[file] = found
+                return found
+            }()
+            return canonical == path
+        }
     }
     /// Why AI inline completion stopped for this document, shown in the
     /// editor footer; nil while it can run.
@@ -4038,6 +4070,7 @@ final class WorkspaceModel: ObservableObject {
         let generation = documentLoadGeneration
         let project = projectGeneration
         var savedAny = false
+        var problems: [String] = []
         func publishActiveAndFlush() async {
             if let snapshot = documentSnapshot, documentLoadGeneration == generation,
                let session = registeredSessions.first(where: { $0.path == snapshot.path }) {
@@ -4049,8 +4082,8 @@ final class WorkspaceModel: ObservableObject {
             let sessionSnapshot = await session.snapshot()
             if let onlyPaths, !onlyPaths.contains(sessionSnapshot.path.rawValue) { continue }
             if sessionSnapshot.saveState == .conflicted {
-                await publishActiveAndFlush()
-                return "The file \(sessionSnapshot.path.rawValue) has an unresolved external-change conflict. Resolve it before saving."
+                problems.append("The file \(sessionSnapshot.path.rawValue) has an unresolved external-change conflict. Resolve it before saving.")
+                continue
             }
             guard sessionSnapshot.saveState == .dirty else { continue }
             let fileURL = root.appendingPathComponent(sessionSnapshot.path.rawValue)
@@ -4066,22 +4099,18 @@ final class WorkspaceModel: ObservableObject {
                 // A conflict recorded while the write was queued blocks
                 // the run the same way the pre-check above does.
                 if result.snapshot.saveState == .conflicted {
-                    await publishActiveAndFlush()
-                    return "The file \(result.snapshot.path.rawValue) has an unresolved external-change conflict. Resolve it before saving."
+                    problems.append("The file \(result.snapshot.path.rawValue) has an unresolved external-change conflict. Resolve it before saving.")
                 }
             case .saveConflict:
-                await publishActiveAndFlush()
-                return "The file \(result.snapshot.path.rawValue) changed on disk while saving. Resolve the conflict first."
+                problems.append("The file \(result.snapshot.path.rawValue) changed on disk while saving. Resolve the conflict first.")
             case let .permissionFailure(path):
-                await publishActiveAndFlush()
-                return Self.readOnlyProblem(path)
+                problems.append(Self.readOnlyProblem(path))
             case .interruptedWrite:
-                await publishActiveAndFlush()
-                return "The file \(result.snapshot.path.rawValue) could not be saved to disk."
+                problems.append("The file \(result.snapshot.path.rawValue) could not be saved to disk.")
             }
         }
         await publishActiveAndFlush()
-        return nil
+        return problems.isEmpty ? nil : problems.joined(separator: "\n")
     }
 
     /// After an agent run completes: adopt its edits into any session whose
@@ -4629,37 +4658,72 @@ final class WorkspaceModel: ObservableObject {
     func goToIssue(forward: Bool) async {
         // Only issues that can be opened: a file outside the project's file
         // list would never activate, and stepping would stall on it.
-        let openable = Set(projectFiles.map(\.standardizedFileURL))
-        let issues = allIssues.filter { issue in
-            guard issue.isClickable, let file = issue.file, let root = projectURL else { return false }
-            let url = root.appendingPathComponent(file).standardizedFileURL
-            return openable.contains(url) || url == activeDocumentURL?.standardizedFileURL
+        guard let root = projectURL else { return }
+        var resolvedCache: [String: String?] = [:]
+        func canonicalFile(for file: String) -> String? {
+            if let cached = resolvedCache[file] { return cached }
+            let found = canonicalRelativePath(for: file, root: root)
+            resolvedCache[file] = found
+            return found
+        }
+        var issues: [BuildIssueRecord] = []
+        for issue in allIssues where issue.isClickable {
+            guard let file = issue.file, let canonical = canonicalFile(for: file) else { continue }
+            if canonical == file {
+                issues.append(issue)
+            } else {
+                issues.append(BuildIssueRecord(
+                    sequence: issue.sequence,
+                    severity: issue.severity,
+                    message: issue.message,
+                    file: canonical,
+                    line: issue.line,
+                    column: issue.column
+                ))
+            }
         }
         guard !issues.isEmpty else { return }
-        let active = activeDocumentURL.flatMap { url in projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } }
+        let active = activeDocumentURL.flatMap { try? Self.relativePath(for: $0, root: root).rawValue }
         var caret = (0, 0)
+        var activeLineCount: Int?
         if let textView = environment?.editor.textView {
             let text = textView.string
             caret = Self.lineAndColumn(in: text, at: min(textView.selectedRange().location, (text as NSString).length))
+            if let storage = textView.textStorage {
+                activeLineCount = EditorAnalysis.shared(for: storage).lineStarts.count
+            }
         }
-        if let target = Self.issueStep(issues, active: active, caret: caret, forward: forward) {
+        if let target = Self.issueStep(issues, active: active, caret: caret, activeLineCount: activeLineCount, forward: forward) {
             await open(target)
         }
     }
 
     /// The issue Next/Previous Issue moves to from `caret` (1-based line,
     /// UTF-16 column) in the file `active`; see `goToIssue`.
-    static func issueStep(_ issues: [BuildIssueRecord], active: String?, caret: (Int, Int), forward: Bool) -> BuildIssueRecord? {
+    static func issueStep(
+        _ issues: [BuildIssueRecord],
+        active: String?,
+        caret: (Int, Int),
+        activeLineCount: Int? = nil,
+        forward: Bool
+    ) -> BuildIssueRecord? {
         var files: [String?] = []
         for issue in issues where !files.contains(issue.file) { files.append(issue.file) }
-        func place(_ issue: BuildIssueRecord) -> (Int, Int) { (issue.line ?? 0, issue.column ?? 0) }
+        func place(_ issue: BuildIssueRecord, clampedTo maxLine: Int? = nil) -> (Int, Int) {
+            let line = issue.line ?? 0
+            if let maxLine, line > maxLine {
+                let clampedLine = max(maxLine, 1)
+                return (clampedLine, caret.0 == clampedLine ? caret.1 : 0)
+            }
+            return (line, issue.column ?? 0)
+        }
         func before(_ a: BuildIssueRecord, _ b: BuildIssueRecord) -> Bool { place(a) < place(b) }
         let current = files.firstIndex { $0 == active }
         if let current {
             let here = issues.filter { $0.file == files[current] }
             let nearest = forward
-                ? here.filter { place($0) > caret }.min(by: before)
-                : here.filter { place($0) < caret }.max(by: before)
+                ? here.filter { place($0, clampedTo: activeLineCount) > caret }.min(by: before)
+                : here.filter { place($0, clampedTo: activeLineCount) < caret }.max(by: before)
             if let nearest { return nearest }
         }
         guard !files.isEmpty else { return nil }
