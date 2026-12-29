@@ -125,13 +125,7 @@ public struct MathSourceScan: Hashable, Sendable {
 
 public enum MathSourceScanner {
     /// Display-level environments (`math` is the one inline member).
-    static let outerEnvironments: [String: Bool] = [
-        "math": false, "displaymath": true,
-        "equation": true, "equation*": true, "align": true, "align*": true,
-        "gather": true, "gather*": true, "multline": true, "multline*": true,
-        "flalign": true, "flalign*": true, "alignat": true, "alignat*": true,
-        "eqnarray": true, "eqnarray*": true,
-    ]
+    static var outerEnvironments: [String: Bool] { TeXSourceScan.outerMathEnvironments }
     /// Inner math environments: part of an enclosing region, or display
     /// math of their own when written standalone.
     static let innerEnvironments: Set<String> = [
