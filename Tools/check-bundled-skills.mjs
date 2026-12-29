@@ -230,7 +230,10 @@ assert not any(i.code == 'UNTAGGED_NUMERIC_CONTENT' for i in ac_issues)
 assert not any(i.code == 'UNRESOLVED_PLACEHOLDER' for i in lint_manuscript.lint_text('See [Additional file 1](extra.pdf).\\n', None))
 assert any(i.code == 'UNRESOLVED_PLACEHOLDER' for i in lint_manuscript.lint_text('See [add citation].\\n', None))
 `;
-    execFileSync(python, ['-B', '-c', pyScript, join(root, 'skills'), work], { stdio: 'pipe' });
+    execFileSync(python, ['-B', '-c', pyScript, join(root, 'skills'), work], {
+      stdio: 'pipe',
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+    });
   }
 } finally { await rm(work, { recursive: true, force: true }); }
 console.log('PASS eight bundled skills, complete Pi/Humanizer/T3 MIT notices, Claude Agent SDK notice, source provenance, verified DOI fallback and read-only preflight');
