@@ -13,20 +13,21 @@ public enum TeXSourceScan {
     /// reference updates).
     public static let verbatimEnvironments: Set<String> = [
         "verbatim", "verbatim*",
-        "Verbatim", "Verbatim*", "BVerbatim", "BVerbatim*", "LVerbatim", "LVerbatim*", "SaveVerbatim",
+        "Verbatim", "Verbatim*", "BVerbatim", "BVerbatim*", "LVerbatim", "LVerbatim*", "SaveVerbatim", "VerbatimOut",
         "lstlisting", "lstlisting*",
         "minted", "minted*",
         "comment",
         "filecontents", "filecontents*",
         "alltt",
-        "tcblisting", "tcblisting*",
+        "tcblisting", "tcblisting*", "tcbverbatimwrite",
         "luacode", "luacode*",
+        "boxedverbatim", "verbatimtab", "spverbatim", "LTXexample", "codehigh", "demohigh",
     ]
 
     /// Those that end only at the exact `\end{name}`: fancyvrb, listings,
     /// minted and filecontents print `\end {name}` as text.
     private static let exactEndEnvironments: Set<String> = [
-        "Verbatim", "Verbatim*", "BVerbatim", "BVerbatim*", "LVerbatim", "LVerbatim*", "SaveVerbatim",
+        "Verbatim", "Verbatim*", "BVerbatim", "BVerbatim*", "LVerbatim", "LVerbatim*", "SaveVerbatim", "VerbatimOut",
         "lstlisting", "lstlisting*", "minted", "minted*", "filecontents", "filecontents*",
     ]
 
@@ -44,13 +45,17 @@ public enum TeXSourceScan {
         case 6: return matches(b, range, "minted")
         case 7: return matches(b, range, "comment") || matches(b, range, "minted*") || matches(b, range, "luacode")
         case 8: return matches(b, range, "verbatim") || matches(b, range, "Verbatim") || matches(b, range, "luacode*")
+            || matches(b, range, "codehigh") || matches(b, range, "demohigh")
         case 9: return matches(b, range, "verbatim*") || matches(b, range, "Verbatim*")
             || matches(b, range, "BVerbatim") || matches(b, range, "LVerbatim")
         case 10: return matches(b, range, "lstlisting") || matches(b, range, "tcblisting")
             || matches(b, range, "BVerbatim*") || matches(b, range, "LVerbatim*")
+            || matches(b, range, "spverbatim") || matches(b, range, "LTXexample")
         case 11: return matches(b, range, "lstlisting*") || matches(b, range, "tcblisting*")
+            || matches(b, range, "VerbatimOut") || matches(b, range, "verbatimtab")
         case 12: return matches(b, range, "filecontents") || matches(b, range, "SaveVerbatim")
-        case 13: return matches(b, range, "filecontents*")
+        case 13: return matches(b, range, "filecontents*") || matches(b, range, "boxedverbatim")
+        case 16: return matches(b, range, "tcbverbatimwrite")
         default: return false
         }
     }

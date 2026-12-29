@@ -996,7 +996,8 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(bundled.keys.sorted(), ["main.tex", "pitexdemo.tex"])
         XCTAssertEqual(bundled["pitexdemo.tex"], demo)
         // A paper that prints its own source: the flattened main ships, since `body.tex` is only in it.
-        let itself = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: nil, listings: [main]))
+        let itselfFiles = [main, root.appendingPathComponent("body.tex")]
+        let itself = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: itselfFiles, flattened: flattened, bbl: nil, listings: [main]))
         XCTAssertEqual(itself, ["main.tex": SubmissionBundle.stripComments(flattened)])
     }
 
@@ -1991,6 +1992,226 @@ final class SubmissionBundleTests: XCTestCase {
                 ).outdated
                 XCTAssertEqual(outdated, old.contains(edited) ? [second] : [], "\(label), \(edited) edited")
             }
+        }
+    }
+
+    /// R19M-01 & R19M-02: `\endinput` in conditionals or after text and non-main
+    /// `\documentclass`/`\begin{document}` disable flattening, while lone
+    /// top-level `\endinput` stays flattenable.
+    func testRound19FlattenRefusesUnsafeEndInputAndNonMainDocumentClass() throws {
+        let mainGuard = "\\documentclass{article}\n\\input{macros}\n\\begin{document}\nHi\n\\end{document}\n"
+        for (label, files, shouldFlatten) in [
+            ("include guard", ["main.tex": mainGuard, "macros.tex": "\\ifdefined\\loaded\\endinput\\fi\n\\def\\loaded{1}\n"], false),
+            ("conditional endinput", ["main.tex": "\\documentclass{article}\n\\newif\\ifdraft\\draftfalse\n\\begin{document}\n\\input{app}\n\\end{document}\n",
+                                      "app.tex": "A\n\\ifdraft\n\\endinput\n\\fi\nB\n"], false),
+            ("endinput after text", ["main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{one}\n\\end{document}\n",
+                                     "one.tex": "Chapter one. \\endinput\nNotes.\n"], false),
+            ("lone top-level endinput", ["main.tex": "\\documentclass{article}\n\\begin{document}\n\\input{one}\n\\end{document}\n",
+                                         "one.tex": "Chapter one.\n\\endinput\nNotes.\n"], true),
+            ("standalone sub-document", ["main.tex": "\\documentclass{article}\n\\usepackage{standalone}\n\\begin{document}\n\\input{plot}\n\\end{document}\n",
+                                         "plot.tex": "\\documentclass{standalone}\n\\begin{document}\nPlot\n\\end{document}\n"], false),
+            ("docmute sub-document", ["main.tex": "\\documentclass{article}\n\\usepackage{docmute}\n\\begin{document}\n\\input{sub}\n\\end{document}\n",
+                                      "sub.tex": "\\documentclass{article}\n\\begin{document}\nSub\n\\end{document}\n"], false),
+        ] as [(String, [String: String], Bool)] {
+            let root = try project(files.map { ($0.key, $0.value) })
+            let main = root.appendingPathComponent("main.tex")
+            let urls = files.keys.map { root.appendingPathComponent($0) }
+            let path = try fakeLatexpand("echo FLAT", in: root)
+            let result = SubmissionBundle.flatten(root: root, main: main, files: urls, bbl: nil, path: path)
+            XCTAssertEqual(result != nil, shouldFlatten, label)
+        }
+    }
+
+    /// R19M-03 & R19M-07: join hazards (unspaced `%`, trailing control word,
+    /// control word before `\input`) and Beamer `frame` / brace-unsafe `\input`
+    /// disable flattening; empty input files stage with a newline; harmless
+    /// `\resizebox{...}{!}{\input{table}}` and spaced comments stay flattenable.
+    func testRound19FlattenGuardsJoinsFramesAndBracedInputsWithoutBlockingResizebox() throws {
+        for (label, files, shouldFlatten) in [
+            ("unspaced trailing percent", ["main.tex": "\\documentclass{article}\n\\begin{document}\nAccuracy is \\input{acc} on test.\n\\end{document}\n",
+                                           "acc.tex": "93.2%"], false),
+            ("trailing control word", ["main.tex": "\\documentclass{article}\n\\begin{document}\nBuilt with \\input{tool}\non Linux.\n\\end{document}\n",
+                                       "tool.tex": "the \\TeX\n"], false),
+            ("control word before input", ["main.tex": "\\documentclass{article}\n\\newif\\ifdraft\\draftfalse\n\\begin{document}\n\\ifdraft\\input{draft}\\else FINAL\\fi\n\\end{document}\n",
+                                           "draft.tex": "DRAFT\n"], false),
+            ("plain number control", ["main.tex": "\\documentclass{article}\n\\begin{document}\nWe ran \\input{n} trials.\n\\end{document}\n",
+                                      "n.tex": "1024\n"], true),
+            ("beamer frame input", ["main.tex": "\\documentclass{beamer}\n\\begin{document}\n\\begin{frame}{Code}\n\\input{code}\n\\end{frame}\n\\end{document}\n",
+                                    "code.tex": "\\begin{lstlisting}\nx = 1;\n\\end{lstlisting}\n"], false),
+            ("braced verb input", ["main.tex": "\\documentclass{article}\n\\begin{document}\n\\fbox{\\parbox{5cm}{\\input{code}}}\n\\end{document}\n",
+                                   "code.tex": "Run \\verb|a_b| now.\n"], false),
+            ("braced blank-line input", ["main.tex": "\\documentclass{article}\n\\begin{document}\n\\textbf{\\input{x}}\n\\end{document}\n",
+                                         "x.tex": "First.\n\nSecond.\n"], false),
+            ("resizebox table control", ["main.tex": "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\resizebox{0.5\\textwidth}{!}{\\input{table}}\n\\end{document}\n",
+                                         "table.tex": "\\begin{tabular}{ll}\na & b \\\\\nc & d\n\\end{tabular}\n"], true),
+        ] as [(String, [String: String], Bool)] {
+            let root = try project(files.map { ($0.key, $0.value) })
+            let main = root.appendingPathComponent("main.tex")
+            let urls = files.keys.map { root.appendingPathComponent($0) }
+            let path = try fakeLatexpand("echo FLAT", in: root)
+            let result = SubmissionBundle.flatten(root: root, main: main, files: urls, bbl: nil, path: path)
+            XCTAssertEqual(result != nil, shouldFlatten, label)
+        }
+
+        // Empty input file stages with a trailing newline so TeX keeps its paragraph break.
+        let root = try project([
+            ("main.tex", "\\documentclass{article}\n\\begin{document}\nA\n\\input{empty}\nB\n\\end{document}\n"),
+            ("empty.tex", ""),
+        ])
+        let path = try fakeLatexpand("/usr/bin/wc -c < empty.tex", in: root)
+        let stagedSize = SubmissionBundle.flatten(
+            root: root,
+            main: root.appendingPathComponent("main.tex"),
+            files: ["main.tex", "empty.tex"].map { root.appendingPathComponent($0) },
+            bbl: nil,
+            path: path
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(stagedSize, "1")
+    }
+
+    /// R19M-04: conditional-name forms in the preamble do not prevent finding `\end{document}`.
+    func testRound19DocumentEndHandlesConditionalNamesInPreamble() {
+        for preamble in [
+            "\\ifx\\ifpdf\\undefined\\newif\\ifpdf\\fi\n",
+            "\\ifdefined\\ifpdf\\else\\newif\\ifpdf\\fi\n",
+            "\\ifdef\\ifpdf{}{}\n",
+            "\\expandafter\\let\\csname ifdraft\\endcsname\\iffalse\n",
+        ] {
+            let source = "\\documentclass{article}\n\(preamble)\\begin{document}\nPublic.\n\\end{document}\n\\includegraphics{secret}\n"
+            let ranges = SubmissionBundle.unreadRanges(in: source, isMain: true) { _ in .unknown }
+            XCTAssertFalse(ranges.isEmpty, preamble)
+            let kept = String(decoding: Array(source.utf8)[..<ranges[0].lowerBound], as: UTF8.self)
+            XCTAssertFalse(kept.contains("secret"), preamble)
+        }
+        // `\ifdefined` still opens a real conditional around the first `\end{document}` so `Rest.` stays active.
+        let guarded = "\\documentclass{article}\n\\begin{document}\n\\ifdefined\\ifpdf\n\\end{document}\n\\fi\nRest.\n\\end{document}\nAfter.\n"
+        let ranges = SubmissionBundle.unreadRanges(in: guarded, isMain: true) { _ in .unknown }
+        XCTAssertEqual(ranges.count, 1)
+        let kept = String(decoding: Array(guarded.utf8)[..<ranges[0].lowerBound], as: UTF8.self)
+        XCTAssertTrue(kept.contains("Rest."), kept)
+        XCTAssertFalse(kept.contains("After."), kept)
+    }
+
+    /// R19M-05 & R19M-09: `fontspec` `Path=` collects only referenced fonts (plus
+    /// macro-containing `Path=` as unresolved), and `xr` `\externaldocument` finds `.aux` files.
+    func testRound19FontspecReferencedFontsAndExternalDocuments() {
+        let fontSource = """
+        \\setmainfont{MyBody.otf}[Path=fonts/]
+        \\setsansfont[Path=fonts/, Extension=.ttf, UprightFont=*-Regular, BoldFont=*-Bold]{MySans}
+        \\defaultfontfeatures{Path=local/}
+        \\setmonofont{MyMono.otf}
+        \\newfontfamily\\macrofont[Path=\\fontdir/]{Dynamic.otf}
+        % \\setmainfont{Ignored.otf}[Path=secret/]
+        """
+        let fonts = SubmissionBundle.fontspecFonts(in: fontSource)
+        XCTAssertEqual(fonts.referenced, [
+            ["fonts/MyBody.otf"],
+            ["fonts/MySans-Regular.ttf", "fonts/MySans-Regular"],
+            ["fonts/MySans-Bold.ttf", "fonts/MySans-Bold"],
+            ["local/MyMono.otf"],
+        ])
+        XCTAssertEqual(fonts.unresolved, ["\\fontdir/"])
+
+        let xrSource = """
+        \\externaldocument{supp}
+        \\externaldocument[S-]{sub/appendix}[https://example.org/appendix.pdf]
+        \\zexternaldocument{zdoc.aux}
+        \\externaldocument{\\macro}
+        % \\externaldocument{commented}
+        """
+        XCTAssertEqual(SubmissionBundle.externalDocuments(in: xrSource), ["supp.aux", "sub/appendix.aux", "zdoc.aux"])
+    }
+
+    /// R19M-06, R19M-08, R19M-42, R19L-40, MS-01: uninlined `.tex` files ship beside
+    /// flattened `main.tex`, package verbatim `%` stays intact, comment-only included
+    /// `.tex` emits `%\n`, `curve` skips `--expand-bbl`, and APFS case-colliding folders fail cleanly.
+    func testRound19UninlinedTeXVerbatimCommentOnlyCurveAndCaseCollision() throws {
+        // R19M-08: package listing environments keep `%`, while float `listing` still strips it.
+        for env in ["boxedverbatim", "verbatimtab", "spverbatim", "LTXexample", "codehigh", "demohigh", "VerbatimOut", "tcbverbatimwrite"] {
+            let src = "\\begin{\(env)}\nx = 10 % 3\n% whole line\n\\end{\(env)}\n% real\n"
+            let stripped = SubmissionBundle.stripComments(src)
+            XCTAssertTrue(stripped.contains("x = 10 % 3\n% whole line\n"), env)
+            XCTAssertFalse(stripped.contains("% real"), env)
+        }
+        let floatListing = "\\begin{listing}\n% real comment\n\\caption{Hi}\n\\end{listing}\n"
+        XCTAssertFalse(SubmissionBundle.stripComments(floatListing).contains("% real comment"))
+
+        // R19M-06 & R19M-42: non-inlined `.tex` ships when flattened; comment-only included `.tex` becomes `%\n`.
+        let root = try project([
+            ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{inlined}\n\\CatchFileDef{\\b}{caught.tex}{}\n\\end{document}\n"),
+            ("inlined.tex", "Inlined\n"),
+            ("caught.tex", "Caught % note\n"),
+            ("note.tex", "% nothing yet\n"),
+            ("empty.tex", ""),
+        ])
+        let main = root.appendingPathComponent("main.tex")
+        let files = ["main.tex", "inlined.tex", "caught.tex", "note.tex", "empty.tex"].map { root.appendingPathComponent($0) }
+        let flatResult = entries(try SubmissionBundle.bundleEntries(
+            root: root, main: main, files: files, flattened: "\\documentclass{article}\n\\begin{document}\nInlined\n\\CatchFileDef{\\b}{caught.tex}{}\n\\end{document}\n", bbl: nil
+        ))
+        XCTAssertEqual(flatResult.keys.sorted(), ["caught.tex", "empty.tex", "main.tex", "note.tex"])
+        XCTAssertEqual(flatResult["caught.tex"], "Caught %\n")
+        XCTAssertEqual(flatResult["note.tex"], "%\n")
+        XCTAssertEqual(flatResult["empty.tex"], "")
+
+        // R19L-40: `curve` class (and local `\renewcommand\bibliography`) skips `--expand-bbl`.
+        for (label, mainSrc) in [
+            ("curve class", "\\documentclass{curve}\n\\begin{document}\n\\bibliography{refs}\n\\end{document}\n"),
+            ("local redef", "\\documentclass{article}\n\\renewcommand{\\bibliography}[1]{}\n\\begin{document}\n\\bibliography{refs}\n\\end{document}\n"),
+        ] {
+            let r = try project([
+                ("main.tex", mainSrc),
+                ("main.bbl", "\\begin{thebibliography}{1}\n\\bibitem{k} K.\n\\end{thebibliography}\n"),
+            ])
+            let argsPath = try fakeLatexpand("printf '%s\\n' \"$*\"", in: r)
+            let out = try XCTUnwrap(SubmissionBundle.flatten(
+                root: r, main: r.appendingPathComponent("main.tex"),
+                files: [r.appendingPathComponent("main.tex")],
+                bbl: r.appendingPathComponent("main.bbl"),
+                path: argsPath
+            ))
+            XCTAssertFalse(out.contains("--expand-bbl"), "\(label): \(out)")
+        }
+
+        // MS-01: APFS-safe case-colliding directory spelling detection and export refusal.
+        XCTAssertEqual(
+            SubmissionBundle.caseCollidingDirectorySpellings(in: ["Figs/a.pdf", "figs/b.pdf", "main.tex"]),
+            [["Figs", "figs"]]
+        )
+        XCTAssertEqual(
+            SubmissionBundle.caseCollidingDirectorySpellings(in: ["Figs/a.pdf", "Figs/b.pdf", "main.tex"]),
+            []
+        )
+        let clashBase = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("pitex-ms01-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: clashBase) }
+        let clashRoot = clashBase.appendingPathComponent("project", isDirectory: true)
+        try FileManager.default.createDirectory(at: clashRoot.appendingPathComponent("Figs"), withIntermediateDirectories: true)
+        try "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n"
+            .write(to: clashRoot.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        try "%PDF-a".write(to: clashRoot.appendingPathComponent("Figs/a.pdf"), atomically: true, encoding: .utf8)
+        try "%PDF-b".write(to: clashRoot.appendingPathComponent("Figs/b.pdf"), atomically: true, encoding: .utf8)
+        // On case-sensitive filesystems (Linux), also create `figs/b.pdf` so both lexical paths exist.
+        let lowerFig = clashRoot.appendingPathComponent("figs/b.pdf")
+        if !FileManager.default.fileExists(atPath: lowerFig.path) {
+            try FileManager.default.createDirectory(at: lowerFig.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "%PDF-b".write(to: lowerFig, atomically: true, encoding: .utf8)
+        }
+        let zip = clashBase.appendingPathComponent("out.zip")
+        XCTAssertThrowsError(try SubmissionBundle.export(
+            root: clashRoot,
+            main: clashRoot.appendingPathComponent("main.tex"),
+            files: [
+                clashRoot.appendingPathComponent("main.tex"),
+                clashRoot.appendingPathComponent("Figs/a.pdf"),
+                lowerFig,
+            ],
+            missingFigures: [],
+            destination: zip,
+            path: "/nonexistent"
+        )) { error in
+            XCTAssertEqual(error as? SubmissionBundle.CaseCollisionError, SubmissionBundle.CaseCollisionError(collisions: [["Figs", "figs"]]))
         }
     }
 }

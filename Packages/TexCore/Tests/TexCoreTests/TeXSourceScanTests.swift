@@ -102,6 +102,16 @@ final class TeXSourceScanTests: XCTestCase {
         XCTAssertTrue(TeXSourceScan.verbatimEnvironments.contains("alltt"))
         XCTAssertTrue(TeXSourceScan.verbatimEnvironments.contains("tcblisting"))
         XCTAssertTrue(TeXSourceScan.verbatimEnvironments.contains("luacode"))
+        for env in ["VerbatimOut", "tcbverbatimwrite", "boxedverbatim", "verbatimtab", "spverbatim", "LTXexample", "codehigh", "demohigh"] {
+            XCTAssertTrue(TeXSourceScan.verbatimEnvironments.contains(env), env)
+            let bytes = Array(env.utf8)
+            XCTAssertTrue(TeXSourceScan.isVerbatimEnvironment(bytes, range: 0..<bytes.count), env)
+            let units = Array(env.utf16)
+            XCTAssertTrue(TeXSourceScan.isVerbatimEnvironment(units, range: 0..<units.count), env)
+        }
+        XCTAssertFalse(TeXSourceScan.verbatimEnvironments.contains("listing"))
+        let listingBytes = Array("listing".utf8)
+        XCTAssertFalse(TeXSourceScan.isVerbatimEnvironment(listingBytes, range: 0..<listingBytes.count))
     }
 
     /// R16M-06: listings, fancyvrb, minted and filecontents print `\end {name}`; the verbatim

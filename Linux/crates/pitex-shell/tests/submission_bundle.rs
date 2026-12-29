@@ -3140,3 +3140,263 @@ fn export_knows_the_files_named_after_the_job() {
         assert!(printed.contains("Tableword") && printed.contains("Deepword"), "{printed}");
     }
 }
+
+/// R19M-01 & R19M-02: `\endinput` inside a conditional or after text, and
+/// `standalone`/`docmute` sub-documents with `\documentclass`/`\begin{document}`,
+/// disable flattening so the exported bundle compiles identically to the paper.
+#[test]
+fn r19_export_handles_endinput_and_standalone_docmute_subdocuments() {
+    let cases = [
+        (
+            "r19-include-guard",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\input{macros}\n\\begin{document}\n\\input{one}\nClosing \\myname.\n\\end{document}\n"),
+                ("macros.tex", "\\ifdefined\\loaded\\endinput\\fi\n\\def\\loaded{1}\n\\newcommand{\\myname}{Pitex}\n"),
+                ("one.tex", "\\input{macros}\nChapter by \\myname.\n"),
+            ],
+            false,
+        ),
+        (
+            "r19-ifdraft-endinput",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\newif\\ifdraft\\draftfalse\n\\begin{document}\nIntro.\n\\input{app}\nClosing.\n\\end{document}\n"),
+                ("app.tex", "Appendix.\n\\ifdraft\n\\endinput\n\\fi\nPrinted appendix.\n"),
+            ],
+            false,
+        ),
+        (
+            "r19-inline-endinput",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nIntro.\n\\input{one}\nClosing.\n\\end{document}\n"),
+                ("one.tex", "Chapter one. \\endinput\nPrivate notes.\n"),
+            ],
+            false,
+        ),
+        (
+            "r19-lone-endinput-control",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nIntro.\n\\input{one}\nClosing.\n\\end{document}\n"),
+                ("one.tex", "Chapter one.\n\\endinput\nPrivate notes.\n"),
+            ],
+            true,
+        ),
+        (
+            "r19-standalone-subdoc",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\usepackage{standalone}\n\\begin{document}\nIntro.\n\\input{figs/plot}\nClosing.\n\\end{document}\n"),
+                ("figs/plot.tex", "\\documentclass{standalone}\n\\begin{document}\nStandalone text\n\\end{document}\n"),
+            ],
+            false,
+        ),
+        (
+            "r19-docmute-subdoc",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\usepackage{docmute}\n\\begin{document}\nIntro.\n\\input{one}\nClosing.\n\\end{document}\n"),
+                ("one.tex", "\\documentclass{article}\n\\begin{document}\nDocmute text\n\\end{document}\n"),
+            ],
+            false,
+        ),
+    ];
+    let has_latexpand = Command::new("latexpand").arg("--help").output().is_ok();
+    for (tag, files, should_flatten) in cases {
+        let (dir, main) = project(tag, &files);
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        if has_latexpand {
+            assert_eq!(report.latexpand, should_flatten, "{tag}: {report:?}");
+        }
+        let Some(()) = run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "-halt-on-error", "main.tex"]) else { continue };
+        let paper = pdf_text(&dir.0.join("main.pdf"));
+        let Some(read) = read_zip(&zip) else { continue };
+        assert_eq!(compiled_text(&read).unwrap(), paper, "{tag}");
+    }
+}
+
+/// R19M-03 & R19M-07: join hazards (unspaced `%`, trailing control word,
+/// control word before `\input`) and Beamer `frame` / brace-unsafe `\input`
+/// preserve exact TeX output, while harmless `\resizebox{...}{!}{\input{table}}`
+/// stays flattenable.
+#[test]
+fn r19_export_guards_input_joins_frames_and_braced_inputs() {
+    let has_latexpand = Command::new("latexpand").arg("--help").output().is_ok();
+    let cases = [
+        (
+            "r19-join-pct",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nAccuracy is \\input{acc} on the test set.\n\\end{document}\n"),
+                ("acc.tex", "93.2%"),
+            ],
+            false,
+        ),
+        (
+            "r19-join-cmd",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\nBuilt with \\input{tool}\non Linux.\n\\end{document}\n"),
+                ("tool.tex", "the \\TeX\n"),
+            ],
+            false,
+        ),
+        (
+            "r19-join-ifdraft",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\newif\\ifdraft\\draftfalse\n\\begin{document}\nIntro. \\ifdraft\\input{draft}\\else FINAL\\fi\n\\end{document}\n"),
+                ("draft.tex", "DRAFT TEXT\n"),
+            ],
+            false,
+        ),
+        (
+            "r19-frame-listing",
+            vec![
+                ("main.tex", "\\documentclass{beamer}\n\\usepackage{listings}\n\\begin{document}\n\\begin{frame}{Code}\n\\input{code}\n\\end{frame}\n\\end{document}\n"),
+                ("code.tex", "The code:\n\\begin{lstlisting}\nint x = 10;\n\\end{lstlisting}\nDone.\n"),
+            ],
+            false,
+        ),
+        (
+            "r19-braced-verb",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\fbox{\\parbox{5cm}{\\input{code}}}\nClosing.\n\\end{document}\n"),
+                ("code.tex", "Run \\verb|a_b| now.\n"),
+            ],
+            false,
+        ),
+        (
+            "r19-braced-para",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\textbf{\\input{x}}\nClosing.\n\\end{document}\n"),
+                ("x.tex", "First paragraph.\n\nSecond paragraph.\n"),
+            ],
+            false,
+        ),
+        (
+            "r19-resizebox-control",
+            vec![
+                ("main.tex", "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\resizebox{0.5\\textwidth}{!}{\\input{table}}\n\\end{document}\n"),
+                ("table.tex", "\\begin{tabular}{ll}\na & b \\\\\nc & d\n\\end{tabular}\n"),
+            ],
+            true,
+        ),
+    ];
+    for (tag, files, should_flatten) in cases {
+        let (dir, main) = project(tag, &files);
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        if has_latexpand {
+            assert_eq!(report.latexpand, should_flatten, "{tag}: {report:?}");
+        }
+        let Some(()) = run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "-halt-on-error", "main.tex"]) else { continue };
+        let paper = pdf_text(&dir.0.join("main.pdf"));
+        let Some(read) = read_zip(&zip) else { continue };
+        assert_eq!(compiled_text(&read).unwrap(), paper, "{tag}");
+    }
+}
+
+/// R19M-05, R19M-08/R19L-41, R19M-09, R19M-42, R19L-40: fontspec `Path=` ships
+/// only referenced fonts (never unrelated fonts in the same folder) and reports
+/// macro paths; `xr` ships `<name>.aux` or reports it missing; comment-only
+/// included `.tex` ships `%\n`; `moreverb` listings keep `%`; `curve` ships
+/// `main.bbl` beside `main.tex` without `--expand-bbl`.
+#[test]
+fn r19_export_fontspec_xr_comment_only_listings_and_curve_bibliography() {
+    // R19M-05: referenced font only, unrelated font excluded, macro Path= reported.
+    let (dir, main) = project(
+        "r19-fontspec",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\usepackage{fontspec}\n\\setmainfont{MyBody.otf}[Path=fonts/]\n\\newfontfamily\\dyn[Path=\\fontdir/]{Dyn.otf}\n\\begin{document}\nHi\n\\end{document}\n",
+            ),
+            ("fonts/MyBody.otf", "OTTO-body"),
+            ("fonts/CommercialUnrelated.otf", "OTTO-secret"),
+        ],
+    );
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(report.missing_figures.contains(&"\\fontdir/".to_string()), "{report:?}");
+    let Some(read) = read_zip(&zip) else { return };
+    assert!(read.contains_key("fonts/MyBody.otf"), "{:?}", read.keys().collect::<Vec<_>>());
+    assert!(!read.contains_key("fonts/CommercialUnrelated.otf"), "{:?}", read.keys().collect::<Vec<_>>());
+
+    // R19M-09: xr `\externaldocument` ships existing `.aux` and reports absent ones.
+    let (dir, main) = project(
+        "r19-xr",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\usepackage{xr}\n\\externaldocument{supp}\n\\externaldocument[A-]{absent}[absent.pdf]\n\\begin{document}\nSee \\ref{sec:s}.\n\\end{document}\n",
+            ),
+            ("supp.aux", "\\relax\n\\newlabel{sec:s}{{2}{1}}\n"),
+        ],
+    );
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(report.missing_figures.contains(&"absent.aux".to_string()), "{report:?}");
+    let Some(read) = read_zip(&zip) else { return };
+    assert!(read.contains_key("supp.aux"), "{:?}", read.keys().collect::<Vec<_>>());
+
+    // R19M-42: comment-only included `.tex` ships `%\n` instead of 0 bytes.
+    let (dir, main) = project(
+        "r19-comment-only",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\usepackage{import}\n\\begin{document}\n\\everypar{[P]}Before \\input{note} after.\n\\import{./}{one}\n\\end{document}\n",
+            ),
+            ("note.tex", "% nothing yet\n"),
+            ("one.tex", "\nChapter.\n"),
+        ],
+    );
+    let zip = dir.0.join("out.zip");
+    let _ = export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(read.get("note.tex").map(Vec::as_slice), Some(b"%\n".as_slice()));
+    if run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "-halt-on-error", "main.tex"]).is_some() {
+        let paper = pdf_text(&dir.0.join("main.pdf"));
+        assert_eq!(compiled_text(&read).unwrap(), paper);
+    }
+
+    // R19M-08 / R19L-41: `%` lines inside moreverb/spverbatim/codehigh stay intact.
+    let (dir, main) = project(
+        "r19-moreverb",
+        &[(
+            "main.tex",
+            "\\documentclass{article}\n\\usepackage{moreverb}\n\\begin{document}\n\\begin{verbatimtab}\nx = 10 % 3\n% printed tab\n\\end{verbatimtab}\n\\begin{boxedverbatim}\n% printed boxed\n\\end{boxedverbatim}\n% real comment\n\\end{document}\n",
+        )],
+    );
+    let zip = dir.0.join("out.zip");
+    let _ = export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    let shipped = std::str::from_utf8(&read["main.tex"]).unwrap();
+    assert!(shipped.contains("% printed tab\n"), "{shipped}");
+    assert!(shipped.contains("% printed boxed\n"), "{shipped}");
+    assert!(!shipped.contains("% real comment"), "{shipped}");
+
+    // R19L-40: `curve` class keeps `\bibliography{refs}` and ships `main.bbl` beside `main.tex`.
+    let (dir, main) = project(
+        "r19-curve",
+        &[
+            ("refs.bib", "@article{k, author={Doe, Jane}, title={One}, journal={J}, year={2020}}\n"),
+            ("main.tex", "\\documentclass{curve}\n\\leftheader{Left}\n\\rightheader{Right}\n\\title{CV}\n\\begin{document}\n\\makeheaders[t]\n\\maketitle\n\\nocite{*}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n"),
+        ],
+    );
+    if run(&dir.0, "latexmk", &["-norc", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "main.tex"]).is_some() {
+        let zip = dir.0.join("out.zip");
+        let _ = export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(read.contains_key("main.bbl"), "{:?}", read.keys().collect::<Vec<_>>());
+        let shipped_main = std::str::from_utf8(&read["main.tex"]).unwrap();
+        assert!(shipped_main.contains("\\bibliography{refs}"), "{shipped_main}");
+        let verify = TempDir::new("r19-curve-out");
+        for (name, bytes) in &read {
+            let p = verify.0.join(name);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, bytes).unwrap();
+        }
+        assert!(
+            run(&verify.0, "latexmk", &["-norc", "-pdf", "-interaction=nonstopmode", "-halt-on-error", "main.tex"]).is_some(),
+            "exported curve CV must typeset cleanly"
+        );
+    }
+}
