@@ -560,7 +560,8 @@ public enum BibliographyImport {
             let formatted = verbatimFields.contains(name) ? decoded : convertPairedHTMLTags(escapingSpecials(decoded))
             return (name, "{\(formatted)}")
         }
-        return fields.isEmpty ? nil : (bibType, fields)
+        guard !fields.isEmpty else { return nil }
+        return (type: bibType, fields: fields)
     }
 
     /// An Open Library `jscmd=data` record as `@book` fields, values braced
