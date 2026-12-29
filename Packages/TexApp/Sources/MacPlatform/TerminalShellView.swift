@@ -27,9 +27,7 @@ public final class TerminalSession: ObservableObject {
     private var foregroundColor = NSColor.textColor
     private var backgroundColor = NSColor.textBackgroundColor
 
-    public init() {
-        TerminalPathResolver.warmLocalHostNames()
-    }
+    public init() {}
 
     /// True while the owned terminal view has a live running shell process.
     public internal(set) var isRunning = false
@@ -238,6 +236,7 @@ public final class TerminalSession: ObservableObject {
     }
 
     private func startShell(in view: LocalProcessTerminalView, directory: URL?) {
+        TerminalPathResolver.warmLocalHostNames()
         let resolvedDirectory = TerminalPathResolver.resolveOSC7Directory(
             directory?.path,
             fallback: projectDirectory,
