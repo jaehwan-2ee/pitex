@@ -3032,6 +3032,7 @@ fn mark_up_without_shell_with_preflatten(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum LatexdiffExtractScope {
     /// Clean tree with no symlinks or platform-unsafe paths: extract all entries.
     All,
@@ -6827,8 +6828,11 @@ mod tests {
             let tree = run_git(&project.0, ["write-tree"]).unwrap();
             narrow_latexdiff_archive_paths(&project.0, tree.trim(), "main.tex")
         };
-        assert_eq!(scoped_with("Notes/ch.tex"), None, "nothing clashes yet");
-        assert_eq!(scoped_with("notes"), Some(vec!["Notes/ch.tex".to_string(), "main.tex".to_string()]));
+        assert_eq!(scoped_with("Notes/ch.tex"), LatexdiffExtractScope::All, "nothing clashes yet");
+        assert_eq!(
+            scoped_with("notes"),
+            LatexdiffExtractScope::Scoped(vec!["Notes/ch.tex".to_string(), "main.tex".to_string()])
+        );
     }
 
     /// R15L-23: `commit -am` fingerprint must detect `chmod +x` mode changes
