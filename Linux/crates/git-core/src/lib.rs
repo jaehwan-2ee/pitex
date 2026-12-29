@@ -4040,6 +4040,7 @@ mod tests {
     #[test]
     fn r19l39_read_tree_and_checkout_index_keep_export_ignore_files() {
         let repo = TempRepo::new("export-ignore");
+        repo.git(&[], &["config", "core.autocrlf", "false"]);
         std::fs::create_dir_all(repo.0.join("sections")).unwrap();
         repo.write(".gitattributes", "sections/appendix.tex export-ignore\n");
         repo.write("main.tex", "\\input{sections/appendix}\n");
