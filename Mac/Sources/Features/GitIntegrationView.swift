@@ -609,7 +609,7 @@ extension WorkspaceModel {
             guard let steps = GitSupport.resolveConflictSteps(change.path, ours: ours, unmergedOutput: unmerged.stdout) else {
                 return "'\(change.path)' changed since the list was shown. Refresh and try again."
             }
-            return await GitRunner.runSteps(steps, in: root, remote: remoteSync)
+            return await GitRunner.runSteps(steps, rollback: nil, in: root, remote: remoteSync)
         }
     }
 
