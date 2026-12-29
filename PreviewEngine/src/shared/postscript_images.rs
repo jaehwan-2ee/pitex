@@ -943,29 +943,46 @@ impl Interpreter {
                 if !is_supported_filter(&name) {
                     return Err(format!("undefined: filter {name}"));
                 }
-                match &source {
-                    Value::File(_) => {
-                        let file: File = Rc::new(RefCell::new((Vec::new(), 0))).into();
-                        let key = Rc::as_ptr(&file.data) as usize;
-                        self.pending_filters.insert(
-                            key,
-                            PendingFilter {
-                                target: Rc::downgrade(&file.data),
-                                source,
-                                name,
-                                parameters,
-                            },
-                        );
-                        self.stack.push(Value::File(file));
+                let defer = match &source {
+                    Value::File(src) => {
+                        self.current_file
+                            .as_ref()
+                            .is_some_and(|cur| Rc::ptr_eq(&cur.data, &src.data))
+                            || self
+                                .pending_filters
+                                .contains_key(&(Rc::as_ptr(&src.data) as usize))
                     }
-                    Value::String(s) => {
-                        let input = s.borrow().to_vec();
-                        let (data, _) = decode_parameters(&input, &name, &parameters)?;
-                        let data = undo_predictor(data, &parameters)?;
-                        self.stack
-                            .push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
+                    _ => false,
+                };
+                if defer {
+                    let file: File = Rc::new(RefCell::new((Vec::new(), 0))).into();
+                    let key = Rc::as_ptr(&file.data) as usize;
+                    self.pending_filters.insert(
+                        key,
+                        PendingFilter {
+                            target: Rc::downgrade(&file.data),
+                            source,
+                            name,
+                            parameters,
+                        },
+                    );
+                    self.stack.push(Value::File(file));
+                } else {
+                    let (input, start) = match &source {
+                        Value::File(file) => {
+                            let f = file.borrow();
+                            (f.0[f.1..].to_vec(), f.1)
+                        }
+                        Value::String(s) => (s.borrow().to_vec(), 0),
+                        _ => return Err("typecheck: filter source".into()),
+                    };
+                    let (data, used) = decode_parameters(&input, &name, &parameters)?;
+                    let data = undo_predictor(data, &parameters)?;
+                    if let Value::File(file) = source {
+                        file.borrow_mut().1 = start + used;
                     }
-                    _ => return Err("typecheck: filter source".into()),
+                    self.stack
+                        .push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
                 }
             }
             "read" => {
@@ -1289,5 +1306,54 @@ mod regression_tests {
         let out = i.special(rl, 0., 0., |_| None).unwrap().unwrap();
         assert!(out.contains("10.000000 10.000000 m"), "{out}");
         assert!(out.contains("40.000000 30.000000 l"), "{out}");
+    }
+    #[test]
+    fn chained_string_filters_work_for_shfill_and_sampled_functions() {
+        // Mesh shading (ShadingType 4) with chained string-backed ASCIIHexDecode + FlateDecode.
+        let mut i = Interpreter::new();
+        let mesh_ps = concat!(
+            "pst: << /ShadingType 4 /ColorSpace /DeviceRGB ",
+            "/BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 ",
+            "/Decode [0 40 0 40 0 1 0 1 0 1] ",
+            "/DataSource (789C636060F8CF00C6300A0026EB04FC>) /ASCIIHexDecode filter /FlateDecode filter ",
+            ">> shfill",
+        );
+        let out = i.special(mesh_ps, 0., 0., |_| None).unwrap().unwrap();
+        assert!(out.contains("/PSTshade0 sh"), "{out}");
+        let mesh_obj = &i.shadings[0].objects[i.shadings[0].root];
+        assert_eq!(
+            mesh_obj.data.as_deref(),
+            Some(&[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255][..])
+        );
+
+        // Sampled FunctionType 0 with chained string-backed ASCIIHexDecode + FlateDecode.
+        let mut i = Interpreter::new();
+        let fn_ps = concat!(
+            "pst: << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 40 0] ",
+            "/Function << /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [4] /BitsPerSample 8 ",
+            "/DataSource (789C637068F80F0002C301C0>) /ASCIIHexDecode filter /FlateDecode filter >> ",
+            ">> shfill",
+        );
+        let out = i.special(fn_ps, 0., 0., |_| None).unwrap().unwrap();
+        assert!(out.contains("/PSTshade0 sh"), "{out}");
+        let fn_obj = i.shadings[0]
+            .objects
+            .iter()
+            .find(|obj| obj.dictionary.contains("/FunctionType 0"))
+            .unwrap();
+        assert_eq!(fn_obj.data.as_deref(), Some(&[0, 64, 128, 255][..]));
+
+        // Chained lazy currentfile filters remain deferred until image consumption.
+        let mut i = Interpreter::new();
+        let lazy_ps = concat!(
+            "pst: gsave 60 60 scale /DeviceGray setcolorspace\n",
+            "<< /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 ",
+            "/ImageMatrix [2 0 0 -2 0 2] /Decode [0 1] ",
+            "/DataSource currentfile /ASCII85Decode filter /FlateDecode filter >> image\n",
+            "Gar8_BK-\"m!fR/:~>\n",
+            "grestore\n",
+        );
+        let out = i.special(lazy_ps, 0., 0., |_| None).unwrap().unwrap();
+        assert!(out.contains("ID\n004080C8>"), "{out}");
     }
 }

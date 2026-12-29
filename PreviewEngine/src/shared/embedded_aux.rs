@@ -3316,7 +3316,7 @@ fn macro_definition_spans(s: &str) -> Vec<(usize, usize)> {
         let command = &s[name_start..j];
         i = j;
         let body_count = match command {
-            "newcommand" | "renewcommand" | "providecommand" => 1,
+            "newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand" => 1,
             "NewDocumentCommand" | "RenewDocumentCommand" | "ProvideDocumentCommand"
             | "DeclareDocumentCommand" => 1,
             "newenvironment" | "renewenvironment" | "NewDocumentEnvironment"
@@ -5754,6 +5754,14 @@ mod tests {
         );
         let ctrl = bibliography_control::read("main.tex", &mut |p| (p == "main.bcf").then(|| bcf_with_sort.into())).unwrap().unwrap();
         assert!(ctrl.sections.iter().any(|s| s.number == "1" && s.lists.iter().any(|l| l.name == "nyt/global//global/global")));
+        let ctrl_v33 = bibliography_control::read("main.tex", &mut |p| match p {
+            "main.bcf" => Some(bcf_with_sort.into()),
+            "biblatex.sty" => Some("\\def\\blx@bblversion{3.3}".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert!(ctrl_v33.sections.iter().any(|s| s.number == "1" && s.lists.iter().any(|l| l.name == "nyt/global//global/global/global")));
 
         let bcf_legacy = r#"<bcf:controlfile><bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata><bcf:section number="0"><bcf:citekey order="1">a</bcf:citekey></bcf:section></bcf:controlfile>"#;
         let legacy = bibliography_control::read("main.tex", &mut |p| (p == "main.bcf").then(|| bcf_legacy.into())).unwrap().unwrap();
@@ -5769,6 +5777,7 @@ mod tests {
             r#"<bcf:inheritance>"#,
             r#"<bcf:defaults inherit_all="true" override_target="false"/>"#,
             r#"<bcf:inherit><bcf:type_pair source="*" target="*"/><bcf:field source="note" skip="true"/></bcf:inherit>"#,
+            r#"<bcf:inherit><bcf:type_pair source="proceedings" target="inproceedings"/><bcf:field source="title" target="booktitle"/></bcf:inherit>"#,
             r#"</bcf:inheritance>"#,
             r#"<bcf:datamodel><bcf:fields>"#,
             r#"<bcf:field fieldtype="list" datatype="name">illustrator</bcf:field>"#,
@@ -5785,7 +5794,7 @@ mod tests {
         );
         let bib = concat!(
             r#"@preamble{"\providecommand{\own}{OK}"}"#, "\n",
-            r#"@inproceedings{a, author={van der Aalst, Wil}, illustrator={Gray, Gil}, archive={Bonn and others}, myrange={1--5}, shortjournal={JLN}, url={https://ex.org/München}, year={2013}, crossref={p}}"#, "\n",
+            r#"@conference{a, author={van der Aalst, Wil}, illustrator={Gray, Gil}, archive={Bonn and others}, myrange={1--5}, shortjournal={JLN}, url={https://ex.org/München}, year={2013}, crossref={p}}"#, "\n",
             r#"@proceedings{p, title={Proc}, note={SkipMe}, publisher={Press and others}, year={2013}}"#, "\n",
         );
         let prepared = prepare_from_controls("main.tex", |p| match p {
@@ -5796,6 +5805,7 @@ mod tests {
         let bbl = &prepared.files["main.bbl"];
         assert!(bbl.contains("\\preamble{%\n\\providecommand{\\own}{OK}%\n}"), "{bbl}");
         assert!(!bbl.contains("SkipMe"), "noinherit ignored: {bbl}");
+        assert!(bbl.contains("\\field{booktitle}{Proc}"), "conference alias inheritance failed: {bbl}");
         assert!(bbl.contains("\\name{illustrator}{1}"), "{bbl}");
         assert!(bbl.contains("\\list{archive}{1}{{Bonn}}"), "{bbl}");
         assert!(bbl.contains("\\true{morearchive}"), "{bbl}");
@@ -5816,6 +5826,7 @@ mod tests {
             "\\usepackage[newfloat,section]{minted}\n",
             "\\setminted[python]{linenos = true}\n",
             "\\newcommand{\\code}[1]{\\mintinline{python}{#1}}\n",
+            "\\DeclareRobustCommand{\\rcode}[1]{\\mintinline{python}{#1}}\n",
             "\\begin{document}\n",
             "Literal \\mintinline{python}{#1} keeps comment color.\n",
             "The code\n",
@@ -5830,6 +5841,7 @@ mod tests {
         let rewritten = &prepared.files["main.tex"];
         // Guardrail 8: macro gets \detokenize{#1}, literal outside macro keeps syntax color!
         assert!(rewritten.contains("\\newcommand{\\code}[1]{{\\ttfamily\\detokenize{#1}}}"), "{rewritten}");
+        assert!(rewritten.contains("\\DeclareRobustCommand{\\rcode}[1]{{\\ttfamily\\detokenize{#1}}}"), "{rewritten}");
         assert!(rewritten.contains("Literal {\\ttfamily \\textcolor[rgb]{0.30,0.45,0.30}{\\#1}}"), "{rewritten}");
         // R19L-49: newfloat + section.
         assert!(rewritten.contains("\\DeclareFloatingEnvironment[fileext=lol,placement=tbp,within=section]{listing}"), "{rewritten}");

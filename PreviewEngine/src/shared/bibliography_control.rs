@@ -299,10 +299,21 @@ pub(super) fn read(
                 .map(|s| s.resources.clone())
                 .unwrap_or_default();
             let sorting = option(&root, "biblatex", "sortingtemplatename", None);
-            let six_parts = sections
-                .values()
-                .flat_map(|s| &s.lists)
-                .any(|list| list.name.matches('/').count() >= 5);
+            let has_lists = sections.values().any(|s| !s.lists.is_empty());
+            let six_parts = if has_lists {
+                sections
+                    .values()
+                    .flat_map(|s| &s.lists)
+                    .any(|list| list.name.matches('/').count() >= 5)
+            } else {
+                load("biblatex.sty")
+                    .and_then(|pkg| {
+                        let ver = pkg.split("\\def\\blx@bblversion{").nth(1)?.split('}').next()?;
+                        let (maj, min) = ver.split_once('.')?;
+                        Some((maj.parse::<u32>().ok()?, min.parse::<u32>().ok()?) >= (3, 3))
+                    })
+                    .unwrap_or(false)
+            };
             for section in sections.values_mut() {
                 if section.resources.is_empty() {
                     section.resources = global.clone();
@@ -517,6 +528,8 @@ pub(super) fn inherited_fields(
     child: &str,
     field: &str,
 ) -> Option<Vec<InheritTarget>> {
+    let parent = if parent == "conference" { "inproceedings" } else { parent };
+    let child = if child == "conference" { "inproceedings" } else { child };
     let inheritance = root.child("inheritance")?;
     let mut inherit_all = true;
     let mut default_override = false;

@@ -755,37 +755,38 @@ impl Interpreter {
         }
         let file:File = Rc::new(RefCell::new((bytes.to_vec(), 0))).into();
         self.vm.set_space(&Value::File(file.clone()),false);
-        let previous = self.current_file.replace(file.clone());
         let dyn_load: &mut dyn FnMut(&str) -> Option<Vec<u8>> = load;
         // Erase the stack-local closure lifetime strictly for the duration of
-        // this synchronous call; `guard` restores the previous loader on drop.
+        // this synchronous call; `ExecGuard` restores `loader` and `current_file` on drop.
         let erased: *mut (dyn FnMut(&str) -> Option<Vec<u8>> + 'static) =
             unsafe { std::mem::transmute(dyn_load as *mut dyn FnMut(&str) -> Option<Vec<u8>>) };
-        struct LoaderGuard {
-            slot: *mut Option<*mut dyn FnMut(&str) -> Option<Vec<u8>>>,
-            previous: Option<*mut dyn FnMut(&str) -> Option<Vec<u8>>>,
+        struct ExecGuard<'a> {
+            interp: &'a mut Interpreter,
+            previous_file: Option<File>,
+            previous_loader: Option<*mut dyn FnMut(&str) -> Option<Vec<u8>>>,
         }
-        impl Drop for LoaderGuard {
+        impl Drop for ExecGuard<'_> {
             fn drop(&mut self) {
-                unsafe { *self.slot = self.previous; }
+                self.interp.loader = self.previous_loader;
+                self.interp.current_file = self.previous_file.take();
             }
         }
-        let prev_loader = self.loader.replace(erased);
-        let _guard = LoaderGuard { slot: &raw mut self.loader, previous: prev_loader };
-        let result = (|| {
-            loop {
-                let position = file.borrow().1;
-                let mut reader = Reader { bytes, pos: position, one: true };
-                let tokens = reader.values_delim(None)?;
-                file.borrow_mut().1 = reader.pos;
-                if tokens.is_empty() { break; }
-                self.exec_tokens(&tokens)?;
-            }
-            Ok(())
-        })();
-        drop(_guard);
-        self.current_file = previous;
-        result
+        let previous_file = self.current_file.replace(file.clone());
+        let previous_loader = self.loader.replace(erased);
+        let mut guard = ExecGuard {
+            interp: self,
+            previous_file,
+            previous_loader,
+        };
+        loop {
+            let position = file.borrow().1;
+            let mut reader = Reader { bytes, pos: position, one: true };
+            let tokens = reader.values_delim(None)?;
+            file.borrow_mut().1 = reader.pos;
+            if tokens.is_empty() { break; }
+            guard.interp.exec_tokens(&tokens)?;
+        }
+        Ok(())
     }
     fn load_font_by_name(&mut self, name: &str) -> Result<bool, String> {
         if self.fonts.contains_key(name) {
@@ -2528,5 +2529,10 @@ mod tests {
         )
         .unwrap();
         assert!(i.pop().unwrap().boolean().unwrap());
+        assert!(i.current_file.is_none());
+        assert!(i.loader.is_none());
+        assert!(i.execute_loaded(b"undefined_op_for_guard_test", &mut |_| None).is_err());
+        assert!(i.current_file.is_none());
+        assert!(i.loader.is_none());
     }
 }
