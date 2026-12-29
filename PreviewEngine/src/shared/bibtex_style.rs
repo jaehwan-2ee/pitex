@@ -314,6 +314,7 @@ impl Vm {
                 let s = self
                     .current
                     .map(|i| self.rows[i].entry.kind.clone())
+                    .filter(|kind| self.functions.contains_key(kind))
                     .unwrap_or_default();
                 self.pushs(s);
             }
@@ -595,7 +596,8 @@ fn text_prefix(s: &str, count: usize) -> String {
         } else if c == '}' {
             depth -= 1;
         } else {
-            used += 1;
+            // BibTeX counts bytes while preserving whole UTF-8 codepoints.
+            used += c.len_utf8();
         }
     }
     for _ in 0..depth.max(0) {
@@ -720,6 +722,13 @@ pub(super) fn starts_lower(word: &str) -> bool {
     }
     false
 }
+/// Text character count as BibTeX measures it: bytes, and 1 for a {\...} special character.
+fn text_length(s: &str) -> usize {
+    text_units(s)
+        .iter()
+        .map(|unit| if unit.starts_with('{') { 1 } else { unit.len() })
+        .sum()
+}
 fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
     let ns = names(s);
     if n <= 0 || n as usize > ns.len() {
@@ -796,12 +805,9 @@ fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
                             joined.push_str(token);
                             continue;
                         }
-                        let force_spaces = suffix.contains(' ') && !suffix.contains('~');
-                        let tied = !force_spaces
-                            && (index + 1 == rendered.len()
-                                || (index == 1
-                                    && suffix.contains('~')
-                                    && text_units(&rendered[0]).len() < 3));
+                        // enough_text_chars(3): count what the group wrote so far including prefix.
+                        let tied = index + 1 == rendered.len()
+                            || text_length(&format!("{prefix}{joined}")) < 3;
                         joined.push(if tied { '~' } else { ' ' });
                     }
                 }
@@ -812,10 +818,13 @@ fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
             // containing at least three text characters may break there.
             if suffix.ends_with('~')
                 && !suffix.ends_with("~~")
-                && text_units(&format!("{joined}{}", &suffix[..suffix.len() - 1])).len() >= 3
+                && text_length(&format!("{prefix}{joined}{}", &suffix[..suffix.len() - 1])) >= 3
             {
                 let end = suffix.len();
                 suffix.replace_range(end - 1..end, " ");
+            }
+            if suffix.ends_with("~~") {
+                suffix.pop();
             }
             out.push_str(&suffix);
         } else {
@@ -906,10 +915,10 @@ pub(super) fn render_with_preamble(
                 let body = block(&ts, &mut i)?.to_vec();
                 vm.functions.insert(n, body);
             }
+            // Macros live in their own namespace in BibTeX (for .bib strings only).
             "macro" => {
-                let n = symbol(block(&ts, &mut i)?)?;
-                let body = block(&ts, &mut i)?.to_vec();
-                vm.functions.insert(n, body);
+                block(&ts, &mut i)?;
+                block(&ts, &mut i)?;
             }
             "read" => {}
             "execute" => {
@@ -934,7 +943,7 @@ pub(super) fn render_with_preamble(
                 let rows = &vm.rows;
                 vm.order
                     .sort_by_key(|i| match rows[*i].variables.get("sort.key$") {
-                        Some(Value::Str(s)) => (s.to_lowercase(), *i),
+                        Some(Value::Str(s)) => (s.clone(), *i),
                         _ => (String::new(), *i),
                     });
             }
@@ -1112,5 +1121,31 @@ mod tests {
             EXECUTE {out}
         "#;
         assert_eq!(render(program, &[]).unwrap(), ("abc|abc||".into(), Vec::new()));
+    }
+    #[test]
+    fn sort_prefix_ties_type_and_macro_namespace_match_bibtex() {
+        // R19L-34: case-sensitive sort.key$ ('Z' < 'a' in ASCII).
+        let entries = vec![
+            Entry { kind: "article".into(), key: "kim2020attack".into(), fields: BTreeMap::new() },
+            Entry { kind: "article".into(), key: "kim2020Zeta".into(), fields: BTreeMap::new() },
+        ];
+        let prog = r#"ENTRY {} {} {} FUNCTION {k} { cite$ 'sort.key$ := } FUNCTION {o} { cite$ " " * write$ } READ ITERATE {k} SORT ITERATE {o}"#;
+        assert_eq!(render(prog, &entries).unwrap().0, "kim2020Zeta kim2020attack ");
+
+        // R19L-35: text.prefix$ counts UTF-8 bytes without splitting a scalar value.
+        assert_eq!(text_prefix("홍길동", 3), "홍");
+        assert_eq!(text_prefix("홍길동", 2), "홍");
+        assert_eq!(text_prefix("Hong", 3), "Hon");
+
+        // R19L-36: ties in format.name$ and empty type$ for unknown entry types.
+        assert_eq!(format_name("A. B. Kim", 1, "{f.~~}{ll}").unwrap(), "A.~B.~Kim");
+        let unknown = vec![Entry { kind: "strange".into(), key: "k".into(), fields: BTreeMap::new() }];
+        let prog = r#"ENTRY {} {} {} FUNCTION {article} { type$ write$ } FUNCTION {default.type} { "[" type$ * "]" * write$ } READ ITERATE {call.type$}"#;
+        assert_eq!(render(prog, &unknown).unwrap().0, "[]");
+
+        // R19L-69: MACRO does not shadow a style's own string variable.
+        let prog = r#"ENTRY {} {} {} STRINGS { sep } MACRO {sep} {"Sept."} FUNCTION {init} { ", " 'sep := sep write$ } READ EXECUTE {init}"#;
+        assert_eq!(render(prog, &[]).unwrap().0, ", ");
+        assert_eq!(macros(prog).get("sep").map(String::as_str), Some("Sept."));
     }
 }
