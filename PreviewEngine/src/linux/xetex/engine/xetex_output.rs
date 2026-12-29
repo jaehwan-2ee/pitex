@@ -314,7 +314,8 @@ pub unsafe extern "C" fn print_char(mut s: int32_t) {
         print_raw_char(s as UTF16_code, false);
         return;
     }
-    if s < 32 as int32_t && !doing_special {
+    let raw = (9..=11).contains(&s) && crate::xetex_main_main::byte_characters;
+    if s < 32 as int32_t && !doing_special && !raw {
         print_raw_char('^' as i32 as UTF16_code, true_0 != 0);
         print_raw_char('^' as i32 as UTF16_code, true_0 != 0);
         print_raw_char((s + 64 as int32_t) as UTF16_code, true_0 != 0);

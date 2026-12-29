@@ -295,6 +295,36 @@ unsafe extern "C" fn find(
     }
     return ::core::ptr::null::<::core::ffi::c_char>();
 }
+/// kpathsea also finds a name with folders: a file whose path ends with it.
+unsafe fn find_suffix(
+    table_0: *mut table,
+    name: *const ::core::ffi::c_char,
+) -> *const ::core::ffi::c_char {
+    let found = find(table_0, name);
+    if !found.is_null() {
+        return found;
+    }
+    let wanted = std::ffi::CStr::from_ptr(name).to_bytes();
+    let Some(slash) = wanted.iter().rposition(|b| *b == b'/') else {
+        return found;
+    };
+    if wanted[0] == b'/' || wanted[0] == b'.' {
+        return found;
+    }
+    let path = find(table_0, name.add(slash + 1));
+    if path.is_null() {
+        return path;
+    }
+    let bytes = std::ffi::CStr::from_ptr(path).to_bytes();
+    if bytes
+        .strip_suffix(wanted)
+        .is_some_and(|rest| rest.ends_with(b"/"))
+    {
+        path
+    } else {
+        ::core::ptr::null()
+    }
+}
 unsafe extern "C" fn has_component(
     mut path: *const ::core::ffi::c_char,
     mut component: *const ::core::ffi::c_char,
@@ -880,7 +910,7 @@ pub unsafe extern "C" fn texlive_file_path_for_format(
         );
         return ::core::ptr::null::<::core::ffi::c_char>();
     }
-    let mut path: *const ::core::ffi::c_char = find(&raw mut table, name);
+    let mut path: *const ::core::ffi::c_char = find_suffix(&raw mut table, name);
     // Building the format reads installation files before the document
     // search begins. A restricted TEXINPUTS applies to the document itself.
     if record_dependency.is_null() && !path.is_null() {
@@ -929,7 +959,7 @@ pub unsafe extern "C" fn texlive_check_dependencies(mut record: *mut FILE) -> bo
         let mut size2: ::core::ffi::c_int = 0;
         let mut mtime2: ::core::ffi::c_int = 0;
         stat_path(
-            find(&raw mut table, &raw mut name as *mut ::core::ffi::c_char),
+            find_suffix(&raw mut table, &raw mut name as *mut ::core::ffi::c_char),
             &raw mut size2,
             &raw mut mtime2,
         );

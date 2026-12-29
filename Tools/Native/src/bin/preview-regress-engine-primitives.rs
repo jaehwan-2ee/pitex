@@ -496,7 +496,149 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("new engine format was not generated".into());
     }
     println!("PASS: format migration preserves format34 cache");
+    verify_round19_core(&binary, &work, &cache)?;
     preview_regression::check_interrupt()
+}
+
+fn verify_round19_core(binary: &Path, work: &Path, cache: &Path) -> Result<(), Box<dyn Error>> {
+    let run_case = |name: &str, program: &str, source: &str, extra: Option<(&str, &[u8])>| -> Result<(PathBuf, String, String), Box<dyn Error>> {
+        let root = work.join(format!("r19-{name}"));
+        fs::create_dir(&root)?;
+        let out = root.join("preview");
+        fs::create_dir(&out)?;
+        let main = root.join("main.tex");
+        fs::write(&main, source)?;
+        if let Some((file, bytes)) = extra {
+            fs::write(root.join(file), bytes)?;
+        }
+        let mut session = Session::spawn(
+            Command::new(binary.join("pitex-preview"))
+                .arg("--root")
+                .arg(&root)
+                .args(["--main", "main.tex", "--out"])
+                .arg(&out)
+                .arg("--cache")
+                .arg(cache)
+                .env("PITEX_PREVIEW_PROGRAM", program)
+                .stderr(Stdio::null()),
+            &out,
+        )?;
+        session.send(&json!({"op":"update", "generation":1, "files":[], "closed":[]}))?;
+        let event = session.wait_published(1, TIMEOUT)?;
+        if event["errors"] != 0 {
+            return Err(format!("r19-{name}: unexpected errors: {event}").into());
+        }
+        let pdf = PathBuf::from(event["pdf"].as_str().ok_or("missing PDF")?);
+        let log = fs::read_to_string(event["log"].as_str().ok_or("missing log")?)?;
+        let warnings = event["warnings"].as_str().unwrap_or("").to_owned();
+        Ok((pdf, log, warnings))
+    };
+
+    // R19L-01, R19L-05, R19L-09, R19L-55, R19L-56, R19L-58, R19L-59, R19L-62 (XeLaTeX).
+    let mut sizes = String::new();
+    for i in 0..140 {
+        sizes.push_str(&format!("{{\\fontsize{{{:.2}}}{{12}}\\selectfont w{i} }}\n", 5.0 + i as f64 * 0.05));
+    }
+    let xe_src = format!(
+        "\\DocumentMetadata{{}}\n\\documentclass{{article}}\n\\usepackage[usenames,dvipsnames]{{color}}\n\\usepackage{{hyperref}}\n\\begin{{document}}\n\\pagecolor{{Yellow}}\n\\href{{https://example.org}}{{LinkText}} \\textcolor{{RoyalBlue}}{{BlueText}} \\special{{x: bscale 2 2}}Scaled\\special{{x: escale}} \\special{{ps: gsave 1 0 0 setrgbcolor}}\\rule{{10pt}}{{5pt}}\\special{{ps: grestore}} \\special{{pn 16}}\\special{{pa 0 0}}\\special{{pa 500 0}}\\special{{fp}}\n{sizes}\n\\newpage\nPageTwo.\n\\end{{document}}\n"
+    );
+    let (pdf, _, warnings) = run_case("xelatex-core", "xelatex", &xe_src, None)?;
+    let words = text(&pdf)?;
+    if !words.contains("w135") || !words.contains("PageTwo.") {
+        return Err(format!("r19-xelatex-core lost >128 font glyph or page 2: {words}").into());
+    }
+    if warnings.contains("unsupported special ignored: bscale") || warnings.contains("unsupported special ignored: escale") {
+        return Err(format!("r19-xelatex-core ignored x:bscale/escale: {warnings}").into());
+    }
+    let p1 = show(&pdf, "pages/1/Contents")?;
+    let p2 = show(&pdf, "pages/2/Contents")?;
+    if !p1.contains("0 0 1 0 k") || !p2.contains("0 0 1 0 k") {
+        return Err(format!("r19-xelatex-core lost CMYK pagecolor across pages:\np1={p1}\np2={p2}").into());
+    }
+    if !p1.contains("1 0.5 0 0 k") || !p1.contains("1.000000 0.000000 0.000000 rg") {
+        return Err(format!("r19-xelatex-core lost dvipsnames or ps: fill colour: {p1}").into());
+    }
+    let annots = show(&pdf, "pages/1/Annots")?;
+    let all_objects = show(&pdf, "grep")?;
+    if !annots.contains(" R") || !all_objects.contains("/Subtype/Link") || !all_objects.contains("https://example.org") {
+        return Err(format!("r19-xelatex-core lost DocumentMetadata link: annots={annots}").into());
+    }
+    println!("PASS: r19-xelatex-core (R19L-01,05,09,55,56,58,59,62)");
+
+    // R19L-02, R19L-04, R19L-19, R19L-20, R19L-21, R19L-22, R19L-23, R19L-28, R19L-29, R19L-63, R19L-65, R19L-67 (pdfLaTeX).
+    let mut prefixed_pdf = b"% leading comment\n".to_vec();
+    let base = prefixed_pdf.len();
+    prefixed_pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offs = Vec::new();
+    for (idx, body) in [
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 40 30]/Contents 4 0 R/Resources<<>>>>",
+        "<</Length 20>>stream\n0 0 1 rg 2 2 10 10 re f\nendstream",
+    ]
+    .iter()
+    .enumerate()
+    {
+        offs.push(prefixed_pdf.len() - base);
+        prefixed_pdf.extend_from_slice(format!("{} 0 obj{}\nendobj\n", idx + 1, body).as_bytes());
+    }
+    let startxref = prefixed_pdf.len() - base;
+    prefixed_pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+    for o in offs {
+        prefixed_pdf.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    prefixed_pdf.extend_from_slice(format!("trailer<</Size 5/Root 1 0 R>>\nstartxref\n{startxref}\n%%EOF\n").as_bytes());
+
+    let pdf_src = concat!(
+        "\\documentclass{article}\n",
+        "\\newcommand{\\randomseed}{42}\\newcommand{\\filesize}[1]{#1 GB}\n",
+        "\\AtBeginDvi{\\special{papersize=5in,5in}}\n",
+        "\\begin{document}\n",
+        "\\typeout{R19-FREE=\\randomseed,\\filesize{10}}\n",
+        "\\IfFileExists{base/article.cls}{\\typeout{R19-SUBDIR=YES}}{\\typeout{R19-SUBDIR=NO}}\n",
+        "\\def\\hattest{^^^^0041}\\typeout{R19-HATS=\\meaning\\hattest}\n",
+        "{\\catcode`\\^^I=12 \\newwrite\\o\\immediate\\openout\\o=tab.txt \\immediate\\write\\o{a\tb}\\immediate\\closeout\\o}\n",
+        "\\newread\\i\\openin\\i=tab.txt {\\catcode`\\^^I=12 \\catcode`\\^=12 \\global\\read\\i to\\tabx}\\typeout{R19-TAB=\\meaning\\tabx}\n",
+        "\\font\\fa=cmr9 \\pdffontexpand\\fa 20 20 1 autoexpand \\lpcode\\fa`t=100 \\font\\fb=cmr9 \\lpcode\\fb`t=200\n",
+        "\\typeout{R19-EXPAND=\\the\\lpcode\\fa`t,\\the\\lpcode\\fb`t}\n",
+        "\\immediate\\pdfobj{<</S/P/P null>>}\\pdfdest struct \\pdflastobj name {s1} xyz\\relax\n",
+        "\\special{pdf:q 1 0 0 rg 0 0 20 10 re f Q}\n",
+        "\\pdfximage{prefixed.pdf}\\pdfrefximage\\pdflastximage\n",
+        "\\pdfsave\\pdfliteral{0 0 10 10 re S}\\pdfrestore AfterSave.\n",
+        "\\end{document}\n"
+    );
+    let (pdf, log, warnings) = run_case("pdflatex-core", "pdflatex", pdf_src, Some(("prefixed.pdf", &prefixed_pdf)))?;
+    for expected in [
+        "R19-FREE=42,10 GB",
+        "R19-SUBDIR=YES",
+        "R19-HATS=macro:->^^^^0041",
+        "R19-TAB=macro:->a\tb ",
+        "R19-EXPAND=100,200",
+    ] {
+        if !log.contains(expected) {
+            return Err(format!("r19-pdflatex-core missing {expected}: {log}").into());
+        }
+    }
+    if warnings.contains("unrecognized image format") || warnings.contains("unsupported special ignored") {
+        return Err(format!("r19-pdflatex-core unexpected warnings: {warnings}").into());
+    }
+    let words = text(&pdf)?;
+    if !words.contains("AfterSave.") || words.contains("struct") {
+        return Err(format!("r19-pdflatex-core text mismatch: {words}").into());
+    }
+    let mbox = show(&pdf, "pages/1/MediaBox")?;
+    if mbox.contains("360") {
+        return Err(format!("r19-pdflatex-core obeyed DVI papersize special in pdfLaTeX mode: {mbox}").into());
+    }
+    let contents = show(&pdf, "pages/1/Contents")?;
+    if !contents.contains("1 0 0 rg 0 0 20 10 re f") {
+        return Err(format!("r19-pdflatex-core dropped \\special{{pdf:...}}: {contents}").into());
+    }
+    if !show(&pdf, "grep")?.contains("/Subtype/Form") {
+        return Err("r19-pdflatex-core failed to import PDF with comment before %PDF-".into());
+    }
+    println!("PASS: r19-pdflatex-core (R19L-02,04,19,20,21,23,28,29,63,67)");
+    Ok(())
 }
 fn main() {
     if let Err(error) = run() {
