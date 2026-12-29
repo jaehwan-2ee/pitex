@@ -24,6 +24,16 @@ public enum TeXSourceScan {
         "boxedverbatim", "verbatimtab", "spverbatim", "LTXexample", "codehigh", "demohigh",
     ]
 
+    /// Display-level math environments (`math` is the one inline member).
+    /// Shared across equation preview, prose scanning, and syntax indexing.
+    public static let outerMathEnvironments: [String: Bool] = [
+        "math": false, "displaymath": true,
+        "equation": true, "equation*": true, "align": true, "align*": true,
+        "gather": true, "gather*": true, "multline": true, "multline*": true,
+        "flalign": true, "flalign*": true, "alignat": true, "alignat*": true,
+        "eqnarray": true, "eqnarray*": true,
+    ]
+
     /// Those that end only at the exact `\end{name}`: fancyvrb, listings,
     /// minted and filecontents print `\end {name}` as text.
     private static let exactEndEnvironments: Set<String> = [
