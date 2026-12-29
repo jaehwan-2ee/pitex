@@ -307,7 +307,7 @@ public struct VimState: Sendable, Equatable {
         switch c {
         case "h":
             let start = t.lineStart(p)
-            guard p > start else { return nil }
+            guard p > start else { return pendingOperator == "c" ? Motion(target: p) : nil }
             var q = p
             for _ in 0..<n {
                 guard q > start else { break }
@@ -315,7 +315,7 @@ public struct VimState: Sendable, Equatable {
             }
             return Motion(target: q)
         case "l":
-            guard !t.atLineEnd(p) else { return nil }
+            guard !t.atLineEnd(p) else { return pendingOperator == "c" ? Motion(target: p) : nil }
             let end = t.lineEnd(p)
             let limit = operating || mode != .normal ? end : t.prev(end)
             return Motion(target: t.forward(p, n, limit: limit))
@@ -796,9 +796,12 @@ struct VimText {
             return isWord ? 2 : 1
         }
         if UTF16.isLeadSurrogate(c) || UTF16.isTrailSurrogate(c) {
-            switch string(i, min(i + 2, length)).unicodeScalars.first?.value ?? 0 {
+            guard let scalar = string(i, min(i + 2, length)).unicodeScalars.first else { return 1 }
+            switch scalar.value {
             case 0x20000...0x2A6DF, 0x2A700...0x2B81F, 0x2F800...0x2FA1F: return 0x4E00
-            default: return 2
+            default:
+                if scalar.properties.isEmojiPresentation { return 3 }
+                return scalar.properties.isAlphabetic || scalar.properties.numericType != nil ? 2 : 1
             }
         }
         guard let scalar = Unicode.Scalar(c) else { return 1 }
@@ -811,6 +814,7 @@ struct VimText {
         case 0xAC00...0xD7A3: return 0xAC00
         default: break
         }
+        if scalar.properties.isEmojiPresentation { return 3 }
         return scalar.properties.isAlphabetic || scalar.properties.numericType != nil ? 2 : 1
     }
 

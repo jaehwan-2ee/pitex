@@ -1460,7 +1460,10 @@ struct SettingsView: View {
 
     private func installPiRuntime(latest: Bool = false) {
         guard !piInstallInFlight else { return }
-        if latest && workspace.agent?.isRunning == true {
+        let workspaces = WorkspaceWindows.live.contains(where: { $0 === workspace })
+            ? WorkspaceWindows.live
+            : [workspace] + WorkspaceWindows.live
+        if latest && workspaces.contains(where: { $0.agent?.isRunning == true }) {
             piInstallMessage = String(localized: "settings.ai.update_busy")
             piInstallIsError = false
             return
@@ -1468,7 +1471,9 @@ struct SettingsView: View {
         piInstallInFlight = true
         piInstallMessage = latest ? String(localized: "settings.ai.updating_agent") : nil
         piInstallIsError = false
-        if latest { workspace.agent?.shutdown() }
+        if latest {
+            for ws in workspaces { ws.agent?.shutdown() }
+        }
         Task {
             do {
                 try await PiRuntimeInstaller.install(latest: latest)
@@ -1482,7 +1487,7 @@ struct SettingsView: View {
                 piInstallIsError = true
             }
             piInstallInFlight = false
-            workspace.agent?.resumeIfWanted(reconnect: latest)
+            for ws in workspaces { ws.agent?.resumeIfWanted(reconnect: latest) }
         }
     }
 

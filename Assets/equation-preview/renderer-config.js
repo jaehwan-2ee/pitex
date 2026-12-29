@@ -9,7 +9,7 @@
   // Renderer identity — part of every cache key. Bump PAGE_REVISION when
   // renderer.js output changes; FONT tracks Assets/equation-preview/vendor/VERSIONS.
   window.PITEX_EQUATION_IDENTITY = {
-    pageRevision: 3,
+    pageRevision: 4,
     font: 'mathjax-tex@4.1.3',
   };
 

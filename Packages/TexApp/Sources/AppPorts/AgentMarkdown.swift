@@ -193,7 +193,9 @@ public enum AgentMarkdown {
             if let open = fenceOpen(rest) {
                 fence = (open.0, open.1)
             } else if case let (opener, closer)? = mathDelimiters(rest) {
-                if mathBody(rest).count < opener.utf8.count + closer.utf8.count || !closesMath(rest, closer) { mathCloser = closer }
+                let closedOnLine = mathBody(rest).count >= opener.utf8.count + closer.utf8.count && closesMath(rest, closer)
+                let closedEarlier = !closedOnLine && find(Array(rest[opener.utf8.count...]), closer, from: 0).map { $0 > 0 } ?? false
+                if !closedOnLine && !closedEarlier { mathCloser = closer }
             }
         }
         return boundary
@@ -392,40 +394,43 @@ public enum AgentMarkdown {
             if case let (opener, closer)? = mathDelimiters(rest) {
                 let first = mathBody(rest)
                 let single = first.count >= opener.utf8.count + closer.utf8.count + 1 && hasSuffix(first, closer)
-                // Display math ends at its closer, and never spans a blank line.
-                let blockEnd: Int
-                if i < cachedBlockEnd {
-                    blockEnd = cachedBlockEnd
-                } else {
-                    blockEnd = ((i + 1)..<lines.count).first(where: { isBlank(lines[$0]) }) ?? lines.count
-                    cachedBlockEnd = blockEnd
-                }
-                let close: Int?
-                if single {
-                    close = i
-                } else if let failedUntil = noMathCloseUntil[closer], i < failedUntil {
-                    close = nil
-                } else {
-                    let found = ((i + 1)..<blockEnd).first(where: { closesMath(lines[$0], closer) })
-                    if found == nil {
-                        noMathCloseUntil[closer] = blockEnd
+                let closedEarlier = !single && find(Array(rest[opener.utf8.count...]), closer, from: 0).map { $0 > 0 } ?? false
+                if !closedEarlier {
+                    // Display math ends at its closer, and never spans a blank line.
+                    let blockEnd: Int
+                    if i < cachedBlockEnd {
+                        blockEnd = cachedBlockEnd
+                    } else {
+                        blockEnd = ((i + 1)..<lines.count).first(where: { isBlank(lines[$0]) }) ?? lines.count
+                        cachedBlockEnd = blockEnd
                     }
-                    close = found
-                }
-                // `$$a$$ and $$b$$` on one line is inline math in a paragraph.
-                let inline = single && find(Array(first[opener.utf8.count..<(first.count - closer.utf8.count)]), opener, from: 0) != nil
-                if let end = close, !inline {
-                    flush()
-                    let body = mathBody(Array(joined(lines[i...end], trimming: true).utf8))
-                    let tex = string(body[opener.utf8.count..<(body.count - closer.utf8.count)])
-                    blocks.append(.math(tex.trimmingCharacters(in: .whitespacesAndNewlines)))
-                    i = end + 1
-                    continue
-                }
-                if close == nil, streaming, blockEnd == lines.count {
-                    flush()
-                    blocks.append(.paragraph([.text(joined(lines[i...]))]))
-                    break scan
+                    let close: Int?
+                    if single {
+                        close = i
+                    } else if let failedUntil = noMathCloseUntil[closer], i < failedUntil {
+                        close = nil
+                    } else {
+                        let found = ((i + 1)..<blockEnd).first(where: { closesMath(lines[$0], closer) })
+                        if found == nil {
+                            noMathCloseUntil[closer] = blockEnd
+                        }
+                        close = found
+                    }
+                    // `$$a$$ and $$b$$` on one line is inline math in a paragraph.
+                    let inline = single && find(Array(first[opener.utf8.count..<(first.count - closer.utf8.count)]), opener, from: 0) != nil
+                    if let end = close, !inline {
+                        flush()
+                        let body = mathBody(Array(joined(lines[i...end], trimming: true).utf8))
+                        let tex = string(body[opener.utf8.count..<(body.count - closer.utf8.count)])
+                        blocks.append(.math(tex.trimmingCharacters(in: .whitespacesAndNewlines)))
+                        i = end + 1
+                        continue
+                    }
+                    if close == nil, streaming, blockEnd == lines.count {
+                        flush()
+                        blocks.append(.paragraph([.text(joined(lines[i...]))]))
+                        break scan
+                    }
                 }
             }
             if case let (level, body)? = heading(rest) {

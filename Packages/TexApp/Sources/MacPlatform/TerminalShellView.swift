@@ -27,7 +27,9 @@ public final class TerminalSession: ObservableObject {
     private var foregroundColor = NSColor.textColor
     private var backgroundColor = NSColor.textBackgroundColor
 
-    public init() {}
+    public init() {
+        TerminalPathResolver.warmLocalHostNames()
+    }
 
     /// True while the owned terminal view has a live running shell process.
     public internal(set) var isRunning = false
@@ -189,7 +191,7 @@ public final class TerminalSession: ObservableObject {
 
     private func makeTerminalView(frame: NSRect) -> LocalProcessTerminalView {
         let initialFrame = frame.isEmpty ? NSRect(x: 0, y: 0, width: 480, height: 160) : frame
-        let view = LocalProcessTerminalView(
+        let view = SanitizingLocalProcessTerminalView(
             frame: initialFrame,
             font: font,
             options: TerminalOptions()
@@ -238,7 +240,8 @@ public final class TerminalSession: ObservableObject {
     private func startShell(in view: LocalProcessTerminalView, directory: URL?) {
         let resolvedDirectory = TerminalPathResolver.resolveOSC7Directory(
             directory?.path,
-            fallback: projectDirectory
+            fallback: projectDirectory,
+            localHostNames: TerminalPathResolver.cachedLocalHostNames()
         )
         currentDirectory = resolvedDirectory
         shellProject = projectDirectory
@@ -266,7 +269,8 @@ public final class TerminalSession: ObservableObject {
         guard source === terminalView else { return }
         currentDirectory = TerminalPathResolver.resolveOSC7Directory(
             raw,
-            fallback: currentDirectory ?? projectDirectory
+            fallback: currentDirectory ?? projectDirectory,
+            localHostNames: TerminalPathResolver.cachedLocalHostNames()
         )
     }
 
@@ -299,6 +303,7 @@ public final class TerminalSession: ObservableObject {
         nonisolated func hostCurrentDirectoryUpdate(
             source: TerminalView, directory: String?
         ) {
+            TerminalPathResolver.warmLocalHostNames()
             Task { @MainActor [weak self] in
                 self?.session?.handleDirectoryUpdate(directory, from: source)
             }
@@ -379,6 +384,26 @@ public struct TerminalShellView: NSViewRepresentable {
     @MainActor
     public final class Coordinator {
         var session: TerminalSession?
+    }
+}
+
+/// Sanitizes pasted clipboard text before sending to the PTY so an embedded
+/// `ESC [201~` (or other C0 control) cannot break out of bracketed-paste mode.
+@MainActor
+private final class SanitizingLocalProcessTerminalView: LocalProcessTerminalView {
+    override func paste(_ sender: Any) {
+        guard let raw = NSPasteboard.general.string(forType: .string), !raw.isEmpty else {
+            return
+        }
+        let bracketed = terminal.bracketedPasteMode
+        let sanitized = TerminalPasteSanitizer.sanitize(raw, bracketedPasteMode: bracketed)
+        if bracketed {
+            send(data: EscapeSequences.bracketedPasteStart[0...])
+            send(txt: sanitized)
+            send(data: EscapeSequences.bracketedPasteEnd[0...])
+        } else {
+            send(txt: sanitized)
+        }
     }
 }
 #endif

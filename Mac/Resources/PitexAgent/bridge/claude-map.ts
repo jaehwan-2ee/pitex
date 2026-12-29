@@ -879,7 +879,12 @@ function resetTurnBuffers(state: ClaudeStreamState): void {
 }
 
 function closeTurn(state: ClaudeStreamState, message: Json, out: Json[]): void {
-  const failed = message.subtype !== "success" || message.is_error === true || state.apiError !== null;
+  const resultSucceeded = message.subtype === "success" && message.is_error !== true;
+  if (resultSucceeded) {
+    state.apiError = null;
+    state.apiErrorText = null;
+  }
+  const failed = !resultSucceeded || state.apiError !== null;
   if (!state.assistantText && !failed && typeof message.result === "string") {
     appendText(state, "final", message.result, out);
   }
@@ -1013,11 +1018,17 @@ function applyAssistant(state: ClaudeStreamState, message: Json, out: Json[]): v
   // An API failure (rate limit, sign-in) comes as an assistant message: an error row, not an answer.
   const apiError = asString(message.error);
   if (apiError) {
-    state.apiError = apiError;
-    state.apiErrorText = contentBlocks(message).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n").trim() || apiError;
+    if (!subagent) {
+      state.apiError = apiError;
+      state.apiErrorText = contentBlocks(message).map((block) => (typeof block.text === "string" ? block.text : "")).join("\n").trim() || apiError;
+    }
     return;
   }
-  if (!subagent) noteApiUsage(state, asObject(inner?.usage), out);
+  if (!subagent) {
+    state.apiError = null;
+    state.apiErrorText = null;
+    noteApiUsage(state, asObject(inner?.usage), out);
+  }
   for (const block of contentBlocks(message)) {
     // A subagent's text is its own working; its report comes back as the Task/Agent result.
     if (subagent && block.type !== "tool_use") continue;

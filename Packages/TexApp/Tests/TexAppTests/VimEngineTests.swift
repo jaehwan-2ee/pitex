@@ -535,4 +535,17 @@ final class VimEngineTests: XCTestCase {
         XCTAssertEqual(vim("|ab", "99999d99999l"), "|")
         XCTAssertEqual(vim("a\n|b", "99999d99999k"), "|")
     }
+
+    /// R19M-40: `cl` on an empty line and `ch` in column 0 enter Insert mode like Vim 9.1.
+    func testChangeLeftOrRightAtEmptyMotionEntersInsertMode() {
+        XCTAssertEqual(vim("|\nnext", "clnew<Esc>"), "ne|w\nnext")
+        XCTAssertEqual(vim("|hello", "chhi <Esc>"), "hi| hello")
+    }
+
+    /// R19M-41: emoji has its own word class (3), separate from letters.
+    func testEmojiFormsItsOwnWordClass() {
+        XCTAssertEqual(vim("|done🎉 next", "w"), "done|🎉 next")
+        XCTAssertEqual(vim("|done🎉 next", "dw"), "|🎉 next")
+        XCTAssertEqual(vim("done|🎉 next", "w"), "done🎉 |next")
+    }
 }

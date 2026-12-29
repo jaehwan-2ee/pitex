@@ -151,4 +151,18 @@ final class AgentToolDetailTests: XCTestCase {
             XCTAssertTrue(AgentToolDetail.mayChangeFiles(toolName: name, detail: nil), name)
         }
     }
+
+    /// R19M-39: CRLF diffs count added/removed lines and truncate at byte 0x0A.
+    func testCRLFDiffCountsAndTruncation() {
+        let crlfDiff = "@@ -1,3 +1,3 @@\r\n-old1\r\n+new1\r\n-old2\r\n+new2\r\n-old3\r\n+new3\r\n"
+        let detail = AgentToolDetail(["kind": "edit", "diff": crlfDiff])
+        XCTAssertEqual(detail?.diffCounts.added, 3)
+        XCTAssertEqual(detail?.diffCounts.removed, 3)
+
+        let longBody = (1...600).map { "+line-\($0)-" + String(repeating: "x", count: 40) }.joined(separator: "\r\n")
+        let longDiff = "@@ -1,600 +1,600 @@\r\n" + longBody + "\r\n"
+        let truncated = AgentToolDetail(["kind": "edit", "diff": longDiff])?.diff ?? ""
+        XCTAssertTrue(truncated.hasSuffix("\n\\ diff truncated"))
+        XCTAssertGreaterThan(truncated.utf8.split(separator: 0x0A).count, 10)
+    }
 }

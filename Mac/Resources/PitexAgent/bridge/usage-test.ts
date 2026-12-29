@@ -154,6 +154,49 @@ test("claude API errors end the turn failed with a code; Stop ends it canceled",
   assert.equal(stopped.code, undefined);
 });
 
+test("claude clears transient apiError on recovery and ignores subagent apiError", () => {
+  const state = createClaudeStreamState();
+  const recovered = [
+    ...mapClaudeMessage(
+      {
+        type: "assistant",
+        error: "max_output_tokens",
+        message: { model: "<synthetic>", content: [{ type: "text", text: "Hit max output tokens" }] },
+      },
+      state
+    ),
+    ...mapClaudeMessage(
+      {
+        type: "assistant",
+        message: { model: "claude-sonnet-4-20250514", content: [{ type: "text", text: "Recovered answer." }] },
+      },
+      state
+    ),
+    ...mapClaudeMessage({ type: "result", subtype: "success", is_error: false, result: "Recovered answer." }, state),
+  ];
+  const recoveredEnd = recovered.find((event) => event.type === "agent_end") as Json;
+  assert.equal(recoveredEnd.outcome, "completed");
+  assert.equal(recoveredEnd.error, undefined);
+  assert.equal(recoveredEnd.code, undefined);
+
+  const subagentErr = [
+    ...mapClaudeMessage(
+      {
+        type: "assistant",
+        parent_tool_use_id: "toolu_task_1",
+        error: "rate_limit",
+        message: { model: "<synthetic>", content: [{ type: "text", text: "Subagent 429" }] },
+      },
+      state
+    ),
+    ...mapClaudeMessage({ type: "result", subtype: "success", is_error: false, result: "Parent finished." }, state),
+  ];
+  const subagentEnd = subagentErr.find((event) => event.type === "agent_end") as Json;
+  assert.equal(subagentEnd.outcome, "completed");
+  assert.equal(subagentEnd.error, undefined);
+  assert.equal(subagentEnd.code, undefined);
+});
+
 test("replayed claude answers carry the real model name", () => {
   assert.equal(claudeModelName("claude-opus-4-1-20250805"), "Claude Opus 4.1");
   assert.equal(claudeModelName("claude-sonnet-4-20250514"), "Claude Sonnet 4");

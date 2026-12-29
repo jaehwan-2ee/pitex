@@ -164,7 +164,9 @@ pub fn stable_prefix_len(text: &str) -> usize {
         if let Some((ch, len, _)) = fence_open(rest) {
             fence = Some((ch, len));
         } else if let Some((opener, closer)) = math_delimiters(rest) {
-            if math_body(rest).len() < opener.len() + closer.len() || !closes_math(rest, closer) {
+            let closed_on_line = math_body(rest).len() >= opener.len() + closer.len() && closes_math(rest, closer);
+            let closed_earlier = !closed_on_line && rest[opener.len()..].find(closer).is_some_and(|pos| pos > 0);
+            if !closed_on_line && !closed_earlier {
                 math_closer = Some(closer);
             }
         }
@@ -390,28 +392,31 @@ fn parse_blocks(lines: &[&str], streaming: bool, depth: usize) -> Vec<Block> {
         if let Some((opener, closer)) = math_delimiters(rest) {
             let first = math_body(rest);
             let single = first.len() >= opener.len() + closer.len() + 1 && first.ends_with(closer);
-            // Display math ends at its closer, and never spans a blank line.
-            let block = (i + 1..lines.len()).take_while(|&j| !lines[j].trim().is_empty());
-            let close = if single { Some(i) } else { block.clone().find(|&j| closes_math(lines[j], closer)) };
-            let open_to_end = block.last().map_or(i, |j| j) + 1 == lines.len();
-            // `$$a$$ and $$b$$` on one line is inline math in a paragraph.
-            let inline = single && first[opener.len()..first.len() - closer.len()].contains(opener);
-            match close {
-                Some(end) if !inline => {
-                    flush(&mut paragraph, &mut blocks);
-                    let body = lines[i..=end].iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n");
-                    let body = math_body(&body);
-                    let tex = &body[opener.len()..body.len() - closer.len()];
-                    blocks.push(Block::Math(tex.trim().to_string()));
-                    i = end + 1;
-                    continue;
+            let closed_earlier = !single && rest[opener.len()..].find(closer).is_some_and(|pos| pos > 0);
+            if !closed_earlier {
+                // Display math ends at its closer, and never spans a blank line.
+                let block = (i + 1..lines.len()).take_while(|&j| !lines[j].trim().is_empty());
+                let close = if single { Some(i) } else { block.clone().find(|&j| closes_math(lines[j], closer)) };
+                let open_to_end = block.last().map_or(i, |j| j) + 1 == lines.len();
+                // `$$a$$ and $$b$$` on one line is inline math in a paragraph.
+                let inline = single && first[opener.len()..first.len() - closer.len()].contains(opener);
+                match close {
+                    Some(end) if !inline => {
+                        flush(&mut paragraph, &mut blocks);
+                        let body = lines[i..=end].iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n");
+                        let body = math_body(&body);
+                        let tex = &body[opener.len()..body.len() - closer.len()];
+                        blocks.push(Block::Math(tex.trim().to_string()));
+                        i = end + 1;
+                        continue;
+                    }
+                    None if streaming && open_to_end => {
+                        flush(&mut paragraph, &mut blocks);
+                        blocks.push(Block::Paragraph(vec![Inline::Text(lines[i..].join("\n"))]));
+                        break;
+                    }
+                    _ => {}
                 }
-                None if streaming && open_to_end => {
-                    flush(&mut paragraph, &mut blocks);
-                    blocks.push(Block::Paragraph(vec![Inline::Text(lines[i..].join("\n"))]));
-                    break;
-                }
-                _ => {}
             }
         }
         if let Some((level, body)) = heading(rest) {
@@ -1131,5 +1136,25 @@ mod tests {
         assert_eq!(inlines, &vec![Text("é".repeat(RENDER_LIMIT))]);
         let exact = "a".repeat(RENDER_LIMIT);
         assert!(!parse(&exact, false).truncated);
+    }
+
+    /// R19M-44: a line starting with closed `$$…$$` plus trailing prose stays a
+    /// paragraph with inline math instead of swallowing the next line's `$$…$$`.
+    #[test]
+    fn closed_display_math_with_trailing_text_does_not_swallow_next_line() {
+        let src = "$$E = mc^2$$ where $E$ is the energy,\nand the momentum is $$p = mv$$";
+        assert_eq!(
+            blocks(src),
+            vec![para(vec![
+                Math("E = mc^2".into()),
+                text_(" where "),
+                Math("E".into()),
+                text_(" is the energy,\nand the momentum is "),
+                Math("p = mv".into()),
+            ])]
+        );
+        // Streaming boundary must not hold math_closer open past this line.
+        let streamed = format!("{src}\n\nNext paragraph.\n");
+        assert_eq!(stable_prefix_len(&streamed), src.len() + 2);
     }
 }
