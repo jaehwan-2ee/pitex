@@ -606,3 +606,22 @@ fn import_target_prefers_linked_bibs_by_path_then_the_first_declared() {
     assert_eq!(BibliographyImport::import_target(main, &[], declared), (PathBuf::from("/p/refs.bib"), true));
     assert_eq!(BibliographyImport::import_target(main, &[], None), (PathBuf::from("/p/references.bib"), false));
 }
+
+#[test]
+fn r19m54_converts_paired_html_tags_and_drops_empty_authors() {
+    let response = " @article{2016, title={The\n <i>Gaia</i>\n mission}, DOI={10.1051/0004-6361/201629272}, \
+        journal={Astronomy &amp; Astrophysics}, author={ and Prusti, T. and de Bruijne, J. H. J.}, year={2016}, month=Nov }\n";
+    let id = doi("10.1051/0004-6361/201629272").unwrap();
+    let (key, bibtex) = BibliographyImport::imported_entry(response, &id, &set(&[])).unwrap();
+    assert_eq!(key, "prusti2016gaia");
+    assert!(bibtex.contains("\\textit{Gaia}"), "{bibtex}");
+    assert!(!bibtex.contains("<i>"), "{bibtex}");
+    assert!(bibtex.contains("author = {Prusti, T. and de Bruijne, J. H. J.}"), "{bibtex}");
+    let (_, lone) = BibliographyImport::imported_entry("@misc{k, title = {a &lt;b&gt; c}}", &id, &set(&[])).unwrap();
+    assert!(lone.contains("a <b> c"), "{lone}");
+    // CSL-JSON fallback (e.g. group paper whose BibTeX omits title/author).
+    let csl = r#"{"type":"article-journal","title":"Dexamethasone in <i>COVID-19</i>","author":[{"literal":"RECOVERY Collaborative Group"}],"container-title":"NEJM","issued":{"date-parts":[[2021]]},"DOI":"10.1056/NEJMoa2021436"}"#;
+    let (_, from_csl) = BibliographyImport::imported_entry(csl, &id, &set(&[])).unwrap();
+    assert!(from_csl.contains("title = {Dexamethasone in \\textit{COVID-19}}"), "{from_csl}");
+    assert!(from_csl.contains("author = {{RECOVERY Collaborative Group}}"), "{from_csl}");
+}

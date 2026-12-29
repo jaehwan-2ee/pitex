@@ -1329,3 +1329,49 @@ fn citations_follow_the_lookup_of_the_bibliography_tool() {
     let read = "\\begin{refsection}[two.bib]\\input{ch}\\end{refsection}";
     assert_eq!(biblatex("", read, "\\cite{b}\\cite{gone}"), ["cite:gone"]);
 }
+
+#[test]
+fn r19_b5_language_core_regressions() {
+    // R19L-25: `\renewcommand` stops after its mandatory body and does not eat the next group.
+    let renew = "\\begin{document}\n\\renewcommand{\\arraystretch}{1.3}\n{\\small \\caption{C}\\label{tab:x}}\nSee \\ref{tab:x}.\n\\end{document}\n";
+    let snap = LanguageFileSnapshot::new("main.tex", 1, renew, TeXDialect::Latex).unwrap();
+    assert!(snap.references.iter().any(|r| r.kind == ReferenceKind::Label && r.key == "tab:x"));
+    assert!(ProjectLanguageIndex::new(vec![snap]).unwrap().diagnostics().is_empty());
+
+    // R19M-28: comma in `\label` / `\ref` stays intact; `\cref` splits on commas.
+    let comma = "\\begin{document}\\label{eq:1,2} See \\ref{eq:1,2}. \\label{a}\\label{b} \\cref{a, b}\\end{document}";
+    let snap = LanguageFileSnapshot::new("main.tex", 1, comma, TeXDialect::Latex).unwrap();
+    assert!(snap.references.iter().any(|r| r.kind == ReferenceKind::Label && r.key == "eq:1,2"));
+    assert!(ProjectLanguageIndex::new(vec![snap]).unwrap().diagnostics().is_empty());
+
+    // R19M-29: math does not end inside a `%` comment.
+    for math_src in ["$a % in $\n+ b$", "\\(a % see \\)\n+ b\\)", "\\[a % see \\]\n+ b\\]"] {
+        let full = format!("Cost {math_src} end.");
+        let math: Vec<String> = DeterministicTeXLexer::tokenize(&full, TeXDialect::Latex)
+            .into_iter()
+            .filter_map(|t| match t.kind {
+                LanguageTokenKind::Math(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(math, vec![math_src.to_string()]);
+    }
+
+    // R19M-30: completion works directly after `\\`.
+    for (text, prefix) in [("\\hl", "\\hl"), ("\\\\\\hl", "\\hl"), ("a & b \\\\\\mid", "\\mid"), ("x \\\\\\cite{ab", "ab")] {
+        let ctx = CompletionContextDetector::context(text, text.encode_utf16().count());
+        assert_eq!(ctx.as_ref().map(|c| c.prefix.as_str()), Some(prefix), "{text}");
+    }
+
+    // R19M-59: display math environments are excluded from prose and word count.
+    for (open, close) in [("\\[", "\\]"), ("\\begin{equation}", "\\end{equation}"), ("\\begin{align*}", "\\end{align*}")] {
+        let src = format!("\\begin{{document}}\nTwo words.\n{open}\n  x = \\frac{{aa}}{{bb}} \\quad cc\n{close}\n\\end{{document}}\n");
+        assert_eq!(ProseText::word_count(&src), 2, "{open}");
+        let tokens = DeterministicTeXLexer::tokenize(&src, TeXDialect::Latex);
+        let shown: Vec<&str> = ProseText::ranges(&tokens, &src)
+            .into_iter()
+            .map(|r| &src[r.utf8_offset as usize..r.end_utf8_offset() as usize])
+            .collect();
+        assert!(!shown.contains(&"aa"), "{open}: {shown:?}");
+    }
+}

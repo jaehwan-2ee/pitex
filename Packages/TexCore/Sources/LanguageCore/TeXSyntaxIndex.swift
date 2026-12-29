@@ -491,7 +491,7 @@ fileprivate struct ProseScanner {
             if state.verbatim == nil, state.environmentCommand == 1 {
                 if name == "document" {
                     out.documentBegins.append(base + start)
-                } else if Self.verbatimEnvironments.contains(name) || state.declared.contains(name) {
+                } else if Self.verbatimEnvironments.contains(name) || MathSourceScanner.outerEnvironments[name] != nil || state.declared.contains(name) {
                     state.verbatim = name
                 } else if unit(end) == 125 {
                     state.skipUntil = base + end + 1

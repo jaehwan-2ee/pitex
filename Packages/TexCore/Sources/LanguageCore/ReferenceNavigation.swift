@@ -8,9 +8,9 @@ public enum ReferenceTokenKind: String, Hashable, Codable, Sendable {
 
     init?(command: String) {
         switch command {
-        case "label": self = .label
+        case "label", "linelabel", "nllabel": self = .label
         case "hyperref": self = .reference
-        case "input", "include", "subfile": self = .include
+        case "input", "include", "subfile", "subfileinclude": self = .include
         case "bibliography", "addbibresource": self = .bibliography
         case "includegraphics": self = .graphic
         default:
@@ -25,8 +25,15 @@ public enum ReferenceTokenKind: String, Hashable, Codable, Sendable {
         }
     }
 
-    /// Kinds whose argument is a comma-separated key list.
-    var isList: Bool { self == .reference || self == .citation || self == .bibliography }
+    /// Whether `command` splits its key group on commas. Single-key reference
+    /// commands (`\ref`, `\eqref`, `\label`) keep commas inside the key.
+    func splitsOnComma(command: String) -> Bool {
+        switch self {
+        case .citation, .bibliography: true
+        case .reference: LanguageParser.multiKeyReferenceCommands.contains(command)
+        default: false
+        }
+    }
 }
 
 public struct ReferenceToken: Hashable, Codable, Sendable {
@@ -284,11 +291,12 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
                 }
                 current = nil
             }
+            let splitsOnComma = kind.splitsOnComma(command: name)
             for (open, close) in groups {
                 var cursor = open + 1
                 while cursor < close {
                     let byte = bytes[cursor]
-                    if byte == 44, kind.isList {
+                    if byte == 44, splitsOnComma {
                         flush()
                         cursor += 1
                     } else if byte == 37 {

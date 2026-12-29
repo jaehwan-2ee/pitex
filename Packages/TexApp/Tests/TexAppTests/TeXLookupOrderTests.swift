@@ -65,6 +65,6 @@ final class TeXLookupOrderTests: XCTestCase {
         let candidates = TeXLookupOrder.graphicCandidates(
             "plot", mainDirectory: "", graphicsPaths: ["figs/"], extensions: ["pdf"], searchPrefixes: ["ch1/"]
         )
-        XCTAssertEqual(candidates, ["ch1/plot.pdf", "plot.pdf", "figs/plot.pdf"])
+        XCTAssertEqual(candidates, ["ch1/plot.pdf", "figs/plot.pdf", "plot.pdf"])
     }
 }

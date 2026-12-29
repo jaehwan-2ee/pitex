@@ -416,9 +416,19 @@ fn keys_in_the_option_of_a_begin_are_indexed_and_renamed() {
 /// One span per key, so an editor can replace each key on its own.
 #[test]
 fn label_key_ranges_are_the_keys_a_rename_replaces() {
-    let source = "\\label{a} \\ref{b, a} \\cite{a} \\hyperref[a]{x}";
-    assert_eq!(ProjectLanguageIndex::label_key_ranges(source, "a"), [range(7, 1), range(18, 1), range(40, 1)]);
+    let source = "\\label{a} \\cref{b, a} \\cite{a} \\hyperref[a]{x}";
+    assert_eq!(ProjectLanguageIndex::label_key_ranges(source, "a"), [range(7, 1), range(19, 1), range(41, 1)]);
     assert_eq!(ProjectLanguageIndex::label_key_ranges(source, "zzz"), []);
+}
+
+#[test]
+fn r19m28_rename_label_and_token_preserve_commas_in_single_key_refs() {
+    let source = "\\begin{equation}\\label{eq:1,2}x\\end{equation} See \\ref{eq:1,2}.";
+    let (renamed, count) = ProjectLanguageIndex::rename_label(source, "eq:1,2", "eq:new");
+    assert_eq!(count, 2);
+    assert_eq!(renamed, "\\begin{equation}\\label{eq:new}x\\end{equation} See \\ref{eq:new}.");
+    let ref_offset = source.find("\\ref{eq:1,2}").unwrap() + 6;
+    assert_eq!(ReferenceToken::at(source, ref_offset).map(|t| t.key), Some("eq:1,2".to_string()));
 }
 
 #[test]
