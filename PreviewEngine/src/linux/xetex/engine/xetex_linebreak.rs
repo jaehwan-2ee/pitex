@@ -1215,15 +1215,18 @@ pub unsafe extern "C" fn line_break(mut d: bool) {
                                                                 hyf_bchar = TOO_BIG_CHAR as int32_t;
                                                             }
                                                         } else {
-                                                            if !((*mem.offset(s as isize)).b16.s1 as ::core::ffi::c_int
-                                                                == KERN_NODE
-                                                                && (*mem.offset(s as isize)).b16.s0 as ::core::ffi::c_int
-                                                                    == NORMAL)
-                                                            {
-                                                                break;
+                                                            // The spacing codes leave their own kerns in the word.
+                                                            if !crate::engine_fonts::applied(s) {
+                                                                if !((*mem.offset(s as isize)).b16.s1 as ::core::ffi::c_int
+                                                                    == KERN_NODE
+                                                                    && (*mem.offset(s as isize)).b16.s0 as ::core::ffi::c_int
+                                                                        == NORMAL)
+                                                                {
+                                                                    break;
+                                                                }
+                                                                hb = s;
+                                                                hyf_bchar = *font_bchar.offset(hf as isize) as int32_t;
                                                             }
-                                                            hb = s;
-                                                            hyf_bchar = *font_bchar.offset(hf as isize) as int32_t;
                                                         }
                                                         s = (*mem.offset(s as isize)).b32.s1;
                                                     }
@@ -1254,7 +1257,7 @@ pub unsafe extern "C" fn line_break(mut d: bool) {
                                                                                 }
                                                                                 _ => {
                                                                                     if (*mem.offset(s as isize)).b16.s0 as ::core::ffi::c_int
-                                                                                        != NORMAL
+                                                                                        != NORMAL && !crate::engine_fonts::applied(s)
                                                                                     {
                                                                                         current_block = 9144977341499835428;
                                                                                         break;
@@ -1287,7 +1290,7 @@ pub unsafe extern "C" fn line_break(mut d: bool) {
                                                                                 }
                                                                                 _ => {
                                                                                     if (*mem.offset(s as isize)).b16.s0 as ::core::ffi::c_int
-                                                                                        != NORMAL
+                                                                                        != NORMAL && !crate::engine_fonts::applied(s)
                                                                                     {
                                                                                         current_block = 9144977341499835428;
                                                                                         break;
@@ -1819,6 +1822,26 @@ unsafe fn pitex_efcode(font:i32,character:i32) -> i64 {
 unsafe fn pitex_expansion_skips(in_math:bool) -> bool {
     in_math && !crate::engine_fonts::explicit_expansion()
 }
+// pdfTeX's get_kern: the kern of the pair in the font's ligature/kerning program, or 0.
+unsafe fn pitex_get_kern(font:i32,left:i32,right:i32) -> i64 {
+    let info=(*font_info.offset((*char_base.offset(font as isize)+effective_char(true,font,left as u16)) as isize)).b16;
+    if info.s1 as i32 % 4!=1 {return 0;}
+    let base=*lig_kern_base.offset(font as isize);
+    let mut k=base+info.s0 as i32;
+    let mut step=(*font_info.offset(k as isize)).b16;
+    if step.s3 as i32>128 {
+        k=base+256*step.s1 as i32+step.s0 as i32+32768-256*128;
+        step=(*font_info.offset(k as isize)).b16;
+    }
+    loop {
+        if step.s2 as i32==right && step.s3 as i32<=128 && step.s1 as i32>=128 {
+            return (*font_info.offset((*kern_base.offset(font as isize)+256*step.s1 as i32+step.s0 as i32) as isize)).b32.s1 as i64;
+        }
+        if step.s3 as i32>=128 {return 0;}
+        k+=step.s3 as i32+1;
+        step=(*font_info.offset(k as isize)).b16;
+    }
+}
 // What `node` adds at full stretch and shrink (char_stretch/kern_stretch in pdfTeX).
 // A font kern counts only between two glyphs of one font; `previous` is the node before it.
 unsafe fn pitex_node_capacity(previous:i32,node:i32) -> (i64,i64,Option<crate::engine_fonts::Expansion>) {
@@ -1830,11 +1853,18 @@ unsafe fn pitex_node_capacity(previous:i32,node:i32) -> (i64,i64,Option<crate::e
     }
     if is_char_node(node) || (*mem.offset(node as isize)).b16.s1 as i32!=KERN_NODE || (*mem.offset(node as isize)).b16.s0 as i32!=NORMAL || previous==TEX_NULL {return (0,0,None);}
     let next=(*mem.offset(node as isize)).b32.s1;
-    let (Some((left,character,_,false)),Some((right,_,_,false)))=(pitex_expansion_glyph(previous),if next==TEX_NULL {None}else{pitex_expansion_glyph(next)}) else {return (0,0,None)};
+    let (Some((left,character,_,false)),Some((right,follower,_,false)))=(pitex_expansion_glyph(previous),if next==TEX_NULL {None}else{pitex_expansion_glyph(next)}) else {return (0,0,None)};
     if left!=right {return (0,0,None);}
     let Some(limits)=pitex_font_expansion(left) else {return (0,0,None)};
     let kern=(*mem.offset((node+1) as isize)).b32.s1 as i64;
     let ef=pitex_efcode(left,character);
+    // pdfTeX looks the pair up again; before a ligature the pair often has no kern.
+    let pair=pitex_get_kern(left,character,follower);
+    if pair!=kern {
+        let change=|limit:i64| crate::engine_fonts::expanded_width(pair,limit);
+        return (if limits.stretch>0 {crate::engine_fonts::round_xn_over_d(change(limits.stretch as i64)-kern,ef,1000)}else{0},
+            if limits.shrink>0 {crate::engine_fonts::round_xn_over_d(kern-change(-(limits.shrink as i64)),ef,1000)}else{0},Some(limits));
+    }
     (kern_capacity(kern,limits.stretch as i64,ef,true),kern_capacity(kern,limits.shrink as i64,ef,false),Some(limits))
 }
 #[derive(Default)]
@@ -1911,7 +1941,9 @@ unsafe fn pitex_expand_line(head:int32_t,desired:scaled_t) -> int32_t {
                     if !positions.is_null() {for i in 0..count {let x=positions.add(i*2);*x=crate::engine_fonts::expanded_width(*x as i64,change) as i32;}}
                 }
             }else if expanded!=width {
-                let kern=new_kern((expanded-width) as i32);(*mem.offset(kern as isize)).b16.s0=126;(*mem.offset(node as isize)).b32.s1=kern;
+                let kern=new_kern((expanded-width) as i32);(*mem.offset(kern as isize)).b16.s0=126;
+                // Not from the source: `line` is the paragraph's end here, which SyncTeX must not record.
+                (*mem.offset((kern+2) as isize)).b32.s0=0;(*mem.offset(node as isize)).b32.s1=kern;
                 (*mem.offset(kern as isize)).b32.s1=next;tail=kern;
             }
             last_glyph=tail;
@@ -1942,6 +1974,21 @@ unsafe fn pitex_expansion_shortfall(active:int32_t,breakpoint:int32_t,shortfall:
     capacity.add_list(start,breakpoint);
     if breakpoint!=TEX_NULL && !is_char_node(breakpoint) && (*mem.offset(breakpoint as isize)).b16.s1 as i32==DISC_NODE {
         capacity.add_list((*mem.offset((breakpoint+1) as isize)).b32.s0,TEX_NULL);
+    }
+    // pdfTeX's cal_margin_kern_var: char_pw finds no protrusion at the glyph inside a ligature
+    // node, so the whole (left) protrusion counts as the variation of the margin kern.
+    if (*eqtb.offset((INT_BASE + INT_PAR__xetex_protrude_chars) as isize)).b32.s1>1 {
+        let (left,right)=(last_leftmost_char,last_rightmost_char);
+        for glyph in [left,right] {
+            if glyph==TEX_NULL || is_char_node(glyph) {continue;}
+            let font=(*mem.offset(glyph as isize)).b16.s1 as i32;let character=(*mem.offset(glyph as isize)).b16.s0 as i32;
+            let Some(limits)=pitex_font_expansion(font) else {continue};
+            if pitex_efcode(font,character)==0 {continue;}
+            let protrusion=char_pw(glyph-1,0) as i64;
+            if limits.stretch>0 {capacity.stretch-=protrusion;}
+            if limits.shrink>0 {capacity.shrink+=protrusion;}
+        }
+        last_leftmost_char=left;last_rightmost_char=right;
     }
     let Some(limits)=capacity.limits else {return shortfall};
     crate::engine_fonts::break_shortfall(shortfall as i64,capacity.stretch,capacity.shrink,limits) as scaled_t

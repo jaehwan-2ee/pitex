@@ -7763,7 +7763,7 @@ pub unsafe extern "C" fn get_next() {
                                 }
                                 sup_count = 2 as small_number;
                                 while (sup_count as ::core::ffi::c_int)
-                                    < 6 as ::core::ffi::c_int
+                                    < if crate::xetex_main_main::byte_characters { 2 } else { 6 }
                                     && cur_input.loc + 2 as int32_t * sup_count as int32_t
                                         - 2 as int32_t <= cur_input.limit
                                     && cur_chr
@@ -8083,7 +8083,7 @@ pub unsafe extern "C" fn get_next() {
                                     let mut sup_count_save: int32_t = 0;
                                     sup_count = 2 as small_number;
                                     while (sup_count as ::core::ffi::c_int)
-                                        < 6 as ::core::ffi::c_int
+                                        < if crate::xetex_main_main::byte_characters { 2 } else { 6 }
                                         && k + 2 as int32_t * sup_count as int32_t - 2 as int32_t
                                             <= cur_input.limit
                                         && *buffer
@@ -8192,7 +8192,7 @@ pub unsafe extern "C" fn get_next() {
                                     let mut sup_count_save_0: int32_t = 0;
                                     sup_count = 2 as small_number;
                                     while (sup_count as ::core::ffi::c_int)
-                                        < 6 as ::core::ffi::c_int
+                                        < if crate::xetex_main_main::byte_characters { 2 } else { 6 }
                                         && k + 2 as int32_t * sup_count as int32_t - 2 as int32_t
                                             <= cur_input.limit
                                         && *buffer
@@ -23822,6 +23822,8 @@ pub unsafe extern "C" fn new_font(mut a: small_number) {
             _ => {
                 if str_eq_str(*font_name.offset(f as isize), cur_name)
                     as ::core::ffi::c_int != 0
+                    // pdfTeX gives a new font for one that \pdffontexpand, \pdfcopyfont or \letterspacefont changed.
+                    && !crate::engine_fonts::unshared(f as i32)
                     && (length(cur_area) == 0 as int32_t
                         && (*font_area.offset(f as isize) as ::core::ffi::c_uint
                             == AAT_FONT_FLAG
@@ -24255,14 +24257,14 @@ pub unsafe extern "C" fn pitex_special_node(text: *const ::core::ffi::c_char) ->
     let saved_temp_head = (*mem.offset(TEMP_HEAD as isize)).b32.s1;
     str_toks(begin);
     let reference = get_avail();
-    (*mem.offset(reference as isize)).b32.s0 = 0;
+    (*mem.offset(reference as isize)).b32.s0 = TEX_NULL as int32_t;
     (*mem.offset(reference as isize)).b32.s1 = (*mem.offset(TEMP_HEAD as isize)).b32.s1;
     (*mem.offset(TEMP_HEAD as isize)).b32.s1 = saved_temp_head;
     let node = get_node(WRITE_NODE_SIZE as int32_t);
     (*mem.offset(node as isize)).b16.s1 = WHATSIT_NODE as uint16_t;
     (*mem.offset(node as isize)).b16.s0 = SPECIAL_NODE as uint16_t;
     (*mem.offset(node as isize)).b32.s1 = TEX_NULL as int32_t;
-    (*mem.offset((node + 1) as isize)).b32.s0 = TEX_NULL as int32_t;
+    (*mem.offset((node + 1) as isize)).b32.s0 = 1;
     (*mem.offset((node + 1) as isize)).b32.s1 = reference;
     node
 }
@@ -24343,6 +24345,10 @@ unsafe fn pitex_pdf_goto() -> String {
     let thread = scan_keyword(b"thread\0".as_ptr().cast());
     if !thread { scan_keyword(b"goto\0".as_ptr().cast()); }
     let file = if scan_keyword(b"file\0".as_ptr().cast()) { Some(pitex_pdf_print_str(&pitex_scan_pdf_text())) } else { None };
+    // pdfTeX 1.40.22+: the structure destination comes before the page destination.
+    if scan_keyword(b"struct\0".as_ptr().cast()) {
+        if file.is_some() { pitex_scan_pdf_text(); } else { pitex_pdf_destination_name(); }
+    }
     let target = if scan_keyword(b"page\0".as_ptr().cast()) {
         scan_int();
         let page = cur_val;
@@ -24884,7 +24890,7 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
             } else { String::new() };
             pitex_append_global_special(&format!("pdf:pdftexcatalog << {}{} >>", body, open_action));
         }
-        105 => pitex_append_special("pdf:literal direct q"),
+        105 => pitex_append_special("pdf:literal q"),
         106 => pitex_append_special("pdf:literal direct Q"),
         107 => {
             let body = pitex_scan_pdf_text();
@@ -24916,14 +24922,16 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
         }
         110 => pitex_append_special("pdf:eann"),
         111 => {
+            let structure = scan_keyword(b"struct\0".as_ptr().cast());
+            if structure { scan_int(); }
             let name = pitex_pdf_destination_name();
             if scan_keyword(b"fitr\0".as_ptr().cast()) {
                 let dimensions=pitex_pdf_dimensions();
-                pitex_append_special(&format!("pdf:fitrdest {} {}",name,dimensions));return;
+                if !structure { pitex_append_special(&format!("pdf:fitrdest {} {}",name,dimensions)); }return;
             }
             if scan_keyword(b"xyz\0".as_ptr().cast()) {
                 let zoom = if scan_keyword(b"zoom\0".as_ptr().cast()) { scan_int(); (cur_val as f64 / 1000.).to_string() } else { "null".into() };
-                pitex_append_special(&format!("pdf:dest {} [ @thispage /XYZ @xpos @ypos {} ]", name, zoom));return;
+                if !structure { pitex_append_special(&format!("pdf:dest {} [ @thispage /XYZ @xpos @ypos {} ]", name, zoom)); }return;
             }
             let view = if scan_keyword(b"fitbh\0".as_ptr().cast()) { "FitBH @ypos" }
                 else if scan_keyword(b"fitbv\0".as_ptr().cast()) { "FitBV @xpos" }
@@ -24931,7 +24939,7 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
                 else if scan_keyword(b"fitv\0".as_ptr().cast()) { "FitV @xpos" }
                 else if scan_keyword(b"fitb\0".as_ptr().cast()) { "FitB" }
                 else { scan_keyword(b"fit\0".as_ptr().cast()); "Fit" };
-            pitex_append_special(&format!("pdf:dest {} [ @thispage /{} ]", name, view));
+            if !structure { pitex_append_special(&format!("pdf:dest {} [ @thispage /{} ]", name, view)); }
         }
         112 => pitex_make_xform(),
         113 => pitex_use_xform(),
@@ -25691,7 +25699,8 @@ pub unsafe extern "C" fn main_control() {
                         + cur_cmd as ::core::ffi::c_int
                     {
                         114 => {
-                            if cur_list.aux.b32.s0 == 1000 as int32_t {
+                            if cur_list.aux.b32.s0 == 1000 as int32_t
+                                || crate::engine_fonts::parameter(b"pdfadjustinterwordglue\0") > 0 {
                                 current_block = 13166054166469597750;
                                 break;
                             } else {

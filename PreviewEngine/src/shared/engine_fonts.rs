@@ -19,6 +19,7 @@ struct FontSettings {
     expansion: Option<Expansion>,
     no_ligatures: bool,
     letterspace: i32,
+    copied: bool,
     object: Option<i32>,
 }
 static mut FONTS: Vec<FontSettings> = Vec::new();
@@ -88,6 +89,10 @@ pub unsafe fn set_expansion(font: i32, stretch: i32, shrink: i32, step: i32) {
         shrink: shrink.clamp(0, 500) / step * step,
         step,
     });
+}
+pub unsafe fn unshared(font: i32) -> bool {
+    let s = settings(font);
+    s.expansion.is_some() || s.copied || s.letterspace != 0
 }
 pub unsafe fn explicit_expansion() -> bool {
     EXPLICIT_EXPANSION
@@ -205,6 +210,8 @@ pub unsafe fn spacing_configured(font: i32) -> bool {
 pub unsafe fn clone_settings(source: i32, target: i32, letterspace: i32, native: bool) {
     let mut cloned = settings(source).clone();
     cloned.letterspace = letterspace;
+    cloned.expansion = None;
+    cloned.copied = true;
     cloned.object = None;
     // pdfTeX's \letterspacefont keeps ligatures and kerns unless asked for `nolig`.
     cloned.no_ligatures = (native && letterspace != 0) || cloned.no_ligatures;
@@ -253,7 +260,7 @@ unsafe fn glyph(node: i32) -> Option<(i32, i32)> {
         (*state::mem.offset(node as isize)).b16.s0 as i32,
     ))
 }
-unsafe fn applied(node: i32) -> bool {
+pub unsafe fn applied(node: i32) -> bool {
     node != tex::TEX_NULL
         && !is_char_node(node)
         && (*state::mem.offset(node as isize)).b16.s1 as i32 == tex::KERN_NODE
@@ -290,22 +297,36 @@ pub unsafe fn spacing_list(mut head: i32, prepend: bool, append: bool, interword
                         (*state::mem.offset(previous as isize)).b32.s1 = kern;
                     }
                 }
+                let mut marked = before != 0 || after != 0;
                 if interword
                     && next != tex::TEX_NULL
                     && !is_char_node(next)
                     && (*state::mem.offset(next as isize)).b16.s1 as i32 == tex::GLUE_NODE
                 {
-                    let old = (*state::mem.offset((next + 1) as isize)).b32.s0;
-                    let copy = tex::new_spec(old);
-                    for (component, kind) in [(1, 103), (2, 104), (3, 105)] {
-                        (*state::mem.offset((copy + component) as isize)).b32.s1 = (*state::mem
-                            .offset((copy + component) as isize))
-                        .b32
-                        .s1
-                        .saturating_add(thousandths(quad, code(kind, font, character)));
+                    let deltas = [
+                        thousandths(quad, code(103, font, character)),
+                        thousandths(quad, code(104, font, character)),
+                        thousandths(quad, code(105, font, character)),
+                    ];
+                    if deltas.iter().any(|&d| d != 0) {
+                        let old = (*state::mem.offset((next + 1) as isize)).b32.s0;
+                        let copy = tex::new_spec(old);
+                        for (component, delta) in [(1, deltas[0]), (2, deltas[1]), (3, deltas[2])] {
+                            (*state::mem.offset((copy + component) as isize)).b32.s1 = (*state::mem
+                                .offset((copy + component) as isize))
+                            .b32
+                            .s1
+                            .saturating_add(delta);
+                        }
+                        tex::delete_glue_ref(old);
+                        (*state::mem.offset((next + 1) as isize)).b32.s0 = copy;
+                        marked = true;
                     }
-                    tex::delete_glue_ref(old);
-                    (*state::mem.offset((next + 1) as isize)).b32.s0 = copy;
+                }
+                if !marked {
+                    previous = node;
+                    node = next;
+                    continue;
                 }
                 let marker = tex::new_kern(after);
                 (*state::mem.offset(marker as isize)).b16.s0 = APPLIED_KERN;
@@ -341,7 +362,8 @@ pub unsafe fn new_letterspaced_font(source: i32, amount: i32) -> i32 {
     if target == 0 {
         return 0;
     }
-    let delta = thousandths(em(source), amount);
+    let delta = round_xn_over_d(em(source) as i64, amount as i64, 1000)
+        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     let total = letterspace(source).saturating_add(delta);
     clone_settings(source, target, total, native);
     request_definition(target);
