@@ -374,9 +374,17 @@ enum RemoteScripts {
         findFiles + #" -exec stat "$o" "$m" {} + -o -type d ! -path . -exec printf 'D/%s\n' {} +"#
     }
 
+    /// Splits remote command output strictly on UTF-8 LF (`0x0A`) so filenames
+    /// ending in `\r` (such as macOS `Icon\r`) never fuse with `\n` into a
+    /// single `\r\n` grapheme cluster (R19M-22).
+    static func splitLF(_ output: String, omittingEmptySubsequences: Bool = true) -> [String] {
+        output.utf8.split(separator: 0x0A, omittingEmptySubsequences: omittingEmptySubsequences)
+            .map { String(decoding: $0, as: UTF8.self) }
+    }
+
     /// The `D/./dir` lines of `statTreeWithDirs`: safe, mirrored folders.
     static func parseDirectories(_ output: String) -> [String] {
-        let dirs = output.split(separator: "\n").compactMap { line -> String? in
+        let dirs = splitLF(output).compactMap { line -> String? in
             guard line.hasPrefix("D/./") else { return nil }
             let path = String(line.dropFirst(4))
             return RemoteSyncRules.isSafeRelativePath(path) && !RemoteSyncRules.isExcludedPath(path) ? path : nil
@@ -453,7 +461,7 @@ enum RemoteScripts {
             // `f`: why a link could not be made — no write access (E), or
             // refused in a writable folder (L: no hard links, space, quota).
             #"f() { if [ -w "$d" ]; then printf 'L/%s\n' "$p"; else printf 'E/%s\n' "$p"; fi; }"#,
-            #"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif mv -f -- "$w" "$p"; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#,
+            #"if [ -e "$p" ]; then ln -f -- "$p" "$o" 2>/dev/null || { f; o=; rm -f -- "$w"; w=; continue; }; c=$($h < "$o") || c=x; c=${c%% *}; if [ "$c" = "$n" ]; then printf 'S/%s\n' "$p"; elif [ "$c" != "$b" ]; then printf 'C/%s\n' "$p"; elif [ ! "$p" -ef "$o" ]; then printf 'C/%s\n' "$p"; elif { chmod --reference="$o" -- "$w" 2>/dev/null || { m=$(stat -c %a -- "$o" 2>/dev/null || stat -f %OLp -- "$o" 2>/dev/null); [ -n "$m" ] && chmod "$m" -- "$w" 2>/dev/null; } || true; } && mv -f -- "$w" "$p"; then e=$($h < "$o") || e=x; if [ "${e%% *}" != "$c" ]; then mv -f -- "$o" "$p.pitex-conflict-$$"; o=; printf 'C/%s\n' "$p"; else printf 'U/%s\n' "$p"; fi; else printf 'E/%s\n' "$p"; fi"#,
             #"elif [ "$b" != - ]; then printf 'C/%s\n' "$p"; elif ln -- "$w" "$p" 2>/dev/null; then if [ "$p" -ef "$w" ]; then printf 'U/%s\n' "$p"; else rm -f -- "$p/${w##*/}"; printf 'C/%s\n' "$p"; fi; elif [ -e "$p" ] || [ -L "$p" ]; then printf 'C/%s\n' "$p"; else f; fi"#,
             #"rm -f -- ${w:+"$w"} ${o:+"$o"}; w=; o="#,
         ]
@@ -543,9 +551,9 @@ enum RemoteScripts {
     /// control characters) drop.
     static func parseHashes(_ output: String) -> [String: String] {
         var hashes: [String: String] = [:]
-        for line in output.split(separator: "\n") {
+        for line in splitLF(output) {
             let escaped = line.hasPrefix("\\")
-            let body = escaped ? line.dropFirst() : line
+            let body = escaped ? line.dropFirst() : line[...]
             guard body.count > 66 else { continue }
             let hash = body.prefix(64)
             guard hash.allSatisfy(\.isHexDigit) else { continue }
@@ -588,7 +596,7 @@ enum RemoteScripts {
     /// each path as listed: two that differ only in Unicode normalization
     /// are one key in `stats`.
     static func parseStats(_ output: String) -> (now: Int?, stats: [String: (key: String, newest: Int)], paths: [String]) {
-        var lines = output.split(separator: "\n", omittingEmptySubsequences: false)[...]
+        var lines = splitLF(output, omittingEmptySubsequences: false)[...]
         let now = lines.first.flatMap { Int($0) }
         if now != nil { lines = lines.dropFirst() }
         var stats: [String: (key: String, newest: Int)] = [:]
@@ -607,7 +615,7 @@ enum RemoteScripts {
 
     static func parseProbe(_ output: String) -> [String: RemoteFileState] {
         var states: [String: RemoteFileState] = [:]
-        for line in output.split(separator: "\n") {
+        for line in splitLF(output) {
             if line.hasPrefix("A/") {
                 states[String(line.dropFirst(2))] = .absent
             } else if line.hasPrefix("E/") {
@@ -651,7 +659,7 @@ enum RemoteScripts {
 
     /// The `F/` lines of `removeBuildOutputs`: the paths it could not remove.
     static func parseRemovalFailures(_ output: String) -> [String] {
-        output.split(separator: "\n").filter { $0.hasPrefix("F/") }.map { String($0.dropFirst(2)) }
+        splitLF(output).filter { $0.hasPrefix("F/") }.map { String($0.dropFirst(2)) }
     }
 
     static var entriesExist: String {
@@ -660,7 +668,7 @@ enum RemoteScripts {
 
     static func parseEntriesExist(_ output: String) -> Set<String> {
         var found: Set<String> = []
-        for line in output.split(separator: "\n") where line.hasPrefix("E/") {
+        for line in splitLF(output) where line.hasPrefix("E/") {
             let path = String(line.dropFirst(2))
             if RemoteSyncRules.isSafeRelativePath(path) { found.insert(path) }
         }
@@ -675,7 +683,7 @@ public struct RemoteDirectoryListing: Equatable, Sendable {
     public let files: [String]
 
     static func parse(_ output: String) -> RemoteDirectoryListing? {
-        var lines = output.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var lines = RemoteScripts.splitLF(output, omittingEmptySubsequences: false)
         guard let path = lines.first, path.hasPrefix("/") else { return nil }
         lines.removeFirst()
         var folders: [String] = [], files: [String] = []
@@ -706,7 +714,7 @@ extension SSHClient {
     public func which(_ tool: String) async throws -> String? {
         let result = try await runAfterLogin(#"command -v "$1""#, arguments: [tool], in: ".")
         let path = result.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return result.status == 0 && !path.isEmpty ? path.split(separator: "\n").last.map(String.init) : nil
+        return result.status == 0 && !path.isEmpty ? RemoteScripts.splitLF(path).last : nil
     }
 }
 
@@ -1932,6 +1940,9 @@ public actor RemoteSync {
                 message: "Cannot upload \(unsupportedFiles.joined(separator: ", ")) to \(deviceName): only readable regular files are synced over SSH."
             )
         }
+        for path in safe {
+            try await refuseRemoteCaseClash(path)
+        }
         let expected = manifest.filter { translatedOverwrites.contains($0.key) }
         let outcomes = try await upload(safe, expected: expected)
         var stored: [(path: String, hash: String)] = []
@@ -2108,7 +2119,7 @@ public actor RemoteSync {
         let result = try await client.runChecked(RemoteScripts.commitUpload, arguments: [remoteRoot],
                                                  inputFile: archive)
         var outcomes = sent.mapValues { _ in UploadOutcome.failed }
-        for line in result.stdoutText.split(separator: "\n") where line.count > 2 {
+        for line in RemoteScripts.splitLF(result.stdoutText) where line.count > 2 {
             let path = String(line.dropFirst(2))
             guard let hash = sent[path] else { continue }
             switch line.prefix(2) {

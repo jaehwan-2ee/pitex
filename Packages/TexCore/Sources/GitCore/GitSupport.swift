@@ -300,12 +300,25 @@ extension GitStatus {
         staged.contains { !(isLiveOutputPath($0.path) && ($0.kind == .added || $0.kind == .copied)) }
     }
 
+    /// A merge resolved to our side: no conflict and nothing staged are left,
+    /// and only its commit is missing. Worktree edits are not part of it.
+    public var concludesMerge: Bool {
+        inProgressHeads["MERGE_HEAD"] != nil
+            && !hasCommittableStagedChanges
+            && !unstaged.contains { $0.kind == .conflicted }
+    }
+
+    /// Commit records the index alone instead of `commit -a`.
+    public var commitsIndexOnly: Bool {
+        hasCommittableStagedChanges || concludesMerge
+    }
+
     /// Something the Commit button can commit: staged changes that survive
-    /// untracking `.pitex-live`, or tracked unstaged changes it commits with
-    /// `commit -a` when nothing else is staged. Not while a file is unmerged:
-    /// `commit -a` would commit its conflict markers.
+    /// untracking `.pitex-live`, an open merge ready to conclude, or tracked
+    /// unstaged changes committed with `commit -a` when nothing else is staged.
+    /// Not while a file is unmerged: `commit -a` would commit its conflict markers.
     public var hasCommittableChanges: Bool {
-        hasCommittableStagedChanges
+        commitsIndexOnly
             || (unstaged.contains { $0.kind != .untracked } && !unstaged.contains { $0.kind == .conflicted })
     }
 }
@@ -536,6 +549,13 @@ public enum GitSupport {
     public static func literalPathspec(_ path: String) -> String { ":(literal)\(path)" }
 
     public static func stageArgs(_ path: String) -> [String] { ["add", "--", literalPathspec(path)] }
+    /// `stageArgs` for a path the index holds: plain `add` stages a tracked
+    /// file in an ignored folder but still exits non-zero over the ignored folder.
+    public static func stageTrackedArgs(_ path: String) -> [String] { ["add", "-u", "--", literalPathspec(path)] }
+    /// Stage for one Changes row; every kind except untracked is in the index.
+    public static func stageChangeArgs(_ change: GitChange) -> [String] {
+        change.kind == .untracked ? stageArgs(change.path) : stageTrackedArgs(change.path)
+    }
     /// `restore --staged` fails on repositories with no commits — callers
     /// retry with `reset HEAD --` (see `unstageFallbackArgs`).
     public static func unstageArgs(_ change: GitChange) -> [String] { ["restore", "--staged", "--"] + unstagePathspecs(change) }
@@ -665,7 +685,7 @@ public enum GitSupport {
 
     /// Tracked worktree files whose bytes `commit -am` would commit.
     public static func commitWorktreeFiles(_ status: GitStatus) -> [String] {
-        guard !status.hasCommittableStagedChanges else { return [] }
+        guard !status.commitsIndexOnly else { return [] }
         var seen = Set<Data>()
         var files: [String] = []
         for change in status.unstaged {
@@ -682,7 +702,7 @@ public enum GitSupport {
 
     /// Local content fingerprint of `commitWorktreeFiles(status)` without spawning git.
     public static func localWorktreeFingerprint(for status: GitStatus, in root: String) -> String? {
-        guard !status.hasCommittableStagedChanges, status.hasCommittableChanges else { return nil }
+        guard !status.commitsIndexOnly, status.hasCommittableChanges else { return nil }
         let files = commitWorktreeFiles(status)
         let prefix = root.hasSuffix("/") ? root : root + "/"
         var h1: UInt64 = 14_695_981_039_346_656_037
@@ -759,7 +779,7 @@ public enum GitSupport {
         isRemote: Bool,
         run: @Sendable (_ arguments: [String]) async -> GitCommandResult
     ) async -> GitReadOutcome<String?> {
-        guard !status.hasCommittableStagedChanges, status.hasCommittableChanges else { return .ok(nil) }
+        guard !status.commitsIndexOnly, status.hasCommittableChanges else { return .ok(nil) }
         if !isRemote {
             guard let fp = localWorktreeFingerprint(for: status, in: root.path) else {
                 return .failed("Could not read modified files in the working tree.")
@@ -798,7 +818,7 @@ public enum GitSupport {
     /// in conflict.
     public static func commitScopeChanged(shown: GitStatus, now: GitStatus) -> Bool {
         func scope(_ status: GitStatus) -> [GitChange] {
-            (status.hasCommittableStagedChanges ? status.staged : status.unstaged).filter {
+            (status.commitsIndexOnly ? status.staged : status.unstaged).filter {
                 switch $0.kind {
                 case .untracked: false
                 case .conflicted: true
@@ -809,11 +829,11 @@ public enum GitSupport {
         guard shown.branch.utf8.elementsEqual(now.branch.utf8),
               shown.headOid == now.headOid,
               shown.inProgressHeads == now.inProgressHeads,
-              shown.hasCommittableStagedChanges == now.hasCommittableStagedChanges,
+              shown.commitsIndexOnly == now.commitsIndexOnly,
               scope(shown) == scope(now) else {
             return true
         }
-        if shown.hasCommittableStagedChanges {
+        if shown.commitsIndexOnly {
             return shown.stagedHashes != now.stagedHashes
         }
         return shown.worktreeFingerprint != now.worktreeFingerprint
@@ -828,7 +848,7 @@ public enum GitSupport {
     /// worktree so retrying Commit still runs `commit -am` instead of dropping
     /// unstaged source edits.
     public static func commitFailureRollbackArgs(status: GitStatus) -> [String]? {
-        status.hasCommittableStagedChanges ? nil : ["reset", "-q", "HEAD", "--", ":(glob)**/.pitex-live/**"]
+        status.commitsIndexOnly ? nil : ["reset", "-q", "HEAD", "--", ":(glob)**/.pitex-live/**"]
     }
     /// The Commit button: untrack any `.pitex-live` files committed by an
     /// older Pitex without deleting them on disk, then commit staged changes
@@ -839,7 +859,7 @@ public enum GitSupport {
     public static func commitSteps(status: GitStatus, message: String) -> [[String]]? {
         let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty, status.hasCommittableChanges else { return nil }
-        return [untrackLiveOutputArgs, commitArgs(message, all: !status.hasCommittableStagedChanges)]
+        return [untrackLiveOutputArgs, commitArgs(message, all: !status.commitsIndexOnly)]
     }
     public static let fetchArgs = ["fetch", "--all", "--prune"]
     public static let pullArgs = ["pull"]
@@ -1086,6 +1106,30 @@ public enum GitSupport {
         }
         return String(decoding: out, as: UTF8.self)
     }
+    /// Refusal for Discard when `snapshotStatusArgs` (`--untracked-files=all`)
+    /// lists an untracked nested repository, the only untracked entry Git prints
+    /// with a trailing `/`. Never use `git clean -ff`: it would destroy the
+    /// nested repository's history.
+    public static func nestedRepositoryRefusal(_ change: GitChange, snapshotStatus: String) -> String? {
+        guard change.kind == .untracked, change.path.hasSuffix("/") else { return nil }
+        var fields = snapshotStatus.utf8.split(separator: 0).makeIterator()
+        while let field = fields.next() {
+            guard field.count > 3 else { continue }
+            var it = field.makeIterator()
+            guard let xByte = it.next(), let yByte = it.next(), it.next() == 32 else { continue }
+            if xByte == 0x52 || xByte == 0x43 || yByte == 0x52 || yByte == 0x43 {
+                _ = fields.next()
+            }
+            guard xByte == 0x3F, yByte == 0x3F else { continue }
+            let pathBytes = field.dropFirst(3)
+            if pathBytes.last == 0x2F {
+                let nested = String(decoding: pathBytes, as: UTF8.self)
+                return "Cannot discard '\(change.path)': '\(nested)' is a separate Git repository. Manage it on its own; nothing was changed."
+            }
+        }
+        return nil
+    }
+
     public static func rowChangedSincePromptMessage(_ path: String) -> String {
         "Cannot discard '\(path)': it changed after the confirmation opened. Check the list again; nothing was changed."
     }
@@ -1160,11 +1204,16 @@ public enum GitSupport {
     /// `-d` removes an untracked directory now that status shows `?? dir/`
     /// as one row. A file pathspec is unchanged.
     public static func cleanArgs(_ path: String) -> [String] { ["clean", "-fd", "--", literalPathspec(path)] }
+    /// Options for every diff and show whose patch Pitex reads: user config like
+    /// `color.ui=always`, `diff.external`, `diff.noprefix`, or `diff.mnemonicPrefix`
+    /// would otherwise alter the headers and prefixes the parsers expect.
+    private static let patchOptions = ["--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
+
     /// `--staged` describes the pending commit; plain `diff` covers the
     /// commit-everything fallback (untracked files produce no diff — the
     /// caller names them in the prompt's file list).
     public static func diffArgs(staged: Bool) -> [String] {
-        staged ? ["diff", "--no-color", "--no-ext-diff", "--staged"] : ["diff", "--no-color", "--no-ext-diff"]
+        staged ? ["diff"] + patchOptions + ["--staged"] : ["diff"] + patchOptions
     }
 
     /// `git show` file list for one commit: `STATUS<TAB>path` rows
@@ -1246,36 +1295,36 @@ public enum GitSupport {
     /// One file's patch inside a commit (`diff --git` header + hunks). A renamed
     /// file needs both names, or git shows the new one as added whole.
     public static func fileDiffArgs(_ hash: String, path: String, originalPath: String? = nil) -> [String] {
-        ["show", noSignature, "--no-color", "--no-ext-diff", "--format=", "--diff-merges=first-parent",
+        ["show", noSignature] + patchOptions + ["--format=", "--diff-merges=first-parent",
          "--unified=\(diffContextLines)", hash, "--"]
             + ((originalPath.map { [$0] } ?? []) + [path]).map(literalPathspec)
     }
 
     /// Every file's patch inside a commit — the "Open Changes" payload.
     public static func commitDiffArgs(_ hash: String) -> [String] {
-        ["show", noSignature, "--no-color", "--no-ext-diff", "--format=", "--diff-merges=first-parent",
+        ["show", noSignature] + patchOptions + ["--format=", "--diff-merges=first-parent",
          "--unified=\(diffContextLines)", hash]
     }
 
     /// One Changes row's patch: index ↔ worktree normally, HEAD ↔ index
     /// when `staged` (rename rows list both paths so git pairs them
-    /// instead of showing add+delete), `--ours` for conflicted rows so git
-    /// emits a standard two-way diff instead of combined `diff --cc`, and
+    /// instead of showing add+delete), `HEAD` for conflicted rows so git
+    /// emits a standard two-way diff (even when our side deleted the file), and
     /// `--no-index` against `/dev/null` for untracked files — which exits 1
     /// when the file differs, so callers treat codes 0 and 1 as success there.
     public static func workingFileDiffArgs(_ change: GitChange) -> [String] {
         if change.kind == .untracked {
             let target = change.path == "-" ? "./-" : change.path
-            return ["diff", "--no-color", "--no-ext-diff", "--no-index", "--unified=\(diffContextLines)", "--", "/dev/null", target]
+            return ["diff"] + patchOptions + ["--no-index", "--unified=\(diffContextLines)", "--", "/dev/null", target]
         }
         if change.kind == .conflicted {
-            return ["diff", "--no-color", "--no-ext-diff", "--ours", "--unified=\(diffContextLines)", "--", literalPathspec(change.path)]
+            return ["diff"] + patchOptions + ["HEAD", "--unified=\(diffContextLines)", "--", literalPathspec(change.path)]
         }
         if change.staged {
-            return ["diff", "--no-color", "--no-ext-diff", "--staged", "--unified=\(diffContextLines)", "--"]
+            return ["diff"] + patchOptions + ["--staged", "--unified=\(diffContextLines)", "--"]
                 + ((change.originalPath.map { [$0] } ?? []) + [change.path]).map(literalPathspec)
         }
-        return ["diff", "--no-color", "--no-ext-diff", "--unified=\(diffContextLines)", "--", literalPathspec(change.path)]
+        return ["diff"] + patchOptions + ["--unified=\(diffContextLines)", "--", literalPathspec(change.path)]
     }
 
     /// `commitFilesArgs` output → badge + path rows. Rename/copy rows end
@@ -1337,6 +1386,7 @@ public enum GitSupport {
         var added: [GitDiffLine] = []
         var oldLine = 0
         var newLine = 0
+        var oldEnd = 0
         var inHunk = false
 
         func flush() {
@@ -1349,10 +1399,17 @@ public enum GitSupport {
             added.removeAll()
         }
 
-        for line in splitLF(raw) {
+        let trimmedRaw: String
+        if raw.utf8.last == 0x0A {
+            trimmedRaw = String(decoding: raw.utf8.dropLast(), as: UTF8.self)
+        } else {
+            trimmedRaw = raw
+        }
+        for line in splitLF(trimmedRaw) {
             if line.hasPrefix("@@") {
                 flush()
                 (oldLine, newLine) = hunkStarts(line)
+                oldEnd = oldLine + hunkOldCount(line)
                 rows.append(.hunk(line))
                 inHunk = true
             } else if inHunk, line.hasPrefix("-") {
@@ -1361,9 +1418,9 @@ public enum GitSupport {
             } else if inHunk, line.hasPrefix("+") {
                 added.append(GitDiffLine(number: newLine, text: String(line.dropFirst()), kind: .added))
                 newLine += 1
-            } else if inHunk, line.hasPrefix(" ") {
+            } else if inHunk, line.hasPrefix(" ") || (line.isEmpty && oldLine < oldEnd) {
                 flush()
-                let text = String(line.dropFirst())
+                let text = line.isEmpty ? "" : String(line.dropFirst())
                 rows.append(.pair(
                     left: GitDiffLine(number: oldLine, text: text, kind: .context),
                     right: GitDiffLine(number: newLine, text: text, kind: .context)))
@@ -1746,6 +1803,15 @@ public enum GitSupport {
         return (old, new)
     }
 
+    /// How many old lines the hunk covers; `-old` alone means one.
+    private static func hunkOldCount(_ header: String) -> Int {
+        let parts = header.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard parts.count >= 2, parts[1].hasPrefix("-") else { return 0 }
+        let range = parts[1].dropFirst()
+        guard let comma = range.firstIndex(of: ",") else { return 1 }
+        return Int(range[range.index(after: comma)...]) ?? 0
+    }
+
     /// `git status --porcelain=v1 -z --branch` output → status fields.
     /// In `-z` format each record is `XY path\0`; renames/copies append the
     /// source path as the following bare field.
@@ -2078,6 +2144,41 @@ public enum GitSupport {
         ["checkout", "--theirs", "--", literalPathspec(path)]
     }
 
+    /// Lists the unmerged index stages of `path` for `resolveConflictSteps`.
+    public static func unmergedArgs(_ path: String) -> [String] {
+        ["ls-files", "-u", "-z", "--", literalPathspec(path)]
+    }
+
+    /// Accept Ours/Theirs: checks out the chosen version and stages it, or removes
+    /// the file when that side deleted it. Returns `nil` if `unmergedOutput` does
+    /// not show `path` in conflict, so an empty listing never reads as a deletion.
+    public static func resolveConflictSteps(_ path: String, ours: Bool, unmergedOutput: String) -> [[String]]? {
+        var stages: [UInt8] = []
+        for entry in unmergedOutput.utf8.split(separator: 0, omittingEmptySubsequences: true) {
+            guard let tab = entry.firstIndex(of: 0x09) else { return nil }
+            let entryPath = entry[entry.index(after: tab)...]
+            if entryPath.elementsEqual(path.utf8) {
+                guard let stage = entry[..<tab].last, stage >= 0x31 && stage <= 0x33 else { return nil }
+                stages.append(stage)
+            }
+        }
+        guard !stages.isEmpty else { return nil }
+        let wanted: UInt8 = ours ? 0x32 : 0x33
+        if !stages.contains(wanted) {
+            return [["rm", "--", literalPathspec(path)]]
+        }
+        let checkout = ours ? checkoutOursArgs(path) : checkoutTheirsArgs(path)
+        return [checkout, stageTrackedArgs(path)]
+    }
+
+    private static func isConflictMarker(_ line: Substring, _ marker: String) -> Bool {
+        let bytes = line.utf8
+        let expected = marker.utf8
+        guard bytes.starts(with: expected) else { return false }
+        let rest = bytes.dropFirst(expected.count)
+        return rest.isEmpty || rest.first == 0x20
+    }
+
     private static func splitLinesPreservingEndings(_ text: String) -> [(content: Substring, raw: Substring)] {
         var result: [(content: Substring, raw: Substring)] = []
         let scalars = text.unicodeScalars
@@ -2108,7 +2209,7 @@ public enum GitSupport {
         var blocks: [GitConflictBlock] = []
         var i = 0
         while i < lines.count {
-            if lines[i].content.hasPrefix("<<<<<<<") {
+            if isConflictMarker(lines[i].content, "<<<<<<<") {
                 let start = i
                 var base: Int?
                 var sep: Int?
@@ -2116,12 +2217,12 @@ public enum GitSupport {
                 var j = i + 1
                 while j < lines.count {
                     let raw = lines[j].content
-                    if raw.hasPrefix("<<<<<<<") { break }
-                    if sep == nil, base == nil, raw.hasPrefix("|||||||") {
+                    if isConflictMarker(raw, "<<<<<<<") { break }
+                    if sep == nil, base == nil, isConflictMarker(raw, "|||||||") {
                         base = j
                     } else if sep == nil, raw == "=======" {
                         sep = j
-                    } else if sep != nil, raw.hasPrefix(">>>>>>>") {
+                    } else if sep != nil, isConflictMarker(raw, ">>>>>>>") {
                         end = j
                         break
                     }

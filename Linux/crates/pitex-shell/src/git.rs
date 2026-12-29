@@ -2963,16 +2963,32 @@ fn mark_up_without_shell_with_preflatten(
     };
 
     let outdir_path = Path::new(outdir);
-    let archive = outdir_path.join("old.tar");
     let old = outdir_path.join("old");
-    let mut archive_args = git_core::latexdiff_archive_args(&archive.to_string_lossy(), rev);
-    if let Some(scoped_paths) = narrow_latexdiff_archive_paths(Path::new(&repo_root), rev, &main_rel) {
-        archive_args.extend(scoped_paths.into_iter().map(|p| git_core::literal_pathspec(&p)));
+    std::fs::create_dir_all(&old).map_err(failed)?;
+    let index_file = outdir_path.join("old.index");
+    let _ = std::fs::remove_file(&index_file);
+    let mut index_env = std::collections::HashMap::new();
+    index_env.insert("GIT_INDEX_FILE".to_string(), index_file.to_string_lossy().into_owned());
+    let mut prefix_arg = old.to_string_lossy().into_owned();
+    if !prefix_arg.ends_with('/') && !prefix_arg.ends_with('\\') {
+        prefix_arg.push('/');
     }
-    run_tex_tool(Path::new(&repo_root), "git", archive_args)?;
-    let unpack_result = remote_core::unpack_archive(&archive, &old).map_err(failed);
-    let _ = std::fs::remove_file(&archive);
-    unpack_result?;
+    let scoped_paths = narrow_latexdiff_archive_paths(Path::new(&repo_root), rev, &main_rel);
+    let checkout_result = run_tex_tool_with_env(
+        Path::new(&repo_root),
+        "git",
+        git_core::latexdiff_read_tree_args(rev),
+        &index_env,
+    )
+    .and_then(|_| {
+        let args = git_core::latexdiff_checkout_index_args(&prefix_arg, scoped_paths.as_deref());
+        run_tex_tool_with_env(Path::new(&repo_root), "git", args, &index_env)
+    });
+    let _ = std::fs::remove_file(&index_file);
+    if let Err(err) = checkout_result {
+        let _ = std::fs::remove_dir_all(&old);
+        return Err(err);
+    }
 
     let old_main = remote_core::join_relative(&old, &main_rel);
     if !old_main.is_file() {
@@ -3323,13 +3339,22 @@ const LATEXDIFF_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Runs `tool` in `dir`; what it wrote to standard output.
 fn run_tex_tool(dir: &Path, tool: &'static str, args: Vec<String>) -> Result<Vec<u8>, LatexdiffError> {
+    run_tex_tool_with_env(dir, tool, args, &std::collections::HashMap::new())
+}
+
+fn run_tex_tool_with_env(
+    dir: &Path,
+    tool: &'static str,
+    args: Vec<String>,
+    extra_env: &std::collections::HashMap<String, String>,
+) -> Result<Vec<u8>, LatexdiffError> {
     let failed = |e: String| LatexdiffError::Failed(e);
     let plan = build_core::DirectCommandPlan::new(
         tool, args,
         // `ProjectRoot` is `dir` itself, passed natively below.
         build_core::WorkingDirectoryPolicy::ProjectRoot,
         build_core::EnvironmentPolicy::Inherit {
-            overrides: build_core::augmented_environment(&Default::default()),
+            overrides: build_core::augmented_environment(extra_env),
         },
     ).map_err(|e| failed(e.to_string()))?;
     let result = match build_core::ProcessRunner::default().run(&plan, dir, None, Some(LATEXDIFF_TIMEOUT), None, None) {
@@ -3695,6 +3720,34 @@ mod tests {
             assert_eq!(body(&marked_up), body(&std::fs::read_to_string(outdir.join(main)).unwrap()));
         }
         assert!(matches!(mark_up_without_shell(&paper, main, "nosuchrev", &outdir_text, &diff), Err(LatexdiffError::Failed(e)) if e.starts_with("git:")));
+    }
+
+    #[test]
+    fn latexdiff_r19l39_includes_export_ignore_files_from_historical_revision() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::create_dir_all(project.0.join("sections")).unwrap();
+        std::fs::write(project.0.join(".gitattributes"), "sections/appendix.tex export-ignore\n").unwrap();
+        std::fs::write(
+            project.0.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nBody.\n\\input{sections/appendix}\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(project.0.join("sections/appendix.tex"), "Unchanged appendix text.\n").unwrap();
+        let rev = project.commit("first")[..8].to_string();
+
+        let outdir = project.0.join("out");
+        std::fs::create_dir(&outdir).unwrap();
+        let outdir_text = outdir.to_string_lossy().into_owned();
+        let diff = outdir.join("diff.tex");
+        match mark_up_without_shell(&project.0, "main.tex", &rev, &outdir_text, &diff) {
+            Err(LatexdiffError::Missing(tool)) => return eprintln!("skipped: {tool} is not installed"),
+            other => other.unwrap(),
+        }
+        let marked_up = std::fs::read_to_string(&diff).unwrap();
+        let body = marked_up.split_once("\\begin{document}").map(|(_, b)| b).unwrap_or(&marked_up);
+        assert!(!body.contains("\\DIFadd"), "unchanged export-ignore appendix marked as added: {body}");
+        assert!(body.contains("Unchanged appendix text."), "{body}");
     }
 
     #[test]

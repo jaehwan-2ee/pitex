@@ -95,7 +95,10 @@ public struct TeXMagicComments: Equatable, Sendable {
     public static func parse(_ text: String) -> TeXMagicComments {
         var result = TeXMagicComments()
         var seen: Set<String> = []
-        let text = text.replacingOccurrences(of: "\r", with: "\n")
+        let stripped = text.unicodeScalars.first == "\u{FEFF}"
+            ? String(text.unicodeScalars.dropFirst())
+            : text
+        let text = stripped.replacingOccurrences(of: "\r", with: "\n")
         let source = text as NSString
         for match in line.matches(in: text, range: NSRange(location: 0, length: source.length)) {
             let key = source.substring(with: match.range(at: 1)).lowercased()
@@ -1302,16 +1305,39 @@ public actor BuildOrchestrator {
         // normalizes that prefix.
         for case let url as URL in enumerator {
             let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                var targetIsDirectory: ObjCBool = false
+                if fileManager.fileExists(atPath: url.path, isDirectory: &targetIsDirectory),
+                   targetIsDirectory.boolValue,
+                   !Self.prunedSubdirectoryNames.contains(url.lastPathComponent) {
+                    let parent = url.deletingLastPathComponent().resolvingSymlinksInPath()
+                    let parentPrefix = root.path + "/"
+                    let relative: String?
+                    if parent.path == root.path {
+                        relative = url.lastPathComponent
+                    } else if parent.path.hasPrefix(parentPrefix) {
+                        relative = String(parent.path.dropFirst(parentPrefix.count)) + "/" + url.lastPathComponent
+                    } else {
+                        relative = nil
+                    }
+                    if let relative, !relative.isEmpty {
+                        let destination = outputURL.appendingPathComponent(relative)
+                        try requireUnredirected(destination, relativePath: relative)
+                        try fileManager.createDirectory(at: destination, withIntermediateDirectories: true)
+                    }
+                }
+                continue
+            }
             if values.isDirectory == true {
-                if values.isSymbolicLink == true
-                    || url.resolvingSymlinksInPath().path == outputURL.path
+                if url.resolvingSymlinksInPath().path == outputURL.path
                     || Self.prunedSubdirectoryNames.contains(url.lastPathComponent) {
                     enumerator.skipDescendants()
                 }
                 continue
             }
             let directory = url.deletingLastPathComponent().resolvingSymlinksInPath()
-            guard url.pathExtension == "tex",
+            guard url.pathExtension.lowercased() == "tex",
                   directory.path.hasPrefix(root.path + "/") else { continue }
             let relative = String(directory.path.dropFirst(root.path.count + 1))
             guard !relative.isEmpty else { continue }

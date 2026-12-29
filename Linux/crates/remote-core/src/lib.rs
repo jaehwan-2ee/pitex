@@ -248,8 +248,9 @@ impl SshConfigParser {
         !alias.is_empty() && !alias.chars().any(|c| "*?!".contains(c))
     }
 
-    /// Include paths: `~` expands, relative paths are under `~/.ssh`, and a
-    /// `*`/`?` glob in the last component matches files in that directory.
+    /// Include paths: `~` expands, relative paths are under `~/.ssh`, and
+    /// `*`/`?`/`[...]` globs expand component by component like OpenSSH's
+    /// `glob(3)` (a leading `.` requires an explicit `.` in the pattern).
     pub fn expand_include(argument: &str) -> Vec<PathBuf> {
         let home = home_dir();
         let mut path = expand_tilde(argument);
@@ -257,36 +258,125 @@ impl SshConfigParser {
             path = home.join(".ssh").join(&path).to_string_lossy().into_owned();
         }
         let url = PathBuf::from(&path);
-        let pattern = url
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if !pattern.chars().any(|c| "*?".contains(c)) {
+        if !Self::has_glob(&path) {
             return vec![url];
         }
-        let directory = url.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let mut names: Vec<String> = std::fs::read_dir(&directory)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        names.sort();
-        names
-            .into_iter()
-            .filter(|name| Self::matches(&pattern, name))
-            .map(|name| directory.join(name))
-            .collect()
+        let mut candidates: Vec<PathBuf> = vec![PathBuf::new()];
+        let components: Vec<std::path::Component<'_>> = url.components().collect();
+        for (index, comp) in components.iter().enumerate() {
+            let is_last = index + 1 == components.len();
+            match comp {
+                std::path::Component::Prefix(prefix) => {
+                    for c in &mut candidates {
+                        c.push(prefix.as_os_str());
+                    }
+                }
+                std::path::Component::RootDir => {
+                    for c in &mut candidates {
+                        c.push(std::path::Component::RootDir.as_os_str());
+                    }
+                }
+                std::path::Component::CurDir | std::path::Component::ParentDir => {
+                    let mut next = Vec::new();
+                    for dir in candidates {
+                        let child = dir.join(comp.as_os_str());
+                        if is_last {
+                            if child.exists() {
+                                next.push(child);
+                            }
+                        } else if child.is_dir() {
+                            next.push(child);
+                        }
+                    }
+                    candidates = next;
+                }
+                std::path::Component::Normal(part) => {
+                    let pat = part.to_string_lossy();
+                    let mut next = Vec::new();
+                    if Self::has_glob(&pat) {
+                        for dir in candidates {
+                            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                                .map(|entries| {
+                                    entries
+                                        .flatten()
+                                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            names.sort();
+                            for name in names {
+                                if name.starts_with('.') && !pat.starts_with('.') {
+                                    continue;
+                                }
+                                if !Self::matches(&pat, &name) {
+                                    continue;
+                                }
+                                let child = dir.join(&name);
+                                if is_last || child.is_dir() {
+                                    next.push(child);
+                                }
+                            }
+                        }
+                    } else {
+                        for dir in candidates {
+                            let child = dir.join(part);
+                            if is_last {
+                                if child.exists() {
+                                    next.push(child);
+                                }
+                            } else if child.is_dir() {
+                                next.push(child);
+                            }
+                        }
+                    }
+                    candidates = next;
+                }
+            }
+            if candidates.is_empty() {
+                break;
+            }
+        }
+        candidates
     }
 
-    /// `*` / `?` wildcard match (no character classes — ssh configs rarely
-    /// use them in Include).
+    fn has_glob(text: &str) -> bool {
+        text.chars().any(|c| "*?[".contains(c))
+    }
+
+    /// `*` / `?` / `[...]` wildcard match matching POSIX `fnmatch` / `glob(3)`.
     pub fn matches(pattern: &str, name: &str) -> bool {
         let p: Vec<char> = pattern.chars().collect();
         let n: Vec<char> = name.chars().collect();
         let mut memo = vec![vec![None; n.len() + 1]; p.len() + 1];
+        fn match_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+            let mut k = start + 1;
+            if k >= p.len() {
+                return None;
+            }
+            let negated = p[k] == '!' || p[k] == '^';
+            if negated {
+                k += 1;
+            }
+            let first = k;
+            let mut hit = false;
+            while k < p.len() {
+                if p[k] == ']' && k > first {
+                    return Some((if negated { !hit } else { hit }, k + 1));
+                }
+                if k + 2 < p.len() && p[k + 1] == '-' && p[k + 2] != ']' {
+                    if ch >= p[k] && ch <= p[k + 2] {
+                        hit = true;
+                    }
+                    k += 3;
+                } else {
+                    if ch == p[k] {
+                        hit = true;
+                    }
+                    k += 1;
+                }
+            }
+            None
+        }
         fn matches_at(p: &[char], n: &[char], memo: &mut [Vec<Option<bool>>], i: usize, j: usize) -> bool {
             if let Some(known) = memo[i][j] {
                 return known;
@@ -295,6 +385,12 @@ impl SshConfigParser {
                 j == n.len()
             } else if p[i] == '*' {
                 matches_at(p, n, memo, i + 1, j) || (j < n.len() && matches_at(p, n, memo, i, j + 1))
+            } else if p[i] == '[' && j < n.len() {
+                if let Some((matched, next_i)) = match_class(p, i, n[j]) {
+                    matched && matches_at(p, n, memo, next_i, j + 1)
+                } else {
+                    n[j] == '[' && matches_at(p, n, memo, i + 1, j + 1)
+                }
             } else {
                 j < n.len() && (p[i] == '?' || p[i] == n[j]) && matches_at(p, n, memo, i + 1, j + 1)
             };
@@ -439,6 +535,10 @@ fn expand_tilde(path: &str) -> String {
         return home_dir().to_string_lossy().into_owned();
     }
     if let Some(rest) = path.strip_prefix("~/") {
+        return home_dir().join(rest).to_string_lossy().into_owned();
+    }
+    #[cfg(windows)]
+    if let Some(rest) = path.strip_prefix("~\\") {
         return home_dir().join(rest).to_string_lossy().into_owned();
     }
     #[cfg(unix)]
@@ -1666,14 +1766,17 @@ impl RemoteSyncRules {
     }
 }
 
-/// 1-to-1 simple BMP uppercase folding, matching NTFS `$UpCase`:
-/// multi-character Unicode expansions (`ß` -> `SS`, `ﬁ` -> `FI`, ...) and
-/// non-BMP codepoints stay unchanged, while 1-to-1 BMP mappings (`ς`/`σ` -> `Σ`,
-/// `µ` -> `Μ`, `ü` -> `Ü`, `a` -> `A`) fold together.
+/// 1-to-1 simple BMP uppercase folding, matching NTFS `$UpCase` / Win32
+/// `CompareStringOrdinal`: multi-character Unicode expansions (`ß` -> `SS`,
+/// `ﬁ` -> `FI`, ...), non-BMP codepoints, and NTFS-distinct BMP exceptions
+/// (`µ` U+00B5, `ı` U+0131, `ſ` U+017F, `ͅ` U+0345, `ι` U+1FBE) stay unchanged,
+/// while 1-to-1 BMP mappings (`ς`/`σ` -> `Σ`, `ü` -> `Ü`, `a` -> `A`) fold.
 pub(crate) fn fold_case_bmp(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c as u32 <= 0xFFFF {
+        if c as u32 <= 0xFFFF
+            && !matches!(c, '\u{00B5}' | '\u{0131}' | '\u{017F}' | '\u{0345}' | '\u{1FBE}')
+        {
             let mut up = c.to_uppercase();
             if let (Some(first), None) = (up.next(), up.next()) {
                 if first as u32 <= 0xFFFF {
@@ -7672,7 +7775,7 @@ mod regular_file_script_tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../Fixtures/expected/remote-scripts");
         for (name, script) in [
             ("probeRegularFiles.sh", remote_scripts::probe_regular_files()),
-            ("commitUploadRegularFiles.sh", remote_scripts::commit_upload_script(false, true)),
+            ("commitUploadRegularFiles.sh", remote_scripts::commit_upload_preserving_mode()),
         ] {
             if let Ok(expected) = std::fs::read(dir.join(name)) {
                 assert_eq!(script.as_bytes(), expected.as_slice(), "{name}");
@@ -7797,12 +7900,20 @@ mod r14_unit_tests {
     }
 
     #[test]
-    fn names_fold_together_matches_greek_and_micro_case_variants_without_expansion() {
-        for (a, b) in [("ΑΣ1.tex", "ασ1.tex"), ("ς.tex", "σ.tex"), ("µ.tex", "Μ.tex")] {
+    fn names_fold_together_matches_greek_case_variants_without_ntfs_exceptions_or_expansion() {
+        for (a, b) in [("ΑΣ1.tex", "ασ1.tex"), ("ς.tex", "σ.tex")] {
             assert!(names_fold_together(a, b), "({a:?}, {b:?})");
         }
-        assert!(!names_fold_together("straße.tex", "strasse.tex"));
-        assert!(!names_fold_together("ﬁle.tex", "file.tex"));
+        // WS-04: NTFS $UpCase / CompareStringOrdinal keeps these distinct.
+        for (a, b) in [
+            ("µ.tex", "Μ.tex"),
+            ("ı.tex", "I.tex"),
+            ("ſ.tex", "S.tex"),
+            ("straße.tex", "strasse.tex"),
+            ("ﬁle.tex", "file.tex"),
+        ] {
+            assert!(!names_fold_together(a, b), "({a:?}, {b:?})");
+        }
     }
 
     #[test]
@@ -8134,5 +8245,47 @@ mod r14_unit_tests {
             .collect();
         assert!(is_clashing_path(&file_only, "DIR/MAIN.TEX"));
         assert!(!is_clashing_path(&file_only, "dir/other.tex"));
+    }
+
+    #[test]
+    fn r19l43_expand_include_handles_nested_globs_classes_and_dotfiles() {
+        let root = std::env::temp_dir().join(format!("pitex-r19l43-include-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["alpha", "beta", ".hidden"] {
+            std::fs::create_dir_all(root.join("conf.d").join(dir)).unwrap();
+            std::fs::write(root.join("conf.d").join(dir).join("config"), format!("Host {dir}\n")).unwrap();
+        }
+        std::fs::write(root.join("conf.d").join("alpha").join(".secret"), "Host s\n").unwrap();
+
+        let nested = SshConfigParser::expand_include(&root.join("conf.d/*/config").to_string_lossy());
+        assert_eq!(
+            nested,
+            vec![
+                root.join("conf.d/alpha/config"),
+                root.join("conf.d/beta/config"),
+            ]
+        );
+
+        let bracket = SshConfigParser::expand_include(&root.join("conf.d/[a-b]*/config").to_string_lossy());
+        assert_eq!(bracket, nested);
+
+        let neg = SshConfigParser::expand_include(&root.join("conf.d/[!a]*/config").to_string_lossy());
+        assert_eq!(neg, vec![root.join("conf.d/beta/config")]);
+
+        let hidden = SshConfigParser::expand_include(&root.join("conf.d/.*/config").to_string_lossy());
+        assert_eq!(hidden, vec![root.join("conf.d/.hidden/config")]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ws06_expand_tilde_handles_forward_and_platform_backslash() {
+        let home = home_dir();
+        assert_eq!(expand_tilde("~"), home.to_string_lossy());
+        assert_eq!(expand_tilde("~/.ssh/config"), home.join(".ssh/config").to_string_lossy());
+        #[cfg(windows)]
+        assert_eq!(expand_tilde(r"~\.ssh\key"), home.join(r".ssh\key").to_string_lossy());
+        #[cfg(unix)]
+        assert_eq!(expand_tilde(r"~\.ssh\key"), r"~\.ssh\key");
     }
 }

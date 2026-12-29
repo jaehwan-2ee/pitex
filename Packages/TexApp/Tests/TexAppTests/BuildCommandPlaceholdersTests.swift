@@ -223,4 +223,47 @@ final class BuildCommandPlaceholdersTests: XCTestCase {
         // -c of another program is an ordinary option.
         XCTAssertEqual(BuildCommandPlaceholders.expand("cc -c \"{outdir}/x\"", file: "a", filename: "a", outdir: "o"), "cc -c \"\"'o'\"/x\"")
     }
+
+    /// R19M-21 (#327 regression): quoted shell names, single-quoted command
+    /// strings, and `eval` must keep spaced/metacharacter filenames as one
+    /// literal word and never execute embedded commands or shell expansions.
+    func testR19M21CommandStringsPreventInjectionAcrossShellLayers() throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-r19m21-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let filenames = [
+            "my paper; touch made.tex",
+            "cost $HOME `touch made.tex` $(touch made.tex).tex",
+        ]
+        let templates = [
+            #"bash -c "printf '<%s>' {file}""#,
+            #""bash" -c "printf '<%s>' {file}""#,
+            #"env A=1 "bash" -c "printf '<%s>' {file}""#,
+            #"bash -c 'printf "<%s>" {file}'"#,
+            #"eval 'printf "<%s>" {file}'"#,
+            #"eval "printf '<%s>' {file}""#,
+        ]
+        for file in filenames {
+            let stem = (file as NSString).deletingPathExtension
+            for template in templates {
+                let command = BuildCommandPlaceholders.expand(template, file: file, filename: stem, outdir: "out")
+                let process = Process()
+                let output = Pipe()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = ["-c", command]
+                process.currentDirectoryURL = folder
+                process.standardOutput = output
+                process.standardError = Pipe()
+                try process.run()
+                let printed = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                process.waitUntilExit()
+                let made = folder.appendingPathComponent("made.tex")
+                XCTAssertEqual(printed, "<\(file)>", "\(template) -> \(command)")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: made.path), "\(template) executed injected command")
+                try? FileManager.default.removeItem(at: made)
+            }
+        }
+    }
 }

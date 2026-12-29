@@ -635,6 +635,33 @@ pub fn latexdiff_args(rev: &str, main: &str, outdir: &str) -> Vec<String> {
     ]
 }
 
+/// `git read-tree` argv populating a temporary index from `rev` without
+/// honoring `.gitattributes` `export-ignore` or `export-subst`.
+pub fn latexdiff_read_tree_args(rev: &str) -> Vec<String> {
+    vec!["read-tree".into(), rev.into()]
+}
+
+/// `git checkout-index` argv materializing files from a temporary index into
+/// `prefix` (which must end with a path separator) with `core.symlinks=false`
+/// so tracked symlinks are never created on disk.
+pub fn latexdiff_checkout_index_args(prefix: &str, paths: Option<&[String]>) -> Vec<String> {
+    let mut args = vec![
+        "-c".into(),
+        "core.symlinks=false".into(),
+        "checkout-index".into(),
+        "-f".into(),
+        format!("--prefix={prefix}"),
+    ];
+    match paths {
+        Some(paths) => {
+            args.push("--".into());
+            args.extend(paths.iter().cloned());
+        }
+        None => args.push("-a".into()),
+    }
+    args
+}
+
 /// `git archive` argv extracting `rev` as an uncompressed tar archive to
 /// `archive_path` without invoking Perl `latexdiff-vc` or a shell.
 pub fn latexdiff_archive_args(archive_path: &str, rev: &str) -> Vec<String> {
@@ -2342,6 +2369,10 @@ fn without_break(line: &str) -> &str {
     line.strip_suffix("\r\n").or_else(|| line.strip_suffix(['\n', '\r'])).unwrap_or(line)
 }
 
+fn is_conflict_marker(line: &str, marker: &str) -> bool {
+    line.strip_prefix(marker).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
+
 pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
     if !text.contains("<<<<<<<") {
         return Vec::new();
@@ -2350,7 +2381,7 @@ pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        if lines[i].starts_with("<<<<<<<") {
+        if is_conflict_marker(without_break(lines[i]), "<<<<<<<") {
             let start = i;
             let mut base: Option<usize> = None;
             let mut sep: Option<usize> = None;
@@ -2358,14 +2389,14 @@ pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
             let mut j = i + 1;
             while j < lines.len() {
                 let raw = without_break(lines[j]);
-                if raw.starts_with("<<<<<<<") {
+                if is_conflict_marker(raw, "<<<<<<<") {
                     break;
                 }
-                if sep.is_none() && base.is_none() && raw.starts_with("|||||||") {
+                if sep.is_none() && base.is_none() && is_conflict_marker(raw, "|||||||") {
                     base = Some(j);
                 } else if sep.is_none() && raw == "=======" {
                     sep = Some(j);
-                } else if sep.is_some() && raw.starts_with(">>>>>>>") {
+                } else if sep.is_some() && is_conflict_marker(raw, ">>>>>>>") {
                     end = Some(j);
                     break;
                 }
@@ -3973,5 +4004,70 @@ mod tests {
         // An empty line after the last line of a hunk is no part of it.
         let tool = "@@ -1 +1 @@\n-a\n+b\n";
         assert_eq!(parse_file_diff(&format!("{tool}\n\n")), parse_file_diff(tool));
+    }
+
+    #[test]
+    fn r19l26_nested_nine_char_conflict_markers_do_not_corrupt_accept() {
+        let nested = concat!(
+            "one\n",
+            "<<<<<<< HEAD\n",
+            "M-main\n",
+            "||||||| merged common ancestors\n",
+            "<<<<<<<<< Temporary merge branch 1\n",
+            "A1\n",
+            "||||||||| merged common ancestors\n",
+            "base\n",
+            "=========\n",
+            "B1\n",
+            ">>>>>>>>> Temporary merge branch 2\n",
+            "=======\n",
+            "M-other\n",
+            ">>>>>>> other\n",
+            "three\n",
+        );
+        let blocks = find_conflict_blocks(nested);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            resolve_conflict_at_line(nested, 1, GitConflictChoice::Current).as_deref(),
+            Some("one\nM-main\nthree\n")
+        );
+        assert_eq!(
+            resolve_conflict_at_line(nested, 1, GitConflictChoice::Incoming).as_deref(),
+            Some("one\nM-other\nthree\n")
+        );
+    }
+
+    #[test]
+    fn r19l39_read_tree_and_checkout_index_keep_export_ignore_files() {
+        let repo = TempRepo::new("export-ignore");
+        std::fs::create_dir_all(repo.0.join("sections")).unwrap();
+        repo.write(".gitattributes", "sections/appendix.tex export-ignore\n");
+        repo.write("main.tex", "\\input{sections/appendix}\n");
+        repo.write("sections/appendix.tex", "Kept.\n");
+        repo.git(&[], &["add", "-A"]);
+        repo.git(&[], &["commit", "-qm", "init"]);
+
+        let idx = repo.0.join(".tmp-index");
+        let out = repo.0.join(".tmp-out");
+        std::fs::create_dir_all(&out).unwrap();
+        let prefix = format!("{}/", out.display());
+        let read_status = std::process::Command::new("git")
+            .args(latexdiff_read_tree_args("HEAD"))
+            .current_dir(&repo.0)
+            .env("GIT_INDEX_FILE", &idx)
+            .status()
+            .unwrap();
+        assert!(read_status.success());
+        let checkout_status = std::process::Command::new("git")
+            .args(latexdiff_checkout_index_args(&prefix, None))
+            .current_dir(&repo.0)
+            .env("GIT_INDEX_FILE", &idx)
+            .status()
+            .unwrap();
+        assert!(checkout_status.success());
+        assert_eq!(
+            std::fs::read_to_string(out.join("sections/appendix.tex")).unwrap(),
+            "Kept.\n"
+        );
     }
 }
