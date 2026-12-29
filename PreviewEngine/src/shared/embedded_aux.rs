@@ -816,8 +816,12 @@ fn prepare_uncached(main: &str, mut load: impl FnMut(&str) -> Option<String>) ->
             || executable_combined.contains("\\inputminted")
             || executable_combined.contains("\\mintinline"))
     {
+        let mut settings = MintedSettings::default();
+        for source in sources.values() {
+            settings.collect(source);
+        }
         for (path, source) in sources {
-            let rewritten = highlight_source(&path, &source, &mut load, &mut result);
+            let rewritten = highlight_source(&path, &source, &settings, &mut load, &mut result);
             if rewritten != source {
                 result.files.insert(path, rewritten);
             }
@@ -964,7 +968,7 @@ fn prepare_from_controls_uncached(
                         if let (Some(open), Some(close)) = (block.find('{'), block.find('}')) {
                             block.replace_range(open + 1..close, &list.name);
                         }
-                        if list.shorthands() {
+                        if list.kind != "entry" {
                             block = block.replacen("\\datalist[entry]", &format!("\\datalist[{}]", list.kind), 1);
                         }
                         blocks.push(block);
@@ -1087,8 +1091,24 @@ impl<'a> BibParser<'a> {
             self.i += 1;
         }
         // BibTeX and Biber reduce every run of white space in a value, line
-        // breaks included, to one space and drop it at both ends.
-        output.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+        // breaks included, to one space; outer blanks are kept on @string parts
+        // and trimmed only after field concatenation.
+        let blank = |c: Option<char>| {
+            if c.is_some_and(|c| c.is_ascii_whitespace()) {
+                " "
+            } else {
+                ""
+            }
+        };
+        let words = output.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+        if words.is_empty() {
+            return blank(output.chars().next()).into();
+        }
+        format!(
+            "{}{words}{}",
+            blank(output.chars().next()),
+            blank(output.chars().next_back())
+        )
     }
     // BibTeX ends an entry key only at white space, a comma or the closing
     // brace, so keys such as DOIs keep their parentheses.
@@ -1107,7 +1127,15 @@ impl<'a> BibParser<'a> {
     fn parse(&mut self) -> Vec<Entry> {
         let mut entries = Vec::new();
         while self.i < self.s.len() {
-            let Some(p) = self.s[self.i..].find('@') else {
+            let mut comment = false;
+            let Some(p) = self.s[self.i..].bytes().position(|b| {
+                match b {
+                    b'\n' | b'\r' => comment = false,
+                    b'%' if self.biber => comment = true,
+                    _ => {}
+                }
+                b == b'@' && !comment
+            }) else {
                 break;
             };
             self.i += p + 1;
@@ -1125,7 +1153,7 @@ impl<'a> BibParser<'a> {
             self.i += 1;
             if kind == "preamble" {
                 let value = self.value();
-                self.preamble.push_str(&value);
+                self.preamble.push_str(value.trim());
                 while self.i < self.s.len() && self.s.as_bytes()[self.i] != close {
                     self.i += 1;
                 }
@@ -1133,6 +1161,9 @@ impl<'a> BibParser<'a> {
                 continue;
             }
             if kind == "comment" {
+                if !self.biber {
+                    continue;
+                }
                 if let Some((_, end)) = group(self.s, self.i - 1, open, close) {
                     self.i = end;
                 }
@@ -1187,7 +1218,7 @@ impl<'a> BibParser<'a> {
                     continue;
                 }
                 self.i += 1;
-                let v = self.value();
+                let v = self.value().trim().to_string();
                 if self.biber || !fields.contains_key(&name) {
                     fields.insert(name, v);
                 }
@@ -1553,10 +1584,16 @@ fn name(s: &str, bibtex: bool) -> Name {
         result.given = text(&words);
         words = family;
     }
-    let family = words[..words.len().saturating_sub(1)]
-        .iter()
-        .rposition(is_prefix)
-        .map_or(0, |last| last + 1);
+    let before_last = &words[..words.len().saturating_sub(1)];
+    let family = if bibtex {
+        before_last
+            .iter()
+            .rposition(is_prefix)
+            .map_or(0, |last| last + 1)
+    } else {
+        // btparse: only the first run of lower-case words is the prefix.
+        before_last.iter().take_while(|word| is_prefix(word)).count()
+    };
     result.prefix = text(&words[..family]);
     result.family = text(&words[family..]);
     result
@@ -1684,8 +1721,11 @@ fn bibliography(
     }
     if biblatex {
         // Biber writes UTF-8; a file it can read with other bytes declares a
-        // Latin encoding in bibencoding.
+        // Latin encoding in bibencoding. Normalize NFD input to NFC for biblatex only.
         database = database.chars().map(|c| raw_byte(c).map_or(c, char::from)).collect();
+        if let Some(composed) = bibliography_control::compose(&database) {
+            database = composed;
+        }
     }
     let (parsed, warnings, undefined, preamble) = parse_bib_with_macros(&database, &style_macros, biblatex);
     result.warnings.extend(warnings);
@@ -1724,7 +1764,7 @@ fn bibliography(
             drop_invalid_dates(entry);
         }
     }
-    inherit_parent_fields(&mut all, biblatex);
+    inherit_parent_fields(&mut all, biblatex, control.map(|(doc, _)| doc));
     if biblatex {
         for entry in all.values_mut() {
             split_dates(entry);
@@ -1925,7 +1965,23 @@ fn bibliography(
         BTreeMap::new()
     };
     if let Some((_, list)) = control {
-        if list.shorthands() {
+        if list.kind == "list" && !list.filters.is_empty() {
+            entries.retain(|entry| {
+                list.filters.iter().all(|(kind, value)| match kind.as_str() {
+                    "field" => !field(entry, value).is_empty(),
+                    "notfield" => field(entry, value).is_empty(),
+                    "type" => entry.kind == *value,
+                    "nottype" => entry.kind != *value,
+                    "keyword" => field(entry, "keywords")
+                        .split(',')
+                        .any(|k| k.trim() == value),
+                    "notkeyword" => !field(entry, "keywords")
+                        .split(',')
+                        .any(|k| k.trim() == value),
+                    _ => true,
+                })
+            });
+        } else if list.shorthands() {
             entries.retain(|entry| !field(entry, "shorthand").is_empty());
         }
     }
@@ -1998,14 +2054,27 @@ fn bibliography(
         }
     }
     let bbl = if biblatex {
-        biblatex_bbl(
+        let label_prefix = control
+            .map(|(_, list)| list.label_prefix.as_str())
+            .unwrap_or("");
+        let bbl = biblatex_bbl(
             &entries,
             &cited_aliases,
             &sorting,
+            label_prefix,
             load,
             document,
             &labels,
-        )
+        );
+        if preamble.is_empty() {
+            bbl
+        } else {
+            bbl.replacen(
+                "\\refsection{",
+                &format!("\\preamble{{%\n{preamble}%\n}}\n\\refsection{{"),
+                1,
+            )
+        }
     } else {
         match style_program
             .as_deref()
@@ -2029,7 +2098,11 @@ fn bibliography(
 }
 /// Resolve crossref/xdata without mutating the input database. Chains are
 /// followed up to eight levels; a round that inherits nothing ends it.
-fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>, biblatex: bool) {
+fn inherit_parent_fields(
+    all: &mut BTreeMap<String, Entry>,
+    biblatex: bool,
+    document: Option<&bibliography_control::Xml>,
+) {
     let parents = |e: &Entry| {
         ["xdata", "crossref"]
             .into_iter()
@@ -2062,20 +2135,42 @@ fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>, biblatex: bool) {
                             continue;
                         }
                         let targets = if biblatex && relation == "crossref" {
-                            biblatex_inherited_fields(&p.kind, &e.kind, k)
+                            document
+                                .and_then(|doc| {
+                                    bibliography_control::inherited_fields(doc, &p.kind, &e.kind, k)
+                                })
+                                .unwrap_or_else(|| {
+                                    biblatex_inherited_fields(&p.kind, &e.kind, k)
+                                        .into_iter()
+                                        .map(|field| bibliography_control::InheritTarget {
+                                            field,
+                                            override_target: false,
+                                        })
+                                        .collect()
+                                })
                         } else {
-                            vec![k.clone()]
+                            vec![bibliography_control::InheritTarget {
+                                field: k.clone(),
+                                override_target: false,
+                            }]
                         };
                         for target in targets {
+                            if target.override_target {
+                                if e.fields.get(&target.field) != Some(v) {
+                                    e.fields.insert(target.field, v.clone());
+                                    inherited = true;
+                                }
+                                continue;
+                            }
                             let shadowed_by_year = biblatex
                                 && ["date", "urldate", "eventdate", "origdate"]
-                                    .contains(&target.as_str())
+                                    .contains(&target.field.as_str())
                                 && e.fields.contains_key(&format!(
                                     "{}year",
-                                    target.trim_end_matches("date")
+                                    target.field.trim_end_matches("date")
                                 ));
-                            if !e.fields.contains_key(&target) && !shadowed_by_year {
-                                e.fields.insert(target, v.clone());
+                            if !e.fields.contains_key(&target.field) && !shadowed_by_year {
+                                e.fields.insert(target.field, v.clone());
                                 inherited = true;
                             }
                         }
@@ -2235,6 +2330,58 @@ fn bibtex_bbl(entries: &[Entry], style: &str, natbib: bool) -> String {
     }
     s.push_str("\\end{thebibliography}\n");
     s
+}
+/// Biber's name hash: RFC 1321 MD5 of the UTF-8 NFC name parts concatenated without separators.
+pub(super) fn md5(text: &str) -> String {
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    const S: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
+    ];
+    let mut data = text.as_bytes().to_vec();
+    let bits = (data.len() as u64) * 8;
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend(bits.to_le_bytes());
+    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    for block in data.chunks_exact(64) {
+        let word = |i: usize| u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        let [mut a, mut b, mut c, mut d] = state;
+        for (i, &k) in K.iter().enumerate() {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let sum = a.wrapping_add(f).wrapping_add(k).wrapping_add(word(g));
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(sum.rotate_left(S[i / 16][i % 4]));
+        }
+        for (s, v) in state.iter_mut().zip([a, b, c, d]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+    state
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 fn stable_hash(s: &str) -> String {
     let mut h = 0xcbf29ce484222325u64;
@@ -2748,14 +2895,52 @@ fn year_suffix(year: &str) -> &str {
     let start = year.char_indices().rev().nth(1).map_or(0, |(i, _)| i);
     &year[start..]
 }
+/// Total item count of a biblatex range field, or -1 for open/non-numeric ranges.
+fn range_length(value: &str) -> i64 {
+    let dash = |c: char| matches!(c, '-' | '\u{2010}'..='\u{2015}');
+    let mut total = 0i64;
+    for part in value.split([',', ';']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let mut sides = part.split(dash).filter(|s| !s.trim().is_empty());
+        let Some(first) = sides.next() else {
+            return -1;
+        };
+        let second = sides.next();
+        if sides.next().is_some() {
+            return -1;
+        }
+        let Ok(start) = first.trim().parse::<i64>() else {
+            return -1;
+        };
+        if let Some(second) = second {
+            let Ok(end) = second.trim().parse::<i64>() else {
+                return -1;
+            };
+            if end < start {
+                return -1;
+            }
+            total = total.saturating_add(end - start + 1);
+        } else if part.chars().any(dash) {
+            return -1;
+        } else {
+            total = total.saturating_add(1);
+        }
+    }
+    if total > 0 { total } else { -1 }
+}
 fn biblatex_bbl(
     entries: &[Entry],
     aliases: &[(String, String)],
     sorting: &str,
+    label_prefix: &str,
     load: &mut impl FnMut(&str) -> Option<String>,
     document: &bibliography_control::Xml,
     labels: &BTreeMap<String, bibliography_control::Label>,
 ) -> String {
+    let datamodel = bibliography_control::data_model(document);
     let package = load("biblatex.sty").unwrap_or_default();
     let version = package
         .split("\\def\\blx@bblversion{")
@@ -2790,9 +2975,10 @@ fn biblatex_bbl(
             bibliography_control::output_options(e, document)
         ));
         let mut hashes = String::new();
-        for role in NAME_FIELDS {
+        for role in &datamodel.name_fields {
+            let role = role.as_str();
             let list = name_list(field(e, role));
-            if role == "sortname" || list.names.is_empty() {
+            if list.names.is_empty() {
                 continue;
             }
             let labels_entry = label.name.as_deref() == Some(role);
@@ -2887,8 +3073,11 @@ fn biblatex_bbl(
                 stable_hash(&init.to_string())
             ));
         }
+        if !label_prefix.is_empty() && field(e, "labelprefix").is_empty() {
+            s.push_str(&format!("\\field{{labelprefix}}{{{label_prefix}}}\n"));
+        }
         for (key, value) in &e.fields {
-            if NAME_FIELDS.contains(&key.as_str())
+            if datamodel.all_name_fields.contains(key.as_str())
                 || ["crossref", "xdata", "entryset", "ids", "keywords", "options"].contains(&key.as_str())
             {
                 continue;
@@ -2899,28 +3088,44 @@ fn biblatex_bbl(
                 "school" => "institution",
                 _ => key,
             };
-            if [
-                "publisher",
-                "location",
-                "institution",
-                "organization",
-                "language",
-            ]
-            .contains(&target)
-            {
-                let items = split_top(value, " and ");
-                s.push_str(&format!("\\list{{{target}}}{{{}}}{{", items.len()));
-                for item in items {
-                    s.push_str(&format!("{{{item}}}"));
+            if datamodel.list_fields.contains(target) {
+                let mut items = split_top(value, " and ");
+                if items
+                    .last()
+                    .is_some_and(|item| item.trim().eq_ignore_ascii_case("others"))
+                {
+                    items.pop();
+                    s.push_str(&format!("\\true{{more{target}}}\n"));
                 }
-                s.push_str("}\n");
-            } else if target == "pages" {
-                s.push_str(&format!("\\field{{pages}}{{{}}}\n", page_ranges(value)));
-            } else if VERBATIM_FIELDS.contains(&target) {
-                s.push_str(&format!(
-                    "\\verb{{{target}}}\n\\verb {}\n\\endverb\n",
+                if !items.is_empty() {
+                    s.push_str(&format!("\\list{{{target}}}{{{}}}{{", items.len()));
+                    for item in items {
+                        s.push_str(&format!("{{{item}}}"));
+                    }
+                    s.push_str("}\n");
+                }
+            } else if datamodel.range_fields.contains(target) {
+                s.push_str(&format!("\\field{{{target}}}{{{}}}\n", page_ranges(value)));
+                s.push_str(&format!("\\range{{{target}}}{{{}}}\n", range_length(value)));
+            } else if datamodel.verbatim_fields.contains(target) {
+                let encoded = if target == "url" && !value.contains('%') {
                     value
-                ));
+                        .bytes()
+                        .map(|b| {
+                            if b > b' ' && b < 127 && !b"<>\"{}|\\^`".contains(&b) {
+                                char::from(b).to_string()
+                            } else {
+                                format!("%{b:02X}")
+                            }
+                        })
+                        .collect()
+                } else {
+                    value.clone()
+                };
+                if target == "url" {
+                    s.push_str(&format!("\\verb{{urlraw}}\n\\verb {value}\n\\endverb\n"));
+                }
+                s.push_str(&format!("\\verb{{{target}}}\n\\verb {encoded}\n\\endverb\n"));
             } else if target.ends_with("dateuncertain")
                 || target.ends_with("datecirca")
                 || target.ends_with("dateunknown")
@@ -2987,9 +3192,227 @@ fn tex_escape(s: &str) -> String {
     out
 }
 
+/// Document-wide minted settings collected across all source files.
+#[derive(Default)]
+struct MintedSettings {
+    /// (inline_only, language, options); language None applies to every language.
+    options: Vec<(bool, Option<String>, String)>,
+    /// (environment, alias_name, language, options)
+    aliases: Vec<(bool, String, String, String)>,
+    /// Package options passed via \PassOptionsToPackage{...}{minted}.
+    package_options: Vec<String>,
+}
+impl MintedSettings {
+    fn of(&self, language: &str, inline: bool) -> String {
+        let language = language.trim();
+        let applies = |(inline_only, lang, _): &&(bool, Option<String>, String)| {
+            (!inline_only || inline)
+                && lang
+                    .as_deref()
+                    .map_or(true, |l| l.trim().eq_ignore_ascii_case(language))
+        };
+        let (general, special): (Vec<_>, Vec<_>) = self
+            .options
+            .iter()
+            .filter(applies)
+            .partition(|(_, lang, _)| lang.is_none());
+        general
+            .into_iter()
+            .chain(special)
+            .map(|(_, _, opts)| format!(",{opts}"))
+            .collect()
+    }
+    fn collect(&mut self, s: &str) {
+        let mut offset = 0;
+        while let Some(p) = find_executable(s, offset, "\\PassOptionsToPackage", true) {
+            let mut i = p + "\\PassOptionsToPackage".len();
+            let Some((opts, end)) = group(s, i, b'{', b'}') else {
+                offset = i;
+                continue;
+            };
+            i = end;
+            let Some((pkg, end)) = group(s, i, b'{', b'}') else {
+                offset = i;
+                continue;
+            };
+            offset = end;
+            if pkg.trim() == "minted" {
+                self.package_options.push(opts);
+            }
+        }
+        for (command, inline_only) in [
+            ("setminted", false),
+            ("setmintedinline", true),
+            ("usemintedstyle", false),
+        ] {
+            let needle = format!("\\{command}");
+            let mut offset = 0;
+            while let Some(p) = find_executable(s, offset, &needle, true) {
+                offset = p + needle.len();
+                let language = group(s, offset, b'[', b']').map(|(l, end)| {
+                    offset = end;
+                    l
+                });
+                if let Some((opts, end)) = group(s, offset, b'{', b'}') {
+                    offset = end;
+                    self.options.push((
+                        inline_only,
+                        language,
+                        if command == "usemintedstyle" {
+                            format!("style={opts}")
+                        } else {
+                            opts
+                        },
+                    ));
+                }
+            }
+        }
+        for (declaration, environment) in [("newminted", true), ("newmintinline", false)] {
+            let needle = format!("\\{declaration}");
+            let mut offset = 0;
+            while let Some(p) = find_executable(s, offset, &needle, true) {
+                offset = p + needle.len();
+                let alias = group(s, offset, b'[', b']').map(|(name, end)| {
+                    offset = end;
+                    name
+                });
+                let Some((language, end)) = group(s, offset, b'{', b'}') else {
+                    continue;
+                };
+                offset = end;
+                let Some((options, end)) = group(s, offset, b'{', b'}') else {
+                    continue;
+                };
+                offset = end;
+                let name = alias.unwrap_or_else(|| {
+                    format!("{language}{}", if environment { "code" } else { "inline" })
+                });
+                self.aliases.push((environment, name, language, options));
+            }
+        }
+    }
+}
+
+/// Byte spans of macro definition bodies in `s` where `#1`..`#9` are parameter tokens.
+fn macro_definition_spans(s: &str) -> Vec<(usize, usize)> {
+    let skip = non_executable_spans(s);
+    let bytes = s.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_spans(&skip, i) {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let name_start = i + 1;
+        let mut j = name_start;
+        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let command = &s[name_start..j];
+        i = j;
+        let body_count = match command {
+            "newcommand" | "renewcommand" | "providecommand" => 1,
+            "NewDocumentCommand" | "RenewDocumentCommand" | "ProvideDocumentCommand"
+            | "DeclareDocumentCommand" => 1,
+            "newenvironment" | "renewenvironment" | "NewDocumentEnvironment"
+            | "RenewDocumentEnvironment" => 2,
+            "def" | "edef" | "gdef" | "xdef" => 1,
+            _ => continue,
+        };
+        let mut cursor = whitespace(s, j);
+        if bytes.get(cursor) == Some(&b'*') {
+            cursor = whitespace(s, cursor + 1);
+        }
+        if matches!(command, "def" | "edef" | "gdef" | "xdef") {
+            if bytes.get(cursor) == Some(&b'\\') {
+                cursor = command_end(s, cursor);
+            }
+            while cursor < bytes.len() && bytes[cursor] != b'{' {
+                if bytes[cursor] == b'\\' {
+                    cursor = command_end(s, cursor);
+                } else {
+                    cursor += 1;
+                }
+            }
+        } else {
+            if bytes.get(cursor) == Some(&b'{') {
+                let Some((_, end)) = group(s, cursor, b'{', b'}') else {
+                    continue;
+                };
+                cursor = end;
+            } else if bytes.get(cursor) == Some(&b'\\') {
+                cursor = command_end(s, cursor);
+            }
+            if command.ends_with("DocumentCommand") || command.ends_with("DocumentEnvironment") {
+                let Some((_, end)) = group(s, cursor, b'{', b'}') else {
+                    continue;
+                };
+                cursor = end;
+            } else {
+                for _ in 0..2 {
+                    if let Some((_, end)) = group(s, cursor, b'[', b']') {
+                        cursor = end;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        for _ in 0..body_count {
+            let start = whitespace(s, cursor);
+            let Some((_, end)) = group(s, start, b'{', b'}') else {
+                break;
+            };
+            spans.push((start, end));
+            cursor = end;
+        }
+    }
+    spans.sort_by_key(|&(start, _)| start);
+    spans
+}
+
+/// True when `value` contains an unescaped TeX macro parameter (`#1`..`#9`).
+fn has_macro_param(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'#' {
+            if bytes[i + 1] == b'#' {
+                i += 2;
+                continue;
+            }
+            if (b'1'..=b'9').contains(&bytes[i + 1]) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Preserve source line count for SyncTeX without introducing blank lines (`\par`).
+fn minted_line_padding(newlines: usize, tail: &str) -> String {
+    if newlines == 0 {
+        return String::new();
+    }
+    let rest_of_line = tail.split(['\n', '\r']).next().unwrap_or("");
+    let trail = if rest_of_line.bytes().all(|b| b == b' ' || b == b'\t') {
+        "%"
+    } else {
+        ""
+    };
+    format!("{}{trail}", "%\n".repeat(newlines))
+}
+
 fn highlight_source(
     path: &str,
     source: &str,
+    settings: &MintedSettings,
     load: &mut impl FnMut(&str) -> Option<String>,
     result: &mut Prepared,
 ) -> String {
@@ -3002,8 +3425,27 @@ fn highlight_source(
         let mut start = 0;
         while let Some(p) = find_executable(&s, start, &needle, true) {
             let mut i = p + needle.len();
-            if let Some((_, end)) = group(&s, i, b'[', b']') {
+            let mut within = String::new();
+            let mut newfloat = false;
+            let mut parse_opts = |opts: &str| {
+                for option in split_top(opts, ",") {
+                    let option = option.trim();
+                    let (k, v) = option
+                        .split_once('=')
+                        .map_or((option, "true"), |(k, v)| (k.trim(), v.trim()));
+                    match k {
+                        "newfloat" => newfloat = v != "false",
+                        "section" | "chapter" => within = k.to_string(),
+                        _ => {}
+                    }
+                }
+            };
+            for passed in &settings.package_options {
+                parse_opts(passed);
+            }
+            if let Some((options, end)) = group(&s, i, b'[', b']') {
                 i = end;
+                parse_opts(&options);
             }
             let Some((packages, end)) = group(&s, i, b'{', b'}') else {
                 start = i;
@@ -3020,8 +3462,23 @@ fn highlight_source(
                 if !other.is_empty() {
                     replacement.push_str(&format!("\\{command}{{{other}}}"));
                 }
-                replacement.push_str(&format!("\\{command}{{fvextra,xcolor,float}}"));
-                replacement.push_str(r"\ifdefined\listing\else\newfloat{listing}{tbp}{lol}\floatname{listing}{Listing}\fi\ifdefined\listoflistings\else\newcommand{\listoflistings}{\listof{listing}{List of Listings}}\fi ");
+                replacement.push_str(&format!(
+                    "\\{command}{{fvextra,xcolor,{}}}",
+                    if newfloat { "newfloat" } else { "float" }
+                ));
+                let parent = if within.is_empty() {
+                    String::new()
+                } else if newfloat {
+                    format!(",within={within}")
+                } else {
+                    format!("[{within}]")
+                };
+                replacement.push_str(&if newfloat {
+                    format!("\\ifdefined\\listing\\else\\DeclareFloatingEnvironment[fileext=lol,placement=tbp{parent}]{{listing}}\\fi")
+                } else {
+                    format!("\\ifdefined\\listing\\else\\newfloat{{listing}}{{tbp}}{{lol}}{parent}\\floatname{{listing}}{{Listing}}\\fi")
+                });
+                replacement.push_str(r"\ifdefined\listoflistings\else\newcommand{\listoflistings}{\listof{listing}{List of Listings}}\fi ");
                 // Preserve line numbering of the source file for SyncTeX.
                 replacement
                     .push_str(&"\n".repeat(s[p..end].bytes().filter(|b| *b == b'\n').count()));
@@ -3032,7 +3489,6 @@ fn highlight_source(
     for (p, end, text) in replacements.into_iter().rev() {
         s.replace_range(p..end, &text);
     }
-    let mut defaults = String::new();
     for command in ["setminted", "setmintedinline", "usemintedstyle"] {
         let needle = format!("\\{command}");
         let mut offset = 0;
@@ -3041,12 +3497,7 @@ fn highlight_source(
             if let Some((_, end)) = group(&s, i, b'[', b']') {
                 i = end;
             }
-            if let Some((opts, end)) = group(&s, i, b'{', b'}') {
-                defaults.push_str(&if command == "usemintedstyle" {
-                    format!(",style={opts}")
-                } else {
-                    format!(",{opts}")
-                });
+            if let Some((_, end)) = group(&s, i, b'{', b'}') {
                 let new = "\n".repeat(s[p..end].bytes().filter(|b| *b == b'\n').count());
                 s.replace_range(p..end, &new);
                 offset = p + new.len();
@@ -3060,31 +3511,30 @@ fn highlight_source(
     for (declaration, environment) in [("newminted", true), ("newmintinline", false)] {
         let needle = format!("\\{declaration}");
         let mut offset = 0;
-        let mut aliases = Vec::new();
         while let Some(p) = find_executable(&s, offset, &needle, true) {
             let mut i = p + needle.len();
-            let alias = group(&s, i, b'[', b']').map(|(name, end)| {
+            if let Some((_, end)) = group(&s, i, b'[', b']') {
                 i = end;
-                name
-            });
-            let Some((language, end)) = group(&s, i, b'{', b'}') else {
+            }
+            let Some((_, end)) = group(&s, i, b'{', b'}') else {
                 offset = i;
                 continue;
             };
             i = end;
-            let Some((options, end)) = group(&s, i, b'{', b'}') else {
+            let Some((_, end)) = group(&s, i, b'{', b'}') else {
                 offset = i;
                 continue;
             };
-            let name = alias.unwrap_or_else(|| {
-                format!("{language}{}", if environment { "code" } else { "inline" })
-            });
-            aliases.push((name, language, options));
             let replacement = "\n".repeat(s[p..end].bytes().filter(|b| *b == b'\n').count());
             s.replace_range(p..end, &replacement);
             offset = p + replacement.len();
         }
-        for (alias, language, options) in aliases {
+        for (alias, language, options) in settings
+            .aliases
+            .iter()
+            .filter(|a| a.0 == environment)
+            .map(|a| (&a.1, &a.2, &a.3))
+        {
             if environment {
                 let needle = format!("\\begin{{{alias}}}");
                 let mut offset = 0;
@@ -3129,7 +3579,7 @@ fn highlight_source(
     let mut number = 0;
     while let Some(p) = find_executable(&s, offset, "\\begin{minted}", false) {
         let mut i = p + "\\begin{minted}".len();
-        let mut options = defaults.clone();
+        let mut options = String::new();
         if let Some((opts, end)) = group(&s, i, b'[', b']') {
             options.push_str(&format!(",{opts}"));
             i = end;
@@ -3138,6 +3588,7 @@ fn highlight_source(
             offset = i;
             continue;
         };
+        options.insert_str(0, &settings.of(&language, false));
         i = end;
         let Some(end) = s[i..].find("\\end{minted}").map(|e| i + e) else {
             result
@@ -3149,16 +3600,16 @@ fn highlight_source(
         let code = raw
             .strip_prefix("\r\n")
             .or_else(|| raw.strip_prefix('\n'))
-            .unwrap_or(raw);
+            .unwrap_or(raw)
+            .trim_end_matches([' ', '\t']);
         number += 1;
         let name = format!("pitex-code-{}-{number}.tex", stable_hash(path));
         let rendered = highlight_block(code, &language, &options, &mut result.warnings);
         result.files.insert(name.clone(), rendered);
         let until = end + "\\end{minted}".len();
-        let replacement = format!(
-            "\\input{{{name}}}{}",
-            "\n".repeat(s[p..until].bytes().filter(|b| *b == b'\n').count())
-        );
+        let newlines = s[p..until].bytes().filter(|b| *b == b'\n').count();
+        let padding = minted_line_padding(newlines, &s[until..]);
+        let replacement = format!("\\input{{{name}}}{padding}");
         s.replace_range(p..until, &replacement);
         offset = p + replacement.len();
     }
@@ -3167,7 +3618,7 @@ fn highlight_source(
         let mut offset = 0;
         while let Some(p) = find_executable(&s, offset, &needle, true) {
             let mut i = p + needle.len();
-            let mut options = defaults.clone();
+            let mut options = String::new();
             if let Some((opts, end)) = group(&s, i, b'[', b']') {
                 options.push_str(&format!(",{opts}"));
                 i = end;
@@ -3176,6 +3627,7 @@ fn highlight_source(
                 offset = i;
                 continue;
             };
+            options.insert_str(0, &settings.of(&lang, command == "mintinline"));
             i = whitespace(&s, end);
             let value = if let Some(v) = group(&s, i, b'{', b'}') {
                 Some(v)
@@ -3226,16 +3678,17 @@ fn highlight_source(
                         .push(format!("minted input file '{value}' is unavailable"));
                     format!("\\texttt{{{}}}", tex_escape(&value))
                 }
+            } else if has_macro_param(&value) && in_spans(&macro_definition_spans(&s), p) {
+                format!("{{\\ttfamily\\detokenize{{{value}}}}}")
             } else {
                 format!(
                     "{{\\ttfamily {}}}",
                     highlight_inline(&value, &lang, &mut result.warnings)
                 )
             };
-            let replacement = format!(
-                "{replacement}{}",
-                "\n".repeat(s[p..end].bytes().filter(|b| *b == b'\n').count())
-            );
+            let newlines = s[p..end].bytes().filter(|b| *b == b'\n').count();
+            let padding = minted_line_padding(newlines, &s[end..]);
+            let replacement = format!("{replacement}{padding}");
             s.replace_range(p..end, &replacement);
             offset = p + replacement.len();
         }
@@ -3390,6 +3843,7 @@ fn highlight_block(
     let mut fv = vec!["commandchars=\\\\\\{\\}".to_string()];
     let mut gobble = 0usize;
     let mut autogobble = false;
+    let mut mathescape = false;
     let mut first = 1usize;
     let mut last = usize::MAX;
     for item in split_top(options, ",") {
@@ -3397,8 +3851,10 @@ fn highlight_block(
         if item.is_empty() {
             continue;
         }
-        let (k, v) = item.split_once('=').unwrap_or((item, "true"));
-        match k.trim() {
+        let (k, v) = item
+            .split_once('=')
+            .map_or((item, "true"), |(k, v)| (k.trim(), v.trim()));
+        match k {
             "linenos" => {
                 if v != "false" {
                     fv.push("numbers=left".into());
@@ -3407,7 +3863,11 @@ fn highlight_block(
             "fontsize" | "numbersep" | "tabsize" | "frame" | "framesep" | "framerule"
             | "rulecolor" | "label" | "labelposition" | "breaklines" | "breakanywhere"
             | "firstnumber" | "stepnumber" | "numberblanklines" | "highlightlines"
-            | "highlightcolor" | "mathescape" | "showspaces" | "showtabs" => {
+            | "highlightcolor" | "showspaces" | "showtabs" => {
+                fv.push(format!("{k}={v}"))
+            }
+            "mathescape" => {
+                mathescape = v != "false";
                 fv.push(format!("{k}={v}"))
             }
             "gobble" => gobble = v.parse().unwrap_or(0),
@@ -3454,7 +3914,23 @@ fn highlight_block(
                 s.push('\n');
             }
             if !line.is_empty() {
-                let escaped = tex_escape(line);
+                let escaped = if mathescape
+                    && matches!(kind, Kind::Comment)
+                    && line.matches('$').count() % 2 == 0
+                {
+                    line.split('$')
+                        .enumerate()
+                        .map(|(i, part)| {
+                            if i % 2 == 0 {
+                                tex_escape(part)
+                            } else {
+                                format!("${part}$")
+                            }
+                        })
+                        .collect()
+                } else {
+                    tex_escape(line)
+                };
                 if let Some(c) = color(kind) {
                     let name = match kind {
                         Kind::Keyword => "PitexCodeKeyword",
@@ -4364,18 +4840,19 @@ mod tests {
             bibliography_control::alpha_label(
                 &entry("Ann Alpha and Bob Beta and Carl Gamma and Dan Delta", "2001"),
                 &root,
+                None,
                 "alphaothers",
                 &mut warnings
             ),
             "Alp+01"
         );
         assert_eq!(
-            bibliography_control::alpha_label(&entry("Ann Alpha and Bob Beta", "2003"), &root, "alphaothers", &mut warnings),
+            bibliography_control::alpha_label(&entry("Ann Alpha and Bob Beta", "2003"), &root, None, "alphaothers", &mut warnings),
             "AB03"
         );
         // Without useprefix the "de la" prefix stays out of the label.
         assert_eq!(
-            bibliography_control::alpha_label(&entry("de la Fontaine, Jean", "2003"), &root, "alphaothers", &mut warnings),
+            bibliography_control::alpha_label(&entry("de la Fontaine, Jean", "2003"), &root, None, "alphaothers", &mut warnings),
             "Fon03"
         );
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -4593,7 +5070,7 @@ mod tests {
         let labels = bibliography_control::labels(&entries, &document, None, &mut Vec::new());
         for (version, options) in [("3.0", 0), ("3.1", 2), ("3.2", 2), ("3.3", 2)] {
             let mut load = |_: &str| Some(format!("\\def\\blx@bblversion{{{version}}}"));
-            let bbl = biblatex_bbl(&entries, &[], "nyt", &mut load, &document, &labels);
+            let bbl = biblatex_bbl(&entries, &[], "nyt", "", &mut load, &document, &labels);
             assert_eq!(bbl.matches("un=1,uniquepart=given,").count(), options, "{version}: {bbl}");
         }
     }
@@ -5226,5 +5703,147 @@ mod tests {
         assert_eq!(map("2021-06-05?").get("dateuncertain").map(String::as_str), Some("true"));
 
         assert_eq!(parse_date_field("", "2018/2019/2020"), None);
+    }
+
+    #[test]
+    fn bib_comments_string_edges_and_name_split_respect_mode() {
+        // R19L-10 & R19L-37: % comments and @comment groups differ between Biber and BibTeX.
+        let src = "% contact jane@example.org\n@comment{\n@book{a, title={InComment}}\n}\n%@book{b, title={PercentOut}}\n@book{c, title={Real}}\n";
+        let (biber_entries, _, _, _) = parse_bib_with_macros(src, &BTreeMap::new(), true);
+        assert_eq!(biber_entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["c"]);
+        let (bibtex_entries, _, _, _) = parse_bib_with_macros(src, &BTreeMap::new(), false);
+        assert_eq!(bibtex_entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+
+        // R19L-17: @string preserves edge blanks until after concatenation.
+        let str_src = r#"@string{p = "Proceedings of the "} @string{c = " Conference"} @inproceedings{k, booktitle = p # "31st" # c}"#;
+        let (entries, _) = parse_bib(str_src);
+        assert_eq!(field(&entries[0], "booktitle"), "Proceedings of the 31st Conference");
+
+        // R19L-16: Biber takes only the first lowercase run as prefix; BibTeX takes up to the last.
+        let b = name("José da Silva dos Santos", false);
+        assert_eq!((b.given.as_str(), b.prefix.as_str(), b.family.as_str()), ("José", "da", "Silva dos Santos"));
+        let t = name("José da Silva dos Santos", true);
+        assert_eq!((t.given.as_str(), t.prefix.as_str(), t.family.as_str()), ("José", "da Silva dos", "Santos"));
+    }
+
+    #[test]
+    fn biber_md5_hashes_match_biber_for_ascii_accented_braced_and_unicode() {
+        for (raw, want) in [
+            ("Smith, Alice", "eee72da1c6acd489d587984ffea324fd"),
+            ("Müller, Jürgen", "00162bed44b55cdf8ac11fb4b8242f4c"),
+            ("Mu\u{0308}ller, Ju\u{0308}rgen", "00162bed44b55cdf8ac11fb4b8242f4c"),
+            ("{World Health Organization}", "531217507bec092b6ec36c0f78f46736"),
+            ("van der Berg, Jr., Jean-Luc", "a43210b3fe83442447f6278298e0f045"),
+            ("Doe, J.~K.", "4f5e0342c19baf4d4ceb6c88ff80f9e6"),
+            ("홍길동", "d2b17c3cfbb03d8bf712200055411290"),
+        ] {
+            let n = name(raw, false);
+            assert_eq!(bibliography_control::name_hash(&n), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn r19_bcf_controls_inheritance_datamodel_labelalpha_prefix_and_biblist() {
+        // R19L-03: synthetic global list only added when sortingtemplatename is in .bcf.
+        let bcf_with_sort = concat!(
+            r#"<bcf:controlfile>"#,
+            r#"<bcf:options component="biblatex" type="global"><bcf:option><bcf:key>sortingtemplatename</bcf:key><bcf:value>nyt</bcf:value></bcf:option></bcf:options>"#,
+            r#"<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+            r#"<bcf:section number="1"><bcf:citekey order="1">a</bcf:citekey></bcf:section>"#,
+            r#"</bcf:controlfile>"#,
+        );
+        let ctrl = bibliography_control::read("main.tex", &mut |p| (p == "main.bcf").then(|| bcf_with_sort.into())).unwrap().unwrap();
+        assert!(ctrl.sections.iter().any(|s| s.number == "1" && s.lists.iter().any(|l| l.name == "nyt/global//global/global")));
+
+        let bcf_legacy = r#"<bcf:controlfile><bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata><bcf:section number="0"><bcf:citekey order="1">a</bcf:citekey></bcf:section></bcf:controlfile>"#;
+        let legacy = bibliography_control::read("main.tex", &mut |p| (p == "main.bcf").then(|| bcf_legacy.into())).unwrap().unwrap();
+        assert!(legacy.sections[0].lists.is_empty());
+
+        // R19L-12, 13, 14, 15, 30, 31, 33, 61: end-to-end prepare_from_controls check.
+        let bcf = concat!(
+            r#"<bcf:controlfile>"#,
+            r#"<bcf:options component="biblatex" type="global">"#,
+            r#"<bcf:option><bcf:key>sortingtemplatename</bcf:key><bcf:value>nyt</bcf:value></bcf:option>"#,
+            r#"<bcf:option><bcf:key>useprefix</bcf:key><bcf:value>1</bcf:value></bcf:option>"#,
+            r#"</bcf:options>"#,
+            r#"<bcf:inheritance>"#,
+            r#"<bcf:defaults inherit_all="true" override_target="false"/>"#,
+            r#"<bcf:inherit><bcf:type_pair source="*" target="*"/><bcf:field source="note" skip="true"/></bcf:inherit>"#,
+            r#"</bcf:inheritance>"#,
+            r#"<bcf:datamodel><bcf:fields>"#,
+            r#"<bcf:field fieldtype="list" datatype="name">illustrator</bcf:field>"#,
+            r#"<bcf:field fieldtype="list" datatype="literal">archive</bcf:field>"#,
+            r#"<bcf:field fieldtype="field" datatype="range">myrange</bcf:field>"#,
+            r#"</bcf:fields></bcf:datamodel>"#,
+            r#"<bcf:labelalphatemplate type="global"><bcf:labelelement order="1"><bcf:labelpart substring_width="1">labelname</bcf:labelpart></bcf:labelelement><bcf:labelelement order="2"><bcf:labelpart substring_width="2" substring_side="right">year</bcf:labelpart></bcf:labelelement></bcf:labelalphatemplate>"#,
+            r#"<bcf:labelalphanametemplate name="global"><bcf:namepart order="1">family</bcf:namepart></bcf:labelalphanametemplate>"#,
+            r#"<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+            r#"<bcf:section number="0"><bcf:citekey order="1">a</bcf:citekey></bcf:section>"#,
+            r#"<bcf:datalist section="0" name="nyt/global/PREF/global/global" type="entry" sortingtemplatename="nyt" labelprefix="P" labelalphanametemplatename="global"/>"#,
+            r#"<bcf:datalist section="0" name="shortjournal:nyt/global//global/global" type="list" sortingtemplatename="nyt"><bcf:filter type="field">shortjournal</bcf:filter></bcf:datalist>"#,
+            r#"</bcf:controlfile>"#,
+        );
+        let bib = concat!(
+            r#"@preamble{"\providecommand{\own}{OK}"}"#, "\n",
+            r#"@inproceedings{a, author={van der Aalst, Wil}, illustrator={Gray, Gil}, archive={Bonn and others}, myrange={1--5}, shortjournal={JLN}, url={https://ex.org/München}, year={2013}, crossref={p}}"#, "\n",
+            r#"@proceedings{p, title={Proc}, note={SkipMe}, publisher={Press and others}, year={2013}}"#, "\n",
+        );
+        let prepared = prepare_from_controls("main.tex", |p| match p {
+            "main.bcf" => Some(bcf.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let bbl = &prepared.files["main.bbl"];
+        assert!(bbl.contains("\\preamble{%\n\\providecommand{\\own}{OK}%\n}"), "{bbl}");
+        assert!(!bbl.contains("SkipMe"), "noinherit ignored: {bbl}");
+        assert!(bbl.contains("\\name{illustrator}{1}"), "{bbl}");
+        assert!(bbl.contains("\\list{archive}{1}{{Bonn}}"), "{bbl}");
+        assert!(bbl.contains("\\true{morearchive}"), "{bbl}");
+        assert!(bbl.contains("\\true{morepublisher}"), "{bbl}");
+        assert!(bbl.contains("\\field{myrange}{1\\bibrangedash 5}"), "{bbl}");
+        assert!(bbl.contains("\\range{myrange}{5}"), "{bbl}");
+        assert!(bbl.contains("\\field{labelalpha}{A13}"), "{bbl}");
+        assert!(bbl.contains("\\field{labelprefix}{P}"), "{bbl}");
+        assert!(bbl.contains("\\verb{urlraw}\n\\verb https://ex.org/München"), "{bbl}");
+        assert!(bbl.contains("\\verb{url}\n\\verb https://ex.org/M%C3%BCnchen"), "{bbl}");
+        assert!(bbl.contains("\\datalist[list]{shortjournal:nyt/global//global/global}"), "{bbl}");
+    }
+
+    #[test]
+    fn r19_minted_guardrails_macro_color_and_post_para_synctex() {
+        let main = concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage[newfloat,section]{minted}\n",
+            "\\setminted[python]{linenos = true}\n",
+            "\\newcommand{\\code}[1]{\\mintinline{python}{#1}}\n",
+            "\\begin{document}\n",
+            "Literal \\mintinline{python}{#1} keeps comment color.\n",
+            "The code\n",
+            "\\begin{minted}[mathescape = true]{python}\n",
+            "# value $\\pi$\n",
+            "a = 1\n",
+            "  \\end{minted}\n",
+            "sets two values.\n",
+            "\\end{document}\n",
+        );
+        let prepared = prepare("main.tex", |p| (p == "main.tex").then(|| main.into()));
+        let rewritten = &prepared.files["main.tex"];
+        // Guardrail 8: macro gets \detokenize{#1}, literal outside macro keeps syntax color!
+        assert!(rewritten.contains("\\newcommand{\\code}[1]{{\\ttfamily\\detokenize{#1}}}"), "{rewritten}");
+        assert!(rewritten.contains("Literal {\\ttfamily \\textcolor[rgb]{0.30,0.45,0.30}{\\#1}}"), "{rewritten}");
+        // R19L-49: newfloat + section.
+        assert!(rewritten.contains("\\DeclareFloatingEnvironment[fileext=lol,placement=tbp,within=section]{listing}"), "{rewritten}");
+        // Guardrail 9: \input{...} stays on the \begin{minted} line with %\n AFTER it, and preserves line count!
+        let orig_line = main.lines().position(|l| l == "sets two values.").unwrap();
+        let new_line = rewritten.lines().position(|l| l == "sets two values.").unwrap();
+        assert_eq!(new_line, orig_line, "line count shifted: {rewritten}");
+        let begin_line = main.lines().position(|l| l.starts_with("\\begin{minted}")).unwrap();
+        assert!(rewritten.lines().nth(begin_line).unwrap().starts_with("\\input{pitex-code-"), "{rewritten}");
+        assert!(!rewritten.contains("\n\nsets two values."), "blank line introduced: {rewritten}");
+        // R19L-52 & R19L-53: mathescape unescaped in comment, indented \end{minted} trimmed.
+        let code_file = prepared.files.iter().find(|(k, _)| k.starts_with("pitex-code-")).unwrap().1;
+        assert!(code_file.contains("numbers=left"), "{code_file}");
+        assert!(code_file.contains("$\\pi$"), "{code_file}");
+        assert!(!code_file.ends_with("  \n\\end{Verbatim}\n"), "{code_file}");
     }
 }

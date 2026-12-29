@@ -1664,19 +1664,19 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/bibliography_control.rs",
-   "sha256": "e21d3b14e49414c0c4ba9511e5cf585cb0ee1c2848be5a7cbcdea0b968a262ed"
+   "sha256": "0a2fee57b454665c95f2ba9c1d36d3a08d1e418e964c2445a173643294819873"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/bibliography_icu.rs",
-   "sha256": "b53e05c9ecad810441193a9d710f4a84c233ad7ab1f8792a345b8367a4caf6ea"
+   "sha256": "2ad9786ac3a3abb139dabf8861ebf2a7bb034a5b18206153874241495ebdf2ec"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/bibtex_style.rs",
-   "sha256": "4f31aa90f62347a90bfd2e5e8404ea5cb9e263686a02d69007ecbac3538075ff"
+   "sha256": "9513e20484a183f6bc9a6d723b72d3492c578c52452b7a16dbbd4951a33e388c"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
@@ -1694,7 +1694,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/embedded_aux.rs",
-   "sha256": "c50533e18547814cb47895be73904ac6b4de4b990594577d4205706fea9b2256"
+   "sha256": "ce8e4ace08fa72d21cbbe9fdfe2a9179224e444edd2086918219413560bdec1f"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
@@ -1910,7 +1910,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/postscript.rs",
-   "sha256": "17efff583a5d39763b50eb721cdd3b6948c7eebc5d27e886cf87d323586e18de"
+   "sha256": "4a66ae8ed34bebf24f8bb3501f5302d4d218ab85af5b3e1b52f2e9ef1999c033"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
@@ -1928,7 +1928,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/postscript_images.rs",
-   "sha256": "3a3cbbb01a84d15d706b089a7b8b35116996809c0e2b17d1d671b0f8c82d42a7"
+   "sha256": "17e366d260a4fcc8bb654ca7ee067efe181258730ee5ce1ca7daa1d23d1c4fa1"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",

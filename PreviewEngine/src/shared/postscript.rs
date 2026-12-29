@@ -79,9 +79,12 @@ impl<'a> Reader<'a> {
         }
     }
     fn values(&mut self, end: Option<u8>) -> Result<Vec<Value>, String> {
-        self.values_depth(end, 0)
+        self.values_depth(end, 0, false)
     }
-    fn values_depth(&mut self, end: Option<u8>, depth: usize) -> Result<Vec<Value>, String> {
+    fn values_delim(&mut self, end: Option<u8>) -> Result<Vec<Value>, String> {
+        self.values_depth(end, 0, true)
+    }
+    fn values_depth(&mut self, end: Option<u8>, depth: usize, consume_delim: bool) -> Result<Vec<Value>, String> {
         if depth > MAX_PS_DEPTH {
             return Err("limitcheck: procedure nesting".into());
         }
@@ -101,7 +104,7 @@ impl<'a> Reader<'a> {
             }
             self.pos += 1;
             let v = match b {
-                b'{' => Value::Proc(self.values_depth(Some(b'}'), depth + 1)?.into()),
+                b'{' => Value::Proc(self.values_depth(Some(b'}'), depth + 1, false)?.into()),
                 b'[' => Value::Word("[".into()),
                 b']' => Value::Word("]".into()),
                 b'<' if self.bytes.get(self.pos) == Some(&b'<') => {
@@ -207,6 +210,16 @@ impl<'a> Reader<'a> {
                         self.pos += 1;
                     }
                     let s = String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned();
+                    if consume_delim && end.is_none() && self.pos < self.bytes.len() {
+                        if self.bytes[self.pos] == b'\r' {
+                            self.pos += 1;
+                            if self.bytes.get(self.pos) == Some(&b'\n') {
+                                self.pos += 1;
+                            }
+                        } else if self.bytes[self.pos].is_ascii_whitespace() {
+                            self.pos += 1;
+                        }
+                    }
                     if literal {
                         Value::Name(s)
                     } else if let Some(n) = s.parse::<f64>().ok().filter(|n| n.is_finite()) {
@@ -337,6 +350,91 @@ fn format_path(path: &[Segment]) -> String {
     s
 }
 
+struct PendingFilter {
+    target: std::rc::Weak<RefCell<(Vec<u8>, usize)>>,
+    source: Value,
+    name: String,
+    parameters: BTreeMap<String, Value>,
+}
+
+fn encoding_array(extra: &[(usize, &str)], minus_45: bool) -> Array {
+    const ASCII: [&str; 95] = [
+        "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand",
+        "quoteright", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
+        "slash", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "colon", "semicolon", "less", "equal", "greater", "question", "at", "A", "B", "C", "D",
+        "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V",
+        "W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum",
+        "underscore", "quoteleft", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l",
+        "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "braceleft", "bar",
+        "braceright", "asciitilde",
+    ];
+    let mut table = vec![Value::Name(".notdef".into()); 256];
+    for (offset, &name) in ASCII.iter().enumerate() {
+        table[32 + offset] = Value::Name(name.into());
+    }
+    if minus_45 {
+        table[45] = Value::Name("minus".into());
+    }
+    for &(index, name) in extra {
+        table[index] = Value::Name(name.into());
+    }
+    let mut array: Array = table.into();
+    array.access = Access::ReadOnly;
+    array
+}
+
+fn standard_encoding() -> Array {
+    const EXTRA: &[(usize, &str)] = &[
+        (161, "exclamdown"), (162, "cent"), (163, "sterling"), (164, "fraction"), (165, "yen"),
+        (166, "florin"), (167, "section"), (168, "currency"), (169, "quotesingle"),
+        (170, "quotedblleft"), (171, "guillemotleft"), (172, "guilsinglleft"),
+        (173, "guilsinglright"), (174, "fi"), (175, "fl"), (177, "endash"), (178, "dagger"),
+        (179, "daggerdbl"), (180, "periodcentered"), (182, "paragraph"), (183, "bullet"),
+        (184, "quotesinglbase"), (185, "quotedblbase"), (186, "quotedblright"),
+        (187, "guillemotright"), (188, "ellipsis"), (189, "perthousand"), (191, "questiondown"),
+        (193, "grave"), (194, "acute"), (195, "circumflex"), (196, "tilde"), (197, "macron"),
+        (198, "breve"), (199, "dotaccent"), (200, "dieresis"), (202, "ring"), (203, "cedilla"),
+        (205, "hungarumlaut"), (206, "ogonek"), (207, "caron"), (208, "emdash"), (225, "AE"),
+        (227, "ordfeminine"), (232, "Lslash"), (233, "Oslash"), (234, "OE"),
+        (235, "ordmasculine"), (241, "ae"), (245, "dotlessi"), (248, "lslash"), (249, "oslash"),
+        (250, "oe"), (251, "germandbls"),
+    ];
+    encoding_array(EXTRA, false)
+}
+
+fn iso_latin1_encoding() -> Array {
+    const EXTRA: &[(usize, &str)] = &[
+        (144, "dotlessi"), (145, "grave"), (146, "acute"), (147, "circumflex"), (148, "tilde"),
+        (149, "macron"), (150, "breve"), (151, "dotaccent"), (152, "dieresis"), (154, "ring"),
+        (155, "cedilla"), (157, "hungarumlaut"), (158, "ogonek"), (159, "caron"), (160, "space"),
+        (161, "exclamdown"), (162, "cent"), (163, "sterling"), (164, "currency"), (165, "yen"),
+        (166, "brokenbar"), (167, "section"), (168, "dieresis"), (169, "copyright"),
+        (170, "ordfeminine"), (171, "guillemotleft"), (172, "logicalnot"), (173, "hyphen"),
+        (174, "registered"), (175, "macron"), (176, "degree"), (177, "plusminus"),
+        (178, "twosuperior"), (179, "threesuperior"), (180, "acute"), (181, "mu"),
+        (182, "paragraph"), (183, "periodcentered"), (184, "cedilla"), (185, "onesuperior"),
+        (186, "ordmasculine"), (187, "guillemotright"), (188, "onequarter"), (189, "onehalf"),
+        (190, "threequarters"), (191, "questiondown"), (192, "Agrave"), (193, "Aacute"),
+        (194, "Acircumflex"), (195, "Atilde"), (196, "Adieresis"), (197, "Aring"), (198, "AE"),
+        (199, "Ccedilla"), (200, "Egrave"), (201, "Eacute"), (202, "Ecircumflex"),
+        (203, "Edieresis"), (204, "Igrave"), (205, "Iacute"), (206, "Icircumflex"),
+        (207, "Idieresis"), (208, "Eth"), (209, "Ntilde"), (210, "Ograve"), (211, "Oacute"),
+        (212, "Ocircumflex"), (213, "Otilde"), (214, "Odieresis"), (215, "multiply"),
+        (216, "Oslash"), (217, "Ugrave"), (218, "Uacute"), (219, "Ucircumflex"),
+        (220, "Udieresis"), (221, "Yacute"), (222, "Thorn"), (223, "germandbls"),
+        (224, "agrave"), (225, "aacute"), (226, "acircumflex"), (227, "atilde"),
+        (228, "adieresis"), (229, "aring"), (230, "ae"), (231, "ccedilla"), (232, "egrave"),
+        (233, "eacute"), (234, "ecircumflex"), (235, "edieresis"), (236, "igrave"),
+        (237, "iacute"), (238, "icircumflex"), (239, "idieresis"), (240, "eth"), (241, "ntilde"),
+        (242, "ograve"), (243, "oacute"), (244, "ocircumflex"), (245, "otilde"),
+        (246, "odieresis"), (247, "divide"), (248, "oslash"), (249, "ugrave"), (250, "uacute"),
+        (251, "ucircumflex"), (252, "udieresis"), (253, "yacute"), (254, "thorn"),
+        (255, "ydieresis"),
+    ];
+    encoding_array(EXTRA, true)
+}
+
 pub struct Interpreter {
     stack: Vec<Value>,
     dicts: Vec<Dict>,
@@ -360,6 +458,8 @@ pub struct Interpreter {
     vm: vm::Vm,
     global: Dict,
     executing: Vec<Value>,
+    loader: Option<*mut dyn FnMut(&str) -> Option<Vec<u8>>>,
+    pending_filters: BTreeMap<usize, PendingFilter>,
 }
 impl Interpreter {
     pub fn new() -> Self {
@@ -389,19 +489,28 @@ impl Interpreter {
             vm: vm::Vm::default(),
             global,
             executing: Vec::new(),
+            loader: None,
+            pending_filters: BTreeMap::new(),
         };
-        let ops="add sub mul div idiv mod neg abs sqrt exp ln log sin cos atan floor ceiling round truncate cvi cvr dup exch pop copy index roll clear count mark cleartomark counttomark [ ] << >> dict begin end def store load where known currentdict systemdict userdict globaldict get put getinterval putinterval length array string aload astore forall repeat for loop exit if ifelse exec bind cvx cvlit xcheck type eq ne lt le gt ge and or xor not bitshift true false null matrix currentmatrix defaultmatrix setmatrix concat translate scale rotate transform dtransform itransform idtransform concatmatrix invertmatrix newpath moveto lineto rmoveto rlineto curveto rcurveto closepath currentpoint arc arcn arct arcto gsave grestore grestoreall save restore stroke fill eofill clip eoclip initclip rectfill rectstroke rectclip pathbbox pathforall flattenpath setgray currentgray setrgbcolor currentrgbcolor setcmykcolor currentcmykcolor sethsbcolor setlinewidth currentlinewidth setlinecap currentlinecap setlinejoin currentlinejoin setmiterlimit currentmiterlimit setdash currentdash setflat currentflat setglobal currentglobal rcheck wcheck gcheck packedarray readonly executeonly noaccess setpacking currentpacking stopped stop print flush flushpage showpage copypage erasepage revision languagelevel version product rand srand rrand realtime usertime statusdict setpagedevice currentpagedevice .setopacityalpha .setfillconstantalpha .setstrokeconstantalpha .setshapealpha .setalphaisshape";
+        let ops="add sub mul div idiv mod neg abs sqrt exp ln log sin cos atan floor ceiling round truncate cvi cvr dup exch pop copy index roll clear count mark cleartomark counttomark [ ] << >> dict begin end def store load where known currentdict systemdict userdict globaldict get put getinterval putinterval length array string aload astore forall repeat for loop exit if ifelse exec bind cvx cvlit xcheck type eq ne lt le gt ge and or xor not bitshift true false null matrix currentmatrix defaultmatrix setmatrix concat translate scale rotate transform dtransform itransform idtransform concatmatrix invertmatrix newpath moveto lineto rmoveto rlineto curveto rcurveto closepath currentpoint arc arcn arct arcto gsave grestore grestoreall save restore stroke fill eofill clip eoclip initclip rectfill rectstroke rectclip pathbbox pathforall flattenpath setgray currentgray setrgbcolor currentrgbcolor setcmykcolor currentcmykcolor sethsbcolor setlinewidth currentlinewidth setlinecap currentlinecap setlinejoin currentlinejoin setmiterlimit currentmiterlimit setdash currentdash setflat currentflat setglobal currentglobal rcheck wcheck gcheck packedarray readonly executeonly noaccess setpacking currentpacking stopped stop print flush flushpage showpage copypage erasepage revision languagelevel version product rand srand rrand realtime usertime statusdict setpagedevice currentpagedevice .setopacityalpha .setfillconstantalpha .setstrokeconstantalpha .setshapealpha .setalphaisshape token makepattern setpattern";
         for op in ops.split_whitespace() {
             s.system
                 .borrow_mut()
                 .insert(op.into(), Value::Op(op.into()));
         }
-        for op in "shfill image imagemask colorimage setcolorspace currentcolorspace setcolor currentcolor filter currentfile read readstring readhexstring closefile bytesavailable resetfile fileposition setfileposition".split_whitespace() {
+        for op in "shfill image imagemask colorimage setcolorspace currentcolorspace setcolor currentcolor filter currentfile read readstring readhexstring readline closefile bytesavailable resetfile fileposition setfileposition".split_whitespace() {
             s.system.borrow_mut().insert(op.into(), Value::Op(op.into()));
         }
-        for op in "findfont scalefont makefont setfont currentfont definefont undefinefont stringwidth show ashow widthshow awidthshow charpath".split_whitespace() {
+        for op in "findfont selectfont scalefont makefont setfont currentfont definefont undefinefont stringwidth show ashow widthshow awidthshow charpath".split_whitespace() {
             s.system.borrow_mut().insert(op.into(), Value::Op(op.into()));
         }
+        let font_dir = Rc::new(RefCell::new(BTreeMap::new()));
+        s.system.borrow_mut().insert("FontDirectory".into(), Value::Dict(font_dir.clone()));
+        s.system.borrow_mut().insert("GlobalFontDirectory".into(), Value::Dict(font_dir));
+        let std_enc = Value::Array(standard_encoding());
+        let iso_enc = Value::Array(iso_latin1_encoding());
+        s.system.borrow_mut().insert("StandardEncoding".into(), std_enc.clone());
+        s.system.borrow_mut().insert("ISOLatin1Encoding".into(), iso_enc.clone());
         let sd = Rc::new(RefCell::new(BTreeMap::new()));
         sd.borrow_mut()
             .insert("normalscale".into(), Value::Proc(vec![].into()));
@@ -411,6 +520,8 @@ impl Interpreter {
             Value::Dict(Rc::new(RefCell::new(BTreeMap::new()))),
         );
         s.vm.set_space(&Value::Dict(s.system.clone()),true);
+        s.vm.set_space(&std_enc, true);
+        s.vm.set_space(&iso_enc, true);
         s.vm.set_space(&Value::Dict(s.global.clone()),true);
         s.vm.set_space(&Value::Dict(s.user.clone()),false);
         s.vm.restrict(&mut Value::Dict(s.system.clone()),Access::ReadOnly).unwrap();
@@ -633,11 +744,9 @@ impl Interpreter {
             data.extend_from_slice(bytes);
             self.fonts
                 .insert(name.clone(), Rc::new(fonts::Font::new(data)?));
-            self.user
-                .borrow_mut()
-                .entry("FontDirectory".into())
-                .or_insert_with(|| Value::Dict(Rc::new(RefCell::new(BTreeMap::new()))));
-            let Value::Dict(directory) = self.user.borrow().get("FontDirectory").cloned().unwrap()
+            let Value::Dict(directory) = self
+                .lookup("FontDirectory")
+                .ok_or("invalidfont: FontDirectory")?
             else {
                 return Err("invalidfont: FontDirectory".into());
             };
@@ -647,88 +756,89 @@ impl Interpreter {
         let file:File = Rc::new(RefCell::new((bytes.to_vec(), 0))).into();
         self.vm.set_space(&Value::File(file.clone()),false);
         let previous = self.current_file.replace(file.clone());
+        let dyn_load: &mut dyn FnMut(&str) -> Option<Vec<u8>> = load;
+        // Erase the stack-local closure lifetime strictly for the duration of
+        // this synchronous call; `guard` restores the previous loader on drop.
+        let erased: *mut (dyn FnMut(&str) -> Option<Vec<u8>> + 'static) =
+            unsafe { std::mem::transmute(dyn_load as *mut dyn FnMut(&str) -> Option<Vec<u8>>) };
+        struct LoaderGuard {
+            slot: *mut Option<*mut dyn FnMut(&str) -> Option<Vec<u8>>>,
+            previous: Option<*mut dyn FnMut(&str) -> Option<Vec<u8>>>,
+        }
+        impl Drop for LoaderGuard {
+            fn drop(&mut self) {
+                unsafe { *self.slot = self.previous; }
+            }
+        }
+        let prev_loader = self.loader.replace(erased);
+        let _guard = LoaderGuard { slot: &raw mut self.loader, previous: prev_loader };
         let result = (|| {
-            let mut last = None;
             loop {
                 let position = file.borrow().1;
                 let mut reader = Reader { bytes, pos: position, one: true };
-                let tokens = reader.values(None)?;
+                let tokens = reader.values_delim(None)?;
                 file.borrow_mut().1 = reader.pos;
                 if tokens.is_empty() { break; }
-                let mut probe = last.iter().cloned().collect::<Vec<_>>();
-                probe.extend_from_slice(&tokens);
-                self.preload_fonts(&probe, load)?;
-                last = tokens.last().cloned();
                 self.exec_tokens(&tokens)?;
             }
             Ok(())
         })();
+        drop(_guard);
         self.current_file = previous;
         result
     }
-    fn preload_fonts(
-        &mut self,
-        tokens: &[Value],
-        load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
-    ) -> Result<(), String> {
-        self.preload_fonts_depth(tokens, load, 0)
+    fn load_font_by_name(&mut self, name: &str) -> Result<bool, String> {
+        if self.fonts.contains_key(name) {
+            return Ok(true);
+        }
+        let Some(loader_ptr) = self.loader else {
+            return Ok(false);
+        };
+        let aliases: &[&str] = match name {
+            "Times-Roman" => &["utmr8a.pfb", "NimbusRoman-Regular.otf"],
+            "Times-Bold" => &["utmb8a.pfb", "NimbusRoman-Bold.otf"],
+            "Times-Italic" => &["utmri8a.pfb", "NimbusRoman-Italic.otf"],
+            "Times-BoldItalic" => &["utmbi8a.pfb", "NimbusRoman-BoldItalic.otf"],
+            "Helvetica" => &["uhvr8a.pfb", "NimbusSans-Regular.otf"],
+            "Helvetica-Bold" => &["uhvb8a.pfb", "NimbusSans-Bold.otf"],
+            "Helvetica-Oblique" => &["uhvro8a.pfb", "NimbusSans-Italic.otf"],
+            "Helvetica-BoldOblique" => &["uhvbo8a.pfb", "NimbusSans-BoldItalic.otf"],
+            "Courier" => &["ucrr8a.pfb", "NimbusMonoPS-Regular.otf"],
+            "Courier-Bold" => &["ucrb8a.pfb", "NimbusMonoPS-Bold.otf"],
+            "Courier-Oblique" => &["ucrro8a.pfb", "NimbusMonoPS-Italic.otf"],
+            "Courier-BoldOblique" => &["ucrbo8a.pfb", "NimbusMonoPS-BoldItalic.otf"],
+            "Symbol" => &["usyr.pfb", "StandardSymbolsPS.otf"],
+            "ZapfDingbats" => &["uzdr.pfb", "D050000L.otf"],
+            _ => &[],
+        };
+        let load = |candidate: &str| unsafe { (*loader_ptr)(candidate) };
+        let mut data = load(name);
+        for alias in aliases {
+            if data.is_none() {
+                data = load(alias);
+            }
+        }
+        for ext in ["pfb", "pfa", "otf", "ttf"] {
+            if data.is_none() {
+                data = load(&format!("{name}.{ext}"));
+            }
+        }
+        if let Some(data) = data {
+            self.fonts.insert(name.into(), Rc::new(fonts::Font::new(data)?));
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
-    fn preload_fonts_depth(
-        &mut self,
-        tokens: &[Value],
-        load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
-        depth: usize,
-    ) -> Result<(), String> {
-        if depth > MAX_PS_DEPTH {
-            return Err("limitcheck: procedure nesting".into());
+    fn resolve_font(&mut self, name: &str) -> Result<String, String> {
+        if self.load_font_by_name(name)? {
+            return Ok(name.into());
         }
-        for (index, value) in tokens.iter().enumerate() {
-            if let Value::Proc(p) = value {
-                self.preload_fonts_depth(&p.borrow(), load, depth + 1)?;
-            }
-            if matches!(value,Value::Word(s) if s=="findfont") && index > 0 {
-                if let Ok(name) = tokens[index - 1].name() {
-                    if !self.fonts.contains_key(&name) {
-                        let aliases = match name.as_str() {
-                            "Times-Roman" => vec!["utmr8a.pfb", "NimbusRoman-Regular.otf"],
-                            "Times-Bold" => vec!["utmb8a.pfb", "NimbusRoman-Bold.otf"],
-                            "Times-Italic" => vec!["utmri8a.pfb", "NimbusRoman-Italic.otf"],
-                            "Times-BoldItalic" => vec!["utmbi8a.pfb", "NimbusRoman-BoldItalic.otf"],
-                            "Helvetica" => vec!["uhvr8a.pfb", "NimbusSans-Regular.otf"],
-                            "Helvetica-Bold" => vec!["uhvb8a.pfb", "NimbusSans-Bold.otf"],
-                            "Helvetica-Oblique" => vec!["uhvro8a.pfb", "NimbusSans-Italic.otf"],
-                            "Helvetica-BoldOblique" => {
-                                vec!["uhvbo8a.pfb", "NimbusSans-BoldItalic.otf"]
-                            }
-                            "Courier" => vec!["ucrr8a.pfb", "NimbusMonoPS-Regular.otf"],
-                            "Courier-Bold" => vec!["ucrb8a.pfb", "NimbusMonoPS-Bold.otf"],
-                            "Courier-Oblique" => vec!["ucrro8a.pfb", "NimbusMonoPS-Italic.otf"],
-                            "Courier-BoldOblique" => {
-                                vec!["ucrbo8a.pfb", "NimbusMonoPS-BoldItalic.otf"]
-                            }
-                            "Symbol" => vec!["usyr.pfb", "StandardSymbolsPS.otf"],
-                            "ZapfDingbats" => vec!["uzdr.pfb", "D050000L.otf"],
-                            _ => vec![],
-                        };
-                        let mut data = load(&name);
-                        for alias in aliases {
-                            if data.is_none() {
-                                data = load(alias)
-                            }
-                        }
-                        for ext in ["pfb", "pfa", "otf", "ttf"] {
-                            if data.is_none() {
-                                data = load(&format!("{name}.{ext}"))
-                            }
-                        }
-                        if let Some(data) = data {
-                            self.fonts.insert(name, Rc::new(fonts::Font::new(data)?));
-                        }
-                    }
-                }
-            }
+        // Per Adobe PLRM §5.1 / Ghostscript, substitute Courier when an unknown font is requested.
+        if name != "Courier" && self.load_font_by_name("Courier")? {
+            return Ok("Courier".into());
         }
-        Ok(())
+        Err(format!("invalidfont: installed font {name} is unavailable"))
     }
     fn current_font(&self) -> Result<(Rc<fonts::Font>, [f64; 6], Option<Array>), String> {
         let dict = self
@@ -1086,7 +1196,7 @@ impl Interpreter {
         let get=|depth:usize|self.stack.get(self.stack.len().checked_sub(depth+1).unwrap_or(usize::MAX)).ok_or_else(||"stackunderflow".to_string());
         match op {
             "get"|"known"=>self.vm.read(get(1)?)?,
-            "length"|"aload"|"begin"|"stringwidth"|"show"|"ashow"|"charpath"|"setdash"|"setmatrix"|"concat"|"shfill"=>self.vm.read(get(0)?)?,
+            "length"|"aload"|"begin"|"stringwidth"|"show"|"ashow"|"charpath"|"setdash"|"setmatrix"|"concat"|"shfill"|"token"=>self.vm.read(get(0)?)?,
             "getinterval"=>self.vm.read(get(2)?)?,
             "putinterval"=>{self.vm.write(get(2)?)?;self.vm.read(get(0)?)?;},
             "forall"=>self.vm.read(get(1)?)?,
@@ -1107,13 +1217,11 @@ impl Interpreter {
                         return Ok(());
                     }
                 }
-                let units = self
-                    .fonts
-                    .get(&name)
-                    .ok_or_else(|| format!("invalidfont: installed font {name} is unavailable"))?
-                    .units;
+                let resolved = self.resolve_font(&name)?;
+                let units = self.fonts[&resolved].units;
                 let mut dict = BTreeMap::new();
-                dict.insert("FontName".into(), Value::Name(name));
+                dict.insert("FontName".into(), Value::Name(resolved.clone()));
+                dict.insert("FontType".into(), Value::Number(1.));
                 dict.insert(
                     "FontMatrix".into(),
                     Value::Array(Rc::new(RefCell::new(
@@ -1123,7 +1231,22 @@ impl Interpreter {
                             .collect(),
                     )).into()),
                 );
+                if !matches!(resolved.as_str(), "Symbol" | "ZapfDingbats") {
+                    if let Some(enc) = self.system.borrow().get("StandardEncoding").cloned() {
+                        dict.insert("Encoding".into(), enc);
+                    }
+                }
                 self.stack.push(Value::Dict(Rc::new(RefCell::new(dict))));
+            }
+            "selectfont" => {
+                let scale = self.pop()?;
+                let key = self.pop()?;
+                self.stack.push(key);
+                self.operator("findfont")?;
+                let is_matrix = matches!(scale, Value::Array(_) | Value::Proc(_));
+                self.stack.push(scale);
+                self.operator(if is_matrix { "makefont" } else { "scalefont" })?;
+                self.operator("setfont")?;
             }
             "scalefont" | "makefont" => {
                 let scale = if op == "scalefont" {
@@ -1165,11 +1288,10 @@ impl Interpreter {
                     return Err("typecheck: definefont".into());
                 };
                 let name = self.pop()?.name()?;
-                self.user
-                    .borrow_mut()
-                    .entry("FontDirectory".into())
-                    .or_insert_with(|| Value::Dict(Rc::new(RefCell::new(BTreeMap::new()))));
-                let Value::Dict(directory) = self.lookup("FontDirectory").unwrap() else {
+                let Value::Dict(directory) = self
+                    .lookup("FontDirectory")
+                    .ok_or("invalidfont: FontDirectory")?
+                else {
                     return Err("invalidfont: FontDirectory".into());
                 };
                 directory
@@ -2202,6 +2324,68 @@ impl Interpreter {
             "currentpagedevice" => self
                 .stack
                 .push(Value::Dict(Rc::new(RefCell::new(BTreeMap::new())))),
+            "token" => {
+                match self.pop()? {
+                    Value::String(s) => {
+                        s.read()?;
+                        let (pos, len, found) = {
+                            let bytes = s.borrow();
+                            let mut reader = Reader { bytes: &bytes, pos: 0, one: true };
+                            let mut values = reader.values(None)?;
+                            (reader.pos, bytes.len(), values.pop())
+                        };
+                        if let Some(tok) = found {
+                            self.stack.push(Value::String(s.interval(pos, len - pos)?));
+                            self.stack.push(tok);
+                            self.stack.push(Value::Bool(true));
+                        } else {
+                            self.stack.push(Value::Bool(false));
+                        }
+                    }
+                    Value::File(file) => {
+                        self.materialize_file(&file)?;
+                        let found = {
+                            let mut f = file.borrow_mut();
+                            let pos = f.1;
+                            let mut reader = Reader { bytes: &f.0, pos, one: true };
+                            let mut values = reader.values_delim(None)?;
+                            f.1 = reader.pos;
+                            values.pop()
+                        };
+                        if let Some(tok) = found {
+                            self.stack.push(tok);
+                            self.stack.push(Value::Bool(true));
+                        } else {
+                            self.stack.push(Value::Bool(false));
+                        }
+                    }
+                    _ => return Err("typecheck: token".into()),
+                }
+            }
+            "makepattern" => {
+                let matrix = self.pop()?;
+                Self::matrix_value(&matrix)?;
+                let Value::Dict(dict) = self.pop()? else {
+                    return Err("typecheck: makepattern".into());
+                };
+                let mut cloned = dict.borrow().clone();
+                cloned.insert("Implementation".into(), matrix);
+                self.stack.push(Value::Dict(Rc::new(RefCell::new(cloned))));
+            }
+            "setpattern" => {
+                let Value::Dict(pattern) = self.pop()? else {
+                    return Err("typecheck: setpattern".into());
+                };
+                let paint_type = pattern
+                    .borrow()
+                    .get("PaintType")
+                    .and_then(|v| v.number().ok())
+                    .unwrap_or(1.) as i32;
+                if paint_type == 2 {
+                    let values = self.nums(self.graphics.image_components)?;
+                    self.set_selected_color(values)?;
+                }
+            }
             "shfill" => self.shade()?,
             _ if images::recognizes(op) => self.image_operator(op)?,
             _ => return Err(format!("unsupported operator {op}")),
@@ -2328,5 +2512,21 @@ mod tests {
         assert!(matches!(&tokens[2], Value::Word(w) if w == "-inf"));
         assert!(matches!(&tokens[3], Value::Word(w) if w == "infinity"));
         assert!(matches!(&tokens[4], Value::Number(n) if (*n - 255.).abs() < 1e-12));
+    }
+    #[test]
+    fn font_directory_encodings_and_patterns_are_available() {
+        let mut i = Interpreter::new();
+        i.budget = 10_000;
+        i.execute_bytes(
+            b"FontDirectory type /dicttype eq \
+              StandardEncoding length 256 eq and \
+              ISOLatin1Encoding 45 get /minus eq and \
+              StandardEncoding 45 get /hyphen eq and \
+              /Pattern setcolorspace \
+              << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /PaintProc {} >> \
+              matrix makepattern setpattern",
+        )
+        .unwrap();
+        assert!(i.pop().unwrap().boolean().unwrap());
     }
 }

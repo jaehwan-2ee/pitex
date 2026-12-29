@@ -16,6 +16,7 @@ pub fn recognizes(op: &str) -> bool {
             | "read"
             | "readstring"
             | "readhexstring"
+            | "readline"
             | "closefile"
             | "bytesavailable"
             | "resetfile"
@@ -37,6 +38,17 @@ fn bytes(value: &Value) -> Result<Vec<u8>, String> {
         }
         _ => Err("typecheck: image source".into()),
     }
+}
+fn is_supported_filter(name: &str) -> bool {
+    matches!(
+        name,
+        "ASCIIHexDecode"
+            | "ASCII85Decode"
+            | "RunLengthDecode"
+            | "FlateDecode"
+            | "DCTDecode"
+            | "LZWDecode"
+    )
 }
 fn decode(input: &[u8], name: &str) -> Result<(Vec<u8>, usize), String> {
     decode_parameters(input, name, &BTreeMap::new())
@@ -575,9 +587,37 @@ impl Interpreter {
             ),
         ))
     }
+    pub(super) fn materialize_file(&mut self, file: &File) -> Result<(), String> {
+        let key = Rc::as_ptr(&file.data) as usize;
+        let Some(pending) = self.pending_filters.remove(&key) else {
+            return Ok(());
+        };
+        if !pending.target.ptr_eq(&Rc::downgrade(&file.data)) {
+            return Ok(());
+        }
+        if let Value::File(src_file) = &pending.source {
+            self.materialize_file(src_file)?;
+        }
+        let (input, start) = match &pending.source {
+            Value::File(src_file) => {
+                let f = src_file.borrow();
+                (f.0[f.1..].to_vec(), f.1)
+            }
+            Value::String(s) => (s.borrow().to_vec(), 0),
+            _ => return Err("typecheck: filter source".into()),
+        };
+        let (data, used) = decode_parameters(&input, &pending.name, &pending.parameters)?;
+        let data = undo_predictor(data, &pending.parameters)?;
+        if let Value::File(src_file) = pending.source {
+            src_file.borrow_mut().1 = start + used;
+        }
+        *file.borrow_mut() = (data, 0);
+        Ok(())
+    }
     fn image_source(&mut self, value: &Value, length: usize) -> Result<Vec<u8>, String> {
         if let Value::File(file) = value {
             self.vm.read(value)?;
+            self.materialize_file(file)?;
             let mut file = file.borrow_mut();
             let end = file.1.checked_add(length).ok_or("limitcheck: image")?;
             let result = file
@@ -838,8 +878,12 @@ impl Interpreter {
     pub(super) fn image_operator(&mut self, op: &str) -> Result<(), String> {
         match op {
             "setcolor" => {
-                let values = self.nums(self.graphics.image_components)?;
-                self.set_selected_color(values)?;
+                if matches!(self.stack.last(), Some(Value::Dict(_))) {
+                    self.operator("setpattern")?;
+                } else {
+                    let values = self.nums(self.graphics.image_components)?;
+                    self.set_selected_color(values)?;
+                }
             }
             "currentcolor" => {
                 for value in self.graphics.color_values.clone() {
@@ -853,7 +897,27 @@ impl Interpreter {
             )),
             "setcolorspace" => {
                 let value = self.pop()?;
-                self.select_space(value)?;
+                let pattern_base = match &value {
+                    Value::Name(n) | Value::Word(n) if n == "Pattern" => Some(None),
+                    Value::Array(a) => {
+                        a.read()?;
+                        let items = a.borrow();
+                        if items.first().and_then(|v| v.name().ok()).as_deref() == Some("Pattern") {
+                            Some(items.get(1).cloned())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(base) = pattern_base {
+                    if let Some(base) = base {
+                        self.select_space(base)?;
+                    }
+                    self.graphics.color_definition = value;
+                } else {
+                    self.select_space(value)?;
+                }
             }
             "currentcolorspace" => {
                 let value = match &self.graphics.color_definition {
@@ -876,27 +940,40 @@ impl Interpreter {
                 };
                 let source = self.pop()?;
                 self.vm.read(&source)?;
-                let (input, start) = match &source {
-                    Value::File(file) => {
-                        let f = file.borrow();
-                        (f.0[f.1..].to_vec(), f.1)
-                    }
-                    Value::String(s) => (s.borrow().to_vec(), 0),
-                    _ => return Err("typecheck: filter source".into()),
-                };
-                let (data, used) = decode_parameters(&input, &name, &parameters)?;
-                let data = undo_predictor(data, &parameters)?;
-                if let Value::File(file) = source {
-                    file.borrow_mut().1 = start + used;
+                if !is_supported_filter(&name) {
+                    return Err(format!("undefined: filter {name}"));
                 }
-                self.stack
-                    .push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
+                match &source {
+                    Value::File(_) => {
+                        let file: File = Rc::new(RefCell::new((Vec::new(), 0))).into();
+                        let key = Rc::as_ptr(&file.data) as usize;
+                        self.pending_filters.insert(
+                            key,
+                            PendingFilter {
+                                target: Rc::downgrade(&file.data),
+                                source,
+                                name,
+                                parameters,
+                            },
+                        );
+                        self.stack.push(Value::File(file));
+                    }
+                    Value::String(s) => {
+                        let input = s.borrow().to_vec();
+                        let (data, _) = decode_parameters(&input, &name, &parameters)?;
+                        let data = undo_predictor(data, &parameters)?;
+                        self.stack
+                            .push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
+                    }
+                    _ => return Err("typecheck: filter source".into()),
+                }
             }
             "read" => {
                 let Value::File(file) = self.pop()? else {
                     return Err("typecheck: read".into());
                 };
                 self.vm.read(&Value::File(file.clone()))?;
+                self.materialize_file(&file)?;
                 let mut file = file.borrow_mut();
                 let value = file.0.get(file.1).copied();
                 if let Some(value) = value {
@@ -914,6 +991,7 @@ impl Interpreter {
                 };
                 target.write()?;
                 self.vm.read(&Value::File(file.clone()))?;
+                self.materialize_file(&file)?;
                 let length = target.borrow().len();
                 let mut data = Vec::new();
                 let mut file = file.borrow_mut();
@@ -948,6 +1026,45 @@ impl Interpreter {
                 });
                 self.stack.push(Value::Bool(complete));
             }
+            "readline" => {
+                let Value::String(target) = self.pop()? else {
+                    return Err("typecheck: readline".into());
+                };
+                let Value::File(file) = self.pop()? else {
+                    return Err("typecheck: readline file".into());
+                };
+                target.write()?;
+                self.vm.read(&Value::File(file.clone()))?;
+                self.materialize_file(&file)?;
+                let capacity = target.borrow().len();
+                let mut line = Vec::new();
+                let mut found_eol = false;
+                {
+                    let mut f = file.borrow_mut();
+                    while f.1 < f.0.len() {
+                        let b = f.0[f.1];
+                        f.1 += 1;
+                        if b == b'\n' {
+                            found_eol = true;
+                            break;
+                        }
+                        if b == b'\r' {
+                            if f.0.get(f.1) == Some(&b'\n') {
+                                f.1 += 1;
+                            }
+                            found_eol = true;
+                            break;
+                        }
+                        if line.len() == capacity {
+                            return Err("rangecheck: readline".into());
+                        }
+                        line.push(b);
+                    }
+                }
+                target.borrow_mut()[..line.len()].copy_from_slice(&line);
+                self.stack.push(Value::String(target.interval(0, line.len())?));
+                self.stack.push(Value::Bool(found_eol));
+            }
             "closefile" | "bytesavailable" | "resetfile" | "fileposition" | "setfileposition" => {
                 let position = if op == "setfileposition" {
                     Some(self.num()? as usize)
@@ -957,6 +1074,11 @@ impl Interpreter {
                 let Value::File(file) = self.pop()? else {
                     return Err("typecheck: file".into());
                 };
+                if op == "closefile" {
+                    self.pending_filters.remove(&(Rc::as_ptr(&file.data) as usize));
+                } else {
+                    self.materialize_file(&file)?;
+                }
                 let mut file = file.borrow_mut();
                 match op {
                     "closefile" => file.1 = file.0.len(),
@@ -1143,5 +1265,29 @@ mod regression_tests {
             |_| None,
         )
         .unwrap();
+    }
+    #[test]
+    fn lazy_currentfile_filter_and_readline_token_work() {
+        let mut i = Interpreter::new();
+        let eps = concat!(
+            "pst: gsave 60 60 scale /DeviceGray setcolorspace\n",
+            "<< /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 ",
+            "/ImageMatrix [2 0 0 -2 0 2] /Decode [0 1] ",
+            "/DataSource currentfile /ASCII85Decode filter >> image\n",
+            "!'l(U~>\n",
+            "grestore\n",
+        );
+        let out = i.special(eps, 0., 0., |_| None).unwrap().unwrap();
+        assert!(out.contains("ID\n004080C8>"), "{out}");
+
+        let mut i = Interpreter::new();
+        let rl = concat!(
+            "pst: /line 80 string def currentfile line readline\n",
+            "30 20\n",
+            "pop token pop exch token pop exch pop 10 10 4 2 roll rectfill\n",
+        );
+        let out = i.special(rl, 0., 0., |_| None).unwrap().unwrap();
+        assert!(out.contains("10.000000 10.000000 m"), "{out}");
+        assert!(out.contains("40.000000 30.000000 l"), "{out}");
     }
 }

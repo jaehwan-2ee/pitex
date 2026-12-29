@@ -197,7 +197,10 @@ pub(super) struct List {
     pub locale: String,
     pub name_template: String,
     pub unique_template: String,
+    pub alpha_name_template: String,
+    pub label_prefix: String,
     pub section: String,
+    pub filters: Vec<(String, String)>,
 }
 impl List {
     /// The list of \printbiblist{shorthand}. biblatex 3 names it in a list of type "list".
@@ -278,16 +281,48 @@ pub(super) fn read(
                     locale: node.attr("sortlocale").into(),
                     name_template: node.attr("sortingnamekeytemplatename").into(),
                     unique_template: node.attr("uniquenametemplatename").into(),
+                    alpha_name_template: node.attr("labelalphanametemplatename").into(),
+                    label_prefix: node.attr("labelprefix").into(),
                     section: node.attr("section").into(),
+                    filters: node
+                        .children("filter")
+                        .map(|f| (f.attr("type").into(), f.text.trim().into()))
+                        .collect(),
                 });
             }
             let global = sections
                 .get("0")
                 .map(|s| s.resources.clone())
                 .unwrap_or_default();
+            let sorting = option(&root, "biblatex", "sortingtemplatename", None);
+            let six_parts = sections
+                .values()
+                .flat_map(|s| &s.lists)
+                .any(|list| list.name.matches('/').count() >= 5);
             for section in sections.values_mut() {
                 if section.resources.is_empty() {
                     section.resources = global.clone();
+                }
+                let Some(sorting) = &sorting else { continue };
+                let name = format!(
+                    "{sorting}/global//global/global{}",
+                    if six_parts { "/global" } else { "" }
+                );
+                if !section
+                    .lists
+                    .iter()
+                    .any(|list| list.kind == "entry" && list.name == name)
+                {
+                    section.lists.push(List {
+                        name,
+                        sorting: sorting.clone(),
+                        kind: "entry".into(),
+                        name_template: "global".into(),
+                        unique_template: "global".into(),
+                        alpha_name_template: "global".into(),
+                        section: section.number.clone(),
+                        ..List::default()
+                    });
                 }
             }
             let mut sections = sections.into_values().collect::<Vec<_>>();
@@ -364,6 +399,202 @@ fn read_aux(
     text.push_str(&source[start..]);
     text.push('\n');
 }
+pub(super) struct DataModel {
+    pub name_fields: Vec<String>,
+    pub all_name_fields: BTreeSet<String>,
+    pub list_fields: BTreeSet<String>,
+    pub range_fields: BTreeSet<String>,
+    pub verbatim_fields: BTreeSet<String>,
+}
+
+/// Field classifications from `<bcf:datamodel>`, seeded with standard biblatex fields.
+pub(super) fn data_model(root: &Xml) -> DataModel {
+    let mut name_fields: Vec<String> = super::NAME_FIELDS
+        .iter()
+        .filter(|&&f| f != "sortname")
+        .map(|&f| f.to_string())
+        .collect();
+    let mut all_name_fields: BTreeSet<String> =
+        super::NAME_FIELDS.iter().map(|&f| f.to_string()).collect();
+    let mut list_fields: BTreeSet<String> = [
+        "publisher",
+        "location",
+        "institution",
+        "organization",
+        "language",
+        "origlanguage",
+        "origlocation",
+        "origpublisher",
+        "lista",
+        "listb",
+        "listc",
+        "listd",
+        "liste",
+        "listf",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut range_fields: BTreeSet<String> = BTreeSet::from(["pages".to_string()]);
+    let mut verbatim_fields: BTreeSet<String> = super::VERBATIM_FIELDS
+        .iter()
+        .map(|&f| f.to_string())
+        .collect();
+    if let Some(fields) = root.child("datamodel").and_then(|m| m.child("fields")) {
+        for field in fields.children("field") {
+            let name = field.text.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let fieldtype = field.attr("fieldtype");
+            let datatype = field.attr("datatype");
+            let skip_output = field.attr("skip_output") == "true";
+            if fieldtype == "list" && datatype == "name" {
+                all_name_fields.insert(name.into());
+                if !skip_output && !name_fields.iter().any(|existing| existing == name) {
+                    name_fields.push(name.into());
+                }
+            } else if fieldtype == "list" {
+                list_fields.insert(name.into());
+            } else if datatype == "range" {
+                range_fields.insert(name.into());
+            } else if matches!(datatype, "verbatim" | "uri") {
+                verbatim_fields.insert(name.into());
+            }
+        }
+    }
+    DataModel {
+        name_fields,
+        all_name_fields,
+        list_fields,
+        range_fields,
+        verbatim_fields,
+    }
+}
+
+fn is_name_field(root: &Xml, field: &str) -> bool {
+    super::NAME_FIELDS.contains(&field)
+        || root
+            .child("datamodel")
+            .and_then(|m| m.child("fields"))
+            .is_some_and(|fields| {
+                fields.children("field").any(|node| {
+                    node.attr("fieldtype") == "list"
+                        && node.attr("datatype") == "name"
+                        && node.text.trim() == field
+                })
+            })
+}
+
+pub(super) struct InheritTarget {
+    pub field: String,
+    pub override_target: bool,
+}
+
+fn pair_specificity(pair: &Xml, parent: &str, child: &str) -> Option<u8> {
+    let source = pair.attr("source");
+    let target = pair.attr("target");
+    let source_match = source == "*" || source == parent;
+    let target_match = target == "*" || target == child;
+    if !source_match || !target_match {
+        return None;
+    }
+    Some(u8::from(source != "*") + u8::from(target != "*"))
+}
+
+/// Crossref inheritance targets from `<bcf:inheritance>`, or `None` when absent.
+pub(super) fn inherited_fields(
+    root: &Xml,
+    parent: &str,
+    child: &str,
+    field: &str,
+) -> Option<Vec<InheritTarget>> {
+    let inheritance = root.child("inheritance")?;
+    let mut inherit_all = true;
+    let mut default_override = false;
+    if let Some(defaults) = inheritance.child("defaults") {
+        if !defaults.attr("inherit_all").is_empty() {
+            inherit_all = boolean(Some(defaults.attr("inherit_all").into()), true);
+        }
+        if !defaults.attr("override_target").is_empty() {
+            default_override = boolean(Some(defaults.attr("override_target").into()), false);
+        }
+        let mut best_spec = None;
+        for pair in defaults.children("type_pair") {
+            let Some(spec) = pair_specificity(pair, parent, child) else {
+                continue;
+            };
+            if best_spec.is_none_or(|best| spec >= best) {
+                best_spec = Some(spec);
+                if !pair.attr("inherit_all").is_empty() {
+                    inherit_all = boolean(Some(pair.attr("inherit_all").into()), inherit_all);
+                }
+                if !pair.attr("override_target").is_empty() {
+                    default_override =
+                        boolean(Some(pair.attr("override_target").into()), default_override);
+                }
+            }
+        }
+    }
+    let mut matched: Option<(u8, Vec<InheritTarget>)> = None;
+    for inherit in inheritance.children("inherit") {
+        let Some(spec) = inherit
+            .children("type_pair")
+            .filter_map(|pair| pair_specificity(pair, parent, child))
+            .max()
+        else {
+            continue;
+        };
+        let rules: Vec<&Xml> = inherit
+            .children("field")
+            .filter(|f| f.attr("source") == field)
+            .collect();
+        if rules.is_empty() {
+            continue;
+        }
+        let block_override = if inherit.attr("override_target").is_empty() {
+            default_override
+        } else {
+            boolean(Some(inherit.attr("override_target").into()), default_override)
+        };
+        let targets = if rules.iter().any(|r| r.attr("skip") == "true") {
+            Vec::new()
+        } else {
+            rules
+                .into_iter()
+                .filter_map(|r| {
+                    let target = r.attr("target");
+                    if target.is_empty() {
+                        return None;
+                    }
+                    let override_target = if r.attr("override_target").is_empty() {
+                        block_override
+                    } else {
+                        boolean(Some(r.attr("override_target").into()), block_override)
+                    };
+                    Some(InheritTarget {
+                        field: target.into(),
+                        override_target,
+                    })
+                })
+                .collect()
+        };
+        if matched.as_ref().is_none_or(|(best, _)| spec >= *best) {
+            matched = Some((spec, targets));
+        }
+    }
+    if let Some((_, targets)) = matched {
+        Some(targets)
+    } else if inherit_all {
+        Some(vec![InheritTarget {
+            field: field.into(),
+            override_target: default_override,
+        }])
+    } else {
+        Some(Vec::new())
+    }
+}
+
 /// Text in composed form (NFC), or None without ICU.
 pub(super) fn compose(text: &str) -> Option<String> {
     bibliography_icu::normalize(text, true).ok()
@@ -571,10 +802,15 @@ fn bare(text: &str) -> String {
     text.chars().filter(|c| !matches!(c, '{' | '}' | '~' | '.' | ' ')).collect()
 }
 fn name_text(name: &super::Name) -> String {
-    NAME_PARTS.map(|part_name| bare(part(name, part_name))).join(",")
+    let raw = NAME_PARTS.map(|part_name| bare(part(name, part_name))).concat();
+    if raw.is_ascii() {
+        raw
+    } else {
+        compose(&raw).unwrap_or(raw)
+    }
 }
 pub(super) fn name_hash(name: &super::Name) -> String {
-    super::stable_hash(&name_text(name))
+    super::md5(&name_text(name))
 }
 /// How many names of a list biblatex shows where max<kind>names and
 /// min<kind>names apply.
@@ -595,11 +831,11 @@ fn visible(count: usize, kind: &str, unique_list: Option<usize>, entry: &Entry, 
 pub(super) fn list_hash(list: &super::NameList, kind: &str, unique_list: Option<usize>, entry: &Entry, root: &Xml) -> String {
     let count = list.names.len();
     let shown = if kind == "full" { count } else { visible(count, kind, unique_list, entry, root) };
-    let mut text = list.names[..shown].iter().map(name_text).collect::<Vec<_>>().join(";");
+    let mut text = list.names[..shown].iter().map(name_text).collect::<String>();
     if (shown < count || list.others) && (kind == "full" || !flag(root, "nohashothers", entry, false)) {
         text.push('+');
     }
-    super::stable_hash(&text)
+    super::md5(&text)
 }
 fn label_names(entry: &Entry, field: &str, root: &Xml, list: Option<&List>, unique_name: &str) -> Vec<LabelName> {
     let wanted = entry_options(entry, root)
@@ -902,8 +1138,8 @@ pub(super) fn labels(
             }
         }
         if !skip && flag(root, "labelalpha", entry, true) {
-            label.alpha = Some(alpha_label(entry, root, "alphaothers", warnings)).filter(|alpha| !alpha.is_empty());
-            label.sort_alpha = alpha_label(entry, root, "sortalphaothers", warnings);
+            label.alpha = Some(alpha_label(entry, root, list, "alphaothers", warnings)).filter(|alpha| !alpha.is_empty());
+            label.sort_alpha = alpha_label(entry, root, list, "sortalphaothers", warnings);
         }
         if !skip && flag(root, "labeldateparts", entry, true) {
             extradate(entry, root, label);
@@ -1071,7 +1307,7 @@ fn sort_text(text: &str) -> String {
 /// Text without what \DeclareNosort leaves out of the order. Undeclared, that
 /// is the article of a name such as al-Khalili and an ayn.
 fn without_nosort(text: &str, field: &str, root: &Xml) -> String {
-    let is_name = super::NAME_FIELDS.contains(&field);
+    let is_name = is_name_field(root, field);
     let Some(rules) = root.child("nosorts") else {
         return if is_name { super::without_article(text, u8::is_ascii_alphabetic) } else { text.into() };
     };
@@ -1107,10 +1343,11 @@ fn decompose(text: String) -> String {
 /// The longest value of each name part; shorter ones are padded to it, so that
 /// "Smith, Zoe" sorts before "Smith Jones, Al".
 type PartWidths = BTreeMap<(&'static str, bool), usize>;
-fn part_widths(entries: &[Entry]) -> PartWidths {
+fn part_widths(entries: &[Entry], root: &Xml) -> PartWidths {
+    let model = data_model(root);
     let mut widths = PartWidths::new();
     for entry in entries {
-        for field in super::NAME_FIELDS {
+        for field in &model.all_name_fields {
             for name in super::name_list(super::field(entry, field)).names {
                 for part_name in NAME_PARTS {
                     let text = part(&name, part_name);
@@ -1293,7 +1530,7 @@ pub(super) fn sort(
             }
         }
     }
-    let widths = part_widths(entries);
+    let widths = part_widths(entries, root);
     // Biber compares numbers as numbers, with anything else after them.
     let numeric = root
         .child("datamodel")
@@ -1322,12 +1559,14 @@ pub(super) fn sort(
                     };
                     let candidate = if item.attr("literal") == "1" {
                         field.into()
-                    } else if super::NAME_FIELDS.contains(&field) {
+                    } else if is_name_field(root, field) {
                         if super::field(entry, field).is_empty() || !flag(root, &format!("use{field}"), entry, true) {
                             String::new()
                         } else {
                             sort_names(entry, field, root, list, label, &widths)
                         }
+                    } else if field == "entrykey" {
+                        entry.key.clone()
                     } else if field == "labelalpha" {
                         label.sort_alpha.clone()
                     } else if field == "citeorder" || field == "intciteorder" {
@@ -1847,7 +2086,13 @@ pub(super) fn label_text(text: &str) -> String {
 }
 /// The alphabetic label of an entry. `others` names the option with the mark of
 /// a cut list: alphaothers in the label, sortalphaothers in its sorting form.
-pub(super) fn alpha_label(entry: &Entry, root: &Xml, others: &str, warnings: &mut Vec<String>) -> String {
+pub(super) fn alpha_label(
+    entry: &Entry,
+    root: &Xml,
+    list: Option<&List>,
+    others: &str,
+    warnings: &mut Vec<String>,
+) -> String {
     let Some(template) = root
         .children("labelalphatemplate")
         .find(|n| n.attr("type") == "global")
@@ -1904,16 +2149,67 @@ pub(super) fn alpha_label(entry: &Entry, root: &Xml, others: &str, warnings: &mu
                 field.into()
             } else if field == "labelname" {
                 let entry_useprefix = flag(root, "useprefix", entry, false);
+                let wanted_name_template = entry_options(entry, root)
+                    .remove("labelalphanametemplatename")
+                    .or_else(|| list.map(|l| l.alpha_name_template.clone()))
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "global".into());
+                let name_template = root
+                    .children("labelalphanametemplate")
+                    .find(|n| n.attr("name") == wanted_name_template)
+                    .or_else(|| {
+                        root.children("labelalphanametemplate")
+                            .find(|n| n.attr("name") == "global")
+                    });
                 authors
                     .iter()
                     .map(|name| {
                         let useprefix = name.useprefix.unwrap_or(entry_useprefix);
-                        let prefix = label_text(&name.prefix)
-                            .split([' ', '-'])
-                            .filter(|_| useprefix)
-                            .filter_map(|word| word.chars().next())
-                            .collect::<String>();
-                        format!("{prefix}{}", substring(&label_text(&name.family), part))
+                        if let Some(tmpl) = name_template {
+                            let mut nameparts = tmpl.children("namepart").collect::<Vec<_>>();
+                            nameparts.sort_by_key(|np| np.attr("order").parse::<usize>().unwrap_or(0));
+                            let mut built = String::new();
+                            for np in nameparts {
+                                let part_name = np.text.trim();
+                                let use_attr = np.attr("use");
+                                if !use_attr.is_empty() {
+                                    let active = if part_name == "prefix" {
+                                        useprefix
+                                    } else {
+                                        flag(root, &format!("use{part_name}"), entry, true)
+                                    };
+                                    if (use_attr == "1") != active {
+                                        continue;
+                                    }
+                                }
+                                let text = label_text(super::bibliography_control::part(name, part_name));
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                let spec = if !np.attr("substring_width").is_empty()
+                                    || !np.attr("substring_side").is_empty()
+                                {
+                                    np
+                                } else {
+                                    part
+                                };
+                                if np.attr("substring_compound") == "1" {
+                                    for word in text.split([' ', '-']).filter(|w| !w.is_empty()) {
+                                        built.push_str(&substring(word, spec));
+                                    }
+                                } else {
+                                    built.push_str(&substring(&text, spec));
+                                }
+                            }
+                            built
+                        } else {
+                            let prefix = label_text(&name.prefix)
+                                .split([' ', '-'])
+                                .filter(|_| useprefix)
+                                .filter_map(|word| word.chars().next())
+                                .collect::<String>();
+                            format!("{prefix}{}", substring(&label_text(&name.family), part))
+                        }
                     })
                     .collect::<String>()
                     + &others
