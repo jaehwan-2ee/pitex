@@ -37,6 +37,12 @@ pub const VERBATIM_ENVIRONMENTS: &[&str] = &[
     "tcbverbatimwrite",
     "luacode",
     "luacode*",
+    "boxedverbatim",
+    "verbatimtab",
+    "spverbatim",
+    "LTXexample",
+    "codehigh",
+    "demohigh",
 ];
 
 /// How an inline literal command reads a `{`-delimited argument.
@@ -657,5 +663,28 @@ z = 5 % 6
         // Non-declaration commands reject immediately without scanning long lines.
         let long = "\\emph{x} ".repeat(2000);
         assert_eq!(verbatim_declaration(&long, 0), None);
+    }
+
+    #[test]
+    fn r19_package_verbatim_environments_preserve_percent_without_matching_listing_float() {
+        for env in [
+            "boxedverbatim",
+            "verbatimtab",
+            "spverbatim",
+            "LTXexample",
+            "codehigh",
+            "demohigh",
+        ] {
+            let mut scan = TexCommentScan::default();
+            assert_eq!(scan.comment_start(&format!("\\begin{{{env}}}")), None);
+            assert_eq!(scan.comment_start("x = 10 % 3"), None, "{env}");
+            assert_eq!(scan.comment_start("% whole line"), None, "{env}");
+            assert_eq!(scan.comment_start(&format!("\\end{{{env}}}")), None);
+            assert_eq!(scan.comment_start("% real comment"), Some(0), "{env}");
+        }
+        // `listing` is a float environment whose body contains normal TeX comments.
+        let mut scan = TexCommentScan::default();
+        assert_eq!(scan.comment_start("\\begin{listing}"), None);
+        assert_eq!(scan.comment_start("% real comment inside float"), Some(0));
     }
 }
