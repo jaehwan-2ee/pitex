@@ -6463,19 +6463,12 @@ impl WorkspaceModel {
                     .is_some_and(|u| Some(u) == active_url)
         });
         if let Some(current) = current {
-            let end = self
-                .document_snapshot
-                .as_ref()
-                .map(|s| document_end_position(&s.text));
+            let text = self.document_snapshot.as_ref().map(|s| s.text.as_str());
             let here_at = |issue: &&&BuildIssueRecord| {
                 let pos = at(issue);
-                match end {
-                    Some((last_line, last_col))
-                        if pos.0 > last_line || (pos.0 == last_line && pos.1 > last_col) =>
-                    {
-                        (last_line, last_col)
-                    }
-                    _ => pos,
+                match text {
+                    Some(text) => clamped_issue_position(text, pos),
+                    None => pos,
                 }
             };
             let here = issues.iter().filter(|i| i.file.as_deref() == files[current]);
@@ -10854,13 +10847,21 @@ impl WorkspaceModel {
 
 // ─── Free helpers ────────────────────────────────────────────────────────────
 
-/// 1-based `(line, char_column)` where `jump_to` places the caret for any line
-/// past the end of `text` (matching `line_col_to_utf16`).
-fn document_end_position(text: &str) -> (i64, i64) {
+/// 1-based `(line, char_column)` where `jump_to` places the caret for `pos`
+/// inside `text` (matching `line_col_to_utf16`), clamping both lines past EOF
+/// and columns past a shortened line's length.
+fn clamped_issue_position(text: &str, pos: (i64, i64)) -> (i64, i64) {
+    if pos.0 <= 0 {
+        return pos;
+    }
     let mut lines = 0i64;
     let mut last = None;
     for (start, content_end, end) in tex_domain::line_end::lines_with_breaks(text) {
         lines += 1;
+        if lines == pos.0 {
+            let len = text[start..content_end].chars().count() as i64;
+            return (lines, pos.1.clamp(0, len));
+        }
         last = Some((start, content_end, end));
     }
     match last {
@@ -14296,6 +14297,21 @@ mod wave2a_fixes {
         // Once caret lands at EOF (5, 0), Next Issue must advance to one.tex instead of looping.
         let second = model.step_issue((5, 0), true).unwrap();
         assert_eq!(second.file.as_deref(), Some("one.tex"));
+
+        // An interior line whose column exceeds the shortened line length also advances cleanly.
+        model.build_issues.insert(
+            0,
+            build_core::BuildIssueRecord {
+                sequence: 0,
+                severity: build_core::BuildIssueSeverity::Error,
+                message: "stale column".into(),
+                file: Some("main.tex".into()),
+                line: Some(2),
+                column: Some(50),
+            },
+        );
+        let at_line2_end = model.step_issue((2, 6), true).unwrap();
+        assert_eq!(at_line2_end.line, Some(15));
         let _ = std::fs::remove_dir_all(&root);
     }
 

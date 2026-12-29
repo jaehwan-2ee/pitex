@@ -921,8 +921,10 @@ impl Session {
         ];
         let mut found = BTreeMap::new();
         let mut values = Vec::new();
+        let mut keep = false;
         for line in self.bibliography_aux().split_inclusive(|&byte| byte == b'\n') {
             if let Some(rest) = line.strip_prefix(b"\\@writefile{") {
+                keep = false;
                 let extension = rest.split(|&byte| byte == b'}').next().unwrap_or_default();
                 if let Ok(extension) = std::str::from_utf8(extension) {
                     if !extension.is_empty()
@@ -935,7 +937,12 @@ impl Session {
                         );
                     }
                 }
-            } else if line.starts_with(b"\\") && !KNOWN.iter().any(|known| line.starts_with(known)) {
+            } else if line.starts_with(b"\\") {
+                keep = !KNOWN.iter().any(|known| line.starts_with(known));
+                if keep {
+                    values.extend_from_slice(line);
+                }
+            } else if keep {
                 values.extend_from_slice(line);
             }
         }
@@ -1775,6 +1782,54 @@ mod tests {
             "\\relax \n\\@writefile{lol}{\\contentsline {lstlisting}{Quicksort}{1}{}}\n\\newlabel{eq}{{1}{1}}\n\\bibcite{a}{1}\n",
         )
         .unwrap();
+        assert_ne!(before, session.contents_lists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn contents_lists_retains_indented_continuations_of_kept_aux_commands() {
+        let (base, _root, session) = test_session("r19w02-longtable-cont");
+        std::fs::create_dir_all(&session.build).unwrap();
+
+        let aux_v1 = concat!(
+            "\\relax \n",
+            "\\@writefile{toc}{\\contentsline {section}{Intro}\n",
+            "    {1}{}}\n",
+            "\\gdef \\LT@i {\\LT@entry \n",
+            "    {1}{17.00003pt}\\LT@entry \n",
+            "    {1}{17.55559pt}}\n",
+            "\\gdef \\@abspage@last{1}\n",
+            "    ignored-known-continuation\n",
+        );
+        std::fs::write(session.artifact("aux"), aux_v1).unwrap();
+        let before = session.contents_lists();
+
+        // Changing continuation lines under `\@writefile` or `KNOWN` does not trigger a rerun.
+        let aux_same = concat!(
+            "\\relax \n",
+            "\\@writefile{toc}{\\contentsline {section}{Intro}\n",
+            "    {99}{}}\n",
+            "\\gdef \\LT@i {\\LT@entry \n",
+            "    {1}{17.00003pt}\\LT@entry \n",
+            "    {1}{17.55559pt}}\n",
+            "\\gdef \\@abspage@last{2}\n",
+            "    different-known-continuation\n",
+        );
+        std::fs::write(session.artifact("aux"), aux_same).unwrap();
+        assert_eq!(before, session.contents_lists());
+
+        // Widening a `longtable` column updates only indented continuation lines -> must differ.
+        let aux_wider = concat!(
+            "\\relax \n",
+            "\\@writefile{toc}{\\contentsline {section}{Intro}\n",
+            "    {99}{}}\n",
+            "\\gdef \\LT@i {\\LT@entry \n",
+            "    {1}{146.4725pt}\\LT@entry \n",
+            "    {1}{17.55559pt}}\n",
+            "\\gdef \\@abspage@last{2}\n",
+        );
+        std::fs::write(session.artifact("aux"), aux_wider).unwrap();
         assert_ne!(before, session.contents_lists());
 
         let _ = std::fs::remove_dir_all(&base);
