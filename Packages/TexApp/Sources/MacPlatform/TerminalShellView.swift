@@ -391,6 +391,9 @@ public struct TerminalShellView: NSViewRepresentable {
 /// `ESC [201~` (or other C0 control) cannot break out of bracketed-paste mode.
 @MainActor
 private final class SanitizingLocalProcessTerminalView: LocalProcessTerminalView {
+    private static let bracketedPasteStart: [UInt8] = [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e]
+    private static let bracketedPasteEnd: [UInt8] = [0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]
+
     override func paste(_ sender: Any) {
         guard let raw = NSPasteboard.general.string(forType: .string), !raw.isEmpty else {
             return
@@ -398,9 +401,9 @@ private final class SanitizingLocalProcessTerminalView: LocalProcessTerminalView
         let bracketed = terminal.bracketedPasteMode
         let sanitized = TerminalPasteSanitizer.sanitize(raw, bracketedPasteMode: bracketed)
         if bracketed {
-            send(data: EscapeSequences.bracketedPasteStart[0...])
+            send(data: Self.bracketedPasteStart[...])
             send(txt: sanitized)
-            send(data: EscapeSequences.bracketedPasteEnd[0...])
+            send(data: Self.bracketedPasteEnd[...])
         } else {
             send(txt: sanitized)
         }
