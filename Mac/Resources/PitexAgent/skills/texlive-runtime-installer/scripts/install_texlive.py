@@ -180,13 +180,19 @@ def main() -> int:
         return 0
 
     run_install(repository=args.repository, target_root=target_root)
-    post_detection = detect_texlive([os.fspath(target_root / "bin" / "*")])
+    bin_dirs = sorted(
+        os.fspath(path) for path in (target_root / "bin").glob("*") if path.is_dir()
+    )
+    post_detection = detect_texlive(bin_dirs)
     result["postDetection"] = post_detection
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
         print("\nManaged full TeX Live install completed.")
         print_detect_summary(post_detection)
+        active_bin = post_detection.get("activeBinDir")
+        if active_bin and target_root != DEFAULT_TARGET_ROOT.resolve():
+            print(f'Add to PATH: export PATH="{active_bin}:$PATH"')
     return 0 if post_detection["status"] == "existing-usable" else 1
 
 
