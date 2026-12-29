@@ -745,4 +745,26 @@ extension BibliographyImportTests {
             response: "@string{a = \"unclosed\n@article{x, title={T}}", for: id, existingKeys: []
         ))
     }
+
+    /// R19M-54: convert paired HTML formatting tags, drop empty authors, keep lone `<b>` untouched.
+    func testR19M54PairedHTMLTagsAndEmptyAuthors() throws {
+        let response = " @article{2016, title={The\n <i>Gaia</i>\n mission}, DOI={10.1051/0004-6361/201629272}, "
+            + "journal={Astronomy &amp; Astrophysics}, author={ and Prusti, T. and de Bruijne, J. H. J.}, year={2016}, month=Nov }\n"
+        let id = try XCTUnwrap(ReferenceIdentifier.parse("10.1051/0004-6361/201629272"))
+        let imported = try XCTUnwrap(BibliographyImport.importedEntry(response: response, for: id, existingKeys: []))
+        XCTAssertEqual(imported.key, "prusti2016gaia")
+        XCTAssertTrue(imported.bibtex.contains("\\textit{Gaia}"))
+        XCTAssertFalse(imported.bibtex.contains("<i>"))
+        XCTAssertTrue(imported.bibtex.contains("author = {Prusti, T. and de Bruijne, J. H. J.}"))
+        // Lone `<b>` stays untouched.
+        let lone = try XCTUnwrap(BibliographyImport.importedEntry(
+            response: "@misc{k, title = {a &lt;b&gt; c}}", for: id, existingKeys: []
+        ))
+        XCTAssertTrue(lone.bibtex.contains("a <b> c"))
+        // CSL-JSON fallback (e.g. RECOVERY group paper whose BibTeX omits title/author).
+        let csl = #"{"type":"article-journal","title":"Dexamethasone in <i>COVID-19</i>","author":[{"literal":"RECOVERY Collaborative Group"}],"container-title":"NEJM","issued":{"date-parts":[[2021]]},"DOI":"10.1056/NEJMoa2021436"}"#
+        let fromCSL = try XCTUnwrap(BibliographyImport.importedEntry(response: csl, for: id, existingKeys: []))
+        XCTAssertTrue(fromCSL.bibtex.contains("title = {Dexamethasone in \\textit{COVID-19}}"))
+        XCTAssertTrue(fromCSL.bibtex.contains("author = {{RECOVERY Collaborative Group}}"))
+    }
 }

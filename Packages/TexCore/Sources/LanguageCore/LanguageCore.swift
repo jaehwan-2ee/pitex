@@ -226,6 +226,10 @@ public enum DeterministicTeXLexer {
                             scan = afterScalar(scan + 1)
                             continue
                         }
+                        if units[scan] == 37 {
+                            while scan < count, units[scan] != 10, units[scan] != 13 { scan += 1 }
+                            continue
+                        }
                         scan += 1
                     }
                     if closed {
@@ -304,6 +308,10 @@ public enum DeterministicTeXLexer {
                 while scan < count {
                     if units[scan] == 92 {
                         scan = scan + 1 < count ? afterScalar(scan + 1) : count
+                        continue
+                    }
+                    if units[scan] == 37 {
+                        while scan < count, units[scan] != 10, units[scan] != 13 { scan += 1 }
                         continue
                     }
                     if units[scan] == 36 {

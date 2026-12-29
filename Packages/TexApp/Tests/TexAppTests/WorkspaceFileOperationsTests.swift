@@ -1358,9 +1358,9 @@ final class WorkspaceFileOperationsTests: XCTestCase {
             XCTAssertEqual(plan("\\includegraphics{plot}", ["chapters/plot.pdf"], "chapters/plot.pdf", "chapters/new.pdf", caseInsensitive: fold), ["chapters/ch.tex": "new"])
             XCTAssertEqual(plan("\\input{part}", ["chapters/part.tex"], "chapters/part.tex", "chapters/new.tex", caseInsensitive: fold), ["chapters/ch.tex": "new"])
             XCTAssertEqual(plan("\\includegraphics{../figs/plot}", ["figs/plot.pdf"], "figs/plot.pdf", "figs/new.pdf", caseInsensitive: fold), ["chapters/ch.tex": "../figs/new"])
-            // The chapter's folder always follows the chapter.
+            // The chapter's folder always follows the chapter (including its subfiles main option).
             XCTAssertEqual(plan("\\includegraphics{../figs/plot}", ["figs/plot.pdf"], "chapters/ch.tex", "chapters/one/ch.tex", caseInsensitive: fold),
-                           ["main.tex": "chapters/one/ch", "chapters/ch.tex": "../../figs/plot"])
+                           ["main.tex": "chapters/one/ch", "chapters/ch.tex": "../../main ../../figs/plot"])
             XCTAssertEqual(plan("\\includegraphics{plot}", ["chapters/plot.pdf"], "chapters", "text", isDirectory: true, caseInsensitive: fold), ["main.tex": "text/ch"])
         }
         // Names from the main source still work, unless the chapter's folder has the file.
@@ -1532,6 +1532,179 @@ final class WorkspaceFileOperationsTests: XCTestCase {
                            "shared/ch.tex": "\\includegraphics{plot}\n", "figs/plot.pdf": ""]
             check(figures, "figs/plot.pdf", "other/plot.pdf", ["shared/ch.tex": "\\includegraphics{../other/plot}\n"])
         }
+    }
+
+    /// R19M-10, 12, 13, 14, 15, 16, 17, 18, 37, 38: Round-19 rename/move regressions.
+    func testR19RenameMoveRegressions() {
+        // R19M-10: preamble file holding `\documentclass` without `\begin{document}` inherits main's root.
+        let preambleFiles = [
+            "main.tex": "\\input{setup/preamble}\n\\begin{document}\nHi\n\\end{document}\n",
+            "setup/preamble.tex": "\\documentclass{article}\n\\usepackage{setup/mine}\n\\input{setup/macros}\n\\graphicspath{{figs/}}\n",
+            "setup/macros.tex": "\\newcommand{\\x}{1}\n",
+            "setup/mine.sty": "",
+        ]
+        let p10 = TeXReferencePlan(
+            files: preambleFiles,
+            moves: [("setup/macros.tex", "setup/commands.tex", false)],
+            existingPaths: Set(preambleFiles.keys).union(["figs/logo.pdf"]),
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(p10.updates.contains { $0.fileRelativePath == "setup/preamble.tex" && $0.updatedText.contains("\\input{setup/commands}") })
+
+        // R19M-12 & R19M-13: post-move active `\graphicspath` verification & shadowed figure detection.
+        let p12 = TeXReferencePlan(
+            files: ["main.tex": "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{graph}\n\\graphicspath{{figs/}}\n\\includegraphics{plot}\n\\end{document}\n"],
+            moves: [("graph.pdf", "figs/graph.pdf", false)],
+            existingPaths: ["main.tex", "graph.pdf", "figs/plot.pdf"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(p12.updates.contains { $0.updatedText.contains("\\includegraphics{figs/graph}") })
+
+        let p13 = TeXReferencePlan(
+            files: ["main.tex": "\\documentclass{article}\n\\usepackage{graphicx}\n\\graphicspath{{figs/}}\n\\begin{document}\n\\includegraphics{plot}\n\\end{document}\n"],
+            moves: [("old/plot.pdf", "plot.pdf", false)],
+            existingPaths: ["main.tex", "figs/plot.pdf", "old/plot.pdf"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(p13.updates.contains { $0.updatedText.contains("\\includegraphics{figs/plot}") })
+
+        // R19M-14: `\import` lookup order (import dir -> import+`\graphicspath` -> `\graphicspath` -> main dir).
+        let p14 = TeXReferencePlan(
+            files: [
+                "main.tex": "\\documentclass{article}\n\\usepackage{graphicx,import}\n\\graphicspath{{figs/}}\n\\begin{document}\n\\import{ch/}{one}\n\\end{document}\n",
+                "ch/one.tex": "\\includegraphics{plot}\n",
+            ],
+            moves: [("plot.pdf", "plot-old.pdf", false)],
+            existingPaths: ["main.tex", "ch/one.tex", "figs/plot.pdf", "plot.pdf"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(p14.updates.isEmpty)
+        XCTAssertNil(p14.unwritableNotice)
+
+        // R19M-14 case 2 (BLOCK-1): moving an imported chapter out of `ch/` that holds `ch/figs/plot.pdf`
+        // preserves `ch/figs/plot.pdf` instead of silently switching to root `figs/plot.pdf`.
+        let p14Move = TeXReferencePlan(
+            files: [
+                "main.tex": "\\documentclass{article}\n\\usepackage{graphicx,import}\n\\graphicspath{{figs/}}\n\\begin{document}\n\\import{ch/}{one}\n\\end{document}\n",
+                "ch/one.tex": "Chapter \\includegraphics{plot}\n",
+            ],
+            moves: [("ch/one.tex", "parts/one.tex", false)],
+            existingPaths: ["main.tex", "ch/one.tex", "ch/figs/plot.pdf", "figs/plot.pdf"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(p14Move.updates.contains { $0.fileRelativePath == "ch/one.tex" && $0.updatedText.contains("\\includegraphics{ch/figs/plot}") })
+        XCTAssertNil(p14Move.unwritableNotice)
+
+        // R19M-15: shadowed `\graphicspath` rename rewrites to direct path `figs/new`; truly unrewritable rename emits notice.
+        let p15 = TeXReferencePlan(
+            files: ["main.tex": "\\documentclass{article}\n\\usepackage{graphicx}\n\\graphicspath{{figs/}}\n\\begin{document}\n\\includegraphics{old}\n\\end{document}\n"],
+            moves: [("figs/old.pdf", "figs/new.pdf", false)],
+            existingPaths: ["main.tex", "figs/old.pdf", "new.pdf"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(p15.updates.contains { $0.updatedText.contains("\\includegraphics{figs/new}") })
+        let p15Unwritable = TeXReferencePlan(
+            files: ["main.tex": "\\documentclass{article}\n\\usepackage{graphicx}\n\\graphicspath{{figs/}}\n\\begin{document}\n\\includegraphics{old}\n\\end{document}\n"],
+            moves: [("figs/old.pdf", "figs/bad%name.pdf", false)],
+            existingPaths: ["main.tex", "figs/old.pdf"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(p15Unwritable.updates.isEmpty)
+        XCTAssertNotNil(p15Unwritable.unwritableNotice)
+
+        // R19M-16: `\documentclass[../main.tex]{subfiles}` rewrites main path and warns on unsafe option chars.
+        let p16 = TeXReferencePlan(
+            files: [
+                "main.tex": "\\documentclass{article}\n\\usepackage{subfiles}\n\\begin{document}\n\\subfile{chapters/one}\n\\end{document}\n",
+                "chapters/one.tex": "\\documentclass[../main.tex]{subfiles}\n\\begin{document}\nHi\n\\end{document}\n",
+            ],
+            moves: [("main.tex", "thesis.tex", false)],
+            existingPaths: ["main.tex", "chapters/one.tex"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(p16.updates.contains { $0.fileRelativePath == "chapters/one.tex" && $0.updatedText.contains("\\documentclass[../thesis.tex]{subfiles}") })
+        let p16Unsafe = TeXReferencePlan(
+            files: [
+                "main.tex": "\\documentclass{article}\n\\usepackage{subfiles}\n\\begin{document}\n\\subfile{chapters/one}\n\\end{document}\n",
+                "chapters/one.tex": "\\documentclass[../main.tex]{subfiles}\n\\begin{document}\nHi\n\\end{document}\n",
+            ],
+            moves: [("main.tex", "my thesis.tex", false)],
+            existingPaths: ["main.tex", "chapters/one.tex"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertNotNil(p16Unsafe.unwritableNotice)
+
+        // R19M-17: rewritten `\include{../...}` emits dedicated notice.
+        let p17 = TeXReferencePlan(
+            files: [
+                "main.tex": "\\documentclass{article}\n\\begin{document}\n\\include{chapters/two}\n\\end{document}\n",
+                "chapters/two.tex": "Two\n",
+            ],
+            moves: [("main.tex", "paper/main.tex", false)],
+            existingPaths: ["main.tex", "chapters/two.tex"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(p17.outsideIncludes, ["paper/main.tex"])
+        XCTAssertNotNil(p17.unwritableNotice)
+
+        // R19M-18: newly supported commands.
+        let p18 = TeXReferencePlan(
+            files: [
+                "main.tex": "\\documentclass{article}\n\\RequirePackageWithOptions{mypkg}\n\\begin{document}\n"
+                    + "\\BVerbatimInput{code/a.txt}\n\\LVerbatimInput{code/a.txt}\n"
+                    + "\\begin{overpic}[width=2cm]{figs/plot}\\end{overpic}\n"
+                    + "\\DTLloaddb{d}{data/t.csv}\n"
+                    + "\\tcbinputlisting{listing file=code/ex.tex, listing only}\n"
+                    + "\\csvloop{file=data/t.csv, command=\\name}\n"
+                    + "\\subfileinclude{chapters/one}\n"
+                    + "\\externaldocument{supp}\n\\end{document}\n",
+                "chapters/one.tex": "\\documentclass[../main]{subfiles}\n\\begin{document}Hi\\end{document}\n",
+                "supp.tex": "",
+            ],
+            moves: [
+                ("mypkg.sty", "ourpkg.sty", false),
+                ("code", "src", true),
+                ("figs", "images", true),
+                ("data", "tables", true),
+                ("chapters/one.tex", "chapters/two.tex", false),
+                ("supp.tex", "appendix.tex", false),
+            ],
+            existingPaths: ["main.tex", "mypkg.sty", "code/a.txt", "code/ex.tex", "figs/plot.pdf", "data/t.csv", "chapters/one.tex", "supp.tex"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        let main18 = p18.updates.first { $0.fileRelativePath == "main.tex" }?.updatedText ?? ""
+        XCTAssertTrue(main18.contains("\\RequirePackageWithOptions{ourpkg}"))
+        XCTAssertTrue(main18.contains("\\BVerbatimInput{src/a.txt}"))
+        XCTAssertTrue(main18.contains("\\LVerbatimInput{src/a.txt}"))
+        XCTAssertTrue(main18.contains("\\begin{overpic}[width=2cm]{images/plot}"))
+        XCTAssertTrue(main18.contains("\\DTLloaddb{d}{tables/t.csv}"))
+        XCTAssertTrue(main18.contains("\\tcbinputlisting{listing file=src/ex.tex, listing only}"))
+        XCTAssertTrue(main18.contains("\\csvloop{file=tables/t.csv, command=\\name}"))
+        XCTAssertTrue(main18.contains("\\subfileinclude{chapters/two}"))
+        XCTAssertTrue(main18.contains("\\externaldocument{appendix}"))
+
+        // R19M-37: unresolved `\input@path` include sharing basename with moved file emits notice.
+        let p37 = TeXReferencePlan(
+            files: [
+                "main.tex": "\\documentclass{article}\n\\def\\input@path{{chapters/}}\n\\begin{document}\n\\input{one}\n\\end{document}\n",
+                "chapters/one.tex": "\\input{near}\n",
+                "chapters/near.tex": "Near\n",
+            ],
+            moves: [("chapters/near.tex", "chapters/next.tex", false)],
+            existingPaths: ["main.tex", "chapters/one.tex", "chapters/near.tex"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertNotNil(p37.unwritableNotice)
+
+        // R19M-38: unreadable non-UTF-8 files are surfaced in notice.
+        let p38 = TeXReferencePlan(
+            files: ["main.tex": "\\documentclass{article}\n\\begin{document}\nHi\n\\end{document}\n"],
+            moves: [("figs", "images", true)],
+            existingPaths: ["main.tex", "figs/plot.pdf"],
+            buildRootDirectory: "", buildSourcePath: "main.tex",
+            unreadable: ["latin1.tex"]
+        )
+        XCTAssertTrue(p38.unwritableNotice?.contains("latin1.tex") == true)
     }
 
     private var repositoryRoot: URL {

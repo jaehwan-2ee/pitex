@@ -14,6 +14,10 @@ public struct TeXReferencePlan: Sendable {
     public let unwritable: [String]
     private let ambiguous: [String]
     private let unresolved: [String]
+    /// Files whose rewritten `\include` starts with `../`, which TeX refuses.
+    public let outsideIncludes: [String]
+    /// Source files that could not be read as UTF-8 and were left untouched.
+    public let unreadable: [String]
     /// Path before the moves → the text each update was planned on.
     public let originals: [String: String]
     private let existingPaths: Set<String>
@@ -29,7 +33,8 @@ public struct TeXReferencePlan: Sendable {
         existingPaths: Set<String>,
         buildRootDirectory: String,
         buildSourcePath: String? = nil,
-        caseInsensitive: Bool = false
+        caseInsensitive: Bool = false,
+        unreadable: [String] = []
     ) {
         self.moves = moves
         self.originals = files
@@ -37,7 +42,8 @@ public struct TeXReferencePlan: Sendable {
         self.buildRootDirectory = buildRootDirectory
         self.buildSourcePath = buildSourcePath
         self.caseInsensitive = caseInsensitive
-        (updates, unwritable, ambiguous, unresolved) = TeXReferenceUpdater.planUpdates(
+        self.unreadable = unreadable
+        (updates, unwritable, ambiguous, unresolved, outsideIncludes) = TeXReferenceUpdater.planUpdates(
             files: files,
             moves: moves,
             existingPaths: existingPaths,
@@ -53,11 +59,17 @@ public struct TeXReferencePlan: Sendable {
         if !unwritable.isEmpty {
             notices.append("References in \(unwritable.joined(separator: ", ")) keep the old name: TeX cannot read the new one, which has %, #, a brace or a backslash, or a comma, a space or an = this command does not take.")
         }
+        if !outsideIncludes.isEmpty {
+            notices.append("Check \\include in \(outsideIncludes.joined(separator: ", ")): TeX refuses to write .aux files above the main document's folder, so \\include with ../ may fail to compile.")
+        }
         if !ambiguous.isEmpty {
             notices.append("Check the references in \(ambiguous.joined(separator: ", ")). The papers that include them need different paths, so those references were left unchanged.")
         }
         if !unresolved.isEmpty {
-            notices.append("Check the references in \(unresolved.joined(separator: ", ")). An \\import or \\subfile with a macro or a parameter in its path may read these files from another folder, where those references may not lead to the moved files.")
+            notices.append("Check the references in \(unresolved.joined(separator: ", ")). An \\import or \\subfile with a macro or a parameter in its path, or an \\input@path include, may read these files from another folder, where those references may not lead to the moved files.")
+        }
+        if !unreadable.isEmpty {
+            notices.append("Could not read non-UTF-8 files to update references: \(unreadable.joined(separator: ", ")).")
         }
         return notices.isEmpty ? nil : notices.joined(separator: " ")
     }
@@ -74,7 +86,8 @@ public struct TeXReferencePlan: Sendable {
             existingPaths: existingPaths,
             buildRootDirectory: buildRootDirectory,
             buildSourcePath: buildSourcePath,
-            caseInsensitive: caseInsensitive
+            caseInsensitive: caseInsensitive,
+            unreadable: unreadable
         )
     }
 }

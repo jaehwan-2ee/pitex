@@ -756,4 +756,80 @@ final class LanguageIndexTests: XCTestCase {
         }
         XCTAssertEqual(try hidden(#"\ifnum0=1"#), ["\n\\input{yes}"])
     }
+
+    /// R19M-26: text after `\end{document}` or `\endinput` is ignored, `\iftoggle` branches are alternatives,
+    /// and `\linelabel`/`\zlabel` define labels.
+    func testR19M26InactiveEndToggleAndLineLabels() throws {
+        let afterEnd = "\\begin{document}\n\\section{Intro}\\label{sec:intro}\nSee \\ref{sec:intro}.\n\\end{document}\n\\section{Old}\\label{sec:intro}\nSee \\ref{sec:gone}.\n"
+        let snap1 = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: afterEnd)
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [snap1]).diagnostics.isEmpty)
+
+        let toggle = "\\begin{document}\n\\iftoggle{long}{\\section{Long}\\label{sec:m}}{\\section{Short}\\label{sec:m}}\nA line.\\linelabel{ln:c}\nSee \\ref{sec:m} and \\ref{ln:c}.\n\\end{document}\n"
+        let snap2 = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: toggle)
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [snap2]).diagnostics.isEmpty)
+
+        let main = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: "\\begin{document}\n\\input{one}\nSee \\ref{sec:old}.\n\\end{document}\n")
+        let one = try LanguageFileSnapshot(sourceID: "one.tex", revision: 1, source: "Text.\n\\endinput\n\\label{sec:old}\n")
+        let diags = try ProjectLanguageIndex(snapshots: [main, one]).diagnostics
+        XCTAssertTrue(diags.contains { if case .missingLabel(key: "sec:old", use: _) = $0 { return true }; return false })
+    }
+
+    /// R19M-27: BibTeX folds citation key case; Biber stays case-sensitive and indexes `ids` aliases.
+    func testR19M27BibTeXCaseFoldingAndBiblatexAliases() throws {
+        let bib = "@book{Knuth84, ids={texbook}, author={D. Knuth}, title={The TeXbook}, year={1984}}\n"
+        let bibSnap = try LanguageFileSnapshot(sourceID: "refs.bib", revision: 1, source: bib, dialect: .bibtex)
+        let bibtexMain = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: "\\begin{document}\\cite{knuth84}\\bibliography{refs}\\end{document}")
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [bibtexMain, bibSnap]).diagnostics.isEmpty)
+
+        let biberMain = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: "\\usepackage[backend=biber]{biblatex}\\addbibresource{refs.bib}\\begin{document}\\cite{texbook}\\end{document}")
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [biberMain, bibSnap]).diagnostics.isEmpty)
+
+        let biberWrongCase = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: "\\usepackage[backend=biber]{biblatex}\\addbibresource{refs.bib}\\begin{document}\\cite{knuth84}\\end{document}")
+        let biberDiags = try ProjectLanguageIndex(snapshots: [biberWrongCase, bibSnap]).diagnostics
+        XCTAssertTrue(biberDiags.contains { if case .missingCitation(key: "knuth84", use: _) = $0 { return true }; return false })
+    }
+
+    /// R19M-28: commas inside single-key `\label`/`\ref` stay part of the key; `\cref` still splits on commas.
+    func testR19M28CommaInsideLabelAndRef() throws {
+        let source = "\\begin{document}\\label{eq:1,2} See \\ref{eq:1,2}. \\label{a}\\label{b} \\cref{a, b}\\end{document}"
+        let snap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [snap]).diagnostics.isEmpty)
+        XCTAssertTrue(snap.references.contains { $0.kind == .label && $0.key == "eq:1,2" })
+    }
+
+    /// R19M-29, R19M-30, R19M-59, R19M-61, R19L-25: math comments, completion after `\\`,
+    /// display math prose exclusion, listing option references, and bounded `\renewcommand`.
+    func testR19LanguageCoreRegressions() throws {
+        // R19M-29
+        for mathSrc in ["$a % in $\n+ b$", "\\(a % see \\)\n+ b\\)", "\\[a % see \\]\n+ b\\]"] {
+            let math = DeterministicTeXLexer.tokenize("Cost " + mathSrc + " end.").compactMap { token -> String? in
+                if case let .math(text) = token.kind { text } else { nil }
+            }
+            XCTAssertEqual(math, [mathSrc])
+        }
+        // R19M-30
+        for (text, prefix) in [("\\hl", "\\hl"), ("\\\\\\hl", "\\hl"), ("a & b \\\\\\mid", "\\mid"), ("x \\\\\\cite{ab", "ab")] {
+            XCTAssertEqual(CompletionContextDetector.context(in: text, caretUTF16Offset: text.utf16.count)?.prefix, prefix, text)
+        }
+        // R19M-59
+        for (open, close) in [("\\[", "\\]"), ("\\begin{equation}", "\\end{equation}"), ("\\begin{align*}", "\\end{align*}")] {
+            let src = "\\begin{document}\nTwo words.\n\(open)\n  x = \\frac{aa}{bb} \\quad cc\n\(close)\n\\end{document}\n"
+            XCTAssertEqual(ProseText.wordCount(src), 2, open)
+            let shown = ProseText.ranges(tokens: DeterministicTeXLexer.tokenize(src), source: src).map {
+                String(decoding: Array(src.utf8)[$0.utf8Offset..<$0.endUTF8Offset], as: UTF8.self)
+            }
+            XCTAssertFalse(shown.contains("aa"), open)
+        }
+        // R19M-61
+        let listing = "\\begin{theorem}\\label{thm:1}T\\end{theorem}\n\\begin{lstlisting}[caption={After \\ref{thm:1}}]\n[label=lst:fake]\n\\end{lstlisting}\n"
+        let renamed = ProjectLanguageIndex.renameLabel(in: listing, from: "thm:1", to: "thm:main")
+        XCTAssertFalse(renamed.text.contains("{thm:1}"))
+        let listSnap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: listing)
+        XCTAssertFalse(listSnap.references.contains { $0.kind == .label && $0.key == "lst:fake" })
+        // R19L-25
+        let renew = "\\begin{document}\n\\renewcommand{\\arraystretch}{1.3}\n{\\small \\caption{C}\\label{tab:x}}\nSee \\ref{tab:x}.\n\\end{document}\n"
+        let renewSnap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: renew)
+        XCTAssertTrue(renewSnap.references.contains { $0.kind == .label && $0.key == "tab:x" })
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [renewSnap]).diagnostics.isEmpty)
+    }
 }

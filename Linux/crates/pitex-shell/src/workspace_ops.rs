@@ -1694,22 +1694,22 @@ const IMG_EXTS: &[&str] = &[
 /// `TeXReferenceUpdater.commands`: keep the two lists equal.
 fn file_command(name: &str) -> Option<(&'static [&'static str], &'static str, bool)> {
     Some(match name {
-        "input" | "include" | "subfile" | "includestandalone" | "InputIfFileExists" | "IfFileExists"
-        | "loadglsentries" => (&["tex"], "", false),
+        "input" | "include" | "subfile" | "subfileinclude" | "includestandalone" | "InputIfFileExists" | "IfFileExists"
+        | "loadglsentries" | "externaldocument" => (&["tex"], "", false),
         "includeonly" => (&["tex"], ",", false),
         "includegraphics" | "addplot graphics" => (IMG_EXTS, "", true),
         "includepdf" => (&["pdf"], ",", true),
         "includesvg" => (&["svg"], "", true),
-        "lstinputlisting" | "verbatiminput" | "inputminted" | "addplot table" | "pgfplotstableread"
+        "lstinputlisting" | "verbatiminput" | "inputminted" | "DTLloaddb" | "addplot table" | "pgfplotstableread"
         | "pgfplotstabletypeset" => (&[], "", false),
-        "VerbatimInput" | "addplot file" | "csvreader" => (&[], " ", false),
+        "VerbatimInput" | "BVerbatimInput" | "LVerbatimInput" | "addplot file" | "csvreader" => (&[], " ", false),
         "csvautotabular" | "csvautolongtable" | "csvautobooktabular" | "csvautobooklongtable"
         | "csvautotabularray" | "csvautolongtabularray" => (&[], " ,=", false),
         "bibliography" => (&["bib"], ", ", false),
         "addbibresource" => (&["bib"], "", false),
         "bibliographystyle" => (&["bst"], " ", false),
-        "usepackage" | "RequirePackage" => (&["sty"], ", ", false),
-        "documentclass" | "LoadClass" => (&["cls"], "", false),
+        "usepackage" | "RequirePackage" | "RequirePackageWithOptions" => (&["sty"], ", ", false),
+        "documentclass" | "LoadClass" | "LoadClassWithOptions" => (&["cls"], "", false),
         _ => return None,
     })
 }
@@ -1798,6 +1798,99 @@ fn file_names(text: &str) -> Vec<FileName> {
         i = end.max((at + 2).min(bytes.len()));
         let mut command = &source[at + 1..end];
         let mut after = end;
+        if command == "begin" {
+            let env_start = blanks(after);
+            if let Some(env_end) = closing(env_start, b'{', b'}') {
+                if source[env_start + 1..env_end].trim() == "overpic" {
+                    let arg_start = blanks(options(env_end + 1));
+                    if let Some(arg_end) = closing(arg_start, b'{', b'}') {
+                        let raw = &source[arg_start + 1..arg_end];
+                        let name = raw.trim();
+                        if !name.is_empty() && !name.contains('\\') {
+                            let lead = raw.len() - raw.trim_start().len();
+                            let start = arg_start + 1 + lead;
+                            names.push(FileName {
+                                at,
+                                range: start..start + name.len(),
+                                exts: IMG_EXTS,
+                                lost: "",
+                                graphics: true,
+                                source: false,
+                                bare: false,
+                                imports: true,
+                            });
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(command, "tcbinputlisting" | "csvloop") {
+            let (wanted_key, lost) = if command == "tcbinputlisting" { ("listing file", ",") } else { ("file", " ,=") };
+            let arg_start = blanks(options(run(after, |b| *b == b'*')));
+            if let Some(arg_end) = closing(arg_start, b'{', b'}') {
+                let mut entry_start = arg_start + 1;
+                let mut cursor = entry_start;
+                let mut depth = 0usize;
+                while cursor <= arg_end {
+                    if cursor < arg_end {
+                        match bytes[cursor] {
+                            b'\\' => { cursor = (cursor + 2).min(arg_end); continue; }
+                            b'{' => { depth += 1; cursor += 1; continue; }
+                            b'}' => { depth = depth.saturating_sub(1); cursor += 1; continue; }
+                            _ => {}
+                        }
+                    }
+                    if cursor == arg_end || (depth == 0 && bytes[cursor] == b',') {
+                        let mut eq = None;
+                        let (mut k, mut d) = (entry_start, 0usize);
+                        while k < cursor && eq.is_none() {
+                            match bytes[k] {
+                                b'\\' => { k = (k + 2).min(cursor); continue; }
+                                b'{' => d += 1,
+                                b'}' => d = d.saturating_sub(1),
+                                b'=' if d == 0 => eq = Some(k),
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                        if let Some(eq) = eq {
+                            if source[entry_start..eq].trim() == wanted_key {
+                                let raw_val = &source[eq + 1..cursor];
+                                let lead = raw_val.len() - raw_val.trim_start().len();
+                                let mut val_start = eq + 1 + lead;
+                                let mut val_end = val_start + raw_val.trim().len();
+                                if val_end >= val_start + 2
+                                    && ((bytes[val_start] == b'{' && bytes[val_end - 1] == b'}')
+                                        || (bytes[val_start] == b'"' && bytes[val_end - 1] == b'"'))
+                                {
+                                    val_start += 1;
+                                    val_end -= 1;
+                                }
+                                let name = source[val_start..val_end].trim();
+                                if !name.is_empty() && !name.contains('\\') {
+                                    let inner_lead = source[val_start..val_end].len() - source[val_start..val_end].trim_start().len();
+                                    let s = val_start + inner_lead;
+                                    names.push(FileName {
+                                        at,
+                                        range: s..s + name.len(),
+                                        exts: &[],
+                                        lost,
+                                        graphics: false,
+                                        source: false,
+                                        bare: false,
+                                        imports: false,
+                                    });
+                                }
+                            }
+                        }
+                        entry_start = cursor + 1;
+                    }
+                    cursor += 1;
+                }
+            }
+            continue;
+        }
         let plot;
         if command == "addplot" {
             // `\addplot3+[…] table[…] {data.dat}`: the word says what is read.
@@ -1816,7 +1909,7 @@ fn file_names(text: &str) -> Vec<FileName> {
             let Some(end) = source[overlay..].find('>') else { continue };
             after = options(overlay + end + 1);
         }
-        if command == "inputminted" {
+        if matches!(command, "inputminted" | "DTLloaddb") {
             let Some(language) = closing(blanks(after), b'{', b'}') else { continue };
             after = language + 1;
         }
@@ -1872,14 +1965,14 @@ fn file_names(text: &str) -> Vec<FileName> {
                     graphics,
                     source: matches!(
                         command,
-                        "input" | "include" | "subfile" | "includestandalone" | "InputIfFileExists" | "loadglsentries"
-                            | "usepackage" | "RequirePackage" | "documentclass" | "LoadClass"
+                        "input" | "include" | "subfile" | "subfileinclude" | "includestandalone" | "InputIfFileExists" | "loadglsentries"
+                            | "usepackage" | "RequirePackage" | "RequirePackageWithOptions" | "documentclass" | "LoadClass" | "LoadClassWithOptions"
                     ),
                     bare: group.is_none(),
                     imports: group.is_some()
                         && matches!(
                             command,
-                            "input" | "include" | "subfile" | "includestandalone" | "InputIfFileExists" | "IfFileExists"
+                            "input" | "include" | "subfile" | "subfileinclude" | "includestandalone" | "InputIfFileExists" | "IfFileExists"
                                 | "loadglsentries" | "includegraphics" | "addplot graphics" | "includepdf"
                                 | "lstinputlisting" | "verbatiminput"
                         ),
@@ -2254,6 +2347,8 @@ fn resolve_reference(token: &str, default_exts: &[&str], search_bases: &[PathBuf
 /// when it reads the same file here too. `own` is the source's own folder when
 /// TeX is not known to search it: a file found there that stays is read some
 /// other way (`\input@path`, TEXINPUTS), whatever folder the source moves to.
+/// Returns `None` when unchanged and still valid, `Some(Some(new))` to rewrite,
+/// or `Some(None)` when the reference broke and no candidate preserves the target.
 fn rewrite_target_for_move(
     raw_token: &str,
     default_exts: &[&str],
@@ -2262,7 +2357,7 @@ fn rewrite_target_for_move(
     wanted: Option<&str>,
     own: Option<&Folder>,
     moves: &[(PathBuf, PathBuf)],
-) -> Option<String> {
+) -> Option<Option<String>> {
     let trimmed = raw_token.trim();
     if trimmed.is_empty() {
         return None;
@@ -2317,7 +2412,7 @@ fn rewrite_target_for_move(
     let after: Vec<PathBuf> = search_bases.iter().map(|(_, new)| new.clone()).collect();
     let is_target = |found: PathBuf| found == target || is_same_filesystem_entry(&found, &target);
     if let Some(wanted) = wanted.filter(|name| resolve_reference(name, default_exts, &after).is_some_and(is_target)) {
-        return (wanted != trimmed).then(|| wanted.to_string());
+        return (wanted != trimmed).then(|| Some(wanted.to_string()));
     }
     let bases_moved = search_bases.iter().any(|(old, new)| old != new);
     if !moved && !newcomer && !bases_moved {
@@ -2331,6 +2426,7 @@ fn rewrite_target_for_move(
     // The rewritten reference must still read the same file: without its
     // suffix it could pick another file the search tries first (chart.pdf
     // before chart.png), and in an earlier folder even with it.
+    let target_exists = target.is_file();
     let others = after.iter().filter(|_| !moved || bases_moved);
     let new_rel = std::iter::once(&base.1).chain(others).find_map(|base| {
         let full_rel = relative_path_between(base, &target)?;
@@ -2343,11 +2439,20 @@ fn rewrite_target_for_move(
         } else if candidates.contains(&full_rel) {
             return None;
         }
-        candidates
-            .into_iter()
-            .find(|candidate| resolve_reference(candidate, default_exts, &after).map_or(true, is_target))
-    })?;
-    (new_rel != trimmed).then_some(new_rel)
+        candidates.into_iter().find(|candidate| {
+            let resolved = resolve_reference(candidate, default_exts, &after);
+            if target_exists {
+                resolved.is_some_and(is_target)
+            } else {
+                resolved.map_or(true, is_target)
+            }
+        })
+    });
+    match new_rel {
+        Some(rel) if rel != trimmed => Some(Some(rel)),
+        Some(_) => None,
+        None => Some(None),
+    }
 }
 
 /// Where a source changes, from byte to byte, the new text (none where TeX
@@ -2502,7 +2607,7 @@ pub fn plan_reference_updates(
     };
     // `\import{dir}{file}` after the move, in the folders it is looked up in.
     let rewrite_import = |dir: &str, file: &str, bases: &[Folder], own: Option<&Folder>| -> Option<(String, String)> {
-        let combined = rewrite_target_for_move(&import_name(dir, file), &["tex"], bases, &[], None, own, &norm_moves)?;
+        let combined = rewrite_target_for_move(&import_name(dir, file), &["tex"], bases, &[], None, own, &norm_moves).flatten()?;
         // The folder is where the names inside are looked up. Keep it when the
         // file's half is a path, or that half when only the folder moved.
         let stays = file.contains('/')
@@ -2881,7 +2986,9 @@ pub fn plan_reference_updates(
             };
             // `wanted` comes as it is written, with its quotes or braces.
             let wanted = wanted.map(|text| text.replace(['"', '{', '}'], ""));
-            let replaced = rewrite_target_for_move(&file, name.exts, &bases, &fallback, wanted.as_deref(), guess, &norm_moves)?;
+            let Some(replaced) = rewrite_target_for_move(&file, name.exts, &bases, &fallback, wanted.as_deref(), guess, &norm_moves)? else {
+                return Some(None);
+            };
             // A space in the old name was read: biblatex's `\bibliography` keeps one.
             let lost = if file.contains(' ') { name.lost.trim_end() } else { name.lost };
             // Without braces a space ends the name, and pdfTeX reads no new accent or Hangul.
@@ -3064,7 +3171,7 @@ pub fn plan_reference_updates(
                     (candidate != core).then_some(candidate)
                 })
             } else {
-                rewrite_target_for_move(core, &["tex"], &[(file_dir.clone(), file_dir.clone())], &[], None, None, &norm_moves)
+                rewrite_target_for_move(core, &["tex"], &[(file_dir.clone(), file_dir.clone())], &[], None, None, &norm_moves).flatten()
             };
             if let Some(replaced) = replaced {
                 // LaTeX drops a space from an option, and a comma or `]` ends it.
@@ -4271,13 +4378,15 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].updated_text, "\\includegraphics[width=3cm]{chart.png}\n");
 
-        // An earlier graphics folder holds the new name: no rewrite at all.
+        // An earlier graphics folder holds the new name: no rewrite, and warn via `unwritable`.
         write(&root.join("figs/old.png"), "moved");
         write(&root.join("new.png"), "unrelated");
         std::fs::rename(root.join("figs/old.png"), root.join("figs/new.png")).unwrap();
         let moves = [(root.join("figs/old.png"), root.join("figs/new.png"))];
         let text = "\\graphicspath{{figs/}}\n\\includegraphics{old}\n";
-        assert_eq!(plan_reference_updates(&moves, &root, &[(main, text.to_string())]).updates, Vec::new());
+        let plan = plan_reference_updates(&moves, &root, &[(main.clone(), text.to_string())]);
+        assert_eq!(plan.updates, Vec::new());
+        assert_eq!(plan.unwritable, vec![main]);
     }
 
     /// LX-12/LX-29 class: a reference printed by an inline literal stays as
@@ -5339,5 +5448,72 @@ mod tests {
         let text = "\\documentclass[main]{article}\n";
         let (after, _) = after_move(&[("main.tex", "x"), ("one.tex", text)], ("main.tex", "thesis.tex"));
         assert_eq!(after["one.tex"], text);
+    }
+
+    #[test]
+    fn r19m18_extended_file_commands_are_rewritten() {
+        let dir = TempDir::new("r19m18-cmds");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        write(&root.join("ourpkg.sty"), "");
+        write(&root.join("src/a.txt"), "x = 1\n");
+        write(&root.join("src/ex.tex"), "code\n");
+        write(&root.join("images/plot.pdf"), "pdf");
+        write(&root.join("tables/t.csv"), "a,b\n");
+        write(&root.join("chapters/two.tex"), "");
+        write(&root.join("appendix.tex"), "");
+        let text = concat!(
+            "\\documentclass{article}\n",
+            "\\RequirePackageWithOptions{mypkg}\n",
+            "\\begin{document}\n",
+            "\\BVerbatimInput{code/a.txt}\n",
+            "\\LVerbatimInput{code/a.txt}\n",
+            "\\begin{overpic}[width=2cm]{figs/plot}\\end{overpic}\n",
+            "\\DTLloaddb{d}{data/t.csv}\n",
+            "\\tcbinputlisting{listing file=code/ex.tex, listing only}\n",
+            "\\csvloop{file=data/t.csv, command=\\name}\n",
+            "\\subfileinclude{chapters/one}\n",
+            "\\externaldocument{supp}\n",
+            "\\end{document}\n",
+        );
+        let moves = [
+            (root.join("mypkg.sty"), root.join("ourpkg.sty")),
+            (root.join("code"), root.join("src")),
+            (root.join("figs"), root.join("images")),
+            (root.join("data"), root.join("tables")),
+            (root.join("chapters/one.tex"), root.join("chapters/two.tex")),
+            (root.join("supp.tex"), root.join("appendix.tex")),
+        ];
+        let plan = plan_reference_updates(&moves, &root, &[(main.clone(), text.to_string())]);
+        assert_eq!(plan.updates.len(), 1);
+        let updated = &plan.updates[0].updated_text;
+        assert!(updated.contains("\\RequirePackageWithOptions{ourpkg}"), "{updated}");
+        assert!(updated.contains("\\BVerbatimInput{src/a.txt}"), "{updated}");
+        assert!(updated.contains("\\LVerbatimInput{src/a.txt}"), "{updated}");
+        assert!(updated.contains("\\begin{overpic}[width=2cm]{images/plot}"), "{updated}");
+        assert!(updated.contains("\\DTLloaddb{d}{tables/t.csv}"), "{updated}");
+        assert!(updated.contains("\\tcbinputlisting{listing file=src/ex.tex, listing only}"), "{updated}");
+        assert!(updated.contains("\\csvloop{file=tables/t.csv, command=\\name}"), "{updated}");
+        assert!(updated.contains("\\subfileinclude{chapters/two}"), "{updated}");
+        assert!(updated.contains("\\externaldocument{appendix}"), "{updated}");
+    }
+
+    #[test]
+    fn r19m38_tikz_files_are_rewritten_when_passed() {
+        let dir = TempDir::new("r19m38-tikz");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        let diagram = root.join("figs/diagram.tikz");
+        write(&root.join("data/new.csv"), "x,y\n1,2\n");
+        let main_text = "\\documentclass{article}\n\\begin{document}\n\\input{figs/diagram.tikz}\n\\end{document}\n";
+        let tikz_text = "\\addplot table {data/old.csv};\n";
+        let moves = [(root.join("data/old.csv"), root.join("data/new.csv"))];
+        let plan = plan_reference_updates(
+            &moves,
+            &root,
+            &[(main, main_text.to_string()), (diagram.clone(), tikz_text.to_string())],
+        );
+        let upd = plan.updates.iter().find(|u| u.file == diagram).expect("diagram.tikz update");
+        assert_eq!(upd.updated_text, "\\addplot table {data/new.csv};\n");
     }
 }

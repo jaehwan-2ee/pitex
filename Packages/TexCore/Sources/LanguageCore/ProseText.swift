@@ -46,7 +46,7 @@ public enum ProseText {
                 if verbatim == nil, environmentCommand == "begin" {
                     if name == "document" {
                         result.removeAll()
-                    } else if verbatimEnvironments.contains(name) || declared.contains(name) {
+                    } else if verbatimEnvironments.contains(name) || MathSourceScanner.outerEnvironments[name] != nil || declared.contains(name) {
                         verbatim = name
                     } else if end < bytes.count, bytes[end] == 125 {
                         skipUntil = end + 1
@@ -199,6 +199,8 @@ public enum ProseText {
             var declared: [String] = []
             func isVerbatimEnv(_ start: Int, _ end: Int) -> Bool {
                 if TeXSourceScan.isVerbatimEnvironment(bytes, range: start..<end) { return true }
+                let slice = String(decoding: UnsafeBufferPointer(rebasing: bytes[start..<end]), as: UTF8.self)
+                if MathSourceScanner.outerEnvironments[slice] != nil { return true }
                 return declared.contains { name in
                     name.utf8.elementsEqual(bytes[start..<end])
                 }
