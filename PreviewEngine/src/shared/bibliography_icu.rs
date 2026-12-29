@@ -312,6 +312,43 @@ mod native {
                     Some('n') => "\n".into(),
                     Some('r') => "\r".into(),
                     Some('t') => "\t".into(),
+                    Some('x') => {
+                        let mut look = chars.clone();
+                        let decoded = if look.next_if_eq(&'{').is_some() {
+                            let mut digits = String::new();
+                            while let Some(d) = look.next_if(char::is_ascii_hexdigit) {
+                                digits.push(d);
+                            }
+                            if !digits.is_empty() && look.next_if_eq(&'}').is_some() {
+                                u32::from_str_radix(&digits, 16)
+                                    .ok()
+                                    .and_then(char::from_u32)
+                            } else {
+                                None
+                            }
+                        } else {
+                            let mut digits = String::new();
+                            while digits.len() < 2 {
+                                let Some(d) = look.next_if(char::is_ascii_hexdigit) else {
+                                    break;
+                                };
+                                digits.push(d);
+                            }
+                            if !digits.is_empty() {
+                                u32::from_str_radix(&digits, 16)
+                                    .ok()
+                                    .and_then(char::from_u32)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ch) = decoded {
+                            chars = look;
+                            ch.to_string()
+                        } else {
+                            "\\x".into()
+                        }
+                    }
                     Some(c) => c.to_string(),
                     None => "\\".into(),
                 }
@@ -541,6 +578,23 @@ mod native {
             let lower = Collator::new("en_US", true, false).unwrap();
             assert!(upper.key("Alpha") < upper.key("alpha"));
             assert!(lower.key("alpha") < lower.key("Alpha"));
+        }
+        #[test]
+        fn hex_escapes_decode_valid_and_preserve_invalid_literally() {
+            assert_eq!(
+                regex("^(.*)$", "One", false, Some(r"Vol.\x20$1")).unwrap(),
+                (true, Some("Vol. One".into()))
+            );
+            assert_eq!(
+                regex("^(.*)$", "One", false, Some(r"\x{00E9}\x{20}$1")).unwrap(),
+                (true, Some("é One".into()))
+            );
+            for bad in [r"\xZZ", r"\x{}", r"\x{D800}", r"\x{110000}", r"\x{20"] {
+                let (_, out) = regex("^(.*)$", "x", false, Some(bad)).unwrap();
+                let out = out.unwrap();
+                assert!(!out.contains('\0'), "NUL injected for {bad}: {out:?}");
+                assert_eq!(out, bad, "malformed escape altered: {bad}");
+            }
         }
     }
 }

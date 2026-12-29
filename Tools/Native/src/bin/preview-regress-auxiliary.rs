@@ -262,7 +262,148 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     unsaved_databases(&bin, &work)?;
     separate_bibliographies(&bin, &work)?;
-    current_folder(&bin, &work)
+    current_folder(&bin, &work)?;
+    r19_auxiliary_regressions(&bin, &work)
+}
+
+/// Round-19 auxiliary regressions: biblatex refsections/datamodel/labelprefix/hash/biblist,
+/// BibTeX mnras MACRO namespace, minted cross-file/macro/mathescape, and EPS font/filter ops.
+fn r19_auxiliary_regressions(bin: &Path, work: &Path) -> Result<(), Box<dyn Error>> {
+    // 1. BibLaTeX: refsection + \bibbysection, custom datamodel, labelprefix, MD5 hash, \printbiblist
+    {
+        let root = work.join("r19-biblatex");
+        let out = root.join("preview");
+        fs::create_dir_all(&out)?;
+        fs::write(
+            root.join("own.dbx"),
+            "\\ProvidesFile{own.dbx}\n\\DeclareDatamodelFields[type=list,datatype=name]{illustrator}\n\\DeclareDatamodelFields[type=list,datatype=literal]{archive}\n\\DeclareDatamodelEntryfields{illustrator,archive}\n",
+        )?;
+        fs::write(
+            root.join("refs.bib"),
+            concat!(
+                "% contact jane@example.org\n",
+                "@preamble{\"\\providecommand{\\own}{PreambleOK}\"}\n",
+                "@book{a, author={Smith, Alice}, illustrator={Gray, Gil}, archive={Bonn and others}, title={Alpha \\own}, shorttitle={ST}, publisher={Press and others}, year={2020}}\n",
+            ),
+        )?;
+        fs::write(
+            root.join("main.tex"),
+            concat!(
+                "\\documentclass{article}\n",
+                "\\usepackage[T1]{fontenc}\n",
+                "\\usepackage[backend=biber,style=authoryear,datamodel=own]{biblatex}\n",
+                "\\renewcommand*{\\mkbibnamefamily}[1]{\\iffieldequalstr{hash}{eee72da1c6acd489d587984ffea324fd}{\\MakeUppercase{#1}}{#1}}\n",
+                "\\renewbibmacro*{finentry}{\\setunit{\\addperiod\\space}\\printnames{illustrator}\\setunit{\\addcomma\\space}\\printlist{archive}\\finentry}\n",
+                "\\addbibresource{refs.bib}\n",
+                "\\begin{document}\n",
+                "\\begin{refsection}\\cite{a}\\end{refsection}\n",
+                "\\bibbysection\n",
+                "\\printbiblist[section=1,title=ShortTitles]{shorttitle}\n",
+                "\\end{document}\n",
+            ),
+        )?;
+        let mut session = Session::spawn(
+            Command::new(bin.join("pitex-preview"))
+                .arg("--root").arg(&root).args(["--main", "main.tex"])
+                .arg("--out").arg(&out).arg("--cache").arg(work.join("cache"))
+                .stderr(Stdio::null()),
+            &out,
+        )?;
+        session.send(&json!({"op":"update","generation":1,"files":[],"closed":[]}))?;
+        let rendered = text(&session.wait_published(1, TIMEOUT)?)?;
+        for expected in ["SMITH", "PreambleOK", "Gray", "Bonn et al.", "ST"] {
+            if !rendered.contains(expected) {
+                return Err(format!("r19-biblatex missing '{expected}': {rendered}").into());
+            }
+        }
+        println!("PASS: r19-biblatex (refsection, preamble, datamodel, hash, and others, biblist)");
+    }
+
+    // 2. Minted: cross-file \setminted, macro \mintinline, mathescape, post-listing continuity
+    {
+        let root = work.join("r19-minted");
+        let out = root.join("preview");
+        fs::create_dir_all(&out)?;
+        fs::write(
+            root.join("chap.tex"),
+            "The code\n\\begin{minted}[mathescape = true]{python}\n# val $\\pi$\nx = 1\n  \\end{minted}\ncontinues here.\n",
+        )?;
+        fs::write(
+            root.join("main.tex"),
+            concat!(
+                "\\documentclass{article}\n",
+                "\\usepackage[newfloat,section]{minted}\n",
+                "\\setminted[python]{linenos = true}\n",
+                "\\newcommand{\\code}[1]{\\mintinline{python}{#1}}\n",
+                "\\begin{document}\n",
+                "Inline \\code{y = 2} end.\n",
+                "\\input{chap}\n",
+                "\\end{document}\n",
+            ),
+        )?;
+        let mut session = Session::spawn(
+            Command::new(bin.join("pitex-preview"))
+                .arg("--root").arg(&root).args(["--main", "main.tex"])
+                .arg("--out").arg(&out).arg("--cache").arg(work.join("cache"))
+                .stderr(Stdio::null()),
+            &out,
+        )?;
+        session.send(&json!({"op":"update","generation":1,"files":[],"closed":[]}))?;
+        let rendered = text(&session.wait_published(1, TIMEOUT)?)?;
+        for expected in ["Inline y = 2 end.", "continues here."] {
+            if !rendered.contains(expected) {
+                return Err(format!("r19-minted missing '{expected}': {rendered}").into());
+            }
+        }
+        if rendered.contains("#1") || rendered.contains("$\\pi$") {
+            return Err(format!("r19-minted unexpanded macro/math: {rendered}").into());
+        }
+        println!("PASS: r19-minted (cross-file, macro mintinline, mathescape, newfloat/section)");
+    }
+
+    // 3. EPS PostScript: selectfont/FontDirectory + lazy currentfile ASCII85Decode + readline
+    {
+        let root = work.join("r19-eps");
+        let out = root.join("preview");
+        fs::create_dir_all(&out)?;
+        fs::write(
+            root.join("fig.eps"),
+            concat!(
+                "%!PS-Adobe-3.0 EPSF-3.0\n",
+                "%%BoundingBox: 0 0 120 60\n",
+                "FontDirectory /F1 known not { /F1 /Helvetica findfont dup length dict copy definefont pop } if\n",
+                "/F1 12 selectfont 5 40 moveto (OK) show\n",
+                "/line 80 string def currentfile line readline\n",
+                "20 10\n",
+                "pop token pop exch token pop exch pop 5 5 4 2 roll rectfill\n",
+                "gsave 40 5 translate 20 20 scale /DeviceGray setcolorspace\n",
+                "<< /ImageType 1 /Width 2 /Height 2 /BitsPerComponent 8 /ImageMatrix [2 0 0 -2 0 2] /Decode [0 1] /DataSource currentfile /ASCII85Decode filter >> image\n",
+                "!'l(U~>\n",
+                "grestore showpage\n%%EOF\n",
+            ),
+        )?;
+        fs::write(
+            root.join("main.tex"),
+            "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\nEPS: \\includegraphics{fig.eps}\n\\end{document}\n",
+        )?;
+        let mut session = Session::spawn(
+            Command::new(bin.join("pitex-preview"))
+                .arg("--root").arg(&root).args(["--main", "main.tex"])
+                .arg("--out").arg(&out).arg("--cache").arg(work.join("cache"))
+                .env("PITEX_PREVIEW_PROGRAM", "xelatex")
+                .stderr(Stdio::null()),
+            &out,
+        )?;
+        session.send(&json!({"op":"update","generation":1,"files":[],"closed":[]}))?;
+        let event = session.wait_published(1, TIMEOUT)?;
+        let rendered = text(&event)?;
+        let warnings = event["warnings"].as_str().unwrap_or("");
+        if !rendered.contains("EPS:") || !warnings.is_empty() {
+            return Err(format!("r19-eps failed: warnings={warnings:?}, rendered={rendered}").into());
+        }
+        println!("PASS: r19-eps (FontDirectory, selectfont, lazy ASCII85Decode filter, readline)");
+    }
+    Ok(())
 }
 fn main() {
     if let Err(error) = run() {
