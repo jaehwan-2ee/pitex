@@ -20,7 +20,7 @@ TOOL = "lint_manuscript"
 PLACEHOLDER_PATTERNS = (
     re.compile(r"\[\[\s*TODO\b", re.IGNORECASE),
     re.compile(r"\b(?:TODO|TBD|TK)\b", re.IGNORECASE),
-    re.compile(r"\[\s*(?:insert|add|describe|replace)[^\]]*\]", re.IGNORECASE),
+    re.compile(r"\[\s*(?:insert|add|describe|replace)\b[^\]]*\]", re.IGNORECASE),
     re.compile(r"\blorem ipsum\b", re.IGNORECASE),
     re.compile(r"\bX{4,}\b"),
 )

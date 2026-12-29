@@ -12,7 +12,10 @@ from typing import Any
 from detect_tectonic import detect_tectonic
 from detect_texlive import detect_texlive
 
-ROOT_DIRECTIVE_RE = re.compile(r"^%\s*!TEX\s+root\s*=\s*(?P<root>.+?)\s*$")
+ROOT_DIRECTIVE_RE = re.compile(
+    r"^%\s*!TEX\s+root\s*=\s*(?P<root>.+?)\s*$",
+    re.IGNORECASE,
+)
 PROGRAM_DIRECTIVE_RE = re.compile(
     r"^%\s*!TEX\s+program\s*=\s*(?P<program>.+?)\s*$",
     re.IGNORECASE,
@@ -60,16 +63,17 @@ def resolve_tex_root(tex_file: Path) -> Path:
     if "\\documentclass" in text:
         return tex_file.resolve()
 
+    resolved_target = tex_file.resolve()
     for candidate in sorted(tex_file.parent.glob("*.tex")):
-        if candidate == tex_file:
+        if candidate.resolve() == resolved_target:
             continue
         try:
             candidate_text = read_tex(candidate)
         except OSError:
             continue
-        if "\\documentclass" in candidate_text:
+        if "\\documentclass" in candidate_text and resolved_target in project_tex_files(candidate):
             return candidate.resolve()
-    return tex_file.resolve()
+    return resolved_target
 
 
 def referenced_tex_file(current_file: Path, raw_path: str) -> Path | None:
@@ -242,7 +246,8 @@ def run_compile_attempt(
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return {
         "compiler": compiler,

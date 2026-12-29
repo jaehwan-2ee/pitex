@@ -19,6 +19,7 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
 from _common import (  # noqa: E402
     citation_key,
+    escape_tex_text,
     format_pages,
     protect_title,
     render_entry,
@@ -210,9 +211,9 @@ class MetadataExtractor:
                 article_elem = medline_citation.find('.//Article')
                 journal = article_elem.find('.//Journal')
                 
-                # Get DOI if available
+                # Get DOI if available (article's own IDs only, never ReferenceList)
                 doi = None
-                article_ids = article.findall('.//ArticleId')
+                article_ids = article.findall('./PubmedData/ArticleIdList/ArticleId')
                 for article_id in article_ids:
                     if article_id.get('IdType') == 'doi':
                         doi = article_id.text
@@ -358,9 +359,9 @@ class MetadataExtractor:
         entry_type = metadata.get('entry_type', 'misc')
 
         fields = {
-            'author': metadata.get('authors', ''),
-            'editor': metadata.get('editors', ''),
-            'title': protect_title(metadata.get('title', '')),
+            'author': escape_tex_text(metadata.get('authors', '')),
+            'editor': escape_tex_text(metadata.get('editors', '')),
+            'title': protect_title(escape_tex_text(metadata.get('title', ''))),
             'year': metadata.get('year', ''),
             'volume': metadata.get('volume', ''),
             'number': metadata.get('issue', ''),
@@ -372,15 +373,17 @@ class MetadataExtractor:
 
         # The venue field's name depends on the entry type, and a book or
         # report needs its publisher/institution or it fails validation.
+        venue = escape_tex_text(metadata.get('journal', ''))
+        publisher = escape_tex_text(metadata.get('publisher', ''))
         if entry_type in ('inproceedings', 'incollection'):
-            fields['booktitle'] = metadata.get('journal', '')
+            fields['booktitle'] = venue
         elif entry_type != 'misc':
-            fields['journal'] = metadata.get('journal', '')
+            fields['journal'] = venue
 
         if entry_type in ('book', 'incollection', 'inproceedings'):
-            fields['publisher'] = metadata.get('publisher', '')
+            fields['publisher'] = publisher
         elif entry_type == 'techreport':
-            fields['institution'] = metadata.get('publisher', '')
+            fields['institution'] = publisher
 
         if entry_type == 'misc' and metadata.get('type') == 'arxiv':
             arxiv_id = metadata.get('arxiv_id', '')
@@ -412,7 +415,7 @@ class MetadataExtractor:
         """
         if not journal_ref:
             return ''
-        head = re.split(r'[,;]|\s\d', journal_ref.strip(), maxsplit=1)[0]
+        head = re.split(r'[,;(]|\s+\d+\b', journal_ref.strip(), maxsplit=1)[0]
         return head.strip(' .')
     
     def _crossref_type_to_bibtex(self, crossref_type: str) -> str:
@@ -437,11 +440,14 @@ class MetadataExtractor:
         for author in authors:
             given = author.get('given', '')
             family = author.get('family', '')
+            group = author.get('name') or author.get('literal') or ''
             if family:
                 if given:
                     formatted.append(f'{family}, {given}')
                 else:
                     formatted.append(family)
+            elif group:
+                formatted.append(f'{{{group.strip()}}}')
         
         return ' and '.join(formatted)
     
@@ -451,11 +457,14 @@ class MetadataExtractor:
         for author in authors:
             last_name = author.findtext('.//LastName', '')
             fore_name = author.findtext('.//ForeName', '')
+            collective = author.findtext('.//CollectiveName', '').strip()
             if last_name:
                 if fore_name:
                     formatted.append(f'{last_name}, {fore_name}')
                 else:
                     formatted.append(last_name)
+            elif collective:
+                formatted.append(f'{{{collective}}}')
         
         return ' and '.join(formatted)
     

@@ -338,22 +338,25 @@ class CitationValidator:
         
         cited_keys = set()
         
-        # 1. LaTeX citations: \cite{key1, key2}, \citep{key}, \citet{key}, etc.
-        latex_matches = re.findall(r'\\cite[a-z]*\*?\{([^}]+)\}', content)
+        # 1. LaTeX citations: \cite[pre][post]{key1, key2}, \parencite[p. 3]{key}, etc.
+        latex_matches = re.findall(
+            r'\\(?:(?:auto|paren|text|smart|foot|super|full|no|vol|pvol|tvol|fvol|svol)?cite[a-z]*)\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]+)\}',
+            content,
+            re.IGNORECASE,
+        )
         for match in latex_matches:
             keys = [k.strip() for k in match.split(',')]
             for key in keys:
-                if key:
+                if key and key != '*':
                     cited_keys.add(key)
                     
-        # 2. Markdown / Pandoc citations: @key or [@key1; @key2]
-        # Match @ followed by valid citation key chars (alphanumeric, -, _, :, .)
-        # Avoid email addresses, twitter handles, etc. by requiring that @ is not preceded by alphanumeric/dot/dash/underscore
-        md_matches = re.findall(r'(?<![a-zA-Z0-9_.-])@([a-zA-Z0-9_\-:]+)', content)
-        for key in md_matches:
-            # Exclude common false positives
-            if key and not key.isdigit():
-                cited_keys.add(key)
+        # 2. Markdown / Pandoc citations: @key or [@key1; @key2] (Markdown only)
+        if __import__('pathlib').Path(filepath).suffix.lower() in {'.md', '.markdown', '.rmd', '.qmd'}:
+            md_matches = re.findall(r'(?<![a-zA-Z0-9_.-])@([a-zA-Z0-9_\-:]+)', content)
+            for key in md_matches:
+                # Exclude common false positives
+                if key and not key.isdigit():
+                    cited_keys.add(key)
                 
         return list(cited_keys)
 

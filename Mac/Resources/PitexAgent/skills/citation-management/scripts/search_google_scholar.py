@@ -19,6 +19,7 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
 from _common import (  # noqa: E402
     citation_key,
+    escape_tex_text,
     protect_title,
     render_entry,
 )
@@ -145,9 +146,9 @@ class GoogleScholarSearcher:
             venue_field = 'journal'
 
         fields = {
-            'author': authors,
-            'title': protect_title(metadata.get('title', '')),
-            venue_field: metadata.get('venue', ''),
+            'author': escape_tex_text(authors),
+            'title': protect_title(escape_tex_text(metadata.get('title', ''))),
+            venue_field: escape_tex_text(metadata.get('venue', '')),
             'year': metadata.get('year', ''),
             'url': metadata.get('url', ''),
         }

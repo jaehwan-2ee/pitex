@@ -1,21 +1,23 @@
 #!/usr/bin/env node
 // Pitex-authored, read-only static manuscript checker.
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { dirname, extname, isAbsolute, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
 export function sourceText(text) {
-  let result = text.replace(/\\begin\{(verbatim\*?|Verbatim|lstlisting|minted)\}[\s\S]*?\\end\{\1\}/g, s => s.replace(/[^\n]/g, ' '));
+  let result = text.replace(/\\begin\{(verbatim\*?|Verbatim|lstlisting|minted|comment)\}[\s\S]*?\\end\{\1\}/g, s => s.replace(/[^\n]/g, ' '));
   result = result.replace(/\\verb\*?([^\w\s])[^\n]*?\1/g, s => ' '.repeat(s.length));
-  return result.split('\n').map(line => {
+  result = result.split('\n').map(line => {
     for (let i = 0; i < line.length; i++) if (line[i] === '%') {
       let escapes = 0; for (let j = i - 1; j >= 0 && line[j] === '\\'; j--) escapes++;
       if (escapes % 2 === 0) return line.slice(0, i);
     }
     return line;
   }).join('\n');
+  const endDocument = result.search(/\\end\{document\}/);
+  return endDocument >= 0 ? result.slice(0, endDocument) : result;
 }
 
 export async function inspectProject(project, main = 'main.tex', log, chktex = false) {
@@ -40,7 +42,7 @@ export async function inspectProject(project, main = 'main.tex', log, chktex = f
     if (map.has(key)) finding('error', code, file, line, `${key} also appears in ${map.get(key).file}:${map.get(key).line}`);
     else map.set(key, { file: display(file), line });
   }
-  async function visit(file) {
+  async function visit(file, isSubfile = false) {
     if (visited.has(file)) return;
     visited.add(file);
     const info = await stat(file);
@@ -63,20 +65,23 @@ export async function inspectProject(project, main = 'main.tex', log, chktex = f
         const names = command === 'bibliography' ? value.split(',').map(s => s.trim()) : [value];
         for (const name of names) {
           const kind = ['bibliography', 'addbibresource'].includes(command) ? 'bib' : command === 'includegraphics' ? 'figure' : 'source';
-          const extensions = extname(name) ? [''] : kind === 'figure' ? ['', '.pdf', '.png', '.jpg', '.jpeg', '.eps', '.svg'] : ['', kind === 'bib' ? '.bib' : '.tex'];
-          const target = await locate(dirname(file), name, extensions) ?? await locate(root, name, extensions);
+          const extensions = kind === 'figure' ? ['', '.pdf', '.png', '.jpg', '.jpeg', '.eps', '.svg'] : ['', kind === 'bib' ? '.bib' : '.tex'];
+          const target = isSubfile
+            ? (await locate(dirname(file), name, extensions) ?? await locate(mainDir, name, extensions))
+            : await locate(mainDir, name, extensions);
           if (!target) {
             // Graphic search paths and generated figures cannot be resolved
             // solely from this conservative static scanner.
             finding(kind === 'figure' ? 'warning' : 'error', `missing-${kind}`, file, line, `Cannot resolve ${name} inside the project`);
-          } else if (kind === 'source') await visit(target);
+          } else if (kind === 'source') await visit(target, command === 'subfile');
           else if (kind === 'bib') bibs.add(target);
         }
       }
     }
   }
-  const entry = await locate(root, main, extname(main) ? [''] : ['', '.tex']);
+  const entry = await locate(root, main, ['', '.tex']);
   if (!entry) throw new Error('The selected main source must exist inside the project.');
+  const mainDir = dirname(entry);
   await visit(entry);
   for (const bib of bibs) {
     if ((await stat(bib)).size > 5_000_000) throw new Error(`Bibliography is too large: ${display(bib)}`);

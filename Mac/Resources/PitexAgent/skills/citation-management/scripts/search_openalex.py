@@ -25,6 +25,7 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
 from _common import (  # noqa: E402
     citation_key,
+    escape_tex_text,
     format_pages,
     protect_title,
     render_entry,
@@ -230,8 +231,8 @@ class OpenAlexSearcher:
         )
 
         fields = {
-            'author': metadata.get('authors', ''),
-            'title': protect_title(metadata.get('title', '')),
+            'author': escape_tex_text(metadata.get('authors', '')),
+            'title': protect_title(escape_tex_text(metadata.get('title', ''))),
             'year': metadata.get('year', ''),
             'volume': metadata.get('volume', ''),
             'number': metadata.get('issue', ''),
@@ -239,16 +240,17 @@ class OpenAlexSearcher:
             'doi': metadata.get('doi', ''),
         }
 
-        venue = metadata.get('journal', '')
+        venue = escape_tex_text(metadata.get('journal', ''))
+        publisher = escape_tex_text(metadata.get('publisher', ''))
         if entry_type in ('inproceedings', 'incollection'):
             fields['booktitle'] = venue
         elif entry_type != 'misc':
             fields['journal'] = venue
 
         if entry_type in ('book', 'incollection', 'inproceedings'):
-            fields['publisher'] = metadata.get('publisher', '')
+            fields['publisher'] = publisher
         elif entry_type == 'techreport':
-            fields['institution'] = metadata.get('publisher', '')
+            fields['institution'] = publisher
 
         if entry_type == 'misc':
             if venue:
