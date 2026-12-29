@@ -224,45 +224,106 @@ final class BuildCommandPlaceholdersTests: XCTestCase {
         XCTAssertEqual(BuildCommandPlaceholders.expand("cc -c \"{outdir}/x\"", file: "a", filename: "a", outdir: "o"), "cc -c \"\"'o'\"/x\"")
     }
 
-    /// R19M-21 (#327 regression): quoted shell names, single-quoted command
-    /// strings, and `eval` must keep spaced/metacharacter filenames as one
-    /// literal word and never execute embedded commands or shell expansions.
+    /// R19M-21 (#327 regression + #328 nested-shell parity): every nested-shell
+    /// template and adversarial filename must deliver each path as one literal
+    /// argument across real `/bin/sh` and `/bin/bash` with zero command execution.
     func testR19M21CommandStringsPreventInjectionAcrossShellLayers() throws {
+        func runShell(_ shell: String, command: String, in folder: URL) throws -> [String] {
+            let process = Process()
+            let output = Pipe()
+            let err = Pipe()
+            process.executableURL = URL(fileURLWithPath: shell)
+            process.arguments = ["-c", command]
+            process.currentDirectoryURL = folder
+            process.standardOutput = output
+            process.standardError = err
+            try process.run()
+            let outData = output.fileHandleForReading.readDataToEndOfFile()
+            let errData = err.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let stderrText = String(decoding: errData, as: UTF8.self)
+            XCTAssertEqual(process.terminationStatus, 0, "\(shell) failed (\(command)): \(stderrText)")
+            XCTAssertTrue(stderrText.isEmpty, "\(shell) stderr (\(command)): \(stderrText)")
+            let entries = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            XCTAssertTrue(entries.isEmpty, "filename executed as command (\(command)): \(entries)")
+            return String(decoding: outData, as: UTF8.self)
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .dropLast()
+                .map(String.init)
+        }
+
         let folder = FileManager.default.temporaryDirectory
             .appendingPathComponent("pitex-r19m21-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
 
-        let filenames = [
-            "my paper; touch made.tex",
-            "cost $HOME `touch made.tex` $(touch made.tex).tex",
+        let shells = ["/bin/sh", "/bin/bash"].filter { FileManager.default.isExecutableFile(atPath: $0) }
+        let names = [
+            "main", "my paper", "it's", "a $HOME", "a `touch ran`", "a $(touch ran)",
+            "say \"hi\"", "a; touch ran; b", "a'; touch ran; '", "a\"; touch ran; \"",
+            "a'\"'; touch ran; '\"'", "a\\", "a\\' b", "a & b | c > ran", "(논문) [1] *", "'\\''",
         ]
         let templates = [
-            #"bash -c "printf '<%s>' {file}""#,
-            #""bash" -c "printf '<%s>' {file}""#,
-            #"env A=1 "bash" -c "printf '<%s>' {file}""#,
-            #"bash -c 'printf "<%s>" {file}'"#,
-            #"eval 'printf "<%s>" {file}'"#,
-            #"eval "printf '<%s>' {file}""#,
+            #"SHELL -c "printf %s\\\\n {outdir} {file}""#,
+            #"SHELL -c 'printf %s\\n {outdir} {file}'"#,
+            #"SHELL -c 'printf "%s\n" "{outdir}" "{file}"'"#,
+            #"SHELL -c 'printf "%s\n" '\''{outdir}'\'' '"'"'{file}'"'"''"#,
+            #"SHELL -c "printf '%s\n' '{outdir}' '{file}'""#,
+            #"SHELL -c "printf '%s\n' \"{outdir}\" \"{file}\"""#,
+            #""SHELL" -ec 'printf "%s\n" {outdir} {file}'"#,
+            #"'SHELL' -ec "printf '%s\n' {outdir} {file}""#,
+            #"env A=1 "SHELL" -c "printf '%s\n' {outdir} {file}""#,
+            #"true && A=1 "SHELL" -c "printf '%s\n' {outdir} {file}""#,
+            #"SHELL -c 'SHELL -c "printf %s\\\\n {outdir} {file}"'"#,
+            #"SHELL -c "SHELL -c 'printf \"%s\n\" {outdir} {file}'""#,
+            #"SHELL -c "SHELL -c \"printf '%s\n' {outdir} \\\"{file}\\\"\"""#,
+            #"eval 'printf "%s\n" {outdir} {file}'"#,
+            #"eval "printf '%s\n' {outdir} {file}""#,
+            #"SHELL -c 'printf "%s\n" "$(printf %s {outdir})" {file}'"#,
+            #"SHELL -c 'printf "%s\n" "`printf %s {outdir}`" {file}'"#,
+            #"SHELL -c "printf '%s\n' \"\$(printf %s {outdir})\" {file}""#,
+            #"SHELL -c 'printf "%s\n" {outdir}'; printf '%s\n' "{file}""#,
+            #"printf '%s\n' "$(printf %s "{outdir}")" "`printf %s {file}`""#,
+            #"SHELL -c 'printf "%s\n" "$1" {file}' x {outdir}"#,
+            #"SHELL -o errexit -c 'printf "%s\n" {outdir} {file}'"#,
         ]
-        for file in filenames {
-            let stem = (file as NSString).deletingPathExtension
-            for template in templates {
-                let command = BuildCommandPlaceholders.expand(template, file: file, filename: stem, outdir: "out")
-                let process = Process()
-                let output = Pipe()
-                process.executableURL = URL(fileURLWithPath: "/bin/sh")
-                process.arguments = ["-c", command]
-                process.currentDirectoryURL = folder
-                process.standardOutput = output
-                process.standardError = Pipe()
-                try process.run()
-                let printed = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                process.waitUntilExit()
-                let made = folder.appendingPathComponent("made.tex")
-                XCTAssertEqual(printed, "<\(file)>", "\(template) -> \(command)")
-                XCTAssertFalse(FileManager.default.fileExists(atPath: made.path), "\(template) executed injected command")
-                try? FileManager.default.removeItem(at: made)
+
+        for shell in shells {
+            for name in names {
+                let file = "my dir/\(name).tex"
+                let stem = "my dir/\(name)"
+                let outdir = ".pitex-live/\(name)"
+                for rawTemplate in templates {
+                    let template = rawTemplate.replacingOccurrences(of: "SHELL", with: shell)
+                    let command = BuildCommandPlaceholders.expand(template, file: file, filename: stem, outdir: outdir)
+                    let got = try runShell(shell, command: command, in: folder)
+                    XCTAssertEqual(got, [outdir, file], "\(shell) \(template)")
+                }
+            }
+            // Specific Stage-3 adversarial cases: trailing backslash in single-quoted
+            // and double-quoted command strings, unclosed apostrophe inside double-quoted
+            // comment, and outer-shell `$(...)` / backtick inside double-quoted command string.
+            let injected = "my paper; touch ran.tex"
+            for template in [
+                #"\#(shell) -c 'printf "" >/dev/null \' ; printf '%s\n' {file}"#,
+                #"\#(shell) -c "printf '' >/dev/null \\" ; printf '%s\n' {file}"#,
+                #"\#(shell) -c "echo # it's" >/dev/null && printf '%s\n' {file}"#,
+            ] {
+                let command = BuildCommandPlaceholders.expand(template, file: injected, filename: "my paper; touch ran", outdir: "out")
+                let got = try runShell(shell, command: command, in: folder)
+                XCTAssertEqual(got, [injected], template)
+            }
+            for name in ["my paper", "it's", "a $HOME `b`"] {
+                let file = "\(name).tex"
+                let t1 = #"\#(shell) -c "printf '%s\n' $(printf '%s|' {file} | wc -l) '$(printf %s {file} | wc -c)' {outdir}""#
+                let c1 = BuildCommandPlaceholders.expand(t1, file: file, filename: name, outdir: name)
+                let got1 = try runShell(shell, command: c1, in: folder)
+                XCTAssertEqual(got1.map { $0.trimmingCharacters(in: .whitespaces) }, ["0", "\(file.utf8.count)", name], t1)
+
+                let t2 = #"\#(shell) -c "printf '%s\n' `printf %s {file} | wc -c` {outdir}""#
+                let c2 = BuildCommandPlaceholders.expand(t2, file: file, filename: name, outdir: name)
+                let got2 = try runShell(shell, command: c2, in: folder)
+                XCTAssertEqual(got2.map { $0.trimmingCharacters(in: .whitespaces) }, ["\(file.utf8.count)", name], t2)
             }
         }
     }

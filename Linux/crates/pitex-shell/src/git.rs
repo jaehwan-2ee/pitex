@@ -2790,9 +2790,11 @@ fn run_latexdiff_in(
     };
     let diff_file = git_core::latexdiff_output(main, rev);
     let diff_path = outdir.join(&diff_file);
-    // Use `git archive` + strict `remote_core::unpack_archive` + direct
-    // `latexdiff --flatten` on all platforms so Perl `latexdiff-vc` never
-    // runs unquoted shell pipelines over `$TMPDIR` or extracts tracked symlinks.
+    // Use temporary GIT_INDEX_FILE + `git read-tree` + `git checkout-index`
+    // (with symlink/unsafe-entry validation) + direct `latexdiff --flatten` on
+    // all platforms so Perl `latexdiff-vc` never runs unquoted shell pipelines
+    // over `$TMPDIR`, tracked symlinks are rejected, and `export-ignore` files
+    // stay intact (R19L-39).
     let marked_up = mark_up_without_shell(dir, main, rev, &outdir_str, &diff_path);
     let result = marked_up.and_then(|()| {
         let compile = git_core::latexdiff_compile_args(
@@ -2944,7 +2946,7 @@ fn mark_up_without_shell_with_preflatten(
     force_preflatten: Option<bool>,
 ) -> Result<(), LatexdiffError> {
     let failed = |e: std::io::Error| LatexdiffError::Failed(format!("latexdiff: {e}"));
-    // Run `git archive` from the repository root so nested manuscripts like
+    // Run from the repository root so nested manuscripts like
     // `manuscript/main.tex` with `\input{../shared/macros}` include sibling trees.
     let top_out = run_tex_tool(dir, "git", git_core::top_level_args().map(String::from).to_vec())?;
     let repo_root = git_core::parse_top_level(&top_out).map_err(LatexdiffError::Failed)?;
@@ -2962,6 +2964,12 @@ fn mark_up_without_shell_with_preflatten(
         format!("{prefix}/{main}")
     };
 
+    let scoped_paths = match narrow_latexdiff_archive_paths(Path::new(&repo_root), rev, &main_rel) {
+        LatexdiffExtractScope::All => None,
+        LatexdiffExtractScope::Scoped(paths) => Some(paths),
+        LatexdiffExtractScope::Refused(reason) => return Err(LatexdiffError::Failed(reason)),
+    };
+
     let outdir_path = Path::new(outdir);
     let old = outdir_path.join("old");
     std::fs::create_dir_all(&old).map_err(failed)?;
@@ -2973,7 +2981,6 @@ fn mark_up_without_shell_with_preflatten(
     if !prefix_arg.ends_with('/') && !prefix_arg.ends_with('\\') {
         prefix_arg.push('/');
     }
-    let scoped_paths = narrow_latexdiff_archive_paths(Path::new(&repo_root), rev, &main_rel);
     let checkout_result = run_tex_tool_with_env(
         Path::new(&repo_root),
         "git",
@@ -3025,20 +3032,33 @@ fn mark_up_without_shell_with_preflatten(
     Ok(())
 }
 
-/// R15W-02: When `rev` contains tracked symlinks (or on Windows, unrepresentable
-/// or case-colliding paths), prove which regular files `main_rel` transitively
-/// includes in `rev` so `git archive` can omit unrelated entries while keeping
-/// `remote_core::unpack_archive` strict. Returns `None` (full archive, fail-closed)
-/// whenever no problematic entries exist or irrelevance cannot be proven.
-fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -> Option<Vec<String>> {
-    let raw = run_tex_tool(
+enum LatexdiffExtractScope {
+    /// Clean tree with no symlinks or platform-unsafe paths: extract all entries.
+    All,
+    /// Problematic entries exist elsewhere in the tree, but `main_rel` and all
+    /// its transitive includes are proven-safe regular files.
+    Scoped(Vec<String>),
+    /// Tree contains tracked symlinks or unsafe paths whose irrelevance to
+    /// `main_rel` cannot be proven: refuse fail-closed before extraction.
+    Refused(String),
+}
+
+/// R15W-02 / R14L-14 / R19L-39: Inspects `rev` via `git ls-tree` before
+/// `checkout-index` so tracked symlinks (and on Windows, unrepresentable or
+/// case-colliding paths) are refused unless `main_rel` and every transitive
+/// include are proven-safe regular files.
+fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -> LatexdiffExtractScope {
+    let Ok(raw) = run_tex_tool(
         repo_root,
         "git",
         vec!["ls-tree".into(), "-r".into(), "-z".into(), rev.into()],
-    )
-    .ok()?;
+    ) else {
+        // Let `git read-tree <rev>` surface the exact `git:` error for invalid revs.
+        return LatexdiffExtractScope::All;
+    };
     let mut regular_files: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut bad_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut first_bad: Option<String> = None;
     let mut has_problematic = false;
     #[cfg(windows)]
     let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -3047,20 +3067,30 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
 
     for entry in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
-            return None;
+            return LatexdiffExtractScope::Refused(
+                "Cannot extract Git entry: malformed ls-tree output.".into(),
+            );
         };
-        let header = std::str::from_utf8(&entry[..tab]).ok()?;
+        let Ok(header) = std::str::from_utf8(&entry[..tab]) else {
+            return LatexdiffExtractScope::Refused(
+                "Cannot extract Git entry: non-UTF-8 ls-tree header.".into(),
+            );
+        };
         let mut parts = header.split(' ');
-        let mode = parts.next()?;
-        let _kind = parts.next()?;
-        let oid = parts.next()?;
+        let (Some(mode), Some(_kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
+            return LatexdiffExtractScope::Refused(
+                "Cannot extract Git entry: incomplete ls-tree header.".into(),
+            );
+        };
         let path_bytes = &entry[tab + 1..];
         let Ok(path) = std::str::from_utf8(path_bytes) else {
             has_problematic = true;
+            first_bad.get_or_insert_with(|| String::from_utf8_lossy(path_bytes).into_owned());
             continue;
         };
         if mode == "120000" {
             has_problematic = true;
+            first_bad.get_or_insert_with(|| path.to_string());
             bad_paths.insert(path.to_string());
             continue;
         }
@@ -3069,9 +3099,13 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
         }
         #[cfg(windows)]
         {
-            has_problematic |= respells_folder(&mut seen_folders, path);
+            if respells_folder(&mut seen_folders, path) {
+                has_problematic = true;
+                first_bad.get_or_insert_with(|| path.to_string());
+            }
             if is_windows_unrepresentable_archive_path(path) || !seen_lower.insert(path.to_lowercase()) {
                 has_problematic = true;
+                first_bad.get_or_insert_with(|| path.to_string());
                 bad_paths.insert(path.to_string());
                 continue;
             }
@@ -3083,11 +3117,23 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
     // A file named like a folder (`notes` beside `Notes/`) stops it too.
     #[cfg(windows)]
     {
-        has_problematic |= seen_lower.iter().any(|file| seen_folders.contains_key(file));
+        if let Some(clash) = seen_lower.iter().find(|file| seen_folders.contains_key(*file)) {
+            has_problematic = true;
+            if first_bad.is_none() {
+                first_bad = Some(clash.clone());
+            }
+        }
     }
     if !has_problematic {
-        return None;
+        return LatexdiffExtractScope::All;
     }
+
+    let refused = |target: Option<&str>| -> LatexdiffExtractScope {
+        let name = target.or(first_bad.as_deref()).unwrap_or(main_rel);
+        LatexdiffExtractScope::Refused(format!(
+            "Cannot extract Git entry '{name}': tracked symlinks or unsafe paths in Git history are refused."
+        ))
+    };
 
     let touches_bad = |candidate: &str| -> bool {
         if bad_paths.contains(candidate) {
@@ -3103,8 +3149,11 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
         false
     };
 
-    if touches_bad(main_rel) || !regular_files.contains_key(main_rel) {
-        return None;
+    if touches_bad(main_rel) {
+        return refused(Some(main_rel));
+    }
+    if !regular_files.contains_key(main_rel) {
+        return LatexdiffExtractScope::Scoped(Vec::new());
     }
     let main_dir = main_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
     let mut needed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -3113,16 +3162,23 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
     queue.push_back(main_rel.to_string());
 
     while let Some(current) = queue.pop_front() {
-        let oid = regular_files.get(&current)?;
-        let bytes = run_tex_tool(
+        let Some(oid) = regular_files.get(&current) else {
+            return refused(Some(&current));
+        };
+        let Ok(bytes) = run_tex_tool(
             repo_root,
             "git",
             vec!["cat-file".into(), "blob".into(), oid.clone()],
-        )
-        .ok()?;
-        let text = std::str::from_utf8(&bytes).ok()?;
+        ) else {
+            return refused(Some(&current));
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return refused(Some(&current));
+        };
         let current_dir = current.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let includes = scan_tex_includes_for_compare(text, main_dir, current_dir)?;
+        let Some(includes) = scan_tex_includes_for_compare(text, main_dir, current_dir) else {
+            return refused(None);
+        };
         for target in includes {
             let has_ext = target.rsplit('/').next().is_some_and(|name| name.contains('.'));
             let candidates: [String; 2] = if has_ext {
@@ -3130,21 +3186,21 @@ fn narrow_latexdiff_archive_paths(repo_root: &Path, rev: &str, main_rel: &str) -
             } else {
                 [format!("{target}.tex"), target.clone()]
             };
-            if candidates.iter().any(|c| touches_bad(c)) {
-                return None;
+            if let Some(bad) = candidates.iter().find(|c| touches_bad(c)) {
+                return refused(Some(bad));
             }
-            let resolved = candidates
-                .into_iter()
-                .find(|c| regular_files.contains_key(c))?;
+            let Some(resolved) = candidates.into_iter().find(|c| regular_files.contains_key(c)) else {
+                return refused(None);
+            };
             if needed.insert(resolved.clone()) {
                 if needed.len() > 200 {
-                    return None;
+                    return refused(None);
                 }
                 queue.push_back(resolved);
             }
         }
     }
-    Some(needed.into_iter().collect())
+    LatexdiffExtractScope::Scoped(needed.into_iter().collect())
 }
 
 /// Whether a folder of `path` was seen before in another letter case

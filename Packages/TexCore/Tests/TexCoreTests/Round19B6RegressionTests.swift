@@ -376,11 +376,13 @@ final class Round19B6RegressionTests: XCTestCase {
         }
         let dir = try makeTempDir("pitex-r19m64")
         let profile = try XCTUnwrap(ExactEquationProfile.resolve(buildCommand: "pdflatex -shell-escape main.tex"))
+        let token = "r19m64-\(UUID().uuidString)"
+        addTeardownBlock { ExactEquationRenderer.removeWorkspaceArtifacts(token: token) }
         let renderer = ExactEquationRenderer(
             profile: profile,
             mainDirectory: dir,
             environment: ["PATH": (pdflatex as NSString).deletingLastPathComponent + ":/usr/bin:/bin"],
-            workspaceToken: "test"
+            workspaceToken: token
         )
         let document = "\\documentclass{article}\n\\immediate\\write18{mkdir _cache}\n\\begin{document}\n$x^2$\n\\end{document}\n"
         _ = try await renderer.render(document: document)

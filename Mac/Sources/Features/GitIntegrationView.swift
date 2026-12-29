@@ -1257,7 +1257,7 @@ extension WorkspaceModel {
                 }
             }
             let root = URL(fileURLWithPath: status.root)
-            let staged = status.hasCommittableStagedChanges
+            let staged = status.commitsIndexOnly
             // Remote diffs read the last explicitly saved device state.
             let diff = await GitRunner.run(GitSupport.diffArgs(staged: staged), in: root, remote: remoteSync)
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.suggestID == request else { return }
