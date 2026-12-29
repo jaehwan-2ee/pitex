@@ -254,4 +254,22 @@ final class AgentMarkdownTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
         XCTAssertEqual(M.parse("$$\na + b\n$$", streaming: false).blocks, [.math("a + b")])
     }
+
+    /// R19M-44: a line starting with closed `$$…$$` plus trailing text stays a
+    /// paragraph with inline math instead of swallowing the next line's `$$…$$`.
+    func testClosedDisplayMathWithTrailingTextDoesNotSwallowNextLine() {
+        let src = "$$E = mc^2$$ where $E$ is the energy,\nand the momentum is $$p = mv$$"
+        XCTAssertEqual(
+            blocks(src),
+            [.paragraph([
+                .math("E = mc^2"),
+                .text(" where "),
+                .math("E"),
+                .text(" is the energy,\nand the momentum is "),
+                .math("p = mv"),
+            ])]
+        )
+        let streamed = src + "\n\nNext paragraph.\n"
+        XCTAssertEqual(M.stablePrefixLength(streamed), src.utf8.count + 2)
+    }
 }
