@@ -580,7 +580,7 @@ pub unsafe extern "C" fn ship_out(mut p: int32_t) {
             pitex_page_tokens_free(value);
         }
         let settings = format!("pdf:pitexoutput {} {} {}", pitex_output_parameter(b"pdfmajorversion\0".as_ptr().cast()),pitex_output_parameter(b"pdfminorversion\0".as_ptr().cast()),pitex_output_parameter(b"pdfcompresslevel\0".as_ptr().cast()));
-        let origin = format!("pdf:pitexorigin {} {}",pitex_output_parameter(b"pdfhorigin\0".as_ptr().cast()),pitex_output_parameter(b"pdfvorigin\0".as_ptr().cast()));
+        let origin = format!("pdf:pitexorigin {} {} {}",pitex_output_parameter(b"pdfhorigin\0".as_ptr().cast()),pitex_output_parameter(b"pdfvorigin\0".as_ptr().cast()),if crate::xetex_main_main::byte_characters { 1 } else { 0 });
         dvi_out(XXX4 as eight_bits);dvi_four(origin.len() as i32);for byte in origin.bytes(){dvi_out(byte as eight_bits);}
         dvi_out(XXX4 as eight_bits); dvi_four(settings.len() as i32);
         for byte in settings.bytes() { dvi_out(byte as eight_bits); }
@@ -1315,8 +1315,11 @@ unsafe extern "C" fn hlist_out() {
                                     + (*mem.offset((p + 1 as int32_t) as isize)).b32.s1
                                         as scaled_t;
                                 pic_out(p);
-                                dvi_h = save_h;
-                                dvi_v = save_v;
+                                // XeTeX itself writes the position back; pdfTeX has no such shift.
+                                if !crate::xetex_main_main::byte_characters {
+                                    dvi_h = save_h;
+                                    dvi_v = save_v;
+                                }
                                 cur_h = edge;
                                 cur_v = base_line;
                             }
@@ -1868,8 +1871,10 @@ unsafe extern "C" fn vlist_out() {
                                 + (*mem.offset((p + 3 as int32_t) as isize)).b32.s1
                                     as scaled_t;
                             pic_out(p);
-                            dvi_h = save_h;
-                            dvi_v = save_v;
+                            if !crate::xetex_main_main::byte_characters {
+                                dvi_h = save_h;
+                                dvi_v = save_v;
+                            }
                             cur_v = save_v
                                 + (*mem.offset((p + 2 as int32_t) as isize)).b32.s1
                                     as scaled_t;
@@ -2874,6 +2879,52 @@ unsafe extern "C" fn special_out(mut p: int32_t) {
             b"pool size\0" as *const u8 as *const ::core::ffi::c_char,
             pool_size - init_pool_ptr as int32_t,
         );
+    }
+    let start = *str_start.offset((str_ptr - TOO_BIG_CHAR as str_number) as isize);
+    if crate::xetex_main_main::byte_characters
+        && (*mem.offset((p + 1 as int32_t) as isize)).b32.s0 != 1
+    {
+        let bytes: Vec<u8> = (start..pool_ptr)
+            .map(|i| *str_pool.offset(i as isize) as u8)
+            .collect();
+        let trimmed_start = bytes
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(bytes.len());
+        let trimmed = &bytes[trimmed_start..];
+        if trimmed.starts_with(b"PSfile=") && trimmed.ends_with(b" clip epstopdf") {
+            // Keep Pitex's own pdfLaTeX EPS fallback unchanged.
+        } else if trimmed.starts_with(b"pdf:") || trimmed.starts_with(b"PDF:") {
+            let body = &trimmed[4..];
+            let mut out = Vec::with_capacity(20 + body.len());
+            if let Some(direct) = body
+                .strip_prefix(b"direct:")
+                .or_else(|| body.strip_prefix(b"DIRECT:"))
+            {
+                out.extend_from_slice(b"pdf:literal direct ");
+                out.extend_from_slice(direct);
+            } else {
+                out.extend_from_slice(b"pdf:pitexspecial ");
+                out.extend_from_slice(body);
+            }
+            if out.len() < 256 {
+                dvi_out(XXX1 as eight_bits);
+                dvi_out(out.len() as eight_bits);
+            } else {
+                dvi_out(XXX4 as eight_bits);
+                dvi_four(out.len() as int32_t);
+            }
+            for byte in out {
+                dvi_out(byte as eight_bits);
+            }
+            pool_ptr = start;
+            doing_special = false_0 != 0;
+            return;
+        } else {
+            pool_ptr = start;
+            doing_special = false_0 != 0;
+            return;
+        }
     }
     if cur_length() < 256 as pool_pointer {
         dvi_out(XXX1 as eight_bits);

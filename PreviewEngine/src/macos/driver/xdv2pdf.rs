@@ -341,6 +341,12 @@ pub struct conv_ctx {
     pub this_page: i32,
     pub expansion: f64,
     pub postscript: *mut crate::shared_postscript::Interpreter,
+    pub mag: f64,
+    pub ps_mat: mat,
+    pub ps_has_mat: bool,
+    pub ps_color: [::core::ffi::c_char; 128],
+    pub ps_has_color: bool,
+    pub ps_in_bt: bool,
     pub w: *mut xdv2pdf,
     pub pw: *mut pdfw,
     pub warnings: *mut pbuf,
@@ -373,7 +379,7 @@ pub struct conv_ctx {
     pub cs: [colorstack; 16],
     pub old_colors: [*mut ::core::ffi::c_char; 64],
     pub old_depth: ::core::ffi::c_int,
-    pub background: [::core::ffi::c_double; 3],
+    pub background: [::core::ffi::c_char; 128],
     pub has_background: bool,
     pub in_bt: bool,
     pub in_tj: bool,
@@ -406,6 +412,8 @@ pub struct target {
     pub oy: ::core::ffi::c_double,
     pub q_base: ::core::ffi::c_int,
     pub saved_render: bool,
+    pub literal_x: ::core::ffi::c_double,
+    pub literal_y: ::core::ffi::c_double,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -1098,6 +1106,10 @@ unsafe extern "C" fn text_end(mut c: *mut conv_ctx) {
     if (*c).in_bt {
         pbuf_puts(o, b"ET\n\0" as *const u8 as *const ::core::ffi::c_char);
     }
+    if (*c).ps_in_bt {
+        pbuf_puts(o, b"Q\n\0" as *const u8 as *const ::core::ffi::c_char);
+        (*c).ps_in_bt = false;
+    }
     (*c).pos_valid = false_0 != 0;
     (*c).in_bt = (*c).pos_valid;
     (*c).in_tj = (*c).in_bt;
@@ -1118,10 +1130,27 @@ unsafe extern "C" fn emit_raw(
     pdf_document::Document::track_raw(c,s,n);
     pbuf_putc(o, '\n' as i32);
 }
+unsafe extern "C" fn set_origin(
+    c: *mut conv_ctx,
+    x: ::core::ffi::c_double,
+    y: ::core::ffi::c_double,
+) {
+    if !(*c).render {
+        return;
+    }
+    let t = cur(c);
+    let (dx, dy) = (x - (*t).literal_x, y - (*t).literal_y);
+    if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
+        emit_cm_untracked(c, mat_translate(dx, dy));
+        (*t).literal_x = x;
+        (*t).literal_y = y;
+    }
+}
 unsafe extern "C" fn emit_q(mut c: *mut conv_ctx) {
     if !(*c).render {
         return;
     }
+    set_origin(c, 0., 0.);
     text_end(c);
     pbuf_puts(
         &raw mut (*(cur as unsafe extern "C" fn(*mut conv_ctx) -> *mut target)(c)).content,
@@ -1142,16 +1171,21 @@ unsafe extern "C" fn emit_Q(mut c: *mut conv_ctx) {
         );
         (*c).q_depth -= 1;
         pdf_document::Document::restore(c);
+        (*cur(c)).literal_x = 0.;
+        (*cur(c)).literal_y = 0.;
     }
 }
 unsafe extern "C" fn emit_cm(mut c: *mut conv_ctx, mut m: mat) {
     if !(*c).render {
         return;
     }
+    pdf_document::Document::concat(c,[m.a,m.b,m.c,m.d,m.e,m.f]);
+    emit_cm_untracked(c, m);
+}
+unsafe extern "C" fn emit_cm_untracked(mut c: *mut conv_ctx, mut m: mat) {
     text_end(c);
     let mut o: *mut pbuf =
         &raw mut (*(cur as unsafe extern "C" fn(*mut conv_ctx) -> *mut target)(c)).content;
-    pdf_document::Document::concat(c,[m.a,m.b,m.c,m.d,m.e,m.f]);
     emit_num(o, m.a);
     emit_num(o, m.b);
     emit_num(o, m.c);
@@ -1215,15 +1249,38 @@ unsafe extern "C" fn emit_rule(
     {
         return;
     }
-    pdf_document::Document::touch(c,X(c,h),Y(c,v),width*(*c).conv,height*(*c).conv,0.);
+    pdf_document::Document::touch_rule(c,X(c,h),Y(c,v),width*(*c).conv,height*(*c).conv);
     text_end(c);
     let mut o: *mut pbuf =
         &raw mut (*(cur as unsafe extern "C" fn(*mut conv_ctx) -> *mut target)(c)).content;
-    backend_options::emit_coordinate(c,o, X(c, h));
-    backend_options::emit_coordinate(c,o, Y(c, v));
-    backend_options::emit_coordinate(c,o, width * (*c).conv);
-    backend_options::emit_coordinate(c,o, height * (*c).conv);
-    pbuf_puts(o, b"re f\n\0" as *const u8 as *const ::core::ffi::c_char);
+    if (*c).ps_has_mat || (*c).ps_has_color {
+        set_origin(c, 0., 0.);
+        pbuf_puts(o, b"q\n\0" as *const u8 as *const ::core::ffi::c_char);
+        if (*c).ps_has_mat {
+            emit_num(o, (*c).ps_mat.a);
+            emit_num(o, (*c).ps_mat.b);
+            emit_num(o, (*c).ps_mat.c);
+            emit_num(o, (*c).ps_mat.d);
+            backend_options::emit_coordinate(c, o, (*c).ps_mat.e);
+            backend_options::emit_coordinate(c, o, (*c).ps_mat.f);
+            pbuf_puts(o, b"cm\n\0" as *const u8 as *const ::core::ffi::c_char);
+        }
+        if (*c).ps_has_color {
+            pbuf_puts(o, (&raw const (*c).ps_color).cast());
+            pbuf_putc(o, '\n' as i32);
+        }
+        backend_options::emit_coordinate(c,o, X(c, h));
+        backend_options::emit_coordinate(c,o, Y(c, v));
+        backend_options::emit_coordinate(c,o, width * (*c).conv);
+        backend_options::emit_coordinate(c,o, height * (*c).conv);
+        pbuf_puts(o, b"re f\nQ\n\0" as *const u8 as *const ::core::ffi::c_char);
+    } else {
+        backend_options::emit_coordinate(c,o, X(c, h) - (*cur(c)).literal_x);
+        backend_options::emit_coordinate(c,o, Y(c, v) - (*cur(c)).literal_y);
+        backend_options::emit_coordinate(c,o, width * (*c).conv);
+        backend_options::emit_coordinate(c,o, height * (*c).conv);
+        pbuf_puts(o, b"re f\n\0" as *const u8 as *const ::core::ffi::c_char);
+    }
 }
 unsafe extern "C" fn emit_glyph(
     mut c: *mut conv_ctx,
@@ -1242,6 +1299,24 @@ unsafe extern "C" fn emit_glyph(
     let mut o: *mut pbuf =
         &raw mut (*(cur as unsafe extern "C" fn(*mut conv_ctx) -> *mut target)(c)).content;
     if !(*c).in_bt {
+        set_origin(c, 0., 0.);
+        if (*c).ps_has_mat || (*c).ps_has_color {
+            pbuf_puts(o, b"q\n\0" as *const u8 as *const ::core::ffi::c_char);
+            if (*c).ps_has_mat {
+                emit_num(o, (*c).ps_mat.a);
+                emit_num(o, (*c).ps_mat.b);
+                emit_num(o, (*c).ps_mat.c);
+                emit_num(o, (*c).ps_mat.d);
+                backend_options::emit_coordinate(c, o, (*c).ps_mat.e);
+                backend_options::emit_coordinate(c, o, (*c).ps_mat.f);
+                pbuf_puts(o, b"cm\n\0" as *const u8 as *const ::core::ffi::c_char);
+            }
+            if (*c).ps_has_color {
+                pbuf_puts(o, (&raw const (*c).ps_color).cast());
+                pbuf_putc(o, '\n' as i32);
+            }
+            (*c).ps_in_bt = true;
+        }
         pbuf_puts(o, b"BT\n\0" as *const u8 as *const ::core::ffi::c_char);
         (*c).in_bt = true_0 != 0;
         (*c).t_font = -(1 as ::core::ffi::c_int);
@@ -1484,7 +1559,7 @@ unsafe extern "C" fn define_tfm_font(
     mut p: *const ::core::ffi::c_uchar,
     mut k_bytes: ::core::ffi::c_int,
 ) {
-    let mut k: int32_t = sbe(p.offset(1 as ::core::ffi::c_int as isize), k_bytes);
+    let mut k: int32_t = be(p.offset(1 as ::core::ffi::c_int as isize), k_bytes) as int32_t;
     let mut q: *const ::core::ffi::c_uchar = p
         .offset(1 as ::core::ffi::c_int as isize)
         .offset(k_bytes as isize);
@@ -1634,7 +1709,7 @@ unsafe extern "C" fn draw_char(
                 s,
                 (*(*s).vf).chars[code as usize].packet,
                 (*(*s).vf).chars[code as usize].len as size_t,
-                h,
+                h + (*s).letterspace/2.,
                 v,
                 depth + 1 as ::core::ffi::c_int,
             );
@@ -2132,10 +2207,11 @@ unsafe extern "C" fn merge_resources(mut r: *mut resources, mut dict: *const ::c
     }
     kv_free(&raw mut tmp);
 }
-unsafe extern "C" fn parse_dimen(
+unsafe extern "C" fn parse_dimen_scaled(
     mut pp: *mut *const ::core::ffi::c_char,
     mut end: *const ::core::ffi::c_char,
     mut ok: *mut bool,
+    mut mag: ::core::ffi::c_double,
 ) -> ::core::ffi::c_double {
     let mut p: *const ::core::ffi::c_char = skip_ws(*pp, end);
     let rem = if p < end { end.offset_from(p) as usize } else { 0 };
@@ -2150,11 +2226,14 @@ unsafe extern "C" fn parse_dimen(
     *ok = consumed > 0;
     let q_orig = p.offset(consumed);
     p = skip_ws(q_orig, end);
-    static mut units: [C2RustUnnamed_6; 10] = [
-        C2RustUnnamed_6 {
-            u: b"truept\0" as *const u8 as *const ::core::ffi::c_char,
-            f: 72.0f64 / 72.27f64,
-        },
+    let mut scale = mag;
+    if end.offset_from(p) as ::core::ffi::c_long as size_t >= 4 as size_t
+        && strncmp(p, b"true\0" as *const u8 as *const ::core::ffi::c_char, 4 as size_t) == 0
+    {
+        scale = 1.0f64;
+        p = skip_ws(p.offset(4 as ::core::ffi::c_int as isize), end);
+    }
+    static mut units: [C2RustUnnamed_6; 9] = [
         C2RustUnnamed_6 {
             u: b"pt\0" as *const u8 as *const ::core::ffi::c_char,
             f: 72.0f64 / 72.27f64,
@@ -2181,13 +2260,13 @@ unsafe extern "C" fn parse_dimen(
         },
         C2RustUnnamed_6 {
             u: b"dd\0" as *const u8 as *const ::core::ffi::c_char,
-            f: 1238.0f64 / 1157 as ::core::ffi::c_int as ::core::ffi::c_double * 72.0f64 / 72.27f64,
+            f: 1238.0f64 / 1157 as ::core::ffi::c_int as ::core::ffi::c_double * 72.0f64
+                / 72.27f64,
         },
         C2RustUnnamed_6 {
             u: b"cc\0" as *const u8 as *const ::core::ffi::c_char,
             f: 12 as ::core::ffi::c_int as ::core::ffi::c_double * 1238.0f64
-                / 1157 as ::core::ffi::c_int as ::core::ffi::c_double
-                * 72.0f64
+                / 1157 as ::core::ffi::c_int as ::core::ffi::c_double * 72.0f64
                 / 72.27f64,
         },
         C2RustUnnamed_6 {
@@ -2197,7 +2276,7 @@ unsafe extern "C" fn parse_dimen(
     ];
     let mut i: size_t = 0 as size_t;
     while i
-        < (::core::mem::size_of::<[C2RustUnnamed_6; 10]>() as usize)
+        < (::core::mem::size_of::<[C2RustUnnamed_6; 9]>() as usize)
             .wrapping_div(::core::mem::size_of::<C2RustUnnamed_6>() as usize)
     {
         let mut n: size_t = strlen(units[i as usize].u);
@@ -2205,12 +2284,39 @@ unsafe extern "C" fn parse_dimen(
             && strncmp(p, units[i as usize].u, n) == 0
         {
             *pp = p.offset(n as isize);
-            return v * units[i as usize].f;
+            return v * units[i as usize].f * scale;
         }
         i = i.wrapping_add(1);
     }
     *pp = q_orig;
     return v;
+}
+unsafe extern "C" fn parse_dimen(
+    mut pp: *mut *const ::core::ffi::c_char,
+    mut end: *const ::core::ffi::c_char,
+    mut ok: *mut bool,
+) -> ::core::ffi::c_double {
+    return parse_dimen_scaled(pp, end, ok, 1.0f64);
+}
+unsafe extern "C" fn parse_paper_scaled(
+    mut s: *const ::core::ffi::c_char,
+    mut end: *const ::core::ffi::c_char,
+    mut w: *mut ::core::ffi::c_double,
+    mut h: *mut ::core::ffi::c_double,
+    mut mag: ::core::ffi::c_double,
+) -> bool {
+    let mut ok1: bool = false;
+    let mut ok2: bool = false;
+    let mut p: *const ::core::ffi::c_char = s;
+    *w = parse_dimen_scaled(&raw mut p, end, &raw mut ok1, mag);
+    p = skip_ws(p, end);
+    if p < end && *p as ::core::ffi::c_int == ',' as i32 {
+        p = p.offset(1);
+    }
+    *h = parse_dimen_scaled(&raw mut p, end, &raw mut ok2, mag);
+    return ok1 as ::core::ffi::c_int != 0 && ok2 as ::core::ffi::c_int != 0
+        && *w > 0 as ::core::ffi::c_int as ::core::ffi::c_double
+        && *h > 0 as ::core::ffi::c_int as ::core::ffi::c_double;
 }
 unsafe extern "C" fn parse_paper(
     mut s: *const ::core::ffi::c_char,
@@ -2218,19 +2324,7 @@ unsafe extern "C" fn parse_paper(
     mut w: *mut ::core::ffi::c_double,
     mut h: *mut ::core::ffi::c_double,
 ) -> bool {
-    let mut ok1: bool = false;
-    let mut ok2: bool = false;
-    let mut p: *const ::core::ffi::c_char = s;
-    *w = parse_dimen(&raw mut p, end, &raw mut ok1);
-    p = skip_ws(p, end);
-    if p < end && *p as ::core::ffi::c_int == ',' as i32 {
-        p = p.offset(1);
-    }
-    *h = parse_dimen(&raw mut p, end, &raw mut ok2);
-    return ok1 as ::core::ffi::c_int != 0
-        && ok2 as ::core::ffi::c_int != 0
-        && *w > 0 as ::core::ffi::c_int as ::core::ffi::c_double
-        && *h > 0 as ::core::ffi::c_int as ::core::ffi::c_double;
+    return parse_paper_scaled(s, end, w, h, 1.0f64);
 }
 unsafe extern "C" fn page_size_prescan(
     mut c: *mut conv_ctx,
@@ -2267,11 +2361,12 @@ unsafe extern "C" fn page_size_prescan(
             {
                 let mut pw: ::core::ffi::c_double = 0.;
                 let mut ph: ::core::ffi::c_double = 0.;
-                if parse_paper(
+                if parse_paper_scaled(
                     s.offset(10 as ::core::ffi::c_int as isize),
                     se,
                     &raw mut pw,
                     &raw mut ph,
+                    (*c).mag,
                 ) {
                     w = pw;
                     (*c).default_w = w;
@@ -2312,7 +2407,7 @@ unsafe extern "C" fn page_size_prescan(
                             ) == 0
                         {
                             q = q.offset(5 as ::core::ffi::c_int as isize);
-                            pw_0 = parse_dimen(&raw mut q, se, &raw mut ok);
+                            pw_0 = parse_dimen_scaled(&raw mut q, se, &raw mut ok, (*c).mag);
                         } else if se.offset_from(q) as ::core::ffi::c_long as size_t >= 6 as size_t
                             && strncmp(
                                 q,
@@ -2321,7 +2416,7 @@ unsafe extern "C" fn page_size_prescan(
                             ) == 0
                         {
                             q = q.offset(6 as ::core::ffi::c_int as isize);
-                            ph_0 = parse_dimen(&raw mut q, se, &raw mut ok);
+                            ph_0 = parse_dimen_scaled(&raw mut q, se, &raw mut ok, (*c).mag);
                         } else {
                             while q < se
                                 && isspace(*q as ::core::ffi::c_uchar as ::core::ffi::c_int) == 0
@@ -2532,6 +2627,15 @@ unsafe extern "C" fn color_spec_ops(
             ::core::mem::size_of::<[::core::ffi::c_char; 160]>() as size_t,
             b"0 g 0 G\0" as *const u8 as *const ::core::ffi::c_char,
         );
+    } else if let Some(k) = pdf_document::named_color(::core::slice::from_raw_parts(
+        model.cast::<u8>(),
+        mlen,
+    )) {
+        let text = format!(
+            "{} {} {} {} k {} {} {} {} K\0",
+            k[0], k[1], k[2], k[3], k[0], k[1], k[2], k[3]
+        );
+        return strdup(text.as_ptr().cast());
     } else {
         return ::core::ptr::null_mut::<::core::ffi::c_char>();
     }
@@ -2746,15 +2850,12 @@ unsafe extern "C" fn get_image(
         len: 0,
         cap: 0,
     };
-    if (*data).len >= 5 as size_t
-        && memcmp(
-            (*data).data as *const ::core::ffi::c_void,
-            b"%PDF-\0" as *const u8 as *const ::core::ffi::c_char as *const ::core::ffi::c_void,
-            5 as size_t,
-        ) == 0
-    {
+    if let Some((off, slice_len)) = pdf_document::pdf_header_slice(std::slice::from_raw_parts(
+        (*data).data,
+        (*data).len,
+    )) {
         (*ci_0).pdf = true_0 != 0;
-        (*ci_0).doc = pr_open((*data).data, (*data).len);
+        (*ci_0).doc = pr_open((*data).data.add(off), slice_len);
         if (*ci_0).doc.is_null() {
             pbuf_printf(
                 &raw mut img_warn,
@@ -3031,7 +3132,7 @@ unsafe extern "C" fn do_image(
         ) == 0
         {
             p = p.offset(5 as ::core::ffi::c_int as isize);
-            width = parse_dimen(&raw mut p, end, &raw mut ok);
+            width = parse_dimen_scaled(&raw mut p, end, &raw mut ok, (*c).mag);
         } else if strncmp(
             p,
             b"height\0" as *const u8 as *const ::core::ffi::c_char,
@@ -3039,7 +3140,7 @@ unsafe extern "C" fn do_image(
         ) == 0
         {
             p = p.offset(6 as ::core::ffi::c_int as isize);
-            height = parse_dimen(&raw mut p, end, &raw mut ok);
+            height = parse_dimen_scaled(&raw mut p, end, &raw mut ok, (*c).mag);
         } else if strncmp(
             p,
             b"bbox\0" as *const u8 as *const ::core::ffi::c_char,
@@ -3101,7 +3202,7 @@ unsafe extern "C" fn do_image(
     pdf_inclusion::used(c,ci,page,box_0);
     free(file as *mut ::core::ffi::c_void);
     let natural = if (*ci).pdf { (*u).bbox } else { [0., 0., (*u).w, (*u).h] };
-    let (place, part) = pdf_inclusion::image_placement(
+    let (mut place, part) = pdf_inclusion::image_placement(
         (*ci).pdf,
         natural,
         bbox,
@@ -3109,7 +3210,28 @@ unsafe extern "C" fn do_image(
         height,
         if have_matrix { Some(m) } else { None },
     );
+    if (have_matrix || (width <= 0. && height <= 0.)) && ((*c).mag - 1.0).abs() > 1e-9 {
+        place = mat_mul(
+            place,
+            mat {
+                a: (*c).mag,
+                b: 0.,
+                c: 0.,
+                d: (*c).mag,
+                e: 0.,
+                f: 0.,
+            },
+        );
+    }
     emit_q(c);
+    if (*c).ps_has_mat {
+        emit_cm(c, (*c).ps_mat);
+    }
+    if (*c).ps_has_color {
+        let o = &raw mut (*cur(c)).content;
+        pbuf_puts(o, (&raw const (*c).ps_color).cast());
+        pbuf_putc(o, '\n' as i32);
+    }
     emit_cm(c, mat_mul(place, mat_translate(cx, cy)));
     if clip {
         let mut o: *mut pbuf = &raw mut (*cur(c)).content;
@@ -3330,6 +3452,29 @@ unsafe extern "C" fn do_special(
     s = skip_ws(s, end);
     let special_text = String::from_utf8_lossy(std::slice::from_raw_parts(s.cast::<u8>(),end.offset_from(s) as usize));
     if font_output::special(c,&special_text,cx,cy) { return; }
+    if let Some(rest) = special_text.strip_prefix("x:") {
+        let rest = rest.trim();
+        if rest.len() + 2 < special_text.len() && !rest.starts_with("bscale") && rest != "escale" {
+            let again = std::ffi::CString::new(format!("x:{rest}")).unwrap_or_default();
+            do_special(c, again.as_ptr(), again.as_bytes().len(), h, v);
+            return;
+        }
+        if let Some(factors) = rest.strip_prefix("bscale") {
+            let f: Vec<f64> = factors.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+            if let [sx, sy, ..] = f[..] {
+                emit_q(c);
+                emit_cm(c, mat_about(mat { a: sx, b: 0., c: 0., d: sy, e: 0., f: 0. }, cx, cy));
+            }
+            return;
+        }
+        if rest == "escale" {
+            emit_Q(c);
+            return;
+        }
+    }
+    if pdf_document::tpic_special(c, &special_text, cx, cy) {
+        return;
+    }
     if let Some(value) = special_text.strip_prefix("dvipdfmx:catch_phantom") {
         pdf_document::Document::catch_phantom(c, value);
         return;
@@ -3341,7 +3486,8 @@ unsafe extern "C" fn do_special(
         return;
     }
     {
-        let ps_result = (*(*c).postscript).special(&special_text,cx,cy,|name| {
+        let ps_scale = if (*c).mag > 0. { (*c).mag } else { 1. };
+        let ps_result = (*(*c).postscript).special(&special_text,cx / ps_scale,cy / ps_scale,|name| {
             let name=std::ffi::CString::new(name).ok()?;
             let b=((*(*c).w).res.load? )((*(*c).w).res.env,name.as_ptr(),RES_IMAGE);
             if b.is_null() {return None;}
@@ -3350,6 +3496,14 @@ unsafe extern "C" fn do_special(
         });
         match ps_result {
             Ok(Some(ops))=> {
+                if !special_text.starts_with("pst:")
+                    && !special_text.starts_with('"')
+                    && !special_text.starts_with("PSfile=")
+                    && !special_text.starts_with("psfile=")
+                    && !special_text.starts_with("header=")
+                {
+                    pdf_document::probe_postscript_state(c);
+                }
                 if !(*c).render {return;}
                 for (name,fill,stroke) in (*(*c).postscript).opacity_resources() {
                     let resources=&raw mut (*cur(c)).res.cat[CAT_EXTGSTATE as usize];
@@ -3364,7 +3518,18 @@ unsafe extern "C" fn do_special(
                     }
                 }
                 postscript_pdf::resources(c);
-                emit_raw(c,ops.as_ptr().cast(),ops.len());return;
+                set_origin(c, 0., 0.);
+                if !ops.is_empty() {
+                    if (ps_scale - 1.0).abs() > 1e-9 {
+                        emit_q(c);
+                        emit_cm(c, mat { a: ps_scale, b: 0., c: 0., d: ps_scale, e: 0., f: 0. });
+                        emit_raw(c, ops.as_ptr().cast(), ops.len());
+                        emit_Q(c);
+                    } else {
+                        emit_raw(c, ops.as_ptr().cast(), ops.len());
+                    }
+                }
+                return;
             },
             Err(error)=> {
                 let error=std::ffi::CString::new(error.replace('\0'," ")).unwrap();
@@ -3453,32 +3618,19 @@ unsafe extern "C" fn do_special(
         let mut ops_0: *mut ::core::ffi::c_char =
             color_spec_ops(s.offset(10 as ::core::ffi::c_int as isize), end);
         if !ops_0.is_null() {
-            let mut r: ::core::ffi::c_double = 1 as ::core::ffi::c_int as ::core::ffi::c_double;
-            let mut g: ::core::ffi::c_double = 1 as ::core::ffi::c_int as ::core::ffi::c_double;
-            let mut b: ::core::ffi::c_double = 1 as ::core::ffi::c_int as ::core::ffi::c_double;
-            if sscanf(
-                ops_0,
-                b"%lf %lf %lf rg\0" as *const u8 as *const ::core::ffi::c_char,
-                &raw mut r,
-                &raw mut g,
-                &raw mut b,
-            ) == 3 as ::core::ffi::c_int
-                || sscanf(
-                    ops_0,
-                    b"%lf g\0" as *const u8 as *const ::core::ffi::c_char,
-                    &raw mut r,
-                ) == 1 as ::core::ffi::c_int
-            {
-                if strstr(ops_0, b"rg\0" as *const u8 as *const ::core::ffi::c_char).is_null() {
-                    b = r;
-                    g = b;
+            let ops = ::core::ffi::CStr::from_ptr(ops_0).to_string_lossy().into_owned();
+            let words: Vec<&str> = ops.split_whitespace().collect();
+            if let Some(end_idx) = words.iter().position(|w| matches!(*w, "g" | "rg" | "k")) {
+                let white = if words[end_idx] == "k" { 0. } else { 1. };
+                (*c).has_background = !words[..end_idx].iter().all(|n| n.parse() == Ok(white));
+                (*c).background = [0; 128];
+                for (to, from) in (*c)
+                    .background
+                    .iter_mut()
+                    .zip(words[..=end_idx].join(" ").bytes())
+                {
+                    *to = from as _;
                 }
-                (*c).background[0 as ::core::ffi::c_int as usize] = r;
-                (*c).background[1 as ::core::ffi::c_int as usize] = g;
-                (*c).background[2 as ::core::ffi::c_int as usize] = b;
-                (*c).has_background = !(r == 1 as ::core::ffi::c_int as ::core::ffi::c_double
-                    && g == 1 as ::core::ffi::c_int as ::core::ffi::c_double
-                    && b == 1 as ::core::ffi::c_int as ::core::ffi::c_double);
             }
             free(ops_0 as *mut ::core::ffi::c_void);
         }
@@ -3722,14 +3874,26 @@ unsafe extern "C" fn do_special(
                             as size_t,
                     );
                 } else {
-                    emit_cm(c, mat_translate(cx, cy));
+                    set_origin(c, cx, cy);
                     emit_raw(
                         c,
                         arg,
                         end.offset_from(arg) as ::core::ffi::c_long as size_t,
                     );
-                    emit_cm(c, mat_translate(-cx, -cy));
                 }
+            } else if cl == 12 as size_t
+                && strncmp(
+                    cmd,
+                    b"pitexspecial\0" as *const u8 as *const ::core::ffi::c_char,
+                    cl,
+                ) == 0
+            {
+                set_origin(c, cx, cy);
+                emit_raw(
+                    c,
+                    arg,
+                    end.offset_from(arg) as ::core::ffi::c_long as size_t,
+                );
             } else if cl
                 == (::core::mem::size_of::<[::core::ffi::c_char; 8]>() as usize)
                     .wrapping_sub(1 as usize)
@@ -4123,7 +4287,7 @@ unsafe extern "C" fn do_special(
                     ) == 0
                     {
                         r_1 = r_1.offset(5 as ::core::ffi::c_int as isize);
-                        w = parse_dimen(&raw mut r_1, end, &raw mut ok);
+                        w = parse_dimen_scaled(&raw mut r_1, end, &raw mut ok, (*c).mag);
                     } else if strncmp(
                         r_1,
                         b"height\0" as *const u8 as *const ::core::ffi::c_char,
@@ -4131,7 +4295,7 @@ unsafe extern "C" fn do_special(
                     ) == 0
                     {
                         r_1 = r_1.offset(6 as ::core::ffi::c_int as isize);
-                        hh = parse_dimen(&raw mut r_1, end, &raw mut ok);
+                        hh = parse_dimen_scaled(&raw mut r_1, end, &raw mut ok, (*c).mag);
                     } else if strncmp(
                         r_1,
                         b"depth\0" as *const u8 as *const ::core::ffi::c_char,
@@ -4139,7 +4303,7 @@ unsafe extern "C" fn do_special(
                     ) == 0
                     {
                         r_1 = r_1.offset(5 as ::core::ffi::c_int as isize);
-                        d = parse_dimen(&raw mut r_1, end, &raw mut ok);
+                        d = parse_dimen_scaled(&raw mut r_1, end, &raw mut ok, (*c).mag);
                     } else if strncmp(
                         r_1,
                         b"bbox\0" as *const u8 as *const ::core::ffi::c_char,
@@ -4564,152 +4728,8 @@ unsafe extern "C" fn do_special(
                 }
             }
         }
-    } else if !(end.offset_from(s) as ::core::ffi::c_long as size_t
-        >= (::core::mem::size_of::<[::core::ffi::c_char; 11]>() as usize).wrapping_sub(1 as usize)
-        && strncmp(
-            s,
-            b"papersize=\0" as *const u8 as *const ::core::ffi::c_char,
-            (::core::mem::size_of::<[::core::ffi::c_char; 11]>() as size_t)
-                .wrapping_sub(1 as size_t),
-        ) == 0
-        || end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 5]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"src:\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 5]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0
-        || end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 8]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"header=\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 8]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0
-        || end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"landscape\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0
-        || end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 2]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"!\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 2]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0
-        || end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 4]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"em:\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 4]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0
-        || end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 6]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"line:\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 6]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0
-        || end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 6]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"html:\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 6]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0
-        || end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"dvipdfmx:\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0
-        || end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 7]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"dvips:\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 7]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0)
-    {
-        if end.offset_from(s) as ::core::ffi::c_long as size_t
-            >= (::core::mem::size_of::<[::core::ffi::c_char; 4]>() as usize)
-                .wrapping_sub(1 as usize)
-            && strncmp(
-                s,
-                b"ps:\0" as *const u8 as *const ::core::ffi::c_char,
-                (::core::mem::size_of::<[::core::ffi::c_char; 4]>() as size_t)
-                    .wrapping_sub(1 as size_t),
-            ) == 0
-            || end.offset_from(s) as ::core::ffi::c_long as size_t
-                >= (::core::mem::size_of::<[::core::ffi::c_char; 7]>() as usize)
-                    .wrapping_sub(1 as usize)
-                && strncmp(
-                    s,
-                    b"PSfile\0" as *const u8 as *const ::core::ffi::c_char,
-                    (::core::mem::size_of::<[::core::ffi::c_char; 7]>() as size_t)
-                        .wrapping_sub(1 as size_t),
-                ) == 0
-            || end.offset_from(s) as ::core::ffi::c_long as size_t
-                >= (::core::mem::size_of::<[::core::ffi::c_char; 3]>() as usize)
-                    .wrapping_sub(1 as usize)
-                && strncmp(
-                    s,
-                    b"\" \0" as *const u8 as *const ::core::ffi::c_char,
-                    (::core::mem::size_of::<[::core::ffi::c_char; 3]>() as size_t)
-                        .wrapping_sub(1 as size_t),
-                ) == 0
-            || end.offset_from(s) as ::core::ffi::c_long as size_t
-                >= (::core::mem::size_of::<[::core::ffi::c_char; 2]>() as usize)
-                    .wrapping_sub(1 as usize)
-                && strncmp(
-                    s,
-                    b"\"\0" as *const u8 as *const ::core::ffi::c_char,
-                    (::core::mem::size_of::<[::core::ffi::c_char; 2]>() as size_t)
-                        .wrapping_sub(1 as size_t),
-                ) == 0
-            || end.offset_from(s) as ::core::ffi::c_long as size_t
-                >= (::core::mem::size_of::<[::core::ffi::c_char; 7]>() as usize)
-                    .wrapping_sub(1 as usize)
-                && strncmp(
-                    s,
-                    b"psfile\0" as *const u8 as *const ::core::ffi::c_char,
-                    (::core::mem::size_of::<[::core::ffi::c_char; 7]>() as size_t)
-                        .wrapping_sub(1 as size_t),
-                ) == 0
-        {
-            if (*c).render {
-                warn_once(
-                    c,
-                    b"postscript\0" as *const u8 as *const ::core::ffi::c_char,
-                    b"PostScript specials cannot be previewed%s\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                    b"\0" as *const u8 as *const ::core::ffi::c_char,
-                );
-            }
-        }
+    } else {
+        pdf_document::warn_unknown_special(c, &special_text);
     }
 }
 unsafe extern "C" fn run_packet(
@@ -4879,10 +4899,10 @@ unsafe extern "C" fn interpret(
             let mut k: int32_t = if op < DVI_FNT1 as ::core::ffi::c_int {
                 op as int32_t - DVI_FNT_NUM_0 as ::core::ffi::c_int as int32_t
             } else {
-                sbe(
+                be(
                     p.offset(1 as ::core::ffi::c_int as isize),
                     op - DVI_FNT1 as ::core::ffi::c_int + 1 as ::core::ffi::c_int,
-                )
+                ) as int32_t
             };
             (*st).font = table_find((*st).fonts, k);
         } else if op >= DVI_XXX1 as ::core::ffi::c_int
@@ -5766,10 +5786,16 @@ unsafe extern "C" fn reset_page_state(mut c: *mut conv_ctx) {
     (*c).off_depth = 0 as ::core::ffi::c_int;
     (*c).q_depth = 0 as ::core::ffi::c_int;
     (*c).pos_valid = false_0 != 0;
+    (*c).ps_has_mat = false;
+    (*c).ps_has_color = false;
+    (*c).ps_in_bt = false;
+    (*c).ps_color = [0; 128];
     (*c).in_tj = (*c).pos_valid;
     (*c).in_bt = (*c).in_tj;
     (*c).t_font = -(1 as ::core::ffi::c_int);
-    (*c).has_background = false_0 != 0;
+    let page = &raw mut (*c).targets as *mut target;
+    (*page).literal_x = 0.;
+    (*page).literal_y = 0.;
 }
 #[no_mangle]
 pub unsafe extern "C" fn xdv2pdf_write(
@@ -5827,6 +5853,7 @@ pub unsafe extern "C" fn xdv2pdf_write(
             if mag == 0 as uint32_t {
                 mag = 1000 as uint32_t;
             }
+            (*c).mag = mag as ::core::ffi::c_double / 1000.0f64;
             (*c).conv = num as ::core::ffi::c_double / den as ::core::ffi::c_double
                 * mag as ::core::ffi::c_double
                 / 1000.0f64
@@ -5855,6 +5882,8 @@ pub unsafe extern "C" fn xdv2pdf_write(
                 i_0 += 1;
             }
             (*c).old_depth = 0 as ::core::ffi::c_int;
+            (*c).has_background = false;
+            (*c).background = [0; 128];
             pdf_document::Document::reset_colors(c);
             let mut fonts: *mut font_table =
                 calloc(1 as size_t, ::core::mem::size_of::<font_table>() as size_t)
@@ -5974,22 +6003,8 @@ pub unsafe extern "C" fn xdv2pdf_write(
                             &raw mut content,
                             b"q \0" as *const u8 as *const ::core::ffi::c_char,
                         );
-                        emit_num(
-                            &raw mut content,
-                            (*c).background[0 as ::core::ffi::c_int as usize],
-                        );
-                        emit_num(
-                            &raw mut content,
-                            (*c).background[1 as ::core::ffi::c_int as usize],
-                        );
-                        emit_num(
-                            &raw mut content,
-                            (*c).background[2 as ::core::ffi::c_int as usize],
-                        );
-                        pbuf_printf(
-                            &raw mut content,
-                            b"rg 0 0 \0" as *const u8 as *const ::core::ffi::c_char,
-                        );
+                        pbuf_puts(&raw mut content, (&raw const (*c).background).cast());
+                        pbuf_puts(&raw mut content, b" 0 0 \0".as_ptr().cast());
                         emit_num(&raw mut content, (*c).page_w);
                         emit_num(&raw mut content, (*c).page_h);
                         pbuf_puts(
@@ -6411,6 +6426,87 @@ mod r14_tests {
             assert_eq!(w, 200.0);
             assert_eq!(h, 300.0);
         }
+    }
+
+    #[test]
+    fn incremental_range_inherits_cmyk_background_and_warns_once_on_unknown_special() {
+        extern "C" {
+            fn xdv_index_new() -> *mut xdv_index;
+            fn xdv_index_free(x: *mut xdv_index);
+            fn xdv_index_update(x: *mut xdv_index, data: *const u8, len: size_t);
+        }
+        unsafe {
+            let mut xdv = Vec::new();
+            xdv.extend_from_slice(&[247, 7]);
+            xdv.extend_from_slice(&25400000u32.to_be_bytes());
+            xdv.extend_from_slice(&473628672u32.to_be_bytes());
+            xdv.extend_from_slice(&1000u32.to_be_bytes());
+            xdv.push(0);
+            // Page 1 sets a CMYK background (unrendered when range starts at page 2).
+            xdv.push(139);
+            for _ in 0..10 { xdv.extend_from_slice(&0u32.to_be_bytes()); }
+            xdv.extend_from_slice(&(-1i32).to_be_bytes());
+            for sp in ["background cmyk 0 0 0.2 0", "src:1 main.tex", "papersize=595bp,842bp"] {
+                xdv.push(242);
+                xdv.extend_from_slice(&(sp.len() as u32).to_be_bytes());
+                xdv.extend_from_slice(sp.as_bytes());
+            }
+            xdv.push(140);
+            // Page 2 renders with inherited CMYK background and tests unknown-special warning.
+            xdv.push(139);
+            for _ in 0..10 { xdv.extend_from_slice(&0u32.to_be_bytes()); }
+            xdv.extend_from_slice(&0i32.to_be_bytes());
+            for sp in ["src:2 main.tex", "postscriptbox foo", "postscriptbox bar"] {
+                xdv.push(242);
+                xdv.extend_from_slice(&(sp.len() as u32).to_be_bytes());
+                xdv.extend_from_slice(sp.as_bytes());
+            }
+            xdv.push(140);
+
+            let idx = xdv_index_new();
+            xdv_index_update(idx, xdv.as_ptr(), xdv.len());
+            let w = xdv2pdf_new(xdv_resolver { env: ::core::ptr::null_mut(), load: None });
+            let range = xdv_range {
+                data: xdv.as_ptr(),
+                len: xdv.len(),
+                index: idx,
+                first: 1,
+                count: 1,
+            };
+            let mut pdf = pbuf { data: ::core::ptr::null_mut(), len: 0, cap: 0 };
+            let mut warn = pbuf { data: ::core::ptr::null_mut(), len: 0, cap: 0 };
+            assert_eq!(xdv2pdf_write(w, &raw const range, 1, &raw mut pdf, &raw mut warn), 0);
+            let pdf_bytes = std::slice::from_raw_parts(pdf.data, pdf.len);
+            assert!(pdf_bytes.starts_with(b"%PDF-"));
+            let warn_text = String::from_utf8_lossy(std::slice::from_raw_parts(warn.data, warn.len));
+            assert_eq!(warn_text.matches("unsupported special ignored: postscriptbox").count(), 1);
+            assert!(!warn_text.contains("src:"));
+            assert!(!warn_text.contains("papersize"));
+            pbuf_free(&raw mut pdf);
+            pbuf_free(&raw mut warn);
+            xdv2pdf_free(w);
+            xdv_index_free(idx);
+        }
+    }
+
+    #[test]
+    fn pdf_header_slice_handles_both_offset_conventions() {
+        let build = |prefix: &[u8], relative_to_header: bool| {
+            let mut out = prefix.to_vec();
+            let base = if relative_to_header { out.len() } else { 0 };
+            out.extend_from_slice(b"%PDF-1.4\n");
+            let o1 = out.len() - base;
+            out.extend_from_slice(b"1 0 obj<</Type/Catalog>>endobj\n");
+            let start = out.len() - base;
+            out.extend_from_slice(format!("xref\n0 2\n0000000000 65535 f \n{o1:010} 00000 n \ntrailer<</Size 2/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n").as_bytes());
+            out
+        };
+        let prefix = b"% leading comment\n";
+        let rel = build(prefix, true);
+        assert_eq!(pdf_document::pdf_header_slice(&rel), Some((prefix.len(), rel.len() - prefix.len())));
+        let abs = build(prefix, false);
+        assert_eq!(pdf_document::pdf_header_slice(&abs), Some((0, abs.len())));
+        assert_eq!(pdf_document::named_color(b"RoyalBlue"), Some([1.0, 0.5, 0.0, 0.0]));
     }
 }
 pub const NULL: *mut ::core::ffi::c_void = __DARWIN_NULL;

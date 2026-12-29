@@ -41,6 +41,24 @@ pub struct Document {
     pub after_last_page: bool,
     links: Vec<Link>,
     phantom: Phantom,
+    tpic: TpicState,
+}
+struct TpicState {
+    pen: f64,
+    shade: f64,
+    path: Vec<(f64, f64)>,
+}
+impl Default for TpicState {
+    fn default() -> Self {
+        Self { pen: 8.0, shade: -1.0, path: Vec::new() }
+    }
+}
+impl TpicState {
+    fn reset(&mut self) {
+        self.pen = 8.0;
+        self.shade = -1.0;
+        self.path.clear();
+    }
 }
 /// `dvipdfmx:catch_phantom`: horizontal moves inside a link grow its rectangle.
 #[derive(Default, Clone, Copy)]
@@ -87,7 +105,7 @@ struct Link {
     pdftex:Option<PdftexLink>,
     matrix:[f64;6],
     dict: BTreeMap<String, String>,
-    boxes: Vec<(i32, [f64; 4], f64)>,
+    boxes: Vec<(i32, [f64; 4], Option<usize>)>,
 }
 
 unsafe fn text(s: *const ::core::ffi::c_char, n: usize) -> String {
@@ -189,6 +207,7 @@ impl Document {
         let doc = &mut *(*c).document;
         doc.ctm = [1., 0., 0., 1., 0., 0.];
         doc.graphics_stack.clear();
+        doc.tpic.reset();
         pdf_threads::Threads::page(c);
     }
     pub unsafe fn form_resource(c:*mut conv_ctx,object:i32)->String {
@@ -328,6 +347,13 @@ impl Document {
         pdf_threads::Threads::touch(c,x,y,width,height,depth);
         Self::touch_links(c,x,y,width,height,depth);
     }
+    /// A rule counts for article threads, not for link boxes (as in dvipdfmx).
+    pub unsafe fn touch_rule(c: *mut conv_ctx, x: f64, y: f64, width: f64, height: f64) {
+        if (*c).document.is_null() || !(*c).render {
+            return;
+        }
+        pdf_threads::Threads::touch(c,x,y,width,height,0.);
+    }
     /// A DVI horizontal move of `width` points from (x, y) under `dvipdfmx:catch_phantom`.
     pub unsafe fn phantom_move(c: *mut conv_ctx, x: f64, y: f64, width: f64, font_size: f64) {
         if (*c).document.is_null() || !(*c).render || width == 0. || (*(*c).document).links.is_empty() {
@@ -365,15 +391,16 @@ impl Document {
         for link in &mut (*(*c).document).links {
             if link.pdftex.is_some()||!pdf_threads::Threads::link_enabled(c,link.start_box,link.level){continue;}
             // A link spanning multiple lines has one annotation per line/page.
-            if let Some((_, r, _)) = link.boxes.iter_mut().find(|(page, _, baseline)| {
-                *page == (*c).this_page && (*baseline - y).abs() < height.max(depth).max(1.) * 0.65
+            let line = pdf_threads::Threads::box_at(c, link.level);
+            if let Some((_, r, _)) = link.boxes.iter_mut().find(|(page, _, open)| {
+                *page == (*c).this_page && *open == line
             }) {
                 r[0] = r[0].min(rectangle[0]);
                 r[1] = r[1].min(rectangle[1]);
                 r[2] = r[2].max(rectangle[2]);
                 r[3] = r[3].max(rectangle[3]);
             } else {
-                link.boxes.push(((*c).this_page, rectangle, y));
+                link.boxes.push(((*c).this_page, rectangle, line));
             }
         }
     }
@@ -382,9 +409,9 @@ impl Document {
         pdf_threads::Threads::touch_rectangle(c,r);
         for link in &mut (*(*c).document).links {
             if link.pdftex.is_some()||!pdf_threads::Threads::link_enabled(c,link.start_box,link.level){continue;}
-            let baseline=inverse_matrix(link.matrix).map(|m|transform_point(m,r[0],r[1]).1).unwrap_or(r[1]);
-            if let Some((_,box_,_))=link.boxes.iter_mut().find(|(page,_,y)|*page==(*c).this_page&&(*y-baseline).abs()<(r[3]-r[1]).max(1.)*0.65){box_[0]=box_[0].min(r[0]);box_[1]=box_[1].min(r[1]);box_[2]=box_[2].max(r[2]);box_[3]=box_[3].max(r[3]);}
-            else{link.boxes.push(((*c).this_page,r,baseline));}
+            let line=pdf_threads::Threads::box_at(c,link.level);
+            if let Some((_,box_,_))=link.boxes.iter_mut().find(|(page,_,open)|*page==(*c).this_page&&*open==line){box_[0]=box_[0].min(r[0]);box_[1]=box_[1].min(r[1]);box_[2]=box_[2].max(r[2]);box_[3]=box_[3].max(r[3]);}
+            else{link.boxes.push(((*c).this_page,r,line));}
         }
     }
     /// pdfTeX `end_link`/`append_link` across lines: a box at the link's level that closes ends its segment.
@@ -394,7 +421,7 @@ impl Document {
         for link in &mut (*(*c).document).links {
             let Some(pdftex) = link.pdftex.as_mut() else { continue };
             if let Some((_, r)) = pdftex.open.take_if(|(id, _)| closing.contains(id)) {
-                link.boxes.push((page, Self::rectangle(c, r), 0.));
+                link.boxes.push((page, Self::rectangle(c, r), None));
             }
         }
     }
@@ -480,9 +507,8 @@ impl Document {
         Self::color_operations(c,&value,direct,x,y);
     }
     unsafe fn color_operations(c:*mut conv_ctx,value:&str,direct:bool,x:f64,y:f64) {
-        if !direct {emit_cm(c,mat_translate(x,y));}
+        if !direct {set_origin(c,x,y);}
         emit_raw(c,value.as_ptr().cast(),value.len());
-        if !direct {emit_cm(c,mat_translate(-x,-y));}
     }
     pub unsafe fn finish_version(c:*mut conv_ctx) {
         let actual=pdfw_effective_version((*c).pw);
@@ -556,7 +582,10 @@ impl Document {
 
             "pitexorigin" => {
                 let values = raw.split_whitespace().filter_map(|s|s.parse::<i32>().ok()).collect::<Vec<_>>();
-                if values.len()==2 { (*(*c).document).origin=Some([values[0] as f64 * 72. / 72.27 / 65536., values[1] as f64 * 72. / 72.27 / 65536.]); }
+                if values.len()>=2 {
+                    let scale = if values.get(2) == Some(&1) { (*c).mag } else { 1. };
+                    (*(*c).document).origin=Some([values[0] as f64 * 72. / 72.27 / 65536. * scale, values[1] as f64 * 72. / 72.27 / 65536. * scale]);
+                }
                 true
             }
             "pitexoutput" => {
@@ -668,17 +697,11 @@ impl Document {
                     .collect::<Vec<_>>();
                 if values.len() == 4 && values.iter().all(|v| v.is_finite()) {
                     let (a, b, cc, d) = (values[0], values[1], values[2], values[3]);
-                    emit_cm(
-                        c,
-                        mat {
-                            a,
-                            b,
-                            c: cc,
-                            d,
-                            e: x * (1. - a) - y * cc,
-                            f: y * (1. - d) - x * b,
-                        },
-                    );
+                    set_origin(c, x, y);
+                    if (*c).render {
+                        Document::concat(c, [a, b, cc, d, x * (1. - a) - y * cc, y * (1. - d) - x * b]);
+                        emit_cm_untracked(c, mat { a, b, c: cc, d, e: 0., f: 0. });
+                    }
                 } else {
                     diagnostic(c, "matrix", "expected four finite matrix coefficients");
                 }
@@ -827,7 +850,7 @@ impl Document {
             }
             "bann" | "bannot" | "beginann" | "pitexbann"=> {
                 if (*c).render {
-                    let (input,first_object)=if command=="pitexbann"&&raw.starts_with('@'){
+                    let (input,first_object)=if raw.starts_with('@'){
                         let n=token_end(raw);let object=named_get(c,raw.as_ptr().cast(),n,true);(*object).written=true;(&raw[n..],Some((*object).obj))
                     }else{(raw,None)};
                     let mut input=input.trim_start();let(mut fixed_width,mut fixed_height,mut fixed_depth)=(None,None,None);
@@ -856,7 +879,7 @@ impl Document {
                     if let Some(pdftex)=link.pdftex.as_mut(){
                         if let Some((_,mut r))=pdftex.open.take(){
                             if pdftex.width.is_none(){r[2]=x;}
-                            link.boxes.push(((*c).this_page,Self::rectangle(c,r),0.));
+                            link.boxes.push(((*c).this_page,Self::rectangle(c,r),None));
                         }
                     }
                     for (index,(page,mut rectangle,_))in link.boxes.into_iter().enumerate(){
@@ -1658,6 +1681,386 @@ fn pdf_string_bytes(value: &str) -> Option<Vec<u8>> {
 
 fn transform_point(m:[f64;6],x:f64,y:f64)->(f64,f64){(m[0]*x+m[2]*y+m[4],m[1]*x+m[3]*y+m[5])}
 fn inverse_matrix(m:[f64;6])->Option<[f64;6]>{let det=m[0]*m[3]-m[1]*m[2];if det.abs()<1e-15||!det.is_finite(){return None;}let(a,b,c,d)=(m[3]/det,-m[1]/det,-m[2]/det,m[0]/det);Some([a,b,c,d,-a*m[4]-c*m[5],-b*m[4]-d*m[5]])}
+
+/// The 68 colour names dvipdfmx knows (dvipsnam.def), as CMYK.
+const DVIPS_NAMED_COLORS: &[(&str, [f64; 4])] = &[
+    ("GreenYellow", [0.15, 0.0, 0.69, 0.0]),
+    ("Yellow", [0.0, 0.0, 1.0, 0.0]),
+    ("Goldenrod", [0.0, 0.1, 0.84, 0.0]),
+    ("Dandelion", [0.0, 0.29, 0.84, 0.0]),
+    ("Apricot", [0.0, 0.32, 0.52, 0.0]),
+    ("Peach", [0.0, 0.5, 0.7, 0.0]),
+    ("Melon", [0.0, 0.46, 0.5, 0.0]),
+    ("YellowOrange", [0.0, 0.42, 1.0, 0.0]),
+    ("Orange", [0.0, 0.61, 0.87, 0.0]),
+    ("BurntOrange", [0.0, 0.51, 1.0, 0.0]),
+    ("Bittersweet", [0.0, 0.75, 1.0, 0.24]),
+    ("RedOrange", [0.0, 0.77, 0.87, 0.0]),
+    ("Mahogany", [0.0, 0.85, 0.87, 0.35]),
+    ("Maroon", [0.0, 0.87, 0.68, 0.32]),
+    ("BrickRed", [0.0, 0.89, 0.94, 0.28]),
+    ("Red", [0.0, 1.0, 1.0, 0.0]),
+    ("OrangeRed", [0.0, 1.0, 0.5, 0.0]),
+    ("RubineRed", [0.0, 1.0, 0.13, 0.0]),
+    ("WildStrawberry", [0.0, 0.96, 0.39, 0.0]),
+    ("Salmon", [0.0, 0.53, 0.38, 0.0]),
+    ("CarnationPink", [0.0, 0.63, 0.0, 0.0]),
+    ("Magenta", [0.0, 1.0, 0.0, 0.0]),
+    ("VioletRed", [0.0, 0.81, 0.0, 0.0]),
+    ("Rhodamine", [0.0, 0.82, 0.0, 0.0]),
+    ("Mulberry", [0.34, 0.9, 0.0, 0.02]),
+    ("RedViolet", [0.07, 0.9, 0.0, 0.34]),
+    ("Fuchsia", [0.47, 0.91, 0.0, 0.08]),
+    ("Lavender", [0.0, 0.48, 0.0, 0.0]),
+    ("Thistle", [0.12, 0.59, 0.0, 0.0]),
+    ("Orchid", [0.32, 0.64, 0.0, 0.0]),
+    ("DarkOrchid", [0.4, 0.8, 0.2, 0.0]),
+    ("Purple", [0.45, 0.86, 0.0, 0.0]),
+    ("Plum", [0.5, 1.0, 0.0, 0.0]),
+    ("Violet", [0.79, 0.88, 0.0, 0.0]),
+    ("RoyalPurple", [0.75, 0.9, 0.0, 0.0]),
+    ("BlueViolet", [0.86, 0.91, 0.0, 0.04]),
+    ("Periwinkle", [0.57, 0.55, 0.0, 0.0]),
+    ("CadetBlue", [0.62, 0.57, 0.23, 0.0]),
+    ("CornflowerBlue", [0.65, 0.13, 0.0, 0.0]),
+    ("MidnightBlue", [0.98, 0.13, 0.0, 0.43]),
+    ("NavyBlue", [0.94, 0.54, 0.0, 0.0]),
+    ("RoyalBlue", [1.0, 0.5, 0.0, 0.0]),
+    ("Blue", [1.0, 1.0, 0.0, 0.0]),
+    ("Cerulean", [0.94, 0.11, 0.0, 0.0]),
+    ("Cyan", [1.0, 0.0, 0.0, 0.0]),
+    ("ProcessBlue", [0.96, 0.0, 0.0, 0.0]),
+    ("SkyBlue", [0.62, 0.0, 0.12, 0.0]),
+    ("Turquoise", [0.85, 0.0, 0.2, 0.0]),
+    ("TealBlue", [0.86, 0.0, 0.34, 0.02]),
+    ("Aquamarine", [0.82, 0.0, 0.3, 0.0]),
+    ("BlueGreen", [0.85, 0.0, 0.33, 0.0]),
+    ("Emerald", [1.0, 0.0, 0.5, 0.0]),
+    ("JungleGreen", [0.99, 0.0, 0.52, 0.0]),
+    ("SeaGreen", [0.69, 0.0, 0.5, 0.0]),
+    ("Green", [1.0, 0.0, 1.0, 0.0]),
+    ("ForestGreen", [0.91, 0.0, 0.88, 0.12]),
+    ("PineGreen", [0.92, 0.0, 0.59, 0.25]),
+    ("LimeGreen", [0.5, 0.0, 1.0, 0.0]),
+    ("YellowGreen", [0.44, 0.0, 0.74, 0.0]),
+    ("SpringGreen", [0.26, 0.0, 0.76, 0.0]),
+    ("OliveGreen", [0.64, 0.0, 0.95, 0.4]),
+    ("RawSienna", [0.0, 0.72, 1.0, 0.45]),
+    ("Sepia", [0.0, 0.83, 1.0, 0.7]),
+    ("Brown", [0.0, 0.81, 1.0, 0.6]),
+    ("Tan", [0.14, 0.42, 0.56, 0.0]),
+    ("Gray", [0.0, 0.0, 0.0, 0.5]),
+    ("Black", [0.0, 0.0, 0.0, 1.0]),
+    ("White", [0.0, 0.0, 0.0, 0.0]),
+];
+
+pub fn named_color(name: &[u8]) -> Option<[f64; 4]> {
+    DVIPS_NAMED_COLORS
+        .iter()
+        .find(|(n, _)| n.as_bytes() == name)
+        .map(|(_, k)| *k)
+}
+
+/// Locate `%PDF-` within the first 1024 bytes and return the `(offset, len)` slice
+/// to pass to `pr_open` so `startxref` and xref offsets resolve whether they were
+/// counted from `%PDF-` (PDF spec) or from byte 0 of the file.
+pub fn pdf_header_slice(bytes: &[u8]) -> Option<(usize, usize)> {
+    let limit = bytes.len().min(1024);
+    let off = bytes[..limit].windows(5).position(|w| w == b"%PDF-")?;
+    if off == 0 {
+        return Some((0, bytes.len()));
+    }
+    let from = bytes.len().saturating_sub(4096);
+    if let Some(pos) = bytes[from..].windows(9).rposition(|w| w == b"startxref") {
+        let rest = &bytes[from + pos + 9..];
+        let trimmed = rest
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let digits_end = rest[trimmed..]
+            .iter()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(rest.len() - trimmed);
+        if let Some(xref_off) = std::str::from_utf8(&rest[trimmed..trimmed + digits_end])
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let looks_like_xref = |at: usize| -> bool {
+                let Some(s) = bytes.get(at..) else { return false };
+                let ws = s.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(s.len());
+                let s = &s[ws..];
+                if s.starts_with(b"xref") {
+                    return true;
+                }
+                let d1 = s.iter().position(|b| !b.is_ascii_digit()).unwrap_or(0);
+                if d1 == 0 { return false; }
+                let s2 = &s[d1..];
+                let ws1 = s2.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
+                if ws1 == 0 { return false; }
+                let s3 = &s2[ws1..];
+                let d2 = s3.iter().position(|b| !b.is_ascii_digit()).unwrap_or(0);
+                if d2 == 0 { return false; }
+                let s4 = &s3[d2..];
+                let ws2 = s4.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
+                ws2 > 0 && s4[ws2..].starts_with(b"obj")
+            };
+            if looks_like_xref(off.saturating_add(xref_off)) {
+                return Some((off, bytes.len() - off));
+            }
+            if looks_like_xref(xref_off) {
+                return Some((0, bytes.len()));
+            }
+        }
+    }
+    Some((off, bytes.len() - off))
+}
+
+/// Inspect the PostScript interpreter's live CTM and colour state via an isolated
+/// `pst:` probe so TeX text, rules, and images between `PST:`/`ps:` specials inherit
+/// matrix and colour without holding an open `q ... Q` across other specials.
+pub unsafe fn probe_postscript_state(c: *mut conv_ctx) {
+    (*c).ps_has_mat = false;
+    (*c).ps_has_color = false;
+    (*c).ps_color = [0; 128];
+    let Ok(Some(probe)) = (*(*c).postscript).special(
+        "pst: newpath 0 0 moveto 1 0 lineto 0 1 lineto fill",
+        0.,
+        0.,
+        |_| None,
+    ) else {
+        return;
+    };
+    let lines: Vec<&str> = probe.lines().collect();
+    if let Some(w_idx) = lines.iter().position(|l| l.ends_with(" w")) {
+        if w_idx > 0 {
+            let color_line = lines[w_idx - 1].trim();
+            if !color_line.is_empty() && color_line != "0 g 0 G" && color_line.len() < 128 {
+                for (to, from) in (*c).ps_color.iter_mut().zip(color_line.bytes()) {
+                    *to = from as ::core::ffi::c_char;
+                }
+                (*c).ps_has_color = true;
+            }
+        }
+    }
+    let parse_pt = |line: &str, op: &str| -> Option<(f64, f64)> {
+        let mut parts = line.split_whitespace();
+        let x: f64 = parts.next()?.parse().ok()?;
+        let y: f64 = parts.next()?.parse().ok()?;
+        (parts.next()? == op).then_some((x, y))
+    };
+    if let Some(f_idx) = lines.iter().rposition(|l| l.trim() == "f") {
+        if f_idx >= 3 {
+            if let (Some((e, f)), Some((x1, y1)), Some((x2, y2))) = (
+                parse_pt(lines[f_idx - 3], "m"),
+                parse_pt(lines[f_idx - 2], "l"),
+                parse_pt(lines[f_idx - 1], "l"),
+            ) {
+                let mag = (*c).mag;
+                let (a, b, cc, d, te, tf) = (x1 - e, y1 - f, x2 - e, y2 - f, e * mag, f * mag);
+                if (a - 1.).abs() > 1e-6
+                    || b.abs() > 1e-6
+                    || cc.abs() > 1e-6
+                    || (d - 1.).abs() > 1e-6
+                    || te.abs() > 1e-6
+                    || tf.abs() > 1e-6
+                {
+                    (*c).ps_mat = mat { a, b, c: cc, d, e: te, f: tf };
+                    (*c).ps_has_mat = true;
+                }
+            }
+        }
+    }
+}
+
+/// Handle `tpic` specials (`pn`, `pa`, `fp`, `ip`, `da`, `dt`, `sp`, `ar`, `ia`, `sh`, `wh`, `bk`, `tx`).
+pub unsafe fn tpic_special(c: *mut conv_ctx, text: &str, cx: f64, cy: f64) -> bool {
+    let mut words = text.split_whitespace();
+    let Some(cmd) = words.next() else { return false };
+    let nums: Vec<f64> = words.filter_map(|w| w.parse::<f64>().ok()).collect();
+    let unit = 72.0 / 1000.0 * (*c).mag;
+    let doc = &mut *(*c).document;
+    match cmd {
+        "pn" => {
+            if let Some(&size) = nums.first() {
+                doc.tpic.pen = size.max(0.0);
+            }
+            true
+        }
+        "pa" => {
+            if nums.len() >= 2 {
+                doc.tpic.path.push((cx + nums[0] * unit, cy - nums[1] * unit));
+            }
+            true
+        }
+        "sh" => {
+            doc.tpic.shade = nums.first().copied().unwrap_or(0.5).clamp(0.0, 1.0);
+            true
+        }
+        "wh" => {
+            doc.tpic.shade = 0.0;
+            true
+        }
+        "bk" => {
+            doc.tpic.shade = 1.0;
+            true
+        }
+        "tx" => true,
+        "fp" | "ip" | "da" | "dt" | "sp" => {
+            let pts = std::mem::take(&mut doc.tpic.path);
+            let shade = doc.tpic.shade;
+            let pen = doc.tpic.pen;
+            doc.tpic.shade = -1.0;
+            if !(*c).render || pts.is_empty() {
+                return true;
+            }
+            let mut out = String::from("q\n");
+            let lw = (pen * unit).max(0.1);
+            out.push_str(&format!("{lw:.4} w 1 J 1 j\n"));
+            let dash_len = nums.first().copied().unwrap_or(0.0);
+            if cmd == "da" || (cmd == "sp" && dash_len > 0.0) {
+                let d = dash_len.abs() * 72.0 * (*c).mag;
+                if d > 1e-4 {
+                    out.push_str(&format!("[{d:.4} {d:.4}] 0 d\n"));
+                }
+            } else if cmd == "dt" || (cmd == "sp" && dash_len < 0.0) {
+                let d = dash_len.abs() * 72.0 * (*c).mag;
+                if d > 1e-4 {
+                    out.push_str(&format!("[0 {d:.4}] 0 d\n"));
+                }
+            }
+            if shade >= 0.0 {
+                out.push_str(&format!("{:.4} g\n", 1.0 - shade));
+            }
+            if cmd == "sp" && pts.len() >= 3 {
+                let mid = |a: (f64, f64), b: (f64, f64)| ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+                out.push_str(&format!("{:.4} {:.4} m\n", pts[0].0, pts[0].1));
+                let m0 = mid(pts[0], pts[1]);
+                out.push_str(&format!("{:.4} {:.4} l\n", m0.0, m0.1));
+                for i in 1..pts.len() - 1 {
+                    let p0 = mid(pts[i - 1], pts[i]);
+                    let p1 = pts[i];
+                    let p2 = mid(pts[i], pts[i + 1]);
+                    let c1 = (p0.0 + (p1.0 - p0.0) * (2.0 / 3.0), p0.1 + (p1.1 - p0.1) * (2.0 / 3.0));
+                    let c2 = (p2.0 + (p1.0 - p2.0) * (2.0 / 3.0), p2.1 + (p1.1 - p2.1) * (2.0 / 3.0));
+                    out.push_str(&format!(
+                        "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c\n",
+                        c1.0, c1.1, c2.0, c2.1, p2.0, p2.1
+                    ));
+                }
+                let last = pts[pts.len() - 1];
+                out.push_str(&format!("{:.4} {:.4} l\n", last.0, last.1));
+            } else {
+                out.push_str(&format!("{:.4} {:.4} m\n", pts[0].0, pts[0].1));
+                if pts.len() == 1 {
+                    out.push_str(&format!("{:.4} {:.4} l\n", pts[0].0, pts[0].1));
+                } else {
+                    for &(px, py) in &pts[1..] {
+                        out.push_str(&format!("{px:.4} {py:.4} l\n"));
+                    }
+                }
+            }
+            let op = match (cmd == "ip", shade >= 0.0) {
+                (true, true) => "f",
+                (true, false) => "n",
+                (false, true) => "B",
+                (false, false) => "S",
+            };
+            out.push_str(op);
+            out.push_str("\nQ");
+            set_origin(c, 0., 0.);
+            emit_raw(c, out.as_ptr().cast(), out.len());
+            true
+        }
+        "ar" | "ia" => {
+            let shade = doc.tpic.shade;
+            let pen = doc.tpic.pen;
+            doc.tpic.shade = -1.0;
+            if !(*c).render || nums.len() < 6 {
+                return true;
+            }
+            let (xc, yc) = (cx + nums[0] * unit, cy - nums[1] * unit);
+            let (rx, ry) = (nums[2].abs() * unit, nums[3].abs() * unit);
+            if rx < 1e-6 && ry < 1e-6 {
+                return true;
+            }
+            let sa = nums[4];
+            let mut ea = nums[5];
+            let two_pi = std::f64::consts::TAU;
+            while ea < sa {
+                ea += two_pi;
+            }
+            let mut sweep = ea - sa;
+            if sweep < 1e-6 || sweep > two_pi {
+                sweep = two_pi;
+            }
+            let segs = ((sweep / std::f64::consts::FRAC_PI_2).ceil() as usize).max(1);
+            let dt = sweep / segs as f64;
+            let alpha = (4.0 / 3.0) * (dt * 0.25).tan();
+            let mut out = String::from("q\n");
+            let lw = (pen * unit).max(0.1);
+            out.push_str(&format!("{lw:.4} w 1 J 1 j\n"));
+            if shade >= 0.0 {
+                out.push_str(&format!("{:.4} g\n", 1.0 - shade));
+            }
+            let start = (xc + rx * sa.cos(), yc - ry * sa.sin());
+            out.push_str(&format!("{:.4} {:.4} m\n", start.0, start.1));
+            for i in 0..segs {
+                let t0 = sa + i as f64 * dt;
+                let t1 = sa + (i + 1) as f64 * dt;
+                let p0 = (xc + rx * t0.cos(), yc - ry * t0.sin());
+                let p1 = (xc + rx * t1.cos(), yc - ry * t1.sin());
+                let c1 = (p0.0 - alpha * rx * t0.sin(), p0.1 - alpha * ry * t0.cos());
+                let c2 = (p1.0 + alpha * rx * t1.sin(), p1.1 + alpha * ry * t1.cos());
+                out.push_str(&format!(
+                    "{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} c\n",
+                    c1.0, c1.1, c2.0, c2.1, p1.0, p1.1
+                ));
+            }
+            if (sweep - two_pi).abs() < 1e-3 {
+                out.push_str("h\n");
+            }
+            let op = match (cmd == "ia", shade >= 0.0) {
+                (true, true) => "f",
+                (true, false) => "n",
+                (false, true) => "B",
+                (false, false) => "S",
+            };
+            out.push_str(op);
+            out.push_str("\nQ");
+            set_origin(c, 0., 0.);
+            emit_raw(c, out.as_ptr().cast(), out.len());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Report unsupported non-`pdf:`/`x:` specials once, excluding specials drivers ignore on purpose.
+pub unsafe fn warn_unknown_special(c: *mut conv_ctx, text: &str) {
+    if !(*c).render || text.is_empty() {
+        return;
+    }
+    if text.starts_with("papersize=")
+        || text.starts_with("src:")
+        || text.starts_with("header=")
+        || text.starts_with("dvipdfmx:")
+    {
+        return;
+    }
+    let token_end = text
+        .find(|ch: char| ch.is_ascii_whitespace())
+        .unwrap_or(text.len())
+        .min(40);
+    let key = &text[..token_end];
+    if let Ok(ckey) = std::ffi::CString::new(key.replace('\0', "")) {
+        warn_once(
+            c,
+            ckey.as_ptr(),
+            b"unsupported special ignored: %s\0".as_ptr().cast(),
+            ckey.as_ptr(),
+        );
+    }
+}
 
 fn pdf_array_elements(value:&str)->Vec<String>{
     let bytes=value.as_bytes();if bytes.first()!=Some(&b'['){return Vec::new();}

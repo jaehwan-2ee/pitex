@@ -131,6 +131,10 @@ impl Threads {
     pub(super) unsafe fn open_box_ids(c: *mut conv_ctx, from_level: i32) -> Vec<usize> {
         (*(*c).document).threads.boxes.iter().filter(|b| b.level >= from_level).map(|b| b.id).collect()
     }
+    /// The open box at `level`: the line a running link is on.
+    pub(super) unsafe fn box_at(c: *mut conv_ctx, level: Option<i32>) -> Option<usize> {
+        (*(*c).document).threads.boxes.iter().find(|b| Some(b.level) == level).map(|b| b.id)
+    }
     pub unsafe fn link_box(c: *mut conv_ctx) -> (Option<usize>, Option<i32>) {
         (*(*c).document)
             .threads
