@@ -1400,34 +1400,39 @@ extension WorkspaceModel {
         // Closed files are read, disk inventory supplemented for unlisted extensions
         // (e.g. `.py`, `.dat`, `.tikz`), and every source scanned off the main actor.
         return await Task.detached(priority: .userInitiated) { [root, sidebarInventory, openTexts, closedFiles, seenClosed] in
-            var inventory = sidebarInventory
-            var allClosed = closedFiles
-            var seen = seenClosed
-            let maxDiskFiles = 20_000
-            if let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
-            ) {
-                var visited = 0
-                for case let url as URL in enumerator {
-                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                    if values?.isSymbolicLink == true {
-                        if values?.isDirectory == true { enumerator.skipDescendants() }
-                        continue
-                    }
-                    if values?.isDirectory == true { continue }
-                    visited += 1
-                    if visited > maxDiskFiles { break }
-                    guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { continue }
-                    inventory.insert(rel)
-                    if scanExtensions.contains(url.pathExtension.lowercased()),
-                       openTexts[rel] == nil,
-                       seen.insert(rel).inserted {
-                        allClosed.append((rel, url))
+            // Synchronous helper closure avoids calling `DirectoryEnumerator.makeIterator` in an async context (Swift 6).
+            let scanDisk = { () -> (Set<String>, [(path: String, url: URL)]) in
+                var inventory = sidebarInventory
+                var allClosed = closedFiles
+                var seen = seenClosed
+                let maxDiskFiles = 20_000
+                if let enumerator = FileManager.default.enumerator(
+                    at: root,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                    options: [.skipsHiddenFiles]
+                ) {
+                    var visited = 0
+                    while let url = enumerator.nextObject() as? URL {
+                        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        if values?.isSymbolicLink == true {
+                            if values?.isDirectory == true { enumerator.skipDescendants() }
+                            continue
+                        }
+                        if values?.isDirectory == true { continue }
+                        visited += 1
+                        if visited > maxDiskFiles { break }
+                        guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { continue }
+                        inventory.insert(rel)
+                        if scanExtensions.contains(url.pathExtension.lowercased()),
+                           openTexts[rel] == nil,
+                           seen.insert(rel).inserted {
+                            allClosed.append((rel, url))
+                        }
                     }
                 }
+                return (inventory, allClosed)
             }
+            let (inventory, allClosed) = scanDisk()
             var texts = openTexts
             var unreadable: [String] = []
             for file in allClosed {
