@@ -7,7 +7,12 @@
       "adaptedFiles": [
         "SKILL.md",
         "scripts/_common.py",
-        "scripts/format_bibtex.py"
+        "scripts/extract_metadata.py",
+        "scripts/format_bibtex.py",
+        "scripts/search_google_scholar.py",
+        "scripts/search_openalex.py",
+        "scripts/search_pubmed.py",
+        "scripts/validate_citations.py"
       ],
       "upstreamFiles": {
         "SKILL.md": "dc79fe1e8438dcf598040615d5323360c6a7ed0b868fc3ffc82512c871a1e3ff",
@@ -37,7 +42,10 @@
     },
     "scientific-writing": {
       "adaptedFiles": [
-        "SKILL.md"
+        "SKILL.md",
+        "scripts/audit_claims.py",
+        "scripts/check_references.py",
+        "scripts/lint_manuscript.py"
       ],
       "upstreamFiles": {
         "SKILL.md": "511a2096bebecd8cf0f8212b9d262d37154ae1ba566eb385d93ac968682edbd1",

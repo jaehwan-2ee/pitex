@@ -19,6 +19,8 @@ Scholar are directly comparable and deduplication works across sources.
 
 from __future__ import annotations
 
+import hashlib
+import html
 import re
 import sys
 import unicodedata
@@ -128,14 +130,17 @@ def parse_bibtex_document(content: str, *, strict: bool = True) -> tuple[List[st
     """Parse BibTeX source into ``(non_entry_blocks, entries)``.
 
     ``non_entry_blocks`` preserves ``@string``, ``@preamble``, and ``@comment``
-    blocks verbatim in source order. Each entry is
-    ``{'type', 'key', 'fields', 'expr_fields', 'raw'}``.
+    blocks verbatim in source order. Inter-entry text is attached to the
+    following entry as ``leading`` (or ``trailing`` after the final entry) so
+    formatting and sorting do not drop user notes. Each entry is
+    ``{'type', 'key', 'fields', 'expr_fields', 'raw', 'leading'}``.
     When ``strict`` is True, an unterminated entry raises ``BibTeXParseError``.
     """
     non_entries: List[str] = []
     entries: List[Dict] = []
     length = len(content)
     position = 0
+    chunk_start = 0
 
     while True:
         at = content.find('@', position)
@@ -143,9 +148,12 @@ def parse_bibtex_document(content: str, *, strict: bool = True) -> tuple[List[st
             break
 
         cursor = at + 1
-        while cursor < length and content[cursor].isalpha():
+        while cursor < length and content[cursor].isspace():
             cursor += 1
-        entry_type = content[at + 1:cursor].lower()
+        type_start = cursor
+        while cursor < length and not content[cursor].isspace() and content[cursor] not in '"{}()=,~#%\\':
+            cursor += 1
+        entry_type = content[type_start:cursor].lower()
 
         if not entry_type:
             position = at + 1
@@ -184,10 +192,13 @@ def parse_bibtex_document(content: str, *, strict: bool = True) -> tuple[List[st
                 )
             break
 
+        leading = content[chunk_start:at].strip()
         position = end + 1
+        chunk_start = position
 
         if entry_type in _NON_ENTRY_TYPES:
-            non_entries.append(content[at:end + 1])
+            block = content[at:end + 1]
+            non_entries.append(f'{leading}\n{block}' if leading else block)
             continue
 
         body = content[cursor + 1:end]
@@ -209,18 +220,31 @@ def parse_bibtex_document(content: str, *, strict: bool = True) -> tuple[List[st
             if not match:
                 continue
             field_name = match.group(1).lower()
+            # BibTeX keeps the first value when a field is repeated.
+            if field_name in fields:
+                continue
             unwrapped, is_expr = _unwrap_with_kind(match.group(2))
             fields[field_name] = unwrapped
             if is_expr:
                 expr_fields.add(field_name)
 
-        entries.append({
+        entry: Dict = {
             'type': entry_type,
             'key': citation_key_text,
             'fields': fields,
             'expr_fields': expr_fields,
             'raw': content[at:end + 1],
-        })
+        }
+        if leading:
+            entry['leading'] = leading
+        entries.append(entry)
+
+    trailing = content[chunk_start:].strip()
+    if trailing:
+        if entries:
+            entries[-1]['trailing'] = trailing
+        else:
+            non_entries.append(trailing)
 
     return non_entries, entries
 
@@ -251,21 +275,22 @@ def render_entry(
     key: str,
     fields: Dict[str, str],
     expr_fields: Optional[set[str]] = None,
+    preserve_empty: bool = False,
 ) -> str:
     """Render one entry with fields in a stable order and aligned values.
 
-    Empty values are dropped, so callers can pass a dictionary built from
-    metadata that may or may not have been populated. Fields named in
-    ``expr_fields`` are emitted without outer braces (preserving bare macros
-    and ``#`` concatenations).
+    Empty values are dropped unless ``preserve_empty`` is True, so metadata
+    callers can pass dictionaries with unpopulated fields while the formatter
+    can keep explicit empty fields (e.g. to suppress ``crossref`` inheritance).
+    Fields named in ``expr_fields`` are emitted without outer braces
+    (preserving bare macros and ``#`` concatenations).
     """
     present = OrderedDict()
     for name in FIELD_ORDER:
-        value = fields.get(name)
-        if value:
-            present[name] = str(value)
+        if name in fields and (preserve_empty or fields[name]):
+            present[name] = str(fields[name])
     for name, value in fields.items():
-        if name not in present and value:
+        if name not in present and (preserve_empty or value):
             present[name] = str(value)
 
     if not present:
@@ -362,7 +387,8 @@ def citation_key(authors: str, year: str, title: str) -> str:
                 # Western given-name-first order: `John Smith`.
                 surname = words[-1]
 
-    surname = sanitize_key(surname) or 'unknown'
+    surname_ascii = sanitize_key(surname)
+    surname = surname_ascii or 'unknown'
 
     digits = re.sub(r'[^0-9]', '', str(year or ''))
     year_part = digits[:4] if digits else 'XXXX'
@@ -370,7 +396,62 @@ def citation_key(authors: str, year: str, title: str) -> str:
     words = re.findall(r'[A-Za-z]{4,}', _ascii_fold(title or ''))
     keyword = words[0].lower() if words else 'paper'
 
+    if (not surname_ascii and (authors or '').strip()) or (not words and (title or '').strip()):
+        seed = (title or authors).strip() if not words else f'{(authors or "").strip()}\0{(title or "").strip()}'
+        digest = hashlib.sha1(seed.encode('utf-8')).hexdigest()[:6]
+        return f'{surname}{year_part}{keyword}{digest}'
+
     return f'{surname}{year_part}{keyword}'
+
+
+_HTML_TAG_MAP = {
+    'i': r'\emph',
+    'em': r'\emph',
+    'italic': r'\emph',
+    'b': r'\textbf',
+    'strong': r'\textbf',
+    'bold': r'\textbf',
+    'sup': r'\textsuperscript',
+    'sub': r'\textsubscript',
+    'scp': r'\textsc',
+    'sc': r'\textsc',
+}
+_HTML_TAG_RE = re.compile(
+    r'<(?:jats:)?(i|em|italic|b|strong|bold|sup|sub|scp|sc)\b[^>]*>(.*?)</(?:jats:)?\1>',
+    re.IGNORECASE | re.DOTALL,
+)
+_TEX_SPECIAL_RE = re.compile(r'(?<!\\)([&%#_$])')
+
+
+def _escape_plain_tex(text: str) -> str:
+    decoded = html.unescape(text)
+    parts = re.split(r'(\$[^$]+\$)', decoded)
+    escaped = []
+    for index, part in enumerate(parts):
+        if index % 2 == 1:
+            escaped.append(part)
+        else:
+            escaped.append(_TEX_SPECIAL_RE.sub(r'\\\1', part))
+    return ''.join(escaped)
+
+
+def escape_tex_text(text: Optional[str]) -> str:
+    """Convert inline HTML formatting tags to TeX and escape TeX specials outside math."""
+    if not text:
+        return ''
+    value = str(text)
+    out: List[str] = []
+    pos = 0
+    for match in _HTML_TAG_RE.finditer(value):
+        if match.start() > pos:
+            out.append(_escape_plain_tex(value[pos:match.start()]))
+        cmd = _HTML_TAG_MAP[match.group(1).lower()]
+        inner = escape_tex_text(match.group(2))
+        out.append(f'{cmd}{{{inner}}}')
+        pos = match.end()
+    if pos < len(value):
+        out.append(_escape_plain_tex(value[pos:]))
+    return ''.join(out)
 
 
 # Terms whose capitalisation BibTeX would otherwise flatten in a title.

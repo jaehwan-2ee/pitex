@@ -38,8 +38,12 @@ def normalize_doi(value: str) -> str:
 
 
 def normalize_title(value: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", value).casefold()
-    return " ".join(re.findall(r"[a-z0-9]+", decomposed))
+    decomposed = unicodedata.normalize("NFKD", value)
+    stripped = "".join(
+        ch for ch in decomposed if not unicodedata.combining(ch)
+    ).casefold()
+    tokens = "".join(ch if ch.isalnum() else " " for ch in stripped)
+    return " ".join(tokens.split())
 
 
 def normalize_isbn(value: str) -> str:

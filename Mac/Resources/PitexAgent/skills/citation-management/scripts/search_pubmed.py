@@ -19,6 +19,7 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
 from _common import (  # noqa: E402
     citation_key,
+    escape_tex_text,
     format_pages,
     protect_title,
     render_entry,
@@ -205,9 +206,9 @@ class PubMedSearcher:
             # Get PMID
             pmid = medline_citation.findtext('.//PMID', '')
             
-            # Get DOI
+            # Get DOI (article's own IDs only, never ReferenceList)
             doi = None
-            article_ids = article.findall('.//ArticleId')
+            article_ids = article.findall('./PubmedData/ArticleIdList/ArticleId')
             for article_id in article_ids:
                 if article_id.get('IdType') == 'doi':
                     doi = article_id.text
@@ -220,11 +221,14 @@ class PubMedSearcher:
                 for author in author_list.findall('.//Author'):
                     last_name = author.findtext('.//LastName', '')
                     fore_name = author.findtext('.//ForeName', '')
+                    collective = author.findtext('.//CollectiveName', '').strip()
                     if last_name:
                         if fore_name:
                             authors.append(f'{last_name}, {fore_name}')
                         else:
                             authors.append(last_name)
+                    elif collective:
+                        authors.append(f'{{{collective}}}')
             
             # Get year
             year = article_elem.findtext('.//Journal/JournalIssue/PubDate/Year', '')
@@ -282,9 +286,9 @@ class PubMedSearcher:
         )
 
         fields = {
-            'author': metadata.get('authors', ''),
-            'title': protect_title(metadata.get('title', '')),
-            'journal': metadata.get('journal', ''),
+            'author': escape_tex_text(metadata.get('authors', '')),
+            'title': protect_title(escape_tex_text(metadata.get('title', ''))),
+            'journal': escape_tex_text(metadata.get('journal', '')),
             'year': metadata.get('year', ''),
             'volume': metadata.get('volume', ''),
             'number': metadata.get('issue', ''),

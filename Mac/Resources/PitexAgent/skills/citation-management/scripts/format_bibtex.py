@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import unicodedata
 from collections import OrderedDict
 from typing import Dict, List, Optional
 
@@ -27,6 +28,24 @@ from _common import (  # noqa: E402
     parse_bibtex_file,
     render_entry,
 )
+
+
+def _key_suffix(n: int) -> str:
+    """Bijective base-26 suffix for colliding keys (1->b, 25->z, 26->aa)."""
+    k = n + 1
+    chars: List[str] = []
+    while k > 0:
+        k, rem = divmod(k - 1, 26)
+        chars.append(chr(ord('a') + rem))
+    return ''.join(reversed(chars))
+
+
+def _normalize_title(title: str) -> str:
+    """Unicode-aware title normalization for duplicate key checks."""
+    decomposed = unicodedata.normalize('NFKD', title or '')
+    stripped = ''.join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+    tokens = ''.join(ch if ch.isalnum() else ' ' for ch in stripped)
+    return ' '.join(tokens.split())
 
 
 class BibTeXFormatter:
@@ -58,12 +77,15 @@ class BibTeXFormatter:
         Returns:
             Formatted BibTeX string
         """
-        return render_entry(
+        rendered = render_entry(
             entry['type'],
             entry['key'],
             entry['fields'],
             expr_fields=entry.get('expr_fields'),
+            preserve_empty=True,
         )
+        leading = entry.get('leading')
+        return f'{leading}\n{rendered}' if leading else rendered
 
     def fix_common_issues(self, entry: Dict) -> Dict:
         """
@@ -110,7 +132,7 @@ class BibTeXFormatter:
 
     def deduplicate_entries(self, entries: List[Dict]) -> List[Dict]:
         """
-        Remove duplicate entries based on DOI or citation key.
+        Remove duplicate entries based on DOI or citation key (with matching title).
 
         Args:
             entries: List of entry dictionaries
@@ -119,12 +141,13 @@ class BibTeXFormatter:
             List of unique entries
         """
         seen_dois = set()
-        seen_keys = set()
+        seen_keys: Dict[str, str] = {}
         unique_entries = []
 
         for entry in entries:
             doi = entry['fields'].get('doi', '').strip().lower()
             key = entry['key']
+            norm_title = _normalize_title(entry['fields'].get('title', ''))
 
             # Check DOI first (more reliable)
             if doi:
@@ -133,11 +156,20 @@ class BibTeXFormatter:
                     continue
                 seen_dois.add(doi)
 
-            # Check citation key
+            # Check citation key; only treat as duplicate when titles match.
             if key in seen_keys:
-                print(f'Duplicate citation key found: {key} (skipping)', file=sys.stderr)
-                continue
-            seen_keys.add(key)
+                if norm_title == seen_keys[key]:
+                    print(f'Duplicate citation key found: {key} (skipping)', file=sys.stderr)
+                    continue
+                suffix_index = 1
+                new_key = f'{key}{_key_suffix(suffix_index)}'
+                while new_key in seen_keys:
+                    suffix_index += 1
+                    new_key = f'{key}{_key_suffix(suffix_index)}'
+                entry = dict(entry)
+                entry['key'] = new_key
+                key = new_key
+            seen_keys[key] = norm_title
 
             unique_entries.append(entry)
 
@@ -148,10 +180,13 @@ class BibTeXFormatter:
 
         Entries pulled from different sources arrive with different key
         conventions, which hides duplicates. Collisions between genuinely
-        distinct papers get a letter suffix.
+        distinct papers get a letter suffix (b..z, aa..). Cross-references
+        in ``crossref`` and ``xref`` are updated to match the new keys.
         """
         rekeyed = []
-        used = {}
+        used: Dict[str, int] = {}
+        assigned: set[str] = set()
+        key_map: Dict[str, str] = {}
 
         for entry in entries:
             fields = entry['fields']
@@ -160,23 +195,44 @@ class BibTeXFormatter:
                 fields.get('year', ''),
                 fields.get('title', ''),
             )
-            if base in used:
-                used[base] += 1
-                # 'a' is the original, so the second occurrence becomes 'b'.
-                new_key = f'{base}{chr(ord("a") + used[base])}'
+            if base in used or base in assigned:
+                count = used.get(base, 0) + 1
+                new_key = f'{base}{_key_suffix(count)}'
+                while new_key in assigned:
+                    count += 1
+                    new_key = f'{base}{_key_suffix(count)}'
+                used[base] = count
             else:
                 used[base] = 0
                 new_key = base
 
+            assigned.add(new_key)
+            key_map.setdefault(entry['key'].lower(), new_key)
             updated = dict(entry)
             updated['key'] = new_key
             rekeyed.append(updated)
+
+        for entry in rekeyed:
+            expr_fields = entry.get('expr_fields') or set()
+            fields = entry['fields']
+            if any(f in fields and f not in expr_fields for f in ('crossref', 'xref')):
+                new_fields = OrderedDict(fields)
+                for field in ('crossref', 'xref'):
+                    if field in new_fields and field not in expr_fields:
+                        parts = [
+                            key_map.get(part.strip().lower(), part.strip())
+                            for part in new_fields[field].split(',')
+                            if part.strip()
+                        ]
+                        new_fields[field] = ', '.join(parts)
+                entry['fields'] = new_fields
 
         return rekeyed
 
     def sort_entries(self, entries: List[Dict], sort_by: str = 'key', descending: bool = False) -> List[Dict]:
         """
-        Sort entries by specified field.
+        Sort entries by specified field, keeping crossref/xref targets after
+        entries that reference them.
 
         Args:
             entries: List of entry dictionaries
@@ -206,7 +262,23 @@ class BibTeXFormatter:
                 return entry['fields'].get('title', '').lower()
             return entry['key'].lower()
 
-        return sorted(entries, key=get_sort_key, reverse=descending)
+        remaining = sorted(entries, key=get_sort_key, reverse=descending)
+        ordered: List[Dict] = []
+        while remaining:
+            referenced = {
+                ref.strip().lower()
+                for entry in remaining
+                for field in ('crossref', 'xref')
+                for ref in entry['fields'].get(field, '').split(',')
+                if ref.strip()
+            }
+            non_targets = [e for e in remaining if e['key'].lower() not in referenced]
+            if not non_targets:
+                ordered.extend(remaining)
+                break
+            ordered.extend(non_targets)
+            remaining = [e for e in remaining if e['key'].lower() in referenced]
+        return ordered
 
     def format_file(self, filepath: str, output: Optional[str] = None,
                     deduplicate: bool = False, sort_by: Optional[str] = None,
@@ -245,6 +317,8 @@ class BibTeXFormatter:
 
         print(f'Found {len(entries)} entries', file=sys.stderr)
 
+        trailing = entries[-1].pop('trailing', None) if entries else None
+
         # Fix common issues
         if fix_issues:
             print('Fixing common issues...', file=sys.stderr)
@@ -272,6 +346,8 @@ class BibTeXFormatter:
         # Format entries, preserving @preamble/@string/@comment blocks verbatim
         print('Formatting entries...', file=sys.stderr)
         formatted_blocks = list(non_entries) + [self.format_entry(e) for e in entries]
+        if trailing:
+            formatted_blocks.append(trailing)
         output_content = '\n\n'.join(formatted_blocks) + '\n'
 
         if output is None:

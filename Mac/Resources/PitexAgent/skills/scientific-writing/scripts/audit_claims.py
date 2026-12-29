@@ -222,7 +222,10 @@ def audit_markdown(
                     )
                 )
 
-        if NUMERIC_RE.search(line) and not line_claims:
+        text_without_markers = CITATION_MARKER_RE.sub(
+            "", EVIDENCE_MARKER_RE.sub("", CLAIM_MARKER_RE.sub("", line))
+        )
+        if NUMERIC_RE.search(text_without_markers) and not line_claims:
             issues.append(
                 issue(
                     "error",
