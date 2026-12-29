@@ -218,7 +218,7 @@ try:
     sys.argv = orig_argv
 finally:
     install_texlive.run_install, install_texlive.detect_texlive = orig_run, orig_detect
-assert captured[-1] == [os.fspath(r53 / 'bin' / 'x86_64-linux')], captured
+assert captured[-1] == [os.fspath((r53 / 'bin' / 'x86_64-linux').resolve())], captured
 
 # R19M-58: scientific-writing Unicode titles, stripped evidence markers, whole-word placeholder.
 sys.modules.pop('_common', None)
