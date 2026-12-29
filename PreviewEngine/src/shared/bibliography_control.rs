@@ -188,6 +188,7 @@ pub(super) struct Section {
     pub resources: Vec<String>,
     pub keys: Vec<String>,
     pub lists: Vec<List>,
+    pub has_cited_keys: bool,
 }
 #[derive(Clone, Default, Debug)]
 pub(super) struct List {
@@ -265,6 +266,9 @@ pub(super) fn read(
                     )
                 });
                 for key in keys {
+                    if key.attr("nocite") != "1" {
+                        section.has_cited_keys = true;
+                    }
                     section.keys.push(key.text.trim().into());
                 }
             }
@@ -304,6 +308,10 @@ pub(super) fn read(
                     section.resources = global.clone();
                 }
                 let Some(sorting) = &sorting else { continue };
+                let has_entry_list = section.lists.iter().any(|list| list.kind == "entry");
+                if has_entry_list && !section.has_cited_keys {
+                    continue;
+                }
                 let name = format!(
                     "{sorting}/global//global/global{}",
                     if six_parts { "/global" } else { "" }
