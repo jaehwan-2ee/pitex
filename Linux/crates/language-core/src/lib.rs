@@ -180,6 +180,12 @@ impl DeterministicTeXLexer {
                             while scan < bytes.len() && bytes[scan] & 0xC0 == 0x80 { scan += 1; }
                             continue;
                         }
+                        if bytes[scan] == b'%' {
+                            while scan < bytes.len() && bytes[scan] != b'\n' && bytes[scan] != b'\r' {
+                                scan += 1;
+                            }
+                            continue;
+                        }
                         scan += 1;
                     }
                     if closed {
@@ -284,6 +290,12 @@ impl DeterministicTeXLexer {
                     if bytes[scan] == b'\\' {
                         scan += 2;
                         while scan < bytes.len() && bytes[scan] & 0xC0 == 0x80 { scan += 1; }
+                        continue;
+                    }
+                    if bytes[scan] == b'%' {
+                        while scan < bytes.len() && bytes[scan] != b'\n' && bytes[scan] != b'\r' {
+                            scan += 1;
+                        }
                         continue;
                     }
                     if bytes[scan] == b'$' {
@@ -1943,7 +1955,7 @@ mod language_parser {
                     | "NewDocumentEnvironment" | "RenewDocumentEnvironment" | "def" | "gdef"
                     | "edef" | "xdef" | "let"
             ) {
-                index = skip_definition(index, bytes);
+                index = skip_definition(Some(command), index, bytes);
                 let definition = &bytes[command_start..index];
                 result.defines_hidden_labels = result.defines_hidden_labels || makes_label(definition, &custom_lists);
                 result.facts.defines_hidden_zref_labels |= runs_any(definition, &["zlabel"]);
@@ -2117,11 +2129,11 @@ mod language_parser {
                     } else if command == "newlist" {
                         custom_lists.extend(group_after(index, bytes).map(|g| trimmed(&group_text(bytes, g.0, g.1)).to_string()));
                     } else if LABEL_MAKERS.contains(&command)
-                        || BOX_DECLARATIONS.contains(&command) && makes_label(&bytes[index..skip_definition(index, bytes)], &custom_lists)
+                        || BOX_DECLARATIONS.contains(&command) && makes_label(&bytes[index..skip_definition(None, index, bytes)], &custom_lists)
                     {
                         result.defines_hidden_labels = true;
                     } else if BOX_DECLARATIONS.contains(&command) {
-                        result.facts.defines_hidden_zref_labels |= runs_any(&bytes[index..skip_definition(index, bytes)], &["zlabel"]);
+                        result.facts.defines_hidden_zref_labels |= runs_any(&bytes[index..skip_definition(None, index, bytes)], &["zlabel"]);
                     }
                     if LABEL_OPTION_COMMANDS.contains(&command) {
                         let star = usize::from(bytes.get(index) == Some(&b'*'));
@@ -2159,11 +2171,12 @@ mod language_parser {
                 });
                 continue;
             };
-            let mut value = trimmed(&group_text(bytes, group.0, group.1)).to_string();
+            let value = trimmed(&group_text(bytes, group.0, group.1)).to_string();
             index = group.2;
             // `\crefrange{a}{b}`: both labels are references.
+            let mut second_value: Option<String> = None;
             if let Some(second) = range_command.then(|| group_after(index, bytes)).flatten() {
-                value = format!("{value},{}", group_text(bytes, second.0, second.1));
+                second_value = Some(trimmed(&group_text(bytes, second.0, second.1)).to_string());
                 index = second.2;
             }
             let command_range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
@@ -2177,10 +2190,11 @@ mod language_parser {
             }
             // Keys built from macro parameters or expansions (`#1`,
             // `\thesection`) are only known after expansion.
-            let keys: Vec<String> = value
+            let is_valid_key = |k: &str| !k.is_empty() && k != "*" && !k.contains('#') && !k.contains('\\');
+            let split_keys: Vec<String> = value
                 .split(',')
                 .map(trimmed)
-                .filter(|k| !k.is_empty() && *k != "*" && !k.contains('#') && !k.contains('\\'))
+                .filter(|k| is_valid_key(k))
                 .map(str::to_string)
                 .collect();
             if let Some((kind, depth)) = sectioning {
@@ -2198,12 +2212,29 @@ mod language_parser {
                 continue;
             }
             if reference_command || citation_command {
+                const MULTI_KEY_REFERENCE_COMMANDS: &[&str] = &[
+                    "cref", "Cref", "cpageref", "Cpageref", "labelcref", "labelcpageref",
+                    "namecref", "nameCref", "lcnamecref", "namecrefs", "nameCrefs", "lcnamecrefs",
+                    "zcref", "zcpageref",
+                ];
                 let kind = if citation_command {
                     ReferenceKind::Citation
                 } else {
                     ReferenceKind::Reference
                 };
-                for key in keys {
+                let ref_keys: Vec<String> = if citation_command || MULTI_KEY_REFERENCE_COMMANDS.contains(&command) {
+                    split_keys
+                } else if range_command {
+                    std::iter::once(value)
+                        .chain(second_value)
+                        .filter(|k| is_valid_key(k))
+                        .collect()
+                } else if is_valid_key(&value) {
+                    vec![value]
+                } else {
+                    Vec::new()
+                };
+                for key in ref_keys {
                     result.references.push(ReferenceRecord::new(kind, key, command_range)?);
                 }
                 result.minimap.push(MinimapRange {
@@ -2212,7 +2243,7 @@ mod language_parser {
                 });
                 continue;
             }
-            let single_key = keys.len() == 1 && keys[0] == value;
+            let single_key = is_valid_key(&value);
             match command {
                 "include" | "input" | "subfile" | "subfileinclude" if value.contains('\\') => {
                     result.facts.unresolved_inputs.push(IncludeRecord::new(value, command_range)?);
@@ -2247,7 +2278,7 @@ mod language_parser {
                 "zlabel" if value.contains('#') => result.facts.defines_hidden_zref_labels = true,
                 "bibliography" | "addbibresource" => {
                     result.facts.loads_biblatex |= command == "addbibresource";
-                    result.bibliography_resources.extend(keys);
+                    result.bibliography_resources.extend(split_keys);
                 }
                 "begin" => {
                     let verbatim = VERBATIM_ENVIRONMENTS.contains(&value.as_str())
@@ -2520,8 +2551,9 @@ mod language_parser {
     /// Skips `[…]` optional arguments (and whitespace before each), so
     /// `\section[Short]{Long}` and `\cite[p.~5]{key}` reach their group.
     /// End of a macro definition: the defined name (`\name` or `{…}`),
-    /// `\def` parameter text, and every following `[…]`/`{…}` argument.
-    fn skip_definition(start: usize, bytes: &[u8]) -> usize {
+    /// `\def` parameter text, and the arguments `command` takes (exact counts
+    /// for standard definition commands so a following group is not eaten).
+    fn skip_definition(command: Option<&str>, start: usize, bytes: &[u8]) -> usize {
         let skip_space = |mut i: usize| {
             while i < bytes.len() && is_whitespace(bytes[i]) {
                 i += 1;
@@ -2546,24 +2578,55 @@ mod language_parser {
                 index += 1;
             }
         }
-        loop {
+        let (max_options, max_bodies, allow_param_text) = match command {
+            Some("newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand") => (2, 1, false),
+            Some("newenvironment" | "renewenvironment") => (2, 2, false),
+            Some("NewDocumentCommand" | "RenewDocumentCommand" | "ProvideDocumentCommand" | "DeclareDocumentCommand") => {
+                (0, 2, false)
+            }
+            Some("NewDocumentEnvironment" | "RenewDocumentEnvironment") => (0, 3, false),
+            Some("def" | "gdef" | "edef" | "xdef") => (usize::MAX, 1, true),
+            Some("let") => return index,
+            _ => (usize::MAX, usize::MAX, true),
+        };
+        let mut options_seen = 0usize;
+        let mut bodies_seen = 0usize;
+        while bodies_seen < max_bodies {
             let mut cursor = skip_space(index);
             if cursor >= bytes.len() {
                 return cursor;
             }
             match bytes[cursor] {
-                b'[' => {
-                    let next = skip_optional_arguments(cursor, bytes);
-                    if next <= cursor {
+                b'[' if (bodies_seen == 0 || command.is_none()) && options_seen < max_options => {
+                    let mut scan = cursor;
+                    let mut depth = 0usize;
+                    while scan < bytes.len() {
+                        if bytes[scan] == b'\\' {
+                            scan += 2;
+                            continue;
+                        }
+                        if bytes[scan] == b'[' {
+                            depth += 1;
+                        } else if bytes[scan] == b']' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        scan += 1;
+                    }
+                    if scan >= bytes.len() {
                         return index;
                     }
-                    index = next;
+                    index = scan + 1;
+                    options_seen += 1;
                 }
                 b'{' => {
                     let Some(body) = group_after(cursor, bytes) else { return index };
                     index = body.2;
+                    bodies_seen += 1;
                 }
-                b'#' => {
+                b'#' if allow_param_text && bodies_seen == 0 => {
                     // `\def\name#1#2{…}`: parameter text up to the body.
                     while cursor < bytes.len() && bytes[cursor] != b'{' && bytes[cursor] != b'\n' {
                         cursor += 1;
@@ -2576,6 +2639,7 @@ mod language_parser {
                 _ => return index,
             }
         }
+        index
     }
 
     /// A heading title without the `\label{…}` it may carry.

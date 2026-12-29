@@ -12,6 +12,16 @@ use tex_domain::line_end::lines_with_breaks;
 
 pub struct ProseText;
 
+/// Display/inline math environments whose contents are not prose
+/// (mirrors `MathSourceScanner.outerEnvironments` in Swift).
+const MATH_ENVIRONMENTS: &[&str] = &[
+    "math", "displaymath",
+    "equation", "equation*", "align", "align*",
+    "gather", "gather*", "multline", "multline*",
+    "flalign", "flalign*", "alignat", "alignat*",
+    "eqnarray", "eqnarray*",
+];
+
 /// Commands whose first brace argument is a key, path or URL, not prose.
 fn skips_argument(name: &str) -> bool {
     matches!(
@@ -153,6 +163,7 @@ impl<'a> ProseScanner<'a> {
                     (1, name, None) => {
                         state.verbatim = VERBATIM_ENVIRONMENTS
                             .iter()
+                            .chain(MATH_ENVIRONMENTS.iter())
                             .copied()
                             .find(|v| *v == name)
                             .map(Cow::Borrowed)

@@ -111,10 +111,19 @@ public enum BibliographyImport {
             entry = openLibraryBook(response, isbn: isbn)
         } else {
             entry = bibTeXEntry(response).map { entry in
-                (entry.type, entry.fields.map { field in
+                let fields: [(name: String, value: String)] = entry.fields.compactMap { field in
                     let decoded = decodeFieldValue(field.value)
-                    return (field.name, verbatimFields.contains(field.name) ? decoded : escapingSpecials(decoded))
-                })
+                    if verbatimFields.contains(field.name) {
+                        return (field.name, decoded)
+                    }
+                    let formatted = convertPairedHTMLTags(escapingSpecials(decoded))
+                    if field.name == "author" || field.name == "editor" {
+                        guard let cleaned = cleanNameListField(formatted) else { return nil }
+                        return (field.name, cleaned)
+                    }
+                    return (field.name, formatted)
+                }
+                return (entry.type, fields)
             }
         }
         guard let entry else { return nil }
@@ -575,9 +584,100 @@ public enum BibliographyImport {
         String(decoding: text.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
     }
 
-    /// A field value without its braces and quotes.
+    /// Converts paired HTML formatting tags (`<i>…</i>`, `<em>…</em>`,
+    /// `<b>…</b>`, `<strong>…</strong>`, `<sub>…</sub>`, `<sup>…</sup>`,
+    /// `<sc>…</sc>`, `<scp>…</scp>`) to TeX equivalents. Unpaired tags such
+    /// as a lone `<b>` are left untouched.
+    private static func convertPairedHTMLTags(_ value: String) -> String {
+        guard value.contains("<") else { return value }
+        let mappings: [(tag: String, command: String)] = [
+            ("i", "\\textit"), ("em", "\\textit"),
+            ("b", "\\textbf"), ("strong", "\\textbf"),
+            ("sub", "\\textsubscript"), ("sup", "\\textsuperscript"),
+            ("scp", "\\textsc"), ("sc", "\\textsc"),
+        ]
+        var result = value
+        for (tag, command) in mappings {
+            let pattern = "(?is)<\(tag)>([\\s\\S]*?)</\(tag)>"
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            while true {
+                let ns = result as NSString
+                guard let match = regex.firstMatch(in: result, range: NSRange(location: 0, length: ns.length)),
+                      let fullRange = Range(match.range, in: result),
+                      let innerRange = Range(match.range(at: 1), in: result) else { break }
+                let inner = String(result[innerRange])
+                result.replaceSubrange(fullRange, with: "\(command){\(inner)}")
+            }
+        }
+        return result
+    }
+
+    /// Drops empty names around BibTeX `and` separators in `author`/`editor`
+    /// fields (e.g. `{ and Prusti, T.}` -> `{Prusti, T.}`). Returns nil when
+    /// no usable name remains.
+    private static func cleanNameListField(_ value: String) -> String? {
+        let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let delim: (String, String)?
+        let inner: String
+        if trimmedValue.count >= 2 && trimmedValue.hasPrefix("{") && trimmedValue.hasSuffix("}") {
+            delim = ("{", "}")
+            inner = String(trimmedValue.dropFirst().dropLast())
+        } else if trimmedValue.count >= 2 && trimmedValue.hasPrefix("\"") && trimmedValue.hasSuffix("\"") {
+            delim = ("\"", "\"")
+            inner = String(trimmedValue.dropFirst().dropLast())
+        } else {
+            delim = nil
+            inner = trimmedValue
+        }
+        let parts = splitBibTeXNames(inner).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { part in
+                part.contains { $0.isLetter || $0.isNumber }
+            }
+        guard !parts.isEmpty else { return nil }
+        let joined = parts.joined(separator: " and ")
+        return delim.map { $0.0 + joined + $0.1 } ?? joined
+    }
+
+    /// Splits a BibTeX name list on top-level `and` keywords (case-insensitive,
+    /// separated from surrounding tokens by whitespace or string boundaries).
+    private static func splitBibTeXNames(_ text: String) -> [String] {
+        let bytes = Array(text.utf8)
+        var parts: [String] = []
+        var start = 0
+        var i = 0
+        var depth = 0
+        func isSpace(_ b: UInt8) -> Bool { b == 32 || b == 9 || b == 10 || b == 13 }
+        while i < bytes.count {
+            if bytes[i] == 92, i + 1 < bytes.count { i += 2; continue }
+            if bytes[i] == 123 { depth += 1; i += 1; continue }
+            if bytes[i] == 125 { depth = max(0, depth - 1); i += 1; continue }
+            if depth == 0, i + 3 <= bytes.count,
+               (bytes[i] == 97 || bytes[i] == 65),
+               (bytes[i + 1] == 110 || bytes[i + 1] == 78),
+               (bytes[i + 2] == 100 || bytes[i + 2] == 68) {
+                let leftOK = i == 0 || isSpace(bytes[i - 1])
+                let rightOK = i + 3 == bytes.count || isSpace(bytes[i + 3])
+                if leftOK && rightOK {
+                    parts.append(String(decoding: bytes[start..<i], as: UTF8.self))
+                    start = i + 3
+                    i += 3
+                    continue
+                }
+            }
+            i += 1
+        }
+        parts.append(String(decoding: bytes[start..<bytes.count], as: UTF8.self))
+        return parts
+    }
+
+    /// A field value without its braces, quotes, and TeX formatting command
+    /// names (`\textit{Gaia}` -> `Gaia`) for citation-key generation.
     private static func plain(_ value: String) -> String {
-        value.filter { $0 != "{" && $0 != "}" && $0 != "\"" }
+        var stripped = value
+        for cmd in ["\\textit", "\\textbf", "\\textsubscript", "\\textsuperscript", "\\textsc", "\\emph"] {
+            stripped = stripped.replacingOccurrences(of: cmd, with: "")
+        }
+        return stripped.filter { $0 != "{" && $0 != "}" && $0 != "\"" }
     }
 
     /// The DOI in the `doi` field of an entry's `text`, in ASCII lowercase,

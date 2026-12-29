@@ -1371,13 +1371,15 @@ extension WorkspaceModel {
         moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
     ) async -> TeXReferencePlan {
         guard let root = projectURL, !moves.isEmpty else { return .empty }
-        let inventory = Set(projectFiles.compactMap { try? Self.relativePath(for: $0, root: root).rawValue })
+        let sidebarInventory = Set(projectFiles.compactMap { try? Self.relativePath(for: $0, root: root).rawValue })
         // On an SSH device the project's own file system counts, not the mirror's volume.
         let volume = remote == nil ? try? root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]) : nil
         let caseInsensitive = volume?.volumeSupportsCaseSensitiveNames == false
+        let scanExtensions = Set(["tex", "cls", "sty"] + ["tikz"])
         var openTexts: [String: String] = [:]
         var closedFiles: [(path: String, url: URL)] = []
-        for url in projectFiles where ["tex", "cls", "sty"].contains(url.pathExtension.lowercased()) {
+        var seenClosed = Set<String>()
+        for url in projectFiles where scanExtensions.contains(url.pathExtension.lowercased()) {
             guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { continue }
             if url.standardizedFileURL == activeDocumentURL?.standardizedFileURL,
                let live = environment?.editor.text {
@@ -1386,20 +1388,54 @@ extension WorkspaceModel {
                 let snapshot = await session.snapshot()
                 if snapshot.saveState != .clean {
                     openTexts[rel] = snapshot.text
-                } else {
+                } else if seenClosed.insert(rel).inserted {
                     closedFiles.append((rel, url))
                 }
-            } else {
+            } else if seenClosed.insert(rel).inserted {
                 closedFiles.append((rel, url))
             }
         }
         let buildSourceRel = buildSourceRelativePath()
         let buildRootDir = WorkspacePathRules.parentDirectory(of: buildSourceRel ?? "")
-        // Closed files are read, and every source is scanned once for all the moves, off the main actor.
-        return await Task.detached(priority: .userInitiated) { [openTexts, closedFiles] in
+        // Closed files are read, disk inventory supplemented for unlisted extensions
+        // (e.g. `.py`, `.dat`, `.tikz`), and every source scanned off the main actor.
+        return await Task.detached(priority: .userInitiated) { [root, sidebarInventory, openTexts, closedFiles, seenClosed] in
+            var inventory = sidebarInventory
+            var allClosed = closedFiles
+            var seen = seenClosed
+            let maxDiskFiles = 20_000
+            if let enumerator = FileManager.default.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                var visited = 0
+                for case let url as URL in enumerator {
+                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    if values?.isSymbolicLink == true {
+                        if values?.isDirectory == true { enumerator.skipDescendants() }
+                        continue
+                    }
+                    if values?.isDirectory == true { continue }
+                    visited += 1
+                    if visited > maxDiskFiles { break }
+                    guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { continue }
+                    inventory.insert(rel)
+                    if scanExtensions.contains(url.pathExtension.lowercased()),
+                       openTexts[rel] == nil,
+                       seen.insert(rel).inserted {
+                        allClosed.append((rel, url))
+                    }
+                }
+            }
             var texts = openTexts
-            for file in closedFiles {
-                if let text = try? Self.readExactUTF8(file.url) { texts[file.path] = text }
+            var unreadable: [String] = []
+            for file in allClosed {
+                if let text = try? Self.readExactUTF8(file.url) {
+                    texts[file.path] = text
+                } else {
+                    unreadable.append(file.path)
+                }
             }
             return TeXReferencePlan(
                 files: texts,
@@ -1407,7 +1443,8 @@ extension WorkspaceModel {
                 existingPaths: inventory,
                 buildRootDirectory: buildRootDir,
                 buildSourcePath: buildSourceRel,
-                caseInsensitive: caseInsensitive
+                caseInsensitive: caseInsensitive,
+                unreadable: unreadable.sorted()
             )
         }.value
     }

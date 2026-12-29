@@ -416,8 +416,8 @@ fn keys_in_the_option_of_a_begin_are_indexed_and_renamed() {
 /// One span per key, so an editor can replace each key on its own.
 #[test]
 fn label_key_ranges_are_the_keys_a_rename_replaces() {
-    let source = "\\label{a} \\ref{b, a} \\cite{a} \\hyperref[a]{x}";
-    assert_eq!(ProjectLanguageIndex::label_key_ranges(source, "a"), [range(7, 1), range(18, 1), range(40, 1)]);
+    let source = "\\label{a} \\cref{b, a} \\cite{a} \\hyperref[a]{x}";
+    assert_eq!(ProjectLanguageIndex::label_key_ranges(source, "a"), [range(7, 1), range(19, 1), range(41, 1)]);
     assert_eq!(ProjectLanguageIndex::label_key_ranges(source, "zzz"), []);
 }
 

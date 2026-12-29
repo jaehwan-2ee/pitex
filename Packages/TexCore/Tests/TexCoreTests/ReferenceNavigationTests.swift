@@ -389,8 +389,8 @@ final class ReferenceNavigationTests: XCTestCase {
 
     /// One span per key, so an editor can replace each key on its own.
     func testLabelKeyRangesAreTheKeysARenameReplaces() {
-        let source = "\\label{a} \\ref{b, a} \\cite{a} \\hyperref[a]{x}"
-        XCTAssertEqual(ProjectLanguageIndex.labelKeyRanges(in: source, key: "a"), [range(7, 1), range(18, 1), range(40, 1)])
+        let source = "\\label{a} \\cref{b, a} \\cite{a} \\hyperref[a]{x}"
+        XCTAssertEqual(ProjectLanguageIndex.labelKeyRanges(in: source, key: "a"), [range(7, 1), range(19, 1), range(41, 1)])
         XCTAssertEqual(ProjectLanguageIndex.labelKeyRanges(in: source, key: "zzz"), [])
     }
 

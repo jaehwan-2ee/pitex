@@ -88,9 +88,16 @@ impl BibliographyImport {
                 let (entry_type, fields) = bibtex_fields(&decode_entities(response))?;
                 let fields = fields
                     .into_iter()
-                    .map(|(name, value)| {
-                        let value = if VERBATIM_FIELDS.contains(&name.as_str()) { value } else { escape_specials(&value) };
-                        (name, value)
+                    .filter_map(|(name, value)| {
+                        if VERBATIM_FIELDS.contains(&name.as_str()) {
+                            return Some((name, value));
+                        }
+                        let formatted = convert_paired_html_tags(&escape_specials(&value));
+                        if name == "author" || name == "editor" {
+                            let cleaned = clean_name_list_field(&formatted)?;
+                            return Some((name, cleaned));
+                        }
+                        Some((name, formatted))
                     })
                     .collect();
                 (entry_type, fields)
@@ -574,9 +581,121 @@ fn percent_encoded(text: &str) -> String {
         .collect()
 }
 
-/// A field value without its braces and quotes.
+/// Converts paired HTML formatting tags (`<i>…</i>`, `<em>…</em>`,
+/// `<b>…</b>`, `<strong>…</strong>`, `<sub>…</sub>`, `<sup>…</sup>`,
+/// `<sc>…</sc>`, `<scp>…</scp>`) to TeX equivalents. Unpaired tags such
+/// as a lone `<b>` are left untouched.
+fn convert_paired_html_tags(value: &str) -> String {
+    if !value.contains('<') {
+        return value.to_string();
+    }
+    const MAPPINGS: [(&str, &str); 8] = [
+        ("i", "\\textit"),
+        ("em", "\\textit"),
+        ("b", "\\textbf"),
+        ("strong", "\\textbf"),
+        ("sub", "\\textsubscript"),
+        ("sup", "\\textsuperscript"),
+        ("scp", "\\textsc"),
+        ("sc", "\\textsc"),
+    ];
+    let mut result = value.to_string();
+    for (tag, command) in MAPPINGS {
+        let open_pat = format!("<{tag}>");
+        let close_pat = format!("</{tag}>");
+        let mut start_search = 0;
+        while start_search < result.len() {
+            let lower = result.to_ascii_lowercase();
+            let Some(rel_open) = lower[start_search..].find(&open_pat) else { break };
+            let open_idx = start_search + rel_open;
+            let content_start = open_idx + open_pat.len();
+            let Some(rel_close) = lower[content_start..].find(&close_pat) else { break };
+            let close_idx = content_start + rel_close;
+            let end_idx = close_idx + close_pat.len();
+            let inner = result[content_start..close_idx].to_string();
+            let replacement = format!("{command}{{{inner}}}");
+            result.replace_range(open_idx..end_idx, &replacement);
+            start_search = open_idx + replacement.len();
+        }
+    }
+    result
+}
+
+/// Drops empty names around BibTeX `and` separators in `author`/`editor`
+/// fields (e.g. `{ and Prusti, T.}` -> `{Prusti, T.}`). Returns None when
+/// no usable name remains.
+fn clean_name_list_field(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let (delim, inner) = if trimmed.len() >= 2 && trimmed.starts_with('{') && trimmed.ends_with('}') {
+        (Some(('{', '}')), &trimmed[1..trimmed.len() - 1])
+    } else if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        (Some(('"', '"')), &trimmed[1..trimmed.len() - 1])
+    } else {
+        (None, trimmed)
+    };
+    let parts: Vec<&str> = split_bibtex_names(inner)
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| part.chars().any(char::is_alphanumeric))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" and ");
+    Some(match delim {
+        Some((l, r)) => format!("{l}{joined}{r}"),
+        None => joined,
+    })
+}
+
+/// Splits a BibTeX name list on top-level `and` keywords (case-insensitive,
+/// separated from surrounding tokens by whitespace or string boundaries).
+fn split_bibtex_names(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if depth == 0
+            && i + 3 <= bytes.len()
+            && bytes[i..i + 3].eq_ignore_ascii_case(b"and")
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && (i + 3 == bytes.len() || bytes[i + 3].is_ascii_whitespace())
+        {
+            parts.push(&text[start..i]);
+            start = i + 3;
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// A field value without its braces, quotes, and TeX formatting command
+/// names (`\textit{Gaia}` -> `Gaia`) for citation-key generation.
 fn plain(value: &str) -> String {
-    value.replace(['{', '}', '"'], "")
+    let mut stripped = value.to_string();
+    for cmd in ["\\textit", "\\textbf", "\\textsubscript", "\\textsuperscript", "\\textsc", "\\emph"] {
+        stripped = stripped.replace(cmd, "");
+    }
+    stripped.replace(['{', '}', '"'], "")
 }
 
 /// The DOI in a `doi` field: without a `https://doi.org/` and without the

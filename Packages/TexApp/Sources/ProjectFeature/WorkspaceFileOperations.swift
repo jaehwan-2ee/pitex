@@ -317,6 +317,8 @@ public enum TeXReferenceUpdater {
         case bibliographyStyle
         /// `\addplot3+[…] table[…] {data.dat}`: the word after the options says what is read.
         case plot
+        /// Key-value argument where `key=<path>` names a direct file (`\tcbinputlisting`, `\csvloop`).
+        case keyValueFile(key: String, csv: Bool)
 
         /// What the command cannot read in a name on top of `isTeXArgument`'s:
         /// a comma splits a list (and ends a pgfkeys value), and BibTeX and `\usepackage` drop a space.
@@ -325,6 +327,7 @@ public enum TeXReferenceUpdater {
             case .bibliographyList, .package: ", "
             case .texIncludeList, .pdfInclude: ","
             case .csvTable: " ,="
+            case .keyValueFile(_, let csv): csv ? " ,=" : ","
             case .bibliographyStyle, .unspacedFile: " "
             default: ""
             }
@@ -345,6 +348,7 @@ public enum TeXReferenceUpdater {
         "include": .texInclude,
         "includeonly": .texIncludeList,
         "subfile": .subfile,
+        "subfileinclude": .subfile,
         "includegraphics": .graphics,
         "graphicspath": .graphicsPath,
         "bibliography": .bibliographyList,
@@ -352,6 +356,8 @@ public enum TeXReferenceUpdater {
         "lstinputlisting": .directFile,
         "verbatiminput": .directFile,
         "VerbatimInput": .unspacedFile,
+        "BVerbatimInput": .unspacedFile,
+        "LVerbatimInput": .unspacedFile,
         "includepdf": .pdfInclude,
         "import": .importPair(isRelative: false),
         "includefrom": .importPair(isRelative: false),
@@ -360,15 +366,19 @@ public enum TeXReferenceUpdater {
         "subincludefrom": .importPair(isRelative: true),
         "subinputfrom": .importPair(isRelative: true),
         "inputminted": .mintedFile,
+        "DTLloaddb": .mintedFile,
         "includesvg": .svg,
         "includestandalone": .texInclude,
         "InputIfFileExists": .texInclude,
         "IfFileExists": .texInclude,
         "loadglsentries": .texInclude,
+        "externaldocument": .texInclude,
         "usepackage": .package,
         "RequirePackage": .package,
+        "RequirePackageWithOptions": .package,
         "documentclass": .documentClass,
         "LoadClass": .documentClass,
+        "LoadClassWithOptions": .documentClass,
         "bibliographystyle": .bibliographyStyle,
         "addplot": .plot,
         "pgfplotstableread": .tableFile,
@@ -380,6 +390,8 @@ public enum TeXReferenceUpdater {
         "csvautobooklongtable": .csvTable,
         "csvautotabularray": .csvTable,
         "csvautolongtabularray": .csvTable,
+        "tcbinputlisting": .keyValueFile(key: "listing file", csv: false),
+        "csvloop": .keyValueFile(key: "file", csv: true),
     ]
     private static let plotSources: [String: CommandKind] = [
         "table": .tableFile, "file": .unspacedFile, "graphics": .graphics,
@@ -457,6 +469,7 @@ public enum TeXReferenceUpdater {
         let exact: Bool
         let own: String?
         let imported: [String]
+        let hasImport: Bool
         let lists: [[String]]
     }
 
@@ -624,9 +637,9 @@ public enum TeXReferenceUpdater {
         buildRootDirectory: String,
         buildSourcePath: String? = nil,
         caseInsensitive: Bool = false
-    ) -> (updates: [TeXReferenceFileUpdate], unwritable: [String], ambiguous: [String], unresolved: [String]) {
+    ) -> (updates: [TeXReferenceFileUpdate], unwritable: [String], ambiguous: [String], unresolved: [String], outsideIncludes: [String]) {
         let moves = moves.filter { $0.oldPath != $0.newPath }
-        guard !moves.isEmpty else { return ([], [], [], []) }
+        guard !moves.isEmpty else { return ([], [], [], [], []) }
         var existing = existingPaths
         for (step, move) in moves.enumerated() where !move.isDirectory {
             if let original = originalPath(of: move.oldPath, before: step, moves: moves, folding: false) { existing.insert(original) }
@@ -688,6 +701,51 @@ public enum TeXReferenceUpdater {
         let movedNames = moves.flatMap { move in
             [move.oldPath, move.newPath].map { (name: folded(WorkspacePathRules.lastPathComponent(of: $0)), isDirectory: move.isDirectory) }
         }
+        /// Basenames (with and without `.tex`) of files in `existing` affected by `moves`,
+        /// used to warn when an unresolved include (e.g. via `\input@path`) shares a name.
+        var movedFileBasenames: Set<String> = []
+        for path in existing {
+            let finalPath = moves.reduce(path) { moved($0, by: $1, folding: caseInsensitive) ?? $0 }
+            if finalPath != path {
+                let base = folded(WorkspacePathRules.lastPathComponent(of: path))
+                movedFileBasenames.insert(base)
+                if base.hasSuffix(".tex") { movedFileBasenames.insert(String(base.dropLast(4))) }
+            }
+        }
+        /// Directories that exist on disk before each step (derived from `existing` + `moves`),
+        /// so `..` traversal through a non-existent `\graphicspath` directory is rejected as TeX does.
+        /// Moving a file out of a directory leaves the directory itself on disk; only a directory move
+        /// relocates the directory.
+        var initialDirs: Set<String> = [""]
+        for orig in existing {
+            var d = WorkspacePathRules.parentDirectory(of: orig)
+            while !d.isEmpty {
+                if !initialDirs.insert(folded(d)).inserted { break }
+                d = WorkspacePathRules.parentDirectory(of: d)
+            }
+        }
+        var dirsByStep: [Set<String>] = [initialDirs]
+        var curDirs = initialDirs
+        for move in moves {
+            var nextDirs: Set<String> = [""]
+            for d in curDirs where !d.isEmpty {
+                if move.isDirectory, let movedDir = moved(d, by: move, folding: caseInsensitive) {
+                    nextDirs.insert(folded(movedDir))
+                } else {
+                    nextDirs.insert(d)
+                }
+            }
+            var destParent = WorkspacePathRules.parentDirectory(of: move.newPath)
+            while !destParent.isEmpty {
+                if !nextDirs.insert(folded(destParent)).inserted { break }
+                destParent = WorkspacePathRules.parentDirectory(of: destParent)
+            }
+            if move.isDirectory {
+                nextDirs.insert(folded(move.newPath))
+            }
+            curDirs = nextDirs
+            dirsByStep.append(curDirs)
+        }
         /// Whether a move can change what `target` reads from folders that stay where they are:
         /// it names the moved file, or goes through the moved folder.
         func concernsMoves(_ target: String) -> Bool {
@@ -744,20 +802,38 @@ public enum TeXReferenceUpdater {
                 func stem(_ name: String, _ directory: String) -> String? {
                     resolve(name, relativeTo: directory).flatMap { figureStems.contains(folded($0)) ? $0 : nil }
                 }
+                let hasDotDot = target.hasPrefix("..") || target.contains("/..")
+                let validDirs = dirsByStep[step]
+                func dirExists(_ entry: String) -> Bool {
+                    guard hasDotDot, !entry.isEmpty else { return true }
+                    let trimmed = entry.hasSuffix("/") ? String(entry.dropLast()) : entry
+                    guard let resolved = resolve(trimmed, relativeTo: baseDir) else { return false }
+                    return validDirs.contains(folded(resolved))
+                }
                 let own = stem(target, baseDir)
                 let imported = folders.compactMap { folder in stem(target, folder).map { (folder: folder, stem: $0) } }
-                let lists = graphicsPaths.map { list in list.compactMap { entry in stem(entry + target, baseDir).map { (entry: entry, stem: $0) } } }
+                let lists = graphicsPaths.map { list in
+                    list.compactMap { entry -> (entry: String, stem: String)? in
+                        guard dirExists(entry) else { return nil }
+                        return stem(entry + target, baseDir).map { (entry: entry, stem: $0) }
+                    }
+                }
                 guard own != nil || !imported.isEmpty || lists.contains(where: { !$0.isEmpty }) else { return [] }
-                let key = FigureLookup(step: step, exact: exact, own: own, imported: imported.map(\.stem), lists: lists.map { $0.map(\.stem) })
+                let key = FigureLookup(step: step, exact: exact, own: own, imported: imported.map(\.stem), hasImport: !folders.isEmpty, lists: lists.map { $0.map(\.stem) })
                 if let known = figureLookups[key] { return known }
+                let searchPrefixes = folders.map { folder -> String in
+                    if folder == baseDir { return "" }
+                    let rel = WorkspacePathRules.relativePath(fromDirectory: baseDir, to: folder)
+                    return rel == "." ? "" : rel + "/"
+                }
                 let found = SubmissionBundle.graphicFiles(
                     target, mainDirectory: baseDir, graphicsPaths: lists.map { $0.map(\.entry) },
-                    searchPrefixes: imported.map { WorkspacePathRules.relativePath(fromDirectory: baseDir, to: $0.folder) + "/" },
+                    searchPrefixes: searchPrefixes,
                     exists: { onDisk($0) != nil }
                 ).compactMap(onDisk)
                 figureLookups[key] = found
                 return found
-            case .directFile, .tableFile, .unspacedFile, .csvTable, .mintedFile:
+            case .directFile, .tableFile, .unspacedFile, .csvTable, .mintedFile, .keyValueFile:
                 return first([target])
             case .package:
                 return first([target + ".sty"])
@@ -783,11 +859,19 @@ public enum TeXReferenceUpdater {
                   moves.contains(where: { $0.isDirectory && folded(original).hasPrefix(folded($0.oldPath + "/")) }) else { return [] }
             return [direct]
         }
-        func rewrite(_ target: String, _ kind: CommandKind, baseDirs: [String], paths: [[String]] = [[]]) -> String? {
+        var foundUnresolvedInclude = false
+        func rewrite(_ target: String, _ kind: CommandKind, baseDirs: [String], paths: [[String]] = [[]], graphicsBaseDirs: [String]? = nil) -> String? {
             // Table data written in place holds line breaks; it names no file.
             guard !target.isEmpty, !target.hasPrefix("/"), !target.contains(where: \.isNewline) else { return nil }
             var current = target
-            guard var direct = resolve(current, relativeTo: baseDirs[0]) else { return nil }
+            var direct = resolve(current, relativeTo: baseDirs[0])
+            if direct == nil, kind != .graphics { return nil }
+            if [.texInclude, .plainInput, .subfile, .texIncludeList].contains(kind),
+               reads(target, kind, before: 0, baseDir: baseDirs[0], paths: paths).isEmpty,
+               movedFileBasenames.contains(folded(WorkspacePathRules.lastPathComponent(of: target))) {
+                foundUnresolvedInclude = true
+                return nil
+            }
             var finalAfter: [String]?
             for (step, move) in moves.enumerated() {
                 let baseBefore = baseDirs[step]
@@ -796,8 +880,12 @@ public enum TeXReferenceUpdater {
                 if !baseChanged {
                     // Only the name as written, or it plus the extension TeX adds, can be rewritten,
                     // or a figure's name under a `\graphicspath` folder: the moved file's own, or one through the moved folder.
-                    let (old, name) = (folded(move.oldPath), folded(direct))
-                    if move.isDirectory ? !name.hasPrefix(old + "/") : old != name && !old.hasPrefix(name + ".") {
+                    let old = folded(move.oldPath)
+                    let matchesDirect = direct.map { name -> Bool in
+                        let fn = folded(name)
+                        return move.isDirectory ? fn.hasPrefix(old + "/") : old == fn || old.hasPrefix(fn + ".")
+                    } ?? false
+                    if !matchesDirect {
                         guard kind == .graphics else { continue }
                         let (own, figure) = (WorkspacePathRules.lastPathComponent(of: old), "/" + folded(current))
                         guard move.isDirectory ? figure.contains("/" + own + "/")
@@ -816,9 +904,9 @@ public enum TeXReferenceUpdater {
                 }
                 guard let file = before.first else { continue }
                 var choices: [String] = []
-                if folded(file) == folded(direct) {
+                if let d = direct, folded(file) == folded(d) {
                     choices = [after[0]]
-                } else if folded(file).hasPrefix(folded(direct)), case let added = String(file.dropFirst(direct.count)), added.hasPrefix(".") {
+                } else if let d = direct, folded(file).hasPrefix(folded(d)), case let added = String(file.dropFirst(d.count)), added.hasPrefix(".") {
                     // TeX added `added` to the name as written; keep it implied when the new name has it too.
                     if after[0].lowercased().hasSuffix(added.lowercased()) { choices.append(String(after[0].dropLast(added.count))) }
                     choices.append(after[0])
@@ -858,6 +946,55 @@ public enum TeXReferenceUpdater {
                     current = next
                     direct = resolve(next, relativeTo: baseAfter) ?? after[0]
                     finalAfter = after
+                }
+            }
+            if kind == .graphics {
+                let gpBaseDirs = graphicsBaseDirs ?? baseDirs
+                let pathsAfter: [[String]] = paths.map { list in
+                    list.map { rewriteDirectory($0, baseDirs: gpBaseDirs) ?? $0 }
+                }
+                let exact = caseInsensitive && !lookup(target, kind, before: 0, baseDir: baseDirs[0], exact: true, graphicsPaths: paths).isEmpty
+                var perListExpected: [(listIndex: Int, expected: [String])] = []
+                for i in paths.indices {
+                    let b = reads(target, kind, before: 0, baseDir: baseDirs[0], paths: [paths[i]])
+                    if !b.isEmpty {
+                        let exp = b.map { moves.reduce($0) { moved($0, by: $1, folding: caseInsensitive) ?? $0 } }
+                        perListExpected.append((i, exp))
+                    }
+                }
+                func preservesAll(_ candidate: String) -> Bool {
+                    perListExpected.allSatisfy { pair in
+                        reads(candidate, kind, before: moves.count, baseDir: baseDirs[moves.count], exact: exact, paths: [pathsAfter[pair.listIndex]]) == pair.expected
+                    }
+                }
+                if !perListExpected.isEmpty {
+                    let lostChars = target.contains(" ") ? kind.lost.filter { $0 != " " } : kind.lost
+                    if current != target && preservesAll(target) {
+                        return nil
+                    }
+                    if !preservesAll(current) || (current != target && !isTeXArgument(current, lost: lostChars)) {
+                        // Try direct path from the post-move main directory (with and without implied extension).
+                        let expFile = perListExpected[0].expected[0]
+                        let dotSlash = target.hasPrefix("./")
+                        let fullRel = formatReplacement(expFile, relativeTo: baseDirs[moves.count], dotSlash: dotSlash)
+                        var candidates: [String] = []
+                        if let dot = fullRel.lastIndex(of: "."), !fullRel[dot...].contains("/") {
+                            let withoutExt = String(fullRel[..<dot])
+                            if !target.lowercased().hasSuffix(fullRel[dot...].lowercased()) {
+                                candidates.append(withoutExt)
+                            }
+                        }
+                        candidates.append(fullRel)
+                        if let best = candidates.first(where: { preservesAll($0) && WorkspacePathRules.isTeXArgument($0, lost: lostChars) }) {
+                            current = best
+                        } else {
+                            foundUnwritable = true
+                            return nil
+                        }
+                    }
+                    guard current != target else { return nil }
+                    guard isTeXArgument(current, lost: lostChars) else { return nil }
+                    return current
                 }
             }
             guard current != target else { return nil }
@@ -957,6 +1094,7 @@ public enum TeXReferenceUpdater {
         var unwritable: [String] = []
         var ambiguous: [String] = []
         var unresolved: Set<String> = []
+        var outsideIncludes: [String] = []
         for filePath in files.keys.sorted() {
             guard !isDisplaced(filePath, by: moves, caseInsensitive: caseInsensitive) else { continue }
             guard let text = files[filePath], let owners = ownerMap[filePath] else { continue }
@@ -983,8 +1121,10 @@ public enum TeXReferenceUpdater {
             }
             guard let first = readers.first else { continue }
             foundUnwritable = false
+            foundUnresolvedInclude = false
             var foundAmbiguity = false
             var foundUnresolved = false
+            var foundOutsideInclude = false
             let isTraced = tracedFiles.contains(filePath)
             /// Whether every reader proposes what the first one does. Those after `certain` only may read the
             /// file: one that differs is named in the notice, and stops the edit only when no traced input reads the file.
@@ -1054,11 +1194,19 @@ public enum TeXReferenceUpdater {
                                 .first { !$0.isEmpty } ?? []
                         }
                         let read = found(target, 0)
+                        let expected = read.map { file in folded(moves.reduce(file) { moved($0, by: $1, folding: caseInsensitive) ?? $0 }) }
+                        // If the name already resolves to the exact moved/unchanged figure under post-move lookup, keep it.
+                        if kind == .graphics, !expected.isEmpty,
+                           found(target, moves.count).map(folded) == expected,
+                           read.allSatisfy({ moved($0, by: moves[0], folding: caseInsensitive) == nil }) || moves.count > 1 {
+                            if moves.allSatisfy({ move in read.allSatisfy({ moved($0, by: move, folding: caseInsensitive) == nil }) }) {
+                                return nil
+                            }
+                        }
                         // `\graphicspath` folders start at the main source, so none apply in an import folder.
                         let folder = folders.first { !read.isEmpty && reads(target, kind, before: 0, baseDir: $0[0], paths: [[]]) == read }
                         let next = rewrite(target, kind, baseDirs: folder ?? reader.mainDirs, paths: folder == nil ? paths : [[]])
                         // Another file must not take the name in a folder that LaTeX looks in first.
-                        let expected = read.map { file in folded(moves.reduce(file) { moved($0, by: $1, folding: caseInsensitive) ?? $0 }) }
                         if !expected.isEmpty, found(next ?? target, moves.count).contains(where: { !expected.contains(folded($0)) }) {
                             foundUnwritable = true
                             return nil
@@ -1088,13 +1236,22 @@ public enum TeXReferenceUpdater {
                     let firstProposal = proposal(for: first)
                     return agree { proposal(for: $0) == firstProposal } ? firstProposal : (nil, nil)
                 },
-                rewriteMagicRoot: { target in rewriteMagicRoot(target, filePath: filePath) }
+                rewriteMagicRoot: { target in rewriteMagicRoot(target, filePath: filePath) },
+                rewriteSubfilesOption: { target in
+                    guard let replacement = rewriteMagicRoot(target, filePath: filePath), replacement != target else { return nil }
+                    let lost = target.contains(" ") ? ",]" : ",] "
+                    guard isTeXArgument(replacement, lost: lost) else { return nil }
+                    return replacement
+                },
+                onOutsideInclude: { foundOutsideInclude = true }
             )
-            if foundUnwritable || foundAmbiguity || foundUnresolved {
+            if foundUnresolvedInclude { foundUnresolved = true }
+            if foundUnwritable || foundAmbiguity || foundUnresolved || foundOutsideInclude {
                 let path = moves.reduce(filePath) { moved($0, by: $1, folding: false) ?? $0 }
                 if foundUnwritable { unwritable.append(path) }
                 if foundAmbiguity { ambiguous.append(path) }
                 if foundUnresolved { unresolved.insert(path) }
+                if foundOutsideInclude { outsideIncludes.append(path) }
             }
             guard !edits.isEmpty else { continue }
             let ns = NSMutableString(string: text)
@@ -1116,7 +1273,7 @@ public enum TeXReferenceUpdater {
                 unresolved.insert(moves.reduce(unread.source) { moved($0, by: $1, folding: caseInsensitive) ?? $0 })
             }
         }
-        return (updates, unwritable, ambiguous, unresolved.sorted())
+        return (updates, unwritable, ambiguous, unresolved.sorted(), outsideIncludes)
     }
 
     /// `list` as the main document in `rootDir` would write it: under subfiles its entries
@@ -1184,6 +1341,7 @@ public enum TeXReferenceUpdater {
         /// `path` spelled as its file is, on a volume that folds case.
         func spelled(_ path: String) -> String { spellings[path.lowercased()] ?? path }
         var standaloneRoots: Set<String> = []
+        var documentFiles: Set<String> = []
         var explicitRoot: [String: String] = [:]
         var strippedByFile: [String: String] = [:]
         for (path, text) in files {
@@ -1197,19 +1355,25 @@ public enum TeXReferenceUpdater {
             }
             let stripped = graphics[path]?.source ?? blankingNonCode(text)
             strippedByFile[path] = stripped
-            if let cls = firstDocumentClass(in: stripped), cls != "subfiles" {
+            let cls = firstDocumentClass(in: stripped)
+            if let cls, cls != "subfiles" {
                 standaloneRoots.insert(path)
+            }
+            if cls != "subfiles", stripped.contains("\\begin{document}") {
+                documentFiles.insert(path)
             }
         }
 
         // BFS from each standalone root (and buildSourcePath) to map included chapters to their root.
+        // Trace files with `\begin{document}` first so a preamble file holding `\documentclass`
+        // without `\begin{document}` inherits the main document's readers instead of becoming its own root.
         var reachableFrom: [String: [Paper]] = [:]
-        var rootsToTrace: [String] = []
+        var primaryRoots: [String] = []
         if let buildSourcePath, !buildSourcePath.isEmpty, files[buildSourcePath] != nil {
-            rootsToTrace.append(buildSourcePath)
+            primaryRoots.append(buildSourcePath)
         }
-        for root in standaloneRoots.sorted() where !rootsToTrace.contains(root) {
-            rootsToTrace.append(root)
+        for root in documentFiles.sorted() where !primaryRoots.contains(root) {
+            primaryRoots.append(root)
         }
         var inputs: [String: [Input]] = [:]
         func inputsOf(_ path: String) -> [Input] {
@@ -1269,7 +1433,11 @@ public enum TeXReferenceUpdater {
                 }
             }
         }
-        for root in rootsToTrace {
+        for root in primaryRoots {
+            var visited: [String: [[Imported]: Set<[String]?>]] = [root: [[]: [[]]]]
+            trace((root, [], []), root: root, visited: &visited, into: &reachableFrom)
+        }
+        for root in standaloneRoots.sorted() where reachableFrom[root] == nil {
             var visited: [String: [[Imported]: Set<[String]?>]] = [root: [[]: [[]]]]
             trace((root, [], []), root: root, visited: &visited, into: &reachableFrom)
         }
@@ -1314,9 +1482,16 @@ public enum TeXReferenceUpdater {
                 }
                 result[path] = owners
             } else if standaloneRoots.contains(path) {
-                result[path] = [Paper(root: path, inherited: [])]
+                if !documentFiles.contains(path), let owners = reachableFrom[path],
+                   owners.contains(where: { $0.root != path }) {
+                    result[path] = owners
+                } else {
+                    result[path] = [Paper(root: path, inherited: [])]
+                }
             } else if let owners = reachableFrom[path] {
                 result[path] = owners
+            } else if documentFiles.contains(path) {
+                result[path] = [Paper(root: path, inherited: [])]
             } else if !defaultBuildRoot.isEmpty,
                       path != defaultBuildRoot,
                       !path.hasPrefix(defaultBuildRoot + "/") {
@@ -1329,7 +1504,7 @@ public enum TeXReferenceUpdater {
     }
 
     private static let inputRegex = try? NSRegularExpression(
-        pattern: #"\\(?:input|include|InputIfFileExists|(subfile))\*?\s*\{([^}]+)\}|\\((?:sub)?(?:import|includefrom|inputfrom))\*?\s*\{([^}]*)\}\s*\{([^}]+)\}|\\input(?:[ \t]+(?:\r\n|\r|\n)(?:[ \t]+(?:\r\n|\r|\n))*[ \t]*|[ \t]+|(?:\r\n|\r|\n)(?:[ \t]+(?:\r\n|\r|\n))*[ \t]*)((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#
+        pattern: #"\\(?:input|include|InputIfFileExists|(subfile(?:include)?))\*?\s*\{([^}]+)\}|\\((?:sub)?(?:import|includefrom|inputfrom))\*?\s*\{([^}]*)\}\s*\{([^}]+)\}|\\input(?:[ \t]+(?:\r\n|\r|\n)(?:[ \t]+(?:\r\n|\r|\n))*[ \t]*|[ \t]+|(?:\r\n|\r|\n)(?:[ \t]+(?:\r\n|\r|\n))*[ \t]*)((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#
     )
 
     /// The inputs of a source whose comments and verbatim text are blank.
@@ -1490,7 +1665,9 @@ public enum TeXReferenceUpdater {
         rewrite: (String, CommandKind, Int) -> String?,
         rewriteDirectory: (String) -> String?,
         rewriteImport: (String, String, Bool) -> (dir: String?, file: String?),
-        rewriteMagicRoot: (String) -> String?
+        rewriteMagicRoot: (String) -> String?,
+        rewriteSubfilesOption: (String) -> String?,
+        onOutsideInclude: () -> Void
     ) -> [TeXReferenceEdit] {
         let bytes = Array(source.utf8)
         var edits: [TeXReferenceEdit] = []
@@ -1557,12 +1734,28 @@ public enum TeXReferenceUpdater {
             let command = String(decoding: bytes[nameStart..<index], as: UTF8.self)
             declaredVerbatim.formUnion(TeXSourceScan.verbatimDeclaration(bytes, name: nameStart..<index))
             if command == "begin" {
+                let beginLine = line
                 if let group = parseGroup(after: index, bytes: bytes) {
                     let env = String(decoding: bytes[group.contentStart..<group.contentEnd], as: UTF8.self)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     advance(to: group.end)
                     if verbatimEnvironments.contains(env) || declaredVerbatim.contains(env) {
                         advance(to: TeXSourceScan.verbatimEnd(bytes, name: env, from: index)?.upperBound ?? bytes.count)
+                    } else if env == "overpic" {
+                        let afterOpt = skipOptionalArguments(after: index, bytes: bytes)
+                        if let fileGroup = parseGroup(after: afterOpt, bytes: bytes),
+                           var (trimStart, trimEnd) = trimTeXArgument(from: fileGroup.contentStart, to: fileGroup.contentEnd, bytes: bytes) {
+                            if trimEnd - trimStart >= 2, bytes[trimStart] == 34, bytes[trimEnd - 1] == 34 {
+                                trimStart += 1
+                                trimEnd -= 1
+                            }
+                            if trimStart < trimEnd {
+                                let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
+                                if !target.contains("\\"), let replacement = rewrite(target, .graphics, nameStart - 1), replacement != target {
+                                    appendEdit(start: trimStart, end: trimEnd, oldTarget: target, newTarget: replacement, at: beginLine)
+                                }
+                            }
+                        }
                     }
                 }
                 continue
@@ -1576,6 +1769,7 @@ public enum TeXReferenceUpdater {
                 (kind, after) = plotted
             }
             if after < bytes.count, bytes[after] == 42 { after += 1 } // optional *
+            let optionsStart = after
             while true {
                 var next = skipOptionalArguments(after: after, bytes: bytes)
                 // Beamer's `\includegraphics<2->[…]{…}`: an overlay spec around the options.
@@ -1583,6 +1777,7 @@ public enum TeXReferenceUpdater {
                 if next == after { break }
                 after = next
             }
+            let optionsEnd = after
             let inputStart = command == "input" ? inputArgumentStart(bytes, from: after) : after
             let parsedGroup: (contentStart: Int, contentEnd: Int, end: Int)? = if command == "input" {
                 inputStart < bytes.count && bytes[inputStart] == 123 ? parseGroup(after: inputStart, bytes: bytes) : nil
@@ -1712,6 +1907,27 @@ public enum TeXReferenceUpdater {
                 }
                 if trimStart < trimEnd {
                     let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
+                    // `\documentclass[../main.tex]{subfiles}`: rewrite the main file path in the option.
+                    if command == "documentclass", target == "subfiles", optionsEnd > optionsStart {
+                        let optOpen = skipWhitespaceAndComments(after: optionsStart, bytes: bytes)
+                        if optOpen < optionsEnd, bytes[optOpen] == 91 {
+                            var optClose = optionsEnd - 1
+                            while optClose > optOpen, bytes[optClose] != 93 { optClose -= 1 }
+                            if optClose > optOpen,
+                               var (optTrimStart, optTrimEnd) = trimTeXArgument(from: optOpen + 1, to: optClose, bytes: bytes) {
+                                if optTrimEnd - optTrimStart >= 2, bytes[optTrimStart] == 34, bytes[optTrimEnd - 1] == 34 {
+                                    optTrimStart += 1
+                                    optTrimEnd -= 1
+                                }
+                                if optTrimStart < optTrimEnd {
+                                    let optTarget = String(decoding: bytes[optTrimStart..<optTrimEnd], as: UTF8.self)
+                                    if !optTarget.contains("\\"), let replacement = rewriteSubfilesOption(optTarget), replacement != optTarget {
+                                        appendEdit(start: optTrimStart, end: optTrimEnd, oldTarget: optTarget, newTarget: replacement, at: commandLine)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     guard !target.contains("\\") else { continue }
                     if kind == .graphics, let (stem, rest) = bracedStem(target) {
                         if let replacement = rewrite(stem + rest, kind, nameStart - 1) {
@@ -1724,8 +1940,59 @@ public enum TeXReferenceUpdater {
                         continue
                     }
                     if let replacement = rewrite(target, kind, nameStart - 1), replacement != target {
+                        if command == "include", replacement.hasPrefix("../"), !target.hasPrefix("../") {
+                            onOutsideInclude()
+                        }
                         appendEdit(start: trimStart, end: trimEnd, oldTarget: target, newTarget: replacement, at: commandLine)
                     }
+                }
+
+            case let .keyValueFile(keyName, _):
+                var entryStart = contentStart
+                var cursor = contentStart
+                var depth = 0
+                while cursor <= contentEnd {
+                    if cursor < contentEnd {
+                        if bytes[cursor] == 92 { cursor = min(cursor + 2, contentEnd); continue }
+                        if bytes[cursor] == 37 {
+                            cursor = min(TeXSourceScan.contentEnd(bytes, from: cursor), contentEnd)
+                            cursor = min(cursor + TeXSourceScan.lineBreakLength(bytes, at: cursor), contentEnd)
+                            continue
+                        }
+                        if bytes[cursor] == 123 { depth += 1; cursor += 1; continue }
+                        if bytes[cursor] == 125 { depth = max(0, depth - 1); cursor += 1; continue }
+                    }
+                    if cursor == contentEnd || (depth == 0 && bytes[cursor] == 44) {
+                        var eq: Int?
+                        var k = entryStart
+                        var d = 0
+                        while k < cursor, eq == nil {
+                            if bytes[k] == 92 { k = min(k + 2, cursor); continue }
+                            if bytes[k] == 123 { d += 1 }
+                            else if bytes[k] == 125 { d = max(0, d - 1) }
+                            else if bytes[k] == 61, d == 0 { eq = k }
+                            k += 1
+                        }
+                        if let eq,
+                           let (keyStart, keyEnd) = trimTeXArgument(from: entryStart, to: eq, bytes: bytes),
+                           String(decoding: bytes[keyStart..<keyEnd], as: UTF8.self) == keyName,
+                           var (valStart, valEnd) = trimTeXArgument(from: eq + 1, to: cursor, bytes: bytes) {
+                            if valEnd - valStart >= 2,
+                               (bytes[valStart] == 123 && bytes[valEnd - 1] == 125)
+                                || (bytes[valStart] == 34 && bytes[valEnd - 1] == 34) {
+                                valStart += 1
+                                valEnd -= 1
+                            }
+                            if valStart < valEnd {
+                                let target = String(decoding: bytes[valStart..<valEnd], as: UTF8.self)
+                                if !target.contains("\\"), let replacement = rewrite(target, kind, nameStart - 1), replacement != target {
+                                    appendEdit(start: valStart, end: valEnd, oldTarget: target, newTarget: replacement, at: commandLine)
+                                }
+                            }
+                        }
+                        entryStart = cursor + 1
+                    }
+                    cursor += 1
                 }
 
             case .plot:

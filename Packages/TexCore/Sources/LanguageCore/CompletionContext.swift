@@ -155,7 +155,7 @@ public enum CompletionContextDetector {
               isKeyChar(units.character(at: scan - 1)) || units.character(at: scan - 1) == 44 || isWhitespace(units.character(at: scan - 1)) {
             scan -= 1
         }
-        if scan > 0, units.character(at: scan - 1) == 123, scan < 2 || units.character(at: scan - 2) != 92 {
+        if scan > 0, units.character(at: scan - 1) == 123, precedingBackslashes(before: scan - 1, units: units).isMultiple(of: 2) {
             if let command = commandName(before: scan - 1, units: units) {
                 let kind: CompletionContextKind? =
                     citationCommands.contains(command) ? .citation :
@@ -172,7 +172,7 @@ public enum CompletionContextDetector {
         // ── command context: `\pre|` ──
         index = caret
         while index > 0, isLetter(units.character(at: index - 1)) { index -= 1 }
-        if index > 0, units.character(at: index - 1) == 92, !(index > 1 && units.character(at: index - 2) == 92) {
+        if !precedingBackslashes(before: index, units: units).isMultiple(of: 2) {
             let prefix = units.substring(with: NSRange(location: index - 1, length: caret - index + 1))
             return CompletionContext(kind: .command, prefix: prefix, prefixUTF16Offset: index - 1)
         }
@@ -282,9 +282,14 @@ public enum CompletionContextDetector {
         }
         let nameEnd = index
         while index > 0, isLetter(units.character(at: index - 1)) { index -= 1 }
-        guard index < nameEnd, index > 0, units.character(at: index - 1) == 92,
-              !(index > 1 && units.character(at: index - 2) == 92) else { return nil }
+        guard index < nameEnd, !precedingBackslashes(before: index, units: units).isMultiple(of: 2) else { return nil }
         return units.substring(with: NSRange(location: index, length: nameEnd - index))
+    }
+
+    private static func precedingBackslashes(before index: Int, units: NSString) -> Int {
+        var count = 0
+        while index - count > 0, units.character(at: index - count - 1) == 92 { count += 1 }
+        return count
     }
 
     /// Where the blanks, and the comments that end the lines among them, before `index` start.

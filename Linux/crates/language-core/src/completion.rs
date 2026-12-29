@@ -276,7 +276,7 @@ impl CompletionContextDetector {
         }
         if scan > 0
             && units[scan - 1] == LBRACE
-            && (scan < 2 || units[scan - 2] != BACKSLASH)
+            && preceding_backslashes(units, scan - 1) % 2 == 0
         {
             if let Some(command) = Self::command_name(&units, scan - 1) {
                 let kind = if Self::CITATION_COMMANDS.contains(&command.as_str()) {
@@ -308,10 +308,7 @@ impl CompletionContextDetector {
         while index > 0 && is_letter(units[index - 1]) {
             index -= 1;
         }
-        if index > 0
-            && units[index - 1] == BACKSLASH
-            && !(index > 1 && units[index - 2] == BACKSLASH)
-        {
+        if preceding_backslashes(units, index) % 2 == 1 {
             return Some(CompletionContext {
                 kind: CompletionContextKind::Command,
                 prefix: String::from_utf8_lossy(&units[index - 1..caret]).into_owned(),
@@ -407,15 +404,19 @@ impl CompletionContextDetector {
         while index > 0 && is_letter(units[index - 1]) {
             index -= 1;
         }
-        if index == name_end
-            || index == 0
-            || units[index - 1] != BACKSLASH
-            || (index > 1 && units[index - 2] == BACKSLASH)
-        {
+        if index == name_end || preceding_backslashes(units, index) % 2 == 0 {
             return None;
         }
         Some(String::from_utf8_lossy(&units[index..name_end]).into_owned())
     }
+}
+
+fn preceding_backslashes(units: &[u8], index: usize) -> usize {
+    let mut count = 0;
+    while index > count && units[index - count - 1] == BACKSLASH {
+        count += 1;
+    }
+    count
 }
 
 /// Byte index of a UTF-16 offset, None inside a surrogate pair.
