@@ -165,30 +165,30 @@ impl DeterministicTeXLexer {
                 let name = string(start + 1, index);
                 if name == "(" || name == "[" {
                     // Display math \( … \) / \[ … \]: scan for the matching
-                    // closer, skipping escaped characters.
+                    // closer, skipping escaped characters and `%` comments.
                     let closer: u8 = if name == "(" { b')' } else { b']' };
-                    let mut scan = if missing_math_closers.contains(&closer) { bytes.len() } else { index };
-                    let mut closed = false;
-                    while scan < bytes.len() {
-                        if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
-                            if bytes[scan + 1] == closer {
-                                closed = true;
+                    let find_close = |skip_comments: bool| -> Option<usize> {
+                        let mut scan = if missing_math_closers.contains(&closer) { bytes.len() } else { index };
+                        while scan < bytes.len() {
+                            if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                                if bytes[scan + 1] == closer {
+                                    return Some(scan + 2);
+                                }
                                 scan += 2;
-                                break;
+                                while scan < bytes.len() && bytes[scan] & 0xC0 == 0x80 { scan += 1; }
+                                continue;
                             }
-                            scan += 2;
-                            while scan < bytes.len() && bytes[scan] & 0xC0 == 0x80 { scan += 1; }
-                            continue;
-                        }
-                        if bytes[scan] == b'%' {
-                            while scan < bytes.len() && bytes[scan] != b'\n' && bytes[scan] != b'\r' {
-                                scan += 1;
+                            if skip_comments && bytes[scan] == b'%' {
+                                while scan < bytes.len() && bytes[scan] != b'\n' && bytes[scan] != b'\r' {
+                                    scan += 1;
+                                }
+                                continue;
                             }
-                            continue;
+                            scan += 1;
                         }
-                        scan += 1;
-                    }
-                    if closed {
+                        None
+                    };
+                    if let Some(scan) = find_close(true).or_else(|| find_close(false)) {
                         result.push(token(LanguageTokenKind::Math(string(start, scan)), start, scan));
                         index = scan;
                     } else {
@@ -284,34 +284,35 @@ impl DeterministicTeXLexer {
                 // rest of the file keeps its normal coloring.
                 let is_double = index + 1 < bytes.len() && bytes[index + 1] == b'$';
                 index += if is_double { 2 } else { 1 };
-                let mut scan = index;
-                let mut end: Option<usize> = None;
-                while scan < bytes.len() {
-                    if bytes[scan] == b'\\' {
-                        scan += 2;
-                        while scan < bytes.len() && bytes[scan] & 0xC0 == 0x80 { scan += 1; }
-                        continue;
-                    }
-                    if bytes[scan] == b'%' {
-                        while scan < bytes.len() && bytes[scan] != b'\n' && bytes[scan] != b'\r' {
-                            scan += 1;
-                        }
-                        continue;
-                    }
-                    if bytes[scan] == b'$' {
-                        if is_double {
-                            if scan + 1 < bytes.len() && bytes[scan + 1] == b'$' {
-                                end = Some(scan + 2);
-                                break;
-                            }
-                            scan += 1;
+                let find_math_end = |skip_comments: bool| -> Option<usize> {
+                    let mut scan = index;
+                    while scan < bytes.len() {
+                        if bytes[scan] == b'\\' {
+                            scan += 2;
+                            while scan < bytes.len() && bytes[scan] & 0xC0 == 0x80 { scan += 1; }
                             continue;
                         }
-                        end = Some(scan + 1);
-                        break;
+                        if skip_comments && bytes[scan] == b'%' {
+                            while scan < bytes.len() && bytes[scan] != b'\n' && bytes[scan] != b'\r' {
+                                scan += 1;
+                            }
+                            continue;
+                        }
+                        if bytes[scan] == b'$' {
+                            if is_double {
+                                if scan + 1 < bytes.len() && bytes[scan + 1] == b'$' {
+                                    return Some(scan + 2);
+                                }
+                                scan += 1;
+                                continue;
+                            }
+                            return Some(scan + 1);
+                        }
+                        scan += 1;
                     }
-                    scan += 1;
-                }
+                    None
+                };
+                let end = find_math_end(true).or_else(|| find_math_end(false));
                 if let Some(end) = end {
                     result.push(token(LanguageTokenKind::Math(string(start, end)), start, end));
                     index = end;
