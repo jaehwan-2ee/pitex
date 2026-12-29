@@ -1306,7 +1306,12 @@ public actor BuildOrchestrator {
         for case let url as URL in enumerator {
             let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             if values.isSymbolicLink == true {
-                enumerator.skipDescendants()
+                // Darwin's NSDirectoryEnumerator never descends into symlinks;
+                // calling skipDescendants() on a non-directory entry skips the
+                // remaining entries of its enclosing directory.
+                if values.isDirectory == true {
+                    enumerator.skipDescendants()
+                }
                 var targetIsDirectory: ObjCBool = false
                 if fileManager.fileExists(atPath: url.path, isDirectory: &targetIsDirectory),
                    targetIsDirectory.boolValue,
