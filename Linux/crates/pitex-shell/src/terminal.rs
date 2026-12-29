@@ -265,8 +265,9 @@ impl EmbeddedTerminal {
             }
             return;
         }
-        let effective_dir = take_effective_send_dir(&self.inner.initial_dir, dir);
-        match self.try_command_in_dir(command, effective_dir) {
+        match resolve_command_in_dir(&self.inner.initial_dir, command, dir, |cmd, d| {
+            self.try_command_in_dir(cmd, d)
+        }) {
             Ok(line) => {
                 self.inner.session.borrow().write(format!("{line}\r").into_bytes());
                 self.inner.scroll_to_bottom();
@@ -291,6 +292,23 @@ impl EmbeddedTerminal {
         {
             crate::compat::try_windows_command_in_dir(command, dir, self.inner.dialect.get())
         }
+    }
+}
+
+/// Always prefixes `cd` so a shell start-up file (`$PROFILE`, AutoRun,
+/// `.bashrc`) that moved directories cannot misdirect the first command,
+/// falling back to omitting `cd` ONLY when `format_dir` rejects an unquotable
+/// directory on a freshly spawned shell that already started there (R15W-13).
+fn resolve_command_in_dir<'a>(
+    initial_dir: &RefCell<Option<PathBuf>>,
+    command: &str,
+    dir: Option<&'a Path>,
+    format_dir: impl Fn(&str, Option<&Path>) -> Result<String, &'static str>,
+) -> Result<String, &'static str> {
+    let fresh = dir.is_some() && take_effective_send_dir(initial_dir, dir).is_none();
+    match format_dir(command, dir) {
+        Err(_) if fresh => format_dir(command, None),
+        line => line,
     }
 }
 
@@ -2202,5 +2220,35 @@ mod shell_program_tests {
         let initial2 = std::cell::RefCell::new(Some(std::path::PathBuf::from(r"C:\Papers\a")));
         let other = std::path::Path::new(r"C:\Papers\b");
         assert_eq!(super::take_effective_send_dir(&initial2, Some(other)), Some(other));
+    }
+
+    #[test]
+    fn r19w_07_always_sends_cd_unless_unquotable_on_fresh_shell() {
+        let format_dir = |cmd: &str, dir: Option<&std::path::Path>| -> Result<String, &'static str> {
+            match dir {
+                Some(d) if d.to_string_lossy().contains('%') => Err("unquotable"),
+                Some(d) => Ok(format!("cd '{}' && {cmd}", d.display())),
+                None => Ok(cmd.to_string()),
+            }
+        };
+
+        // Normal folder on a fresh shell STILL sends `cd` so profile scripts cannot misdirect it.
+        let initial = std::cell::RefCell::new(Some(std::path::PathBuf::from("/tmp/paper")));
+        assert_eq!(
+            super::resolve_command_in_dir(&initial, "pwd", Some(std::path::Path::new("/tmp/paper")), format_dir),
+            Ok("cd '/tmp/paper' && pwd".into())
+        );
+
+        // Unquotable folder on a fresh shell omits `cd` (preserving #315), while a reused shell refuses.
+        let initial_pct = std::cell::RefCell::new(Some(std::path::PathBuf::from(r"C:\Papers\100% final")));
+        let target = std::path::Path::new(r"C:\Papers\100% final");
+        assert_eq!(
+            super::resolve_command_in_dir(&initial_pct, "dir", Some(target), format_dir),
+            Ok("dir".into())
+        );
+        assert_eq!(
+            super::resolve_command_in_dir(&initial_pct, "dir", Some(target), format_dir),
+            Err("unquotable")
+        );
     }
 }
