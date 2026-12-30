@@ -152,6 +152,9 @@
 "recovery.restore" = "復元";
 "recovery.discard" = "破棄";
 "recovery.later" = "後で";
+"recovery.unplaced_title" = "保存されていないテキストの戻し先のファイルがありません";
+"recovery.unplaced_detail" = "次のファイルは %1$@ にもうありません:\n%2$@\n\n保存されていないテキストを今すぐ別名で保存するか、後で決めてください。Pitex はテキストを保管し、次回の起動時にもう一度確認します。";
+"recovery.unplaced_notice" = "ファイルがプロジェクトにもうないため、保存されていないテキストを復元できませんでした: %@。Pitex はテキストを保管し、次回の起動時にもう一度確認します。";
 
 "warning.custom_shell_authority" = "ログインシェルでのビルドはシェル環境と権限を継承します。信頼できるコマンドだけを実行してください。";
 
@@ -693,6 +696,8 @@
 "git.blame_unsaved" = "Git Blame \U3092\U8868\U793A\U3059\U308B\U306B\U306F\U30D5\U30A1\U30A4\U30EB\U3092\U4FDD\U5B58\U3057\U3066\U304F\U3060\U3055\U3044";
 "git.resolve_ours" = "\U81EA\U5206\U5074\U3092\U63A1\U7528";
 "git.resolve_theirs" = "\U76F8\U624B\U5074\U3092\U63A1\U7528";
+"git.replace_confirm" = "'%1$@' は Git が競合を書き込んだ後に変更されているため、手作業でマージした部分が含まれている可能性があります。ファイル全体が置き換えられます。現在のテキストのコピーは %2$@ に保管されます。";
+"git.replaced_copy" = "'%1$@' の以前のテキストを %2$@ にコピーしました。";
 "git.conflict.banner" = "\U30DE\U30FC\U30B8\U7AF6\U5408 (%@)";
 "git.conflict.accept_current" = "\U73FE\U5728\U3092\U63A1\U7528";
 "git.conflict.accept_incoming" = "\U53D7\U4FE1\U3092\U63A1\U7528";
@@ -956,6 +961,10 @@
 "submission.unreadable_input" = "%@ を読み込めませんでした。ファイルがまだあることを確認してから、もう一度書き出してください。";
 "submission.recorder_stale" = "前回のビルドの後にソースが変更されたため、バンドルにはソースに書かれたファイルだけが入っています。ビルドが読むファイルをすべて入れるには、プロジェクトをビルドしてからもう一度書き出してください。";
 "submission.recorder_absent" = "ビルドのファイル一覧（.fls）が見つからないため、バンドルにはソースに書かれたファイルだけが入っています。ビルドが読むファイルをすべて入れるには、プロジェクトをビルドしてからもう一度書き出してください。";
+"submission.comments_kept" = "バンドルの .tex ファイルに残っているコメント: %@件。削除すると論文が変わる可能性があるため、そのままにしました。提出する前に内容を確認してください。";
+"submission.text_after_end" = "\\end{document} より後のテキストはバンドルに含めていません。";
+"submission.text_after_end_kept" = "バンドルのメイン .tex ファイルには \\end{document} より後のテキストが残っています。論文がそこで終わるか確実でないため、そのままにしました。提出する前に内容を確認してください。";
+"submission.hidden_blocks" = "\\iffalse と \\fi の間のテキストをバンドルから除いた箇所: %@";
 "submission.unsaved_title" = "書き出す前に変更を保存しますか？";
 "submission.unsaved_detail" = "未保存の編集があるドキュメントが開いています。最新の変更を提出バンドルに含めるために保存してください。";
 "submission.save_and_export" = "保存して書き出す";

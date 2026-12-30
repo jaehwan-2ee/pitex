@@ -20,7 +20,7 @@ Work on the manuscript's actual bibliography and citation commands. Preserve exi
 
 Read the selected `.bib` files and referenced `.tex` documents. Check duplicate keys/DOIs, missing fields, malformed entries and unresolved citation keys. Preserve LaTeX braces, accents, capitalization protection and string macros. Explain changes before applying broad deduplication; never merge entries solely because titles look similar. Do not fabricate metadata for missing identifiers.
 
-Optional dependency-free Python helpers in this skill include `format_bibtex.py` and `_common.py`; run the script with `--help` and an absolute path. They require Python 3.9 or later. If Python is unavailable, use Pi's existing file tools for the same task. See [BibTeX formatting](references/bibtex_formatting.md) and [citation checklist](assets/citation_checklist.md).
+Optional dependency-free Python helpers in this skill include `format_bibtex.py` and `_common.py`; run the script with `--help` and an absolute path. They require Python 3.9 or later. `format_bibtex.py --in-place` replaces the file it formats; `--output` and `--report` of every helper name a new file and refuse an existing one, and `--append` adds BibTeX entries to one. Read the messages: entries BibTeX cannot read are kept unchanged and reported, and `--deduplicate` prints `dropped -> kept` for each cited key that must change. If Python is unavailable, use Pi's existing file tools for the same task. See [BibTeX formatting](references/bibtex_formatting.md) and [citation checklist](assets/citation_checklist.md).
 
 ## DOI metadata
 

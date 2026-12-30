@@ -2,6 +2,7 @@ import Darwin
 import BuildCore
 import CryptoKit
 import Foundation
+import ProjectCore
 import SyncTeXCore
 
 enum SyncTeXSupportError: LocalizedError {
@@ -535,7 +536,7 @@ actor SyncTeXRunner {
                 } else {
                     // Output names the PDF itself; resolving it against its
                     // own directory is correct even under .pitex-live.
-                    value = URL(fileURLWithPath: value, relativeTo: binding.pdfURL.deletingLastPathComponent())
+                    value = URL(fileNamed: value, from: binding.pdfURL.deletingLastPathComponent())
                         .resolvingSymlinksInPath().standardizedFileURL.path
                     if value == binding.pdfURL.path { value = Self.outputIdentity(binding) }
                 }

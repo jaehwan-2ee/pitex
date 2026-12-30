@@ -13,7 +13,7 @@ import re
 from typing import Optional, List
 from urllib.parse import quote, unquote
 
-from _common import citation_key, parse_bibtex, render_entry
+from _common import check_output, citation_key, parse_bibtex, render_entry, write_output
 
 class DOIConverter:
     """Convert DOIs to BibTeX through their registration agency."""
@@ -122,7 +122,13 @@ def main():
     
     parser.add_argument(
         '-o', '--output',
-        help='Output file for BibTeX (default: stdout)'
+        help='New output file for BibTeX (default: stdout)'
+    )
+
+    parser.add_argument(
+        '--append',
+        action='store_true',
+        help='Add the BibTeX entries to the end of an existing --output file'
     )
     
     parser.add_argument(
@@ -140,6 +146,10 @@ def main():
     )
     
     args = parser.parse_args()
+    if args.append and (not args.output or args.format != 'bibtex'):
+        parser.error('--append needs --output and --format bibtex')
+    if args.output:
+        check_output(args.output, append=args.append)
     
     # Collect DOIs from command line and/or file
     dois = []
@@ -190,13 +200,8 @@ def main():
     
     # Write output
     if args.output:
-        try:
-            with open(args.output, 'w', encoding='utf-8') as f:
-                f.write(output)
-            print(f'Successfully wrote {len(bibtex_entries)} entries to {args.output}', file=sys.stderr)
-        except Exception as e:
-            print(f'Error writing output file: {e}', file=sys.stderr)
-            sys.exit(1)
+        write_output(args.output, output, append=args.append)
+        print(f'Successfully wrote {len(bibtex_entries)} entries to {args.output}', file=sys.stderr)
     else:
         print(output)
     

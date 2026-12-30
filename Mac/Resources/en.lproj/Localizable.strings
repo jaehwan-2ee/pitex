@@ -152,6 +152,9 @@
 "recovery.restore" = "Restore";
 "recovery.discard" = "Discard";
 "recovery.later" = "Not Now";
+"recovery.unplaced_title" = "Some unsaved text has no file to return to";
+"recovery.unplaced_detail" = "These files are no longer in %1$@:\n%2$@\n\nSave their unsaved text under another name now, or decide later: Pitex keeps it and asks again the next time it starts.";
+"recovery.unplaced_notice" = "Unsaved text was not restored because its file is no longer in the project: %@. Pitex keeps it and asks again the next time it starts.";
 
 "warning.custom_shell_authority" = "Login-shell builds inherit your shell environment and authority. Run only commands you trust.";
 
@@ -692,6 +695,8 @@
 "git.blame_unsaved" = "Save file to view Git blame";
 "git.resolve_ours" = "Accept Ours";
 "git.resolve_theirs" = "Accept Theirs";
+"git.replace_confirm" = "'%1$@' has changed since Git wrote its conflicts, so it may hold parts you merged by hand. The whole file will be replaced. A copy of its current text is kept in %2$@.";
+"git.replaced_copy" = "The earlier text of '%1$@' was copied to %2$@.";
 "git.conflict.banner" = "Merge conflict (%@)";
 "git.conflict.accept_current" = "Accept Current";
 "git.conflict.accept_incoming" = "Accept Incoming";
@@ -955,6 +960,10 @@
 "submission.unreadable_input" = "%@ could not be read. Check that it still exists, then export again.";
 "submission.recorder_stale" = "A source changed after the last build, so the bundle holds only the files the sources name. Build the project, then export again to include every file the build reads.";
 "submission.recorder_absent" = "No file list from a build (.fls) was found, so the bundle holds only the files the sources name. Build the project, then export again to include every file the build reads.";
+"submission.comments_kept" = "Comments still in the .tex files of the bundle: %@. Removing them could change the paper, so read them before you submit.";
+"submission.text_after_end" = "The text after \\end{document} was left out of the bundle.";
+"submission.text_after_end_kept" = "The main .tex file of the bundle still holds text after \\end{document}, because it is not certain that the paper ends there. Read it before you submit.";
+"submission.hidden_blocks" = "Blocks between \\iffalse and \\fi whose text was left out of the bundle: %@";
 "submission.unsaved_title" = "Save changes before exporting?";
 "submission.unsaved_detail" = "Some open documents have unsaved edits. Save them so the submission bundle includes your latest changes.";
 "submission.save_and_export" = "Save and Export";

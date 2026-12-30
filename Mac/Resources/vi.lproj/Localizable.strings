@@ -152,6 +152,9 @@
 "recovery.restore" = "Khôi phục";
 "recovery.discard" = "Bỏ";
 "recovery.later" = "Để sau";
+"recovery.unplaced_title" = "Có văn bản chưa lưu không còn tệp để đưa về";
+"recovery.unplaced_detail" = "Các tệp này không còn trong %1$@:\n%2$@\n\nHãy lưu văn bản chưa lưu của chúng bằng tên khác ngay bây giờ hoặc quyết định sau: Pitex giữ lại văn bản và sẽ hỏi lại vào lần khởi động tới.";
+"recovery.unplaced_notice" = "Văn bản chưa lưu không được khôi phục vì tệp không còn trong dự án: %@. Pitex giữ lại văn bản và sẽ hỏi lại vào lần khởi động tới.";
 
 "warning.custom_shell_authority" = "Bản dựng qua shell đăng nhập kế thừa môi trường và quyền của shell. Chỉ chạy các lệnh bạn tin cậy.";
 
@@ -692,6 +695,8 @@
 "git.blame_unsaved" = "L\U01B0u t\U1EC7p \U0111\U1EC3 xem Git blame";
 "git.resolve_ours" = "Ch\U1EA5p nh\U1EADn b\U1EA3n c\U1EE7a m\U00ECnh";
 "git.resolve_theirs" = "Ch\U1EA5p nh\U1EADn b\U1EA3n c\U1EE7a h\U1ECD";
+"git.replace_confirm" = "'%1$@' đã thay đổi kể từ khi Git ghi các xung đột, nên có thể chứa phần bạn đã hợp nhất thủ công. Toàn bộ tệp sẽ bị thay thế. Bản sao văn bản hiện tại được giữ trong %2$@.";
+"git.replaced_copy" = "Văn bản trước đó của '%1$@' đã được sao chép vào %2$@.";
 "git.conflict.banner" = "Xung \U0111\U1ED9t h\U1EE3p nh\U1EA5t (%@)";
 "git.conflict.accept_current" = "Ch\U1EA5p nh\U1EADn hi\U1EC7n t\U1EA1i";
 "git.conflict.accept_incoming" = "Ch\U1EA5p nh\U1EADn \U0111\U1EBFn";
@@ -955,6 +960,10 @@
 "submission.unreadable_input" = "Không thể đọc %@. Hãy kiểm tra tệp vẫn còn, rồi xuất lại.";
 "submission.recorder_stale" = "Một tệp nguồn đã thay đổi sau lần biên dịch trước, nên gói chỉ chứa các tệp được nêu trong mã nguồn. Hãy biên dịch dự án rồi xuất lại để có mọi tệp mà bản biên dịch đọc.";
 "submission.recorder_absent" = "Không tìm thấy danh sách tệp của bản biên dịch (.fls), nên gói chỉ chứa các tệp được nêu trong mã nguồn. Hãy biên dịch dự án rồi xuất lại để có mọi tệp mà bản biên dịch đọc.";
+"submission.comments_kept" = "Số chú thích còn lại trong các tệp .tex của gói: %@. Xóa chúng có thể làm thay đổi bài báo, vì vậy hãy xem lại trước khi nộp.";
+"submission.text_after_end" = "Phần văn bản sau \\end{document} không được đưa vào gói.";
+"submission.text_after_end_kept" = "Tệp .tex chính của gói vẫn còn văn bản sau \\end{document}, vì không chắc bài báo kết thúc ở đó. Hãy xem lại trước khi nộp.";
+"submission.hidden_blocks" = "Số khối giữa \\iffalse và \\fi có văn bản không được đưa vào gói: %@";
 "submission.unsaved_title" = "Lưu thay đổi trước khi xuất?";
 "submission.unsaved_detail" = "Một số tài liệu đang mở có chỉnh sửa chưa lưu. Hãy lưu chúng để gói nộp bài bao gồm các thay đổi mới nhất.";
 "submission.save_and_export" = "Lưu và xuất";

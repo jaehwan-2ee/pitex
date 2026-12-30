@@ -37,6 +37,17 @@ for (const [name, skill] of Object.entries(provenance.skills)) {
     if (!skill.adaptedFiles.includes(relative)) assert.equal(createHash('sha256').update(bytes).digest('hex'), checksum, `${name}/${relative} changed without attribution`);
   }
 }
+// R20D-08: no documented command writes to a file that is there already.
+const citation = join(root, 'skills/citation-management');
+for (const relative of ['SKILL.md', 'assets/citation_checklist.md', ...(await readdir(join(citation, 'references'))).map(name => `references/${name}`)]) {
+  const text = (await readFile(join(citation, relative), 'utf8')).replace(/\\\r?\n/g, ' ');
+  assert.doesNotMatch(text, />>\s*\S+\.bib/, relative);
+  const written = new Set();
+  for (const [, script, file, append] of text.matchAll(/scripts\/(\w+\.py)[^\n]*?--(?:output|report) (\S+)( --append)?/g)) {
+    assert.ok(append || !(written.has(file) || ['references.bib', 'refs.bib'].includes(file)), `${relative}: ${script} writes ${file}`);
+    written.add(file);
+  }
+}
 const { normalizeDOI, lookupDOI, toBibTeX } = await import(pathToFileURL(join(root, 'skills/citation-management/scripts/doi_metadata.mjs')));
 assert.equal(normalizeDOI('https://doi.org/10.1038/NPHYS1170'), '10.1038/nphys1170');
 assert.throws(() => normalizeDOI('javascript:alert(1)'));
@@ -100,7 +111,7 @@ try {
   const python = ['python3', 'python'].find(cmd => spawnSync(cmd, ['--version'], { stdio: 'ignore' }).status === 0);
   if (python) {
     const pyScript = `
-import io, json, os, sys, tempfile, types
+import io, json, os, shutil, subprocess, sys, tempfile, types
 from pathlib import Path
 
 skills = Path(sys.argv[1])
@@ -130,7 +141,7 @@ fmt = format_bibtex.BibTeXFormatter()
 out46 = fmt.format_file(str(p46))
 assert 'note before zhang' in out46
 assert '@online-video{v,' in out46
-assert '{First}' in out46 and '{Second}' not in out46
+assert out46.index('{First}') < out46.index('{Second}')  # BibTeX reads the first, nothing is deleted
 
 # R19M-47: crossref targets stay after referencing entries on --sort and update on --rekey.
 sorted47 = fmt.format_file(str(p46), sort_by='key')
@@ -181,6 +192,299 @@ dup_entries = [
 ]
 deduped = fmt.deduplicate_entries(dup_entries)
 assert len(deduped) == 2 and deduped[0]['key'] != deduped[1]['key']
+
+# Round 20: the citation scripts never lose or silently change the author's bibliography.
+import doi_to_bibtex, search_google_scholar
+def run(module, *args):
+    streams = sys.argv, sys.stdout, sys.stderr
+    sys.argv, sys.stdout, sys.stderr = [module.__name__, *map(str, args)], io.StringIO(), io.StringIO()
+    code = 0
+    try:
+        module.main()
+    except SystemExit as error:
+        code = error.code if isinstance(error.code, int) else 1
+        if isinstance(error.code, str): print(error.code, file=sys.stderr)
+    finally:
+        output, errors = sys.stdout.getvalue(), sys.stderr.getvalue()
+        sys.argv, sys.stdout, sys.stderr = streams
+    return code, output, errors
+r20 = work / 'r20'
+r20.mkdir()
+bib20 = r20 / 'refs.bib'
+def formatted(text, *options):
+    bib20.write_text(text, encoding='utf-8')
+    code, _, errors = run(format_bibtex, bib20, '--in-place', *options)
+    assert code == 0, errors
+    return bib20.read_text(encoding='utf-8'), errors
+A, Z = '@article{a, title={First paper}, year={2001}}\\n', '@article{z, title={Last paper}, year={1999}}\\n'
+
+# R20D-06: an entry without a key stays as it is, at its place.
+for keyless in ('@article{title={Lost paper}, author={C, D}}', '@misc{, title={Lost note}}'):
+    out, errors = formatted(Z + keyless + '\\n' + A)
+    assert out.index('{z,') < out.index(keyless) < out.index('{a,') and 'line 2' in errors, out
+    for options in (['--sort', 'key'], ['--deduplicate'], ['--rekey', '--deduplicate', '--sort', 'year']):
+        assert keyless in formatted(Z + keyless + '\\n' + A, *options)[0], options
+
+# R20D-07: every field name BibTeX reads is kept as spelled; what it cannot read stays verbatim.
+out, errors = formatted('@article{k, 국문제목={한글 제목}, Ärger={x}, a/B={y}, title={T}}\\n')
+assert all(field in out for field in ('국문제목', 'Ärger', 'a/B', '한글 제목')) and 'Warning' not in errors, out
+for raw in ('@article{k, author={C, D}, 2nd-Title={Second}, title={T}}', '@article{k, title={T}, pages=12-15, note={N}}',
+            '@article{k, % a note\\n  title={T}}', '%@article{k,\\n%  title={T}\\n%}'):
+    out, errors = formatted(A + raw + '\\n')
+    assert raw in out and 'kept unchanged' in errors, out
+out, _ = formatted('@string{m = "One"}\\n@article(p, title={a) b}, journal=m, year=2000)\\n@string{m = "Two"}\\n@comment{c}\\n' + Z)
+assert '{a) b}' in out and out.index('"One"') < out.index('{p,') < out.index('"Two"') < out.index('@comment{c}') < out.index('{z,'), out
+out, errors = formatted('@string{m = "One"}\\n' + Z + '@string{m = "Two"}\\n' + A, '--sort', 'key')
+assert out.index('"One"') < out.index('{z,') < out.index('"Two"') < out.index('{a,') and 'not sorted' in errors, out
+assert formatted('\\ufeff' + Z + A, '--sort', 'key')[0].startswith('\\ufeff@article{a,')
+for data in (b'@article{a, title={caf' + bytes([0xe9]) + b'}}', b'@article{a, title={open}'):
+    bib20.write_bytes(data)
+    run(format_bibtex, bib20, '--in-place')
+    assert bib20.read_bytes() == data
+
+# R20D-08: an existing file is refused before any lookup (the requests stub cannot fetch); only --append adds to it.
+commands = [(doi_to_bibtex, ['10.1000/x']), (extract_metadata, ['--doi', '10.1000/x']), (search_pubmed, ['q']),
+            (search_openalex, ['q']), (search_google_scholar, ['q'])]
+for module, args in commands:
+    bib20.write_text(A, encoding='utf-8')
+    code, _, errors = run(module, *args, '--output', bib20)
+    assert code and 'output already exists; refusing to overwrite' in errors and bib20.read_text(encoding='utf-8') == A, module
+    assert run(module, *args, '--append')[0] and run(module, *args, '--format', 'json', '--output', bib20, '--append')[0]
+for module, option in ((validate_citations, '--report'), (format_bibtex, '--output')):
+    code, _, errors = run(module, bib20, option, bib20)
+    assert code and 'refusing to overwrite' in errors and bib20.read_text(encoding='utf-8') == A, module
+assert run(format_bibtex, bib20, '--output', r20 / 'new.bib')[0] == 0 and (r20 / 'new.bib').is_file()
+lookups = []
+def lookup(self, doi):
+    lookups.append(doi)
+    return '@misc{new,\\n  title = {New}\\n}'
+doi_to_bibtex.DOIConverter.doi_to_bibtex = lookup
+def append():
+    return run(doi_to_bibtex, '10.1000/x', '--output', bib20, '--append')
+bib20.write_bytes(b'@misc{old, title={O}}\\r\\n% last line')
+assert append()[0] == 0
+assert bib20.read_bytes() == b'@misc{old, title={O}}\\r\\n% last line\\r\\n\\r\\n@misc{new,\\r\\n  title = {New}\\r\\n}\\r\\n'
+lookups.clear()
+for data in (b'@misc{old, title={open}', b'@misc{old, title={' + bytes([0xe9]) + b'}}'):
+    bib20.write_bytes(data)
+    assert append()[0] and bib20.read_bytes() == data and not lookups
+bib20.unlink()
+assert append()[0] == 0 and '@misc{new,' in bib20.read_text(encoding='utf-8')
+
+# R20D-09: a failed write leaves the old file and no temporary one; mode and symbolic link stay.
+real_fsync, names = os.fsync, sorted(os.listdir(r20))
+def full_disk(_): raise OSError(28, 'No space left on device')
+bib20.write_text(A, encoding='utf-8')
+os.fsync = full_disk
+try:
+    assert run(format_bibtex, bib20, '--in-place')[0] == 1 and append()[0] == 1
+finally:
+    os.fsync = real_fsync
+assert bib20.read_text(encoding='utf-8') == A and sorted(os.listdir(r20)) == names
+if os.name != 'nt':
+    os.chmod(bib20, 0o640)
+    link = r20 / 'link.bib'
+    link.symlink_to('refs.bib')
+    assert run(format_bibtex, link, '--in-place')[0] == 0
+    assert link.is_symlink() and 'title = {First paper}' in bib20.read_text(encoding='utf-8')
+    assert bib20.stat().st_mode & 0o777 == 0o640
+
+# R20D-20 and R20D-21: author separators only outside braces and entities; end pages only grow.
+for author, expected in (
+    ('M&#252;ller, A. and AT&amp;T', 'Müller, A. and AT\\\\&T'), ('{Foo; Bar Collaboration} and B, A.', '{Foo; Bar Collaboration} and B, A.'),
+    ('Foo, A.; Bar, B.;', 'Foo, A. and Bar, B.'), ('Foo, A.;Bar, B. & Baz, C.', 'Foo, A. and Bar, B. and Baz, C.'),
+    ('AT\\\\&T; Doe, J.', 'AT\\\\&T and Doe, J.'), ('{Smith &amp; Sons}', '{Smith \\\\& Sons}'), ('Foo, A. &amp; Bar, B.', 'Foo, A. and Bar, B.'),
+):
+    out, _ = formatted('@article{k, author={' + author + '}}\\n')
+    assert 'author = {' + expected + '}' in out, out
+for pages, expected in (('1123-30', '1123--1130'), ('431--57', '431--457'), ('134--1', '134--1'), ('38--3', '38--3'),
+                        ('15-1', '15--1'), ('2410--0', '2410--0'), ('12-2', '12--2'), ('583--589', '583--589')):
+    assert _common.format_pages(pages) == expected, pages
+
+# R20D-22: a missing comma leaves the entry alone; joined values and '=' inside a value do not count.
+broken = '@inproceedings{one,\\n  title={Some learning},\\n  author={Yan, S.}\\n  booktitle={BMVC}\\n}'
+for options in ([], ['--sort', 'year'], ['--deduplicate'], ['--rekey']):
+    out, errors = formatted(broken + '\\n' + A, *options)
+    assert broken in out and 'missing comma before "booktitle"' in errors, out
+out, errors = formatted('@article{k, month = 1 # "~" # jan, title={a} # { x = {y}}, note="b = {c}", journal=jgr}\\n')
+assert 'Warning' not in errors and '= {a} # { x = {y}}' in out and '= jgr' in out and '{b = {c}}' in out, out
+
+# R20D-25: one DOI on two works drops nothing; the same work under two keys is reported and followed.
+B1 = '@incollection{ch1, title={Storage, part I}, doi={10.1/b}}\\n'
+out, errors = formatted(B1 + B1.replace('ch1', 'ch2').replace('part I', 'part II'), '--deduplicate')
+assert '{ch1,' in out and '{ch2,' in out and 'Shared DOI 10.1/b' in errors, out
+child = '@misc{child, crossref={CH2}}\\n'
+out, errors = formatted(child + B1 + '% my note\\n' + B1.replace('ch1', 'ch2'), '--deduplicate')
+assert '{ch2,' not in out and 'ch2 -> ch1' in errors and 'crossref = {ch1}' in out and '% my note' in out, out
+# Biber skips a commented entry: dropping ch2 would lose it.
+out, errors = formatted(B1 + '%@misc{ch2, title={Old}}\\n' + B1.replace('ch1', 'ch2'), '--deduplicate')
+assert '\\n@incollection{ch2,' in out and '->' not in errors, out
+# Only one title in two spellings is one work: a symbol, an accent or another author makes two.
+def pair(first, second, author='Doe, Jane'):
+    return formatted('@incollection{a, title={' + first + '}, author={Doe, Jane}, doi={10.1/b}}\\n'
+                     '@incollection{b, title={' + second + '}, author={' + author + '}, doi={10.1/b}}\\n', '--deduplicate')
+for first, second in (('Programming in C', 'Programming in C++'), ('Fe', 'Fe+'), ('Resume', 'Résumé'), ('Uptake of Co', 'Uptake of CO'),
+                      ('Energy in {meV}', 'Energy in {MeV}'), ('Output in {mW}', 'Output in {MW}'), ('Energy in meV', 'Energy in MeV'),
+                      ('Dose of 5 mg', 'Dose of 5 Mg'), ('{Effects of Polish on Growth}', '{Effects of polish on growth}'),
+                      ('Effects of Polish on enamel', 'Effects of polish on enamel'), ('The {Python} Diet', 'the {python} diet'),
+                      ('Spin $K$', 'Spin $k$'), ('A_2 phase', 'A2 phase'), ('Na \\\\textsuperscript{+}', 'Na +'), ('α decay', 'β decay')):
+    out, errors = pair(first, second)
+    assert '{a,' in out and '{b,' in out and 'Shared DOI 10.1/b' in errors and '->' not in errors, out
+assert '{b,' in pair('Introduction', 'Introduction', 'Roe, Ray')[0]
+for first, second in (('Programming in C++', 'Programming in C++'), ('Caf\u00e9', 'Cafe\u0301'), ('Energy in {meV}', '{Energy in meV}'),
+                      ('Deep Learning for DNA Design with Graphs', '{Deep learning for {DNA} design with graphs}.')):
+    out, errors = pair(first, second)
+    assert '{b,' not in out and 'b -> a' in errors and 'Shared DOI' not in errors, out
+# Another given name or another place in the volume makes another work; a shorter form of one name does not.
+def works(*fields):
+    out, errors = formatted(''.join('@misc{' + key + ', title={Introduction}, doi={10.1/b}, ' + text + '}\\n'
+                                    for key, text in zip('abc', fields)), '--deduplicate')
+    assert out.count('@misc') == len(fields) or 'Duplicate entry dropped' in errors, errors
+    return ''.join(key for key in 'abc' if '{' + key + ',' in out)
+jane = 'author={Doe, Jane}'
+for second in ('author={Doe, John}', 'author={John Doe}', 'author={Doe, Jr, Jane}', 'author={Doe, Jane and Roe, Ray}', 'year=2020'):
+    assert works(jane, second) == 'ab', second
+for first, second in (('pages={1--11}', 'pages={13--24}'), ('volume=1', 'volume=2'), ('year=2019', 'year=2020'), ('chapter=1', 'chapter=2'), ('version=1', 'version=2'),
+                      ('subtitle={One}', 'subtitle={Two}'), ('editor={Roe, Ray}', 'editor={Poe, Pam}'), ('journal={Nature}', 'journal={Science}'),
+                      ('booktitle={Volume {I}}', 'booktitle={Volume {II}}')):
+    assert works(jane + ', ' + first, jane + ', ' + second) == 'ab', second
+for second in (jane, 'author={Jane Doe}', 'author={Doe, J.}', 'author={Doe J}'):
+    assert works(jane + ', pages={1--11}', second + ', pages={1-11}') == 'a', second
+assert works('author={Doe, J.}', jane, 'author={Doe, John}') == 'ac'
+assert works('author={김, 철}', 'author={김, 철수}') == 'ab'
+for first, second in (('year=2009', 'date={2021}'), ('month=jan', 'month={7}'), ('institution={World Bank}', 'institution={Bank of Korea}'),
+                      ('maintitle={Algebra}', 'maintitle={Topology}'), ('crossref={k1}', 'crossref={k2}'), ('note={x}', 'crossref={k2}'),
+                      ('note={x}', 'ids={old}'), ('journal={Nature}, pages={1--2}', 'journal={Science}, pages={1}')):
+    assert works(jane + ', ' + first, jane + ', ' + second) == 'ab', second
+for first, second in (('year=2020, month=jan', 'date={2020-01}, month={1}'), ('publisher={Pub}', 'publisher={Pub Inc}, volume=3'),
+                      ('journal={J. Phys.}, volume=2, pages={1--2}', 'journaltitle={Journal of Physics}, volume=2, pages={1--2}')):
+    assert works(jane + ', ' + first, jane + ', ' + second) == 'a', second
+# One key alone does not make one work: the talk and the article of one title stay.
+for doi in ('', ', doi={10.1/x}'):
+    talk = 's, author={Doe, Jane}, title={Deep Rain}, year=2020' + doi
+    out, errors = formatted('@inproceedings{' + talk + ', booktitle={ICML}}\\n@article{' + talk + ', journal={JMLR}}\\n', '--deduplicate')
+    assert 'ICML' in out and 'JMLR' in out and 'dropped' not in errors, out
+out, errors = formatted('@misc{K, title={T}, doi={10.1/x}}\\n@misc{k, title={T}, doi={10.1/x}}\\n', '--deduplicate')
+assert out.count('@misc') == 1 and 'k -> K' in errors, errors  # Biber tells k from K
+# A macro is what it stands for where it is used.
+for field, one, two in (('title', '"Programming in C"', '"Programming in C" # "++"'), ('author', '"Doe, Jane"', '"Doe, John"'),
+                        ('doi', '"10.1/b"', '"10.1/c"')):
+    rest = ''.join(', ' + name + '={' + value + '}' for name, value in
+                   (('title', 'Programming'), ('author', 'Doe, Jane'), ('doi', '10.1/b')) if name != field)
+    text = '@string{topic=' + one + '}\\n@misc{a, ' + field + '=topic' + rest + '}\\n'
+    out, errors = formatted(text + '@string{Topic=' + two + '}\\n@misc{b, ' + field + '=topic' + rest + '}\\n', '--deduplicate')
+    assert '{a,' in out and '{b,' in out and 'dropped' not in errors, out
+    out, errors = formatted(text + '@misc{b, ' + field + '={' + one.strip('"') + '}' + rest + '}\\n', '--deduplicate')
+    assert '{b,' not in out and 'b -> a' in errors, out
+
+# R20D-25: a child finds its parent behind it, whichever copy stays. BibTeX itself judges where it is installed.
+def printed(text, key):
+    folder = r20 / 'bibtex'
+    folder.mkdir(exist_ok=True)
+    (folder / 'refs.bib').write_text(text, encoding='utf-8')
+    (folder / 'refs.aux').write_text('\\\\relax\\n\\\\citation{' + key + '}\\n\\\\bibstyle{plain}\\n\\\\bibdata{refs}\\n', encoding='utf-8')
+    code = subprocess.run(['bibtex', 'refs'], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE).returncode
+    return code, ' '.join((folder / 'refs.bbl').read_text(encoding='utf-8').split())
+def inherits(text, *options, parents=1):
+    out, errors = formatted(text, *options)
+    key = out.split('@inproceedings{')[1].split(',')[0]
+    paper = next(entry for entry in _common.parse_bibtex(out) if entry['type'] == 'inproceedings')
+    parent = format_bibtex._cross_references(paper)[0][1]
+    assert out.count('@proceedings{') == parents and out.rindex('@proceedings{' + parent + ',') > out.index('@inproceedings{'), out
+    if shutil.which('bibtex'):
+        code, reference = printed(text, 'child')
+        assert code == 0 and 'Annual Volume' in reference and '2020' in reference, reference
+        assert (code, reference.replace('{child}', '{' + key + '}')) == printed(out, key), out
+    return out, errors
+book = '@proceedings{book, title={Annual Volume}, booktitle={Annual Volume}, year={2020}, publisher={Pub}, doi={10.1/abc}}\\n'
+paper = '@inproceedings{child, title={A Paper}, author={Smith, John}, crossref={book}}\\n'
+other = book.replace('{book,', '{volume,')
+undated = book.replace(', doi={10.1/abc}', '')
+named = '@string{p = "Pub"}\\n' + book.replace('{Pub}', 'p')
+for options in (['--deduplicate'], ['--rekey', '--deduplicate'], ['--rekey', '--deduplicate', '--sort', 'year']):
+    out, errors = inherits(book + '% my note\\n' + paper + book, *options)
+    assert 'Duplicate entry dropped' in errors and '% my note' in out, errors
+    inherits(other + paper + '@comment{c}\\n' + book, *options)
+    inherits(undated + paper + undated, *options)
+    inherits(book + undated.replace('Annual Volume}, b', 'Another Volume}, b') + paper + book, *options, parents=2)
+    # The copy that the child inherits from differs, or its macro does: both stay at their place.
+    inherits(book.replace('Pub', 'Press') + paper + book, *options, parents=2)
+    inherits(paper + other.replace('Pub', 'Press') + book, *options, parents=2)
+    inherits(named + paper + named.replace('"Pub"', '"Publisher"'), *options, parents=2)
+inherits(book + paper + book, '--rekey', parents=2)
+assert 'not sorted' in inherits(book + paper + book, '--sort', 'year', parents=2)[1]  # both behind the child is a BibTeX error
+
+# R20D-25: a parent named through a macro or a joined value is followed too; other uses of the macro stay.
+def cited(text, key):
+    folder = r20 / 'biber'
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+    (folder / 'refs.bib').write_text(text, encoding='utf-8')
+    (folder / 'test.tex').write_text('\\\\documentclass{article}\\\\usepackage[backend=biber,minxrefs=1]{biblatex}\\\\addbibresource{refs.bib}'
+                                     '\\\\begin{document}\\\\cite{' + key + '}\\\\printbibliography\\\\end{document}', encoding='utf-8')
+    subprocess.run(['pdflatex', '-interaction=nonstopmode', 'test.tex'], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    if (folder / 'test.bcf').is_file():
+        assert subprocess.run(['biber', 'test'], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE).returncode == 0
+        return [part.split('}')[0] for part in (folder / 'test.bbl').read_text(encoding='utf-8').split('\\\\entry{')[1:]]
+macro = '@string{parentname = "book"}\\n@misc{note, title=parentname}\\n'
+for value in ('parentname', '"bo" # "ok"', 'undefined # {book}'):
+    joined = paper.replace('{book}', value)
+    for options in (['--deduplicate'], ['--rekey', '--deduplicate'], ['--rekey', '--deduplicate', '--sort', 'year'], ['--rekey']):
+        out, errors = inherits(macro + joined + book, *options)
+        assert '= parentname\\n' in out and '@string{parentname = "book"}' in out, out
+        out, errors = inherits(macro + book + joined + book, *options, parents=1 if '--deduplicate' in options else 2)
+    xref = macro + joined.replace('crossref', 'xref') + book
+    out, errors = formatted(xref, '--rekey', '--deduplicate')
+    _, child, parent = _common.parse_bibtex(out)
+    keys = [child['key'], parent['key']]
+    assert child['fields']['xref'] == keys[1] != 'book', out
+    if value == 'parentname' and shutil.which('biber') and shutil.which('pdflatex'):
+        before = cited(xref, 'child')
+        assert before is None or (sorted(before), sorted(cited(out, keys[0]))) == (['book', 'child'], sorted(keys)), out
+# BibTeX and Biber read these differently: keys, copies and order stay.
+for text in ('@comment{@string{parentname = "book"}}\\n' + book + paper.replace('{book}', 'parentname') + book,
+             '% @string{parentname = "book"}\\n' + paper.replace('{book}', 'parentname') + book,
+             paper + '@comment{' + book.strip() + '}\\n' + book):
+    out, errors = formatted(text, '--rekey', '--deduplicate', '--sort', 'year')
+    assert 'read this cross-reference differently' in errors and '{child,' in out and out.count('{book,') == text.count('{book,'), out
+# Keys that a comment, an xdata field or a set uses stay; BibTeX reads entries inside comments.
+old = '@comment{@misc{Doe2020deep, title={Old}, crossref={par}}}\\n'
+par = '@book{par, title={Par}, doi={10.1/p}}\\n'
+out, _ = formatted(old + '@misc{x, author={Doe, Jane}, title={Deep}, year=2020}\\n' + par.replace('{par,', '{first,') + par, '--rekey', '--deduplicate')
+assert '@misc{Doe2020deepb,' in out and '@book{par,' in out, out
+for field in ('xdata={par}', 'related={x, par}', 'entryset = "par,x"'):
+    out, _ = formatted('@misc{x, title={X}, ' + field + '}\\n' + par.replace('{par,', '{first,') + par, '--rekey', '--deduplicate')
+    assert '@book{par,' in out, out
+# Every @string in a comment counts, a decomposed key is a key, Biber reads the last value of a repeated field.
+out, errors = formatted('@string{p = "New"}\\n@misc{b, note=p}\\n@comment{@string{o = "x"}\\n@string{p = "Old"}}\\n@misc{a, note=p}\\n', '--sort', 'key')
+assert 'not sorted' in errors, errors
+for options in (['--sort', 'title'], ['--rekey'], ['--rekey', '--deduplicate', '--sort', 'title']):
+    inherits(paper.replace('{book}', '{E\u0301cole}') + book.replace('{book,', '{E\u0301cole,'), *options)
+out, _ = formatted('@misc{k, crossref={p1}, crossref={p2}, crossref={p1}}\\n')
+assert [part[:2] for part in out.split('{p')[1:]] == ['1}', '2}', '1}'], out
+# Entries that name each other through xref have no order in which the parent is sure to come last.
+cycle = paper.replace('crossref', 'xref={b}, crossref') + '@misc{b, title={S}, xref={child}}\\n' + book
+inherits(cycle.replace('book}', 'zz}').replace('{book,', '{zz,'), '--sort', 'key', '--descending')
+# BibTeX takes p1 and P1 for one key, Biber for two: the parent stays the one BibTeX finds, neither is renamed or merged.
+def years(*items):
+    return ''.join(paper.replace('{book}', '{P1}') if item == 'child' else
+                   book.replace('{book,', '{' + item[0] + ',').replace('2020', item[1]) for item in items)
+for text, kept in ((years('child', ('P1', '2020'), ('p1', '2019')), False), (years(('p1', '2019'), 'child', ('P1', '2020')), True),
+                   (years('child', ('P1', '2020'), ('p1', '2020')), False)):
+    for options in (['--sort', 'year'], ['--rekey', '--deduplicate', '--sort', 'year'], ['--deduplicate']):
+        out, errors = formatted(text, *options)
+        assert out.index('{P1,') > out.index('@inproceedings{') and '{p1,' in out and 'crossref = {P1}' in out, out
+        assert (out.index('{p1,') < out.index('@inproceedings{')) == kept and (not kept or 'not sorted' in errors or '--sort' not in options), out
+        if shutil.which('bibtex'):
+            assert '2020' in printed(text, 'child')[1] and '2020' in printed(out, out.split('@inproceedings{')[1].split(',')[0])[1], out
+# --rekey makes no two keys that differ only in case.
+out, errors = formatted('@misc{a, title={Deep}, author={LeBlanc, A}}\\n@misc{b, title={Deep}, author={Leblanc, B}}\\n', '--rekey')
+assert len({entry['key'].lower() for entry in _common.parse_bibtex(out)}) == 2, out
+# A macro that is defined behind its use, like a month of the style, keeps its place.
+out, errors = formatted('@misc{b, title={B}, month=jan}\\n@string{jan = "January"}\\n@misc{a, title={A}, month=jan}\\n', '--sort', 'key')
+assert 'not sorted' in errors and out.index('{b,') < out.index('@string') < out.index('{a,'), out
+out, errors = formatted(B1 + B1, '--deduplicate')
+assert out.count('@incollection') == 1 and '->' not in errors, out
 
 # R19M-50 & R19M-51: case-insensitive !TeX root, only pick roots that include target, replace non-UTF8.
 sys.path.insert(0, str(skills / 'latex-compile/scripts'))

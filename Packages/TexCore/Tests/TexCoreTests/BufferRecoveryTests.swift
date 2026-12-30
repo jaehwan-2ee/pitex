@@ -313,4 +313,43 @@ extension BufferRecoveryTests {
         XCTAssertEqual(RecoveryOrphans(base: base).buffers.count, 2)
         _ = store
     }
+
+    /// R20D-19: a draft whose file is gone is named, newest copy only, and
+    /// its copy stays on disk until it is discarded.
+    func testDraftsWithoutAFileAreNamedAndKept() async throws {
+        let base = try temporaryDirectory("unplaced"), project = try temporaryDirectory("project")
+        defer { for url in [base, project] { try? FileManager.default.removeItem(at: url) } }
+        try Data("saved".utf8).write(to: project.appendingPathComponent("main.tex"))
+        for text in ["older draft", "newer draft"] {
+            var store: RecoveryStore? = try RecoveryStore(base: base)
+            let main = try session("main.tex", "saved"), part = try session("part.tex", "saved")
+            try await edit(main, text)
+            try await edit(part, text)
+            try await store?.record(await unsaved([main, part], in: project))
+            store = nil
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let exists = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
+        let found = RecoveryOrphans(base: base).buffers
+        XCTAssertEqual(found.count, 4)
+        let gone = RecoveredBuffer.unplaced(found, isPlaced: exists)
+        XCTAssertEqual(gone.map(\.path), ["part.tex"])
+        XCTAssertEqual(gone.map(\.text), ["newer draft"])
+        XCTAssertEqual(RecoveryOrphans(base: base).buffers.count, 4)
+        try gone.first?.discard()
+        XCTAssertEqual(RecoveredBuffer.unplaced(RecoveryOrphans(base: base).buffers, isPlaced: exists).map(\.text), ["older draft"])
+        // The whole folder is gone.
+        try FileManager.default.removeItem(at: project)
+        XCTAssertEqual(RecoveredBuffer.unplaced(RecoveryOrphans(base: base).buffers, isPlaced: exists).map(\.path), ["main.tex", "part.tex"])
+    }
+
+    func testReplacedFilesNeverOverwriteEachOther() throws {
+        let base = try temporaryDirectory("replaced")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let first = try ReplacedFiles.keep(Data("one".utf8), path: "a/main.tex", in: base)
+        let second = try ReplacedFiles.keep(Data("two".utf8), path: "a/main.tex", in: base)
+        XCTAssertEqual(try Data(contentsOf: first), Data("one".utf8))
+        XCTAssertEqual(try Data(contentsOf: second), Data("two".utf8))
+        XCTAssertEqual(first.lastPathComponent, "main.tex")
+    }
 }

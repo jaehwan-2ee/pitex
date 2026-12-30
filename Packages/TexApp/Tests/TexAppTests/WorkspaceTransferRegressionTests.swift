@@ -70,6 +70,19 @@ final class WorkspaceTransferRegressionTests: XCTestCase {
         XCTAssertEqual(plan([source], into: "", existing: ["Docs"], choice: .replace).items, [])
     }
 
+    /// R20D-03: APFS folds `ß` to `ss` too, so the drop asks first and Replace never takes the source's own folder.
+    func testFullCaseFoldingDecidesConflictsAndHolders() {
+        let source = WorkspaceTransferSource(sourcePath: "sub/STRASSE.tex", name: "STRASSE.tex", isDirectory: false)
+        let kept = plan([source], into: "", existing: ["straße.tex"], choice: .keepBoth)
+        XCTAssertEqual(kept.items.map(\.destinationPath), ["STRASSE 2.tex"])
+        let sensitive = plan([source], into: "", existing: ["straße.tex"], caseInsensitive: false, choice: .cancel)
+        XCTAssertEqual(sensitive.items.map(\.destinationPath), ["STRASSE.tex"])
+        let nested = WorkspaceTransferSource(sourcePath: "straße/STRASSE", name: "STRASSE", isDirectory: true)
+        XCTAssertEqual(plan([nested], into: "", existing: ["straße"], choice: .replace).items, [])
+        XCTAssertTrue(WorkspacePathRules.isPath("λόγος/a.tex", coveredBy: ["ΛΌΓΟΣ"], caseInsensitive: true))
+        XCTAssertFalse(WorkspacePathRules.isPath("λόγος/a.tex", coveredBy: ["ΛΌΓΟΣ"]))
+    }
+
     /// A Finder drop names its sources by absolute path: the caller passes them
     /// in project terms, and those are what Replace protects.
     func testProtectedPathsCoverFinderDropsFromInsideTheProject() {
@@ -175,5 +188,33 @@ final class WorkspaceTransferRegressionTests: XCTestCase {
         // Empty paths never match.
         XCTAssertFalse(WorkspacePathRules.isPath("", coveredBy: ["b"], caseInsensitive: true))
         XCTAssertFalse(WorkspacePathRules.isPath("b/foo.tex", coveredBy: [""], caseInsensitive: true))
+    }
+
+    /// R20D-01: a document opened as `sec/a.tex` follows its folder, which is spelled `Sec` by now.
+    func testMovedPathComparesNamesAsTheVolumeDoes() {
+        func moved(_ path: String, _ from: String, _ to: String, caseInsensitive: Bool = true) -> String? {
+            WorkspacePathRules.movedPath(path, from: from, to: to, caseInsensitive: caseInsensitive)
+        }
+        XCTAssertEqual(moved("sec/a.tex", "Sec", "chapters"), "chapters/a.tex")
+        XCTAssertEqual(moved("sec/a.tex", "sec/A.tex", "sec/b.tex"), "sec/b.tex")
+        XCTAssertEqual(moved("sec/Sub/a.tex", "SEC", "other/Sec"), "other/Sec/Sub/a.tex")
+        // A rename that changes only the case, and one back to the name the document was opened with.
+        XCTAssertEqual(moved("sec/a.tex", "sec", "Sec"), "Sec/a.tex")
+        XCTAssertEqual(moved("sec/a.tex", "Sec", "sec"), "sec/a.tex")
+
+        // On a case-sensitive volume `sec` and `Sec` are two folders.
+        XCTAssertNil(moved("sec/a.tex", "Sec", "chapters", caseInsensitive: false))
+        XCTAssertEqual(moved("sec/a.tex", "sec", "chapters", caseInsensitive: false), "chapters/a.tex")
+
+        // Whole names only.
+        XCTAssertNil(moved("section/a.tex", "sec", "chapters"))
+        XCTAssertNil(moved("sec/a.tex.bak", "sec/a.tex", "sec/b.tex"))
+        XCTAssertNil(moved("other/sec/a.tex", "sec", "chapters"))
+
+        // Both Unicode forms are one name on every volume, and they differ in length.
+        for caseInsensitive in [true, false] {
+            XCTAssertEqual(moved("caf\u{E9}/a.tex", "cafe\u{301}", "bar", caseInsensitive: caseInsensitive), "bar/a.tex")
+            XCTAssertEqual(moved("cafe\u{301}/a.tex", "caf\u{E9}", "bar", caseInsensitive: caseInsensitive), "bar/a.tex")
+        }
     }
 }

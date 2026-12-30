@@ -48,7 +48,7 @@ final class ProcessRunnerTests: XCTestCase {
             let tool = bin.appendingPathComponent("pitex-test-tool")
             try "#!/bin/sh\nprintf '%s' \"$PATH\"\n".write(to: tool, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
-            for path in [bin.path, "tools with spaces"] {
+            for path in [bin.path, "tools with spaces", "tools with spaces//../tools with spaces"] {
                 for environment in [EnvironmentPolicy.replace(["PATH": path]), .inherit(overrides: ["PATH": path])] {
                     let plan = try DirectCommandPlan(executable: "pitex-test-tool", arguments: [], environment: environment)
                     let result = try await ProcessRunner().run(plan, projectRoot: directory)

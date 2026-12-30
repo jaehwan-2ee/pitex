@@ -18,11 +18,13 @@ from urllib.parse import urlparse, quote, unquote
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
 from _common import (  # noqa: E402
+    check_output,
     citation_key,
     escape_tex_text,
     format_pages,
     protect_title,
     render_entry,
+    write_output,
 )
 
 class MetadataExtractor:
@@ -676,11 +678,16 @@ def main():
     parser.add_argument('--arxiv', action='append', help='arXiv ID (repeatable)')
     parser.add_argument('--url', action='append', help='URL to article (repeatable)')
     parser.add_argument('-i', '--input', help='Newline identifiers or search-results JSON file')
-    parser.add_argument('-o', '--output', help='Output file for BibTeX (default: stdout)')
+    parser.add_argument('-o', '--output', help='New output file for BibTeX (default: stdout)')
+    parser.add_argument('--append', action='store_true', help='Add the BibTeX entries to the end of an existing --output file')
     parser.add_argument('--format', choices=['bibtex', 'json'], default='bibtex', help='Output format')
     parser.add_argument('--email', help='Email for NCBI E-utilities (recommended)')
     
     args = parser.parse_args()
+    if args.append and (not args.output or args.format != 'bibtex'):
+        parser.error('--append needs --output and --format bibtex')
+    if args.output:
+        check_output(args.output, append=args.append)
     
     # Collect identifiers
     identifiers = []
@@ -737,8 +744,7 @@ def main():
     
     # Write output
     if args.output:
-        with open(args.output, 'w', encoding='utf-8') as f:
-            f.write(output)
+        write_output(args.output, output, append=args.append)
         print(f"\nSuccessfully wrote {len(records)} entries to {args.output}", file=sys.stderr)
     else:
         print(output)

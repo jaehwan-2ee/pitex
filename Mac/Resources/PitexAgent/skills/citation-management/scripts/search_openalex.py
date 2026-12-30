@@ -24,11 +24,13 @@ import requests
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
 from _common import (  # noqa: E402
+    check_output,
     citation_key,
     escape_tex_text,
     format_pages,
     protect_title,
     render_entry,
+    write_output,
 )
 
 API_URL = 'https://api.openalex.org/works'
@@ -280,13 +282,19 @@ def main():
                         help='OpenAlex work type filter (e.g. article, review, preprint)')
     parser.add_argument('--sort-by', choices=['relevance', 'citations'], default='relevance',
                         help='Sort order (default: relevance)')
-    parser.add_argument('-o', '--output', help='Output file (default: stdout)')
+    parser.add_argument('-o', '--output', help='New output file (default: stdout)')
+    parser.add_argument('--append', action='store_true',
+                        help='Add the BibTeX entries to the end of an existing --output file')
     parser.add_argument('--format', choices=['json', 'bibtex'], default='json',
                         help='Output format (default: json)')
     parser.add_argument('--email',
                         help='Optional contact email (or set OPENALEX_EMAIL)')
 
     args = parser.parse_args()
+    if args.append and (not args.output or args.format != 'bibtex'):
+        parser.error('--append needs --output and --format bibtex')
+    if args.output:
+        check_output(args.output, append=args.append)
 
     searcher = OpenAlexSearcher(email=args.email)
     try:
@@ -316,8 +324,7 @@ def main():
         output = '\n\n'.join(searcher.metadata_to_bibtex(r) for r in results) + '\n'
 
     if args.output:
-        with open(args.output, 'w', encoding='utf-8') as f:
-            f.write(output)
+        write_output(args.output, output, append=args.append)
         print(f'Wrote {len(results)} results to {args.output}', file=sys.stderr)
     else:
         print(output)

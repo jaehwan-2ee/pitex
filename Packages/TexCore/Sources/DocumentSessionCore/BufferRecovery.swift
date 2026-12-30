@@ -51,7 +51,14 @@ public struct RecoveredBuffer: Codable, Equatable, Sendable {
             + "-\(sessionID?.uuidString ?? "").json"
     }
 
-    /// Deletes this copy, after it was restored or the user discarded it.
+    /// The newest copy of every file that `isPlaced` cannot find: its text
+    /// has no document to go back to (R20D-19). `buffers` are newest first.
+    public static func unplaced(_ buffers: [RecoveredBuffer], isPlaced: (URL) -> Bool) -> [RecoveredBuffer] {
+        var seen: Set<String> = []
+        return buffers.filter { seen.insert($0.path).inserted && !isPlaced($0.url) }
+    }
+
+    /// Deletes this copy, after it was restored or saved elsewhere, or the user discarded it.
     public func discard() throws {
         guard let file else { return }
         do {
@@ -236,4 +243,20 @@ private func recoveryLock(_ url: URL, create: Bool) -> Int32? {
 /// `close(2)`, which `RecoveryStore.close()` shadows inside the actor.
 private func closeDescriptor(_ fd: Int32) {
     _ = close(fd)
+}
+
+/// Copies of files a Git action replaced although the user had changed them
+/// (R20D-02). Each lies under its own name in a dated folder.
+/// shortcut: they are never deleted; add a limit when their size matters.
+public enum ReplacedFiles {
+    public static func keep(_ data: Data, path: String, in base: URL) throws -> URL {
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let folder = base.appendingPathComponent("\(date.string(from: Date())) \(UUID().uuidString.prefix(8))")
+        try RecoveryStore.createPrivateDirectory(folder)
+        let copy = folder.appendingPathComponent((path as NSString).lastPathComponent)
+        try data.write(to: copy, options: .atomic)
+        return copy
+    }
 }

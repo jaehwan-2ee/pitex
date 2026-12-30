@@ -10,6 +10,11 @@ entry renderer, the page-range normaliser, and the citation-key scheme that
 every script above shares — which is what lets entries found through different
 databases deduplicate against each other.
 
+`--output` and `--report` always name a new file: a script stops before its
+lookups when the file already exists. The scripts that produce BibTeX accept
+`--append` to add their entries to the end of an existing `.bib` file. Only
+`format_bibtex.py --in-place` replaces a file.
+
 ## Tools and Scripts
 
 ### search_openalex.py
@@ -69,7 +74,7 @@ python scripts/search_google_scholar.py "quantum computing" \
   --year-end 2024 \
   --limit 100 \
   --sort-by citations \
-  --output quantum_papers.json
+  --output quantum_scholar_papers.json
 
 # Export directly to BibTeX
 python scripts/search_google_scholar.py "machine learning" \
@@ -144,7 +149,12 @@ python scripts/extract_metadata.py \
 # Batch processing (file with one identifier per line)
 python scripts/extract_metadata.py \
   --input paper_ids.txt \
-  --output references.bib
+  --output new_references.bib
+
+# Add the entries to an existing bibliography
+python scripts/extract_metadata.py \
+  --pmid 34265844 \
+  --output references.bib --append
 
 # Different output formats
 python scripts/extract_metadata.py \
@@ -196,7 +206,12 @@ Format and clean BibTeX files.
 **Features**:
 - Standardize formatting
 - Sort entries (by key, year, author)
-- Remove duplicates
+- Remove duplicates: same DOI, title and authors with no conflict in type, pages, volume, year and
+  the like, or a copy under the same key. When in doubt both stay and the shared DOI is printed. When
+  a dropped entry had another key, the pair `dropped -> kept` is printed: change its `\cite` commands
+- Follow `crossref` and `xref`, also through `@string` and `#`. Keys, copies or order that BibTeX and
+  Biber read differently stay as they are, with a warning
+- Keep what BibTeX cannot read (missing comma, no key) unchanged and warn about it
 - Validate syntax
 - Fix common errors
 - Enforce citation key conventions
@@ -247,7 +262,7 @@ python scripts/doi_to_bibtex.py \
   10.1016/j.cell.2023.01.001
 
 # From file (one DOI per line)
-python scripts/doi_to_bibtex.py --input dois.txt --output references.bib
+python scripts/doi_to_bibtex.py --input dois.txt --output doi_references.bib
 
 # Copy to clipboard (macOS; use xclip on Linux)
 python scripts/doi_to_bibtex.py 10.1038/nature12345 | pbcopy

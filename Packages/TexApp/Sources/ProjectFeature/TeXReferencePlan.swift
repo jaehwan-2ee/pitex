@@ -16,14 +16,22 @@ public struct TeXReferencePlan: Sendable {
     private let unresolved: [String]
     /// Files whose rewritten `\include` starts with `../`, which TeX refuses.
     public let outsideIncludes: [String]
+    /// The lines, by the file's path after the moves, that still hold an old name.
+    public let stillNaming: [(file: String, lines: [Int])]
     /// Source files that could not be read as UTF-8 and were left untouched.
     public let unreadable: [String]
     /// Path before the moves → the text each update was planned on.
     public let originals: [String: String]
+    private let otherTexts: [String: String]
     private let existingPaths: Set<String>
     private let buildRootDirectory: String
     private let buildSourcePath: String?
     private let caseInsensitive: Bool
+
+    /// Files that TeX reads and that may name others, but that no update edits.
+    public static let listedExtensions: Set<String> = [
+        "pdf_tex", "pdf_t", "eps_tex", "ps_tex", "pstex_t", "pgf", "clo", "ldf", "def", "cfg", "ltx", "inc", "tikzstyles",
+    ]
 
     public static let empty = TeXReferencePlan(files: [:], moves: [], existingPaths: [], buildRootDirectory: "")
 
@@ -34,7 +42,8 @@ public struct TeXReferencePlan: Sendable {
         buildRootDirectory: String,
         buildSourcePath: String? = nil,
         caseInsensitive: Bool = false,
-        unreadable: [String] = []
+        unreadable: [String] = [],
+        otherTexts: [String: String] = [:]
     ) {
         self.moves = moves
         self.originals = files
@@ -43,13 +52,15 @@ public struct TeXReferencePlan: Sendable {
         self.buildSourcePath = buildSourcePath
         self.caseInsensitive = caseInsensitive
         self.unreadable = unreadable
-        (updates, unwritable, ambiguous, unresolved, outsideIncludes) = TeXReferenceUpdater.planUpdates(
+        self.otherTexts = otherTexts
+        (updates, unwritable, ambiguous, unresolved, outsideIncludes, stillNaming) = TeXReferenceUpdater.planUpdates(
             files: files,
             moves: moves,
             existingPaths: existingPaths,
             buildRootDirectory: buildRootDirectory,
             buildSourcePath: buildSourcePath,
-            caseInsensitive: caseInsensitive
+            caseInsensitive: caseInsensitive,
+            otherTexts: otherTexts
         )
     }
 
@@ -67,6 +78,15 @@ public struct TeXReferencePlan: Sendable {
         }
         if !unresolved.isEmpty {
             notices.append("Check the references in \(unresolved.joined(separator: ", ")). An \\import or \\subfile with a macro or a parameter in its path, or an \\input@path include, may read these files from another folder, where those references may not lead to the moved files.")
+        }
+        if !stillNaming.isEmpty {
+            func list(_ items: [String], limit: Int) -> String {
+                items.prefix(limit).joined(separator: ", ") + (items.count > limit ? " and \(items.count - limit) more" : "")
+            }
+            let places = stillNaming.map { place in
+                "\(place.file) (\(place.lines.count == 1 ? "line" : "lines") \(list(place.lines.map(String.init), limit: 5)))"
+            }
+            notices.append("Check these places, which may still use the old name and were not changed: \(list(places, limit: 5)).")
         }
         if !unreadable.isEmpty {
             notices.append("Could not read non-UTF-8 files to update references: \(unreadable.joined(separator: ", ")).")
@@ -87,7 +107,8 @@ public struct TeXReferencePlan: Sendable {
             buildRootDirectory: buildRootDirectory,
             buildSourcePath: buildSourcePath,
             caseInsensitive: caseInsensitive,
-            unreadable: unreadable
+            unreadable: unreadable,
+            otherTexts: otherTexts
         )
     }
 }

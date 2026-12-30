@@ -18,11 +18,13 @@ from datetime import datetime
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
 from _common import (  # noqa: E402
+    check_output,
     citation_key,
     escape_tex_text,
     format_pages,
     protect_title,
     render_entry,
+    write_output,
 )
 
 class PubMedSearcher:
@@ -350,7 +352,13 @@ def main():
     
     parser.add_argument(
         '-o', '--output',
-        help='Output file (default: stdout)'
+        help='New output file (default: stdout)'
+    )
+
+    parser.add_argument(
+        '--append',
+        action='store_true',
+        help='Add the BibTeX entries to the end of an existing --output file'
     )
     
     parser.add_argument(
@@ -371,6 +379,10 @@ def main():
     )
     
     args = parser.parse_args()
+    if args.append and (not args.output or args.format != 'bibtex'):
+        parser.error('--append needs --output and --format bibtex')
+    if args.output:
+        check_output(args.output, append=args.append)
     
     # Get query
     query = args.query or args.query_arg
@@ -427,8 +439,7 @@ def main():
     
     # Write output
     if args.output:
-        with open(args.output, 'w', encoding='utf-8') as f:
-            f.write(output)
+        write_output(args.output, output, append=args.append)
         print(f'Wrote {len(metadata_list)} results to {args.output}', file=sys.stderr)
     else:
         print(output)
