@@ -2424,8 +2424,9 @@ pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
 }
 
 /// `text` with each conflict block replaced by its current side, and `text`
-/// with each replaced by its incoming side. Marker labels, a base section and
-/// how git grouped neighbouring conflicts show in neither.
+/// with each replaced by its incoming side. Marker labels (`conflict_labels`),
+/// a base section (`conflict_bases`) and how git grouped neighbouring
+/// conflicts show in neither.
 pub fn conflict_sides(text: &str) -> [String; 2] {
     let lines = lines_keeping_breaks(text);
     let blocks = find_conflict_blocks(text);
@@ -2451,6 +2452,25 @@ pub fn conflict_bases(text: &str) -> Vec<String> {
     let lines = lines_keeping_breaks(text);
     let blocks = find_conflict_blocks(text).into_iter().filter(|block| block.current_end < block.sep_line);
     blocks.map(|block| lines[block.current_end + 1..block.sep_line].concat()).collect()
+}
+
+/// The labels on the `<<<<<<<`, `|||||||` and `>>>>>>>` lines of the conflict
+/// blocks, each once. A line in `known` is text of a version, not a marker.
+pub fn conflict_labels(text: &str, known: impl Fn(&str) -> bool) -> [Vec<String>; 3] {
+    let lines = lines_keeping_breaks(text);
+    let mut labels: [Vec<String>; 3] = Default::default();
+    for block in find_conflict_blocks(text) {
+        let base = (block.current_end < block.sep_line).then_some(block.current_end);
+        for (labels, line) in labels.iter_mut().zip([Some(block.start_line), base, Some(block.end_line)]) {
+            let Some(line) = line.map(|line| without_break(lines[line])).filter(|line| !known(line)) else { continue };
+            // Seven marker characters and a space.
+            let label = line.get(8..).unwrap_or_default().to_string();
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+    }
+    labels
 }
 
 /// Resolve the conflict block containing `caret_line`, else the next one below
@@ -2522,6 +2542,15 @@ mod tests {
             assert_ne!(conflict_sides(&edit), conflict_sides(two), "{edit}");
         }
         assert_eq!(conflict_sides("no conflict"), ["no conflict", "no conflict"]);
+    }
+
+    #[test]
+    fn conflict_labels_lists_each_label_once() {
+        let two = "a\n<<<<<<< HEAD\nb1\n||||||| 0abc\n=======\nb2\n>>>>>>> x: y\nc\n<<<<<<< HEAD\nd1\n=======\n>>>>>>> x: y, my note\n<<<<<<<\n=======\n>>>>>>> known\n";
+        let labels = |known: &str| conflict_labels(two, |line| line == known);
+        assert_eq!(labels(""), [vec!["HEAD", ""], vec!["0abc"], vec!["x: y", "x: y, my note", "known"]]);
+        assert_eq!(labels(">>>>>>> known")[2], ["x: y", "x: y, my note"]);
+        assert_eq!(conflict_labels("<<<<<<< no conflict", |_| false), <[Vec<String>; 3]>::default());
     }
 
     #[test]

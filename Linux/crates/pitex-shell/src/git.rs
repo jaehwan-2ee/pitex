@@ -986,6 +986,17 @@ fn conflict_was_edited(runner: &GitRunner, root: &str, path: &str) -> bool {
         if git_core::conflict_bases(&shown).iter().any(|section| !base_text.contains(section)) {
             break 'edited true;
         }
+        let versions = [ours, base.as_deref().unwrap_or_default(), theirs].map(text);
+        let labels = git_core::conflict_labels(&shown, |line| versions.iter().any(|version| version.split('\n').any(|known| known == line)));
+        let stages = [Some(&ours[..]), base.as_deref(), Some(&theirs[..])];
+        // Git gives every conflict of a file the same labels.
+        if labels.iter().zip(stages).enumerate().any(|(role, (labels, stage))| match &labels[..] {
+            [] => false,
+            [label] => !git_wrote_label(runner, root, path, role, label, stage),
+            _ => true,
+        }) {
+            break 'edited true;
+        }
         // Not byte for byte: the labels, a base section and how neighbouring
         // conflicts are grouped depend on the command and the settings.
         let shown = git_core::conflict_sides(&shown);
@@ -994,6 +1005,69 @@ fn conflict_was_edited(runner: &GitRunner, root: &str, path: &str) -> bool {
     };
     // A save may have landed while git merged.
     edited || working_file(runner, root, path).map_or(true, |now| now != *working)
+}
+
+/// Whether git wrote `label` (one char per byte) on the `<<<<<<<`, `|||||||` or
+/// `>>>>>>>` line (`role` 0 to 2) of the conflict in `path`: one of its fixed
+/// names, or a commit whose file is `stage`, the version shown there.
+/// shortcut: `git am` writes only the subject of a mail, so its conflicts are
+/// asked about; read `rebase-apply/msg` if users report it.
+fn git_wrote_label(runner: &GitRunner, root: &str, path: &str, role: usize, label: &str, stage: Option<&[u8]>) -> bool {
+    const FIXED: [&[&str]; 3] = [
+        &["HEAD", "ours", "Updated upstream"],
+        &["base", "Stash base", "merged common ancestors", "constructed merge base", "empty tree"],
+        &["theirs", "Stashed changes", "local"],
+    ];
+    let Ok(label) = String::from_utf8(label.chars().map(|c| c as u8).collect()) else { return false };
+    let git = |args: &[&str]| {
+        let output = runner.output(root, &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()).ok()?;
+        (output.code == 0).then_some(output.stdout)
+    };
+    // `label` is `name`; after a rename the path on that side follows it.
+    let named = |name: &str| match label.strip_prefix(name)? {
+        "" => Some(path.to_string()),
+        rest => rest.strip_prefix(':').map(String::from),
+    };
+    if let Some(at) = FIXED[role].iter().find_map(|name| named(name)) {
+        return at == path
+            || ["HEAD", "MERGE_HEAD", "refs/stash"].iter().any(|commit| git(&["cat-file", "blob", &format!("{commit}:{at}")]).is_some());
+    }
+    let is_hex = |name: &str| name.len() >= 4 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    // The first line of the message in `format`; the line before it names the commit.
+    let subject = |commit: &str, format: &str| {
+        let message = git(&["-c", "i18n.logOutputEncoding=UTF-8", "rev-list", "-1", &format!("--format={format}"), commit])?;
+        String::from_utf8(message).ok()?.lines().skip(1).find(|line| !line.trim().is_empty()).map(String::from)
+    };
+    // `0123abc (subject)`, and `parent of` before it for the version without that commit.
+    let described = || {
+        let (parent, rest) = label.strip_prefix("parent of ").map_or(("", &label[..]), |rest| ("^", rest));
+        let hex = rest.split_once(" (").map(|(hex, _)| hex).filter(|hex| is_hex(hex))?;
+        let before = &label[..label.len() - rest.len()];
+        Some((format!("{hex}{parent}"), named(&format!("{before}{hex} ({})", subject(hex, "%B")?))?))
+    };
+    // What `git merge` was given. Not the forms that hold free text:
+    // `main@{any words}`, `main^{/any words}`, `any-words-g0123abc`.
+    let given = || {
+        let commit = &label[..label.find(':').unwrap_or(label.len())];
+        let (name, steps) = commit.split_at(commit.find(['~', '^']).unwrap_or(commit.len()));
+        let plain = name.split_once("@{").map_or(!name.contains('{'), |(_, at)| {
+            at.strip_suffix('}').is_some_and(|at| matches!(at, "u" | "upstream" | "push") || at.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()))
+        });
+        let known = plain
+            && !name.starts_with('-')
+            && steps.bytes().all(|b| matches!(b, b'~' | b'^' | b'0'..=b'9'))
+            && (is_hex(name) || git(&["rev-parse", "--symbolic-full-name", name])?.starts_with(b"refs/"));
+        if known { Some((commit.to_string(), named(commit)?)) } else { None }
+    };
+    // `git rebase --apply` writes the subject alone.
+    let applied = || Some(("REBASE_HEAD".to_string(), named(&subject("REBASE_HEAD", "%s")?)?));
+    let Some((commit, at)) = described().or_else(given).or_else(applied) else { return false };
+    match (stage, git(&["cat-file", "blob", &format!("{commit}:{at}")])) {
+        (Some(stage), Some(version)) => version == stage,
+        // Both sides added the file: the base has none, under no other name.
+        (None, None) => at == path && git(&["rev-parse", "-q", "--verify", &format!("{commit}^{{commit}}")]).is_some(),
+        _ => false,
+    }
 }
 
 /// The conflict text of a real `git merge` of these versions: it compares lines
@@ -7131,7 +7205,7 @@ mod tests {
         } else {
             git(&["switch", "-qc", "incoming"]).unwrap();
             write("theirs");
-            project.commit("theirs");
+            project.commit("fix(x): theirs (a) b\nsecond line\n\nbody");
             git(&["switch", "-q", "main"]).unwrap();
         }
         write("ours");
@@ -7188,6 +7262,100 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, text.replacen("Intro base", "Intro base, my note", 1)).unwrap();
         assert!(conflict_was_edited(&GitRunner::Local, project.0.to_str().unwrap(), "main.tex"), "typed into the base section");
+    }
+
+    /// A note on a marker line is the user's text too, in every shape and for
+    /// every command that leaves conflicts. The labels git writes are not.
+    #[test]
+    fn a_note_on_a_conflict_marker_is_asked_about() {
+        const REDO: [&[&[&str]]; 16] = [
+            &[&["merge", "incoming"]],
+            &[&["tag", "-am", "v", "v1", "incoming"], &["merge", "v1"]],
+            &[&["merge", "incoming~0"]],
+            &[&["switch", "-q", "incoming"], &["switch", "-q", "main"], &["merge", "-"]],
+            &[&["fetch", "-q", ".", "incoming:refs/remotes/origin/incoming"], &["merge", "origin/incoming"]],
+            &[&["pull", "--no-rebase", ".", "incoming"]],
+            &[&["pull", "--rebase", ".", "incoming"]],
+            &[&["branch", "-q", "-u", "incoming"], &["merge", "@{u}"]],
+            &[&["rebase", "--apply", "incoming"]],
+            &[&["merge", "--squash", "incoming"]],
+            &[&["cherry-pick", "incoming"]],
+            &[&["cherry-pick", "-n", "incoming"]],
+            &[&["commit", "-q", "--allow-empty", "-m", "ours: (again)"], &["cherry-pick", "incoming"]],
+            &[&["checkout", "-q", "incoming", "--", "main.tex"], &["commit", "-qm", "later"], &["revert", "--no-edit", "HEAD~1"]],
+            &[&["checkout", "-q", "incoming~", "--", "main.tex"], &["switch", "-qm", "incoming"]],
+            &[&["mv", "main.tex", "my paper.tex"], &["commit", "-qm", "moved"], &["merge", "incoming"]],
+        ];
+        let check = |project: &TestProject, name: &str, case: &str| {
+            let (root, file) = (project.0.to_str().unwrap(), project.0.join(name));
+            let edited = || conflict_was_edited(&GitRunner::Local, root, name);
+            let git_wrote = std::fs::read_to_string(&file).unwrap();
+            let markers: std::collections::BTreeSet<&str> = git_wrote.lines().filter(|line| ["<<<<<<< ", "||||||| ", ">>>>>>> "].iter().any(|m| line.starts_with(m))).collect();
+            assert!(markers.len() >= 2, "{case}: {git_wrote}");
+            assert!(!edited(), "{case}: as git wrote it\n{git_wrote}");
+            for marker in markers {
+                let note = |text: String, what: &str| {
+                    std::fs::write(&file, text).unwrap();
+                    assert!(edited(), "{case}: {what} on {marker}");
+                };
+                note(git_wrote.replacen(marker, &format!("{marker} % keep Eq. 7"), 1), "a note in one place");
+                for note_text in [" % use both references, keep Eq. 7", "-keep-Eq-7", ":keep Eq. 7", ")", " ", "@{keep Eq. 7}", "@{keep}", "^{/theirs}", "\tnote", " \u{b450} \u{c2dd}"] {
+                    note(git_wrote.replace(marker, &format!("{marker}{note_text}")), note_text);
+                }
+                for label in ["", " ", " keep Eq. 7", " keep-Eq-7", " HEAD@{keep}", " main@{keep}", " incoming^{/theirs}", " keep-Eq-7-gHEX", " --all"] {
+                    let label = label.replace("HEX", run_git(&project.0, ["rev-parse", if marker.starts_with('<') || case == "stash pop" { "HEAD" } else { "incoming" }]).unwrap().trim());
+                    note(git_wrote.replace(marker, &format!("{}{label}", &marker[..7])), &label);
+                }
+            }
+            std::fs::write(&file, &git_wrote).unwrap();
+            assert!(!edited(), "{case}: written back");
+        };
+        std::thread::scope(|scope| {
+            for (n, redo) in REDO.iter().enumerate() {
+                scope.spawn(move || {
+                    let style = ["diff3", "zdiff3"][n % 2];
+                    let project = two_conflicts("merge", "main.tex", &[("merge.conflictStyle", style)]);
+                    run_git(&project.0, ["merge", "--abort"]).unwrap();
+                    let (last, before) = redo.split_last().unwrap();
+                    for args in before {
+                        run_git(&project.0, args.iter().copied()).unwrap();
+                    }
+                    if last[0] == "switch" {
+                        let text = std::fs::read_to_string(project.0.join("main.tex")).unwrap();
+                        run_git(&project.0, ["reset", "-q", "--hard", "incoming~"]).unwrap();
+                        std::fs::write(project.0.join("main.tex"), text.replace("base", "changed")).unwrap();
+                    }
+                    let _ = run_git(&project.0, last.iter().copied());
+                    let moved = project.0.join("my paper.tex").exists();
+                    check(&project, if moved { "my paper.tex" } else { "main.tex" }, &format!("{redo:?} {style}"));
+                });
+            }
+            for how in ["stash pop", "add/add", "rebase"] {
+                scope.spawn(move || check(&two_conflicts(how, "main.tex", &[("merge.conflictStyle", "diff3")]), "main.tex", how));
+            }
+        });
+    }
+
+    /// Conflict markers that were committed belong to the versions, with any label.
+    #[test]
+    fn committed_conflict_markers_are_not_asked_about() {
+        let project = TestProject::new();
+        project.init();
+        let write = |side: &str| std::fs::write(project.0.join("main.tex"), format!("<<<<<<< an example\na\n=======\nb\n>>>>>>> of a conflict\n\n1\n2\n3\n\n{side}\n")).unwrap();
+        write("base");
+        project.commit("base");
+        run_git(&project.0, ["switch", "-qc", "incoming"]).unwrap();
+        write("theirs");
+        project.commit("theirs");
+        run_git(&project.0, ["switch", "-q", "main"]).unwrap();
+        write("ours");
+        project.commit("ours");
+        run_git(&project.0, ["merge", "incoming"]).unwrap_err();
+        let edited = || conflict_was_edited(&GitRunner::Local, project.0.to_str().unwrap(), "main.tex");
+        assert!(!edited());
+        let shown = std::fs::read_to_string(project.0.join("main.tex")).unwrap();
+        std::fs::write(project.0.join("main.tex"), shown.replace("an example", "an example, my note")).unwrap();
+        assert!(edited());
     }
 
     /// `git merge` and `git merge-file` split these changes in two ways.
@@ -7296,6 +7464,9 @@ mod tests {
             assert!(read(&remote).iter().all(Option::is_some));
             assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 2, "one round trip each");
             assert!(!conflict_was_edited(&remote, root, name));
+            let git_wrote = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, git_wrote.replacen(">>>>>>> incoming", ">>>>>>> incoming, keep Eq. 7", 1)).unwrap();
+            assert!(conflict_was_edited(&remote, root, name), "{name}: a note on a marker");
             std::fs::write(&file, format!("merged by hand\n{}", "long\n".repeat(100_000))).unwrap();
             assert!(conflict_was_edited(&remote, root, name));
             assert_eq!(read(&remote), read(&GitRunner::Local), "{name}: a large file");

@@ -22268,6 +22268,7 @@ mod git_panel_tests {
         let main = project.join("main.tex");
         let text = |side: &str| format!("Intro {side}.\n\nCommon.\n\nCommon.\n\nCommon.\n\nEnd {side}.\n");
         repository(&project);
+        git(&project, &["config", "merge.conflictStyle", "diff3"]);
         for (branch, side) in [("theirs", "theirs"), ("main", "ours")] {
             git(&project, &["switch", "-q", "-C", branch, "main"]);
             std::fs::write(&main, text(side)).unwrap();
@@ -22317,53 +22318,63 @@ mod git_panel_tests {
         assert_eq!((disk(), status()), (text("theirs"), "M  main.tex\n".into()));
         assert!(!kept_folder.exists());
 
-        let hand = text("merged by hand");
-        conflict(Some(&hand));
-        let dialog = ask();
-        assert_eq!(dialog.text().as_deref(), Some(tr1(lang, "git.resolve_confirm", "main.tex").as_str()));
-        assert!(button(dialog.upcast_ref(), &theirs).unwrap().has_css_class("destructive-action"));
-        assert!(button(dialog.upcast_ref(), &ours).is_none());
-        dialog.response(gtk4::ResponseType::Cancel);
-        drive_until("Cancel", &idle);
-        ask().close();
-        drive_until("the closed question", &idle);
-        assert_eq!((disk(), shown(), status()), (hand.clone(), hand.clone(), "UU main.tex\n".into()));
-        assert!(!kept_folder.exists());
-
-        // The file changes while the question is up.
-        let dialog = ask();
-        let newer = text("merged by hand twice");
-        std::fs::write(&main, &newer).unwrap();
-        dialog.response(gtk4::ResponseType::Accept);
-        drive_until("the refusal", &|| idle() && state.borrow().model.git_error.is_some());
-        assert_eq!((disk(), status()), (newer.clone(), "UU main.tex\n".into()));
-
-        // No copy, no change.
-        std::fs::write(&kept_folder, "").unwrap();
-        conflict(Some(&newer));
-        ask().response(gtk4::ResponseType::Accept);
-        drive_until("the failed copy", &|| idle() && state.borrow().model.git_error.is_some());
-        assert!(state.borrow().model.git_error.as_ref().unwrap().starts_with(tr1(lang, "git.resolve_copy_failed", "").as_str()));
-        assert_eq!((disk(), status()), (newer.clone(), "UU main.tex\n".into()));
-        std::fs::remove_file(&kept_folder).unwrap();
-
         let copies = || -> Vec<PathBuf> {
             let Ok(folders) = std::fs::read_dir(&kept_folder) else { return Vec::new() };
             folders.map(|folder| folder.unwrap().path().join("main.tex")).collect()
         };
-        LAST_TOAST.take();
-        ask().response(gtk4::ResponseType::Accept);
-        drive_until("theirs", &|| idle() && disk() == text("theirs"));
-        assert_eq!(state.borrow().model.git_error, None);
-        assert_eq!((shown(), status()), (text("theirs"), "M  main.tex\n".into()));
-        let copy = copies().remove(0);
-        assert_eq!(std::fs::read_to_string(&copy).unwrap(), newer);
-        assert_eq!(LAST_TOAST.take(), tr1(lang, "git.resolve_copy_kept", &copy.display().to_string()));
-        #[cfg(unix)]
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept_folder).unwrap().permissions()) & 0o777, 0o700);
-        let left = document_session_core::Orphans::find(&crate::buffer_recovery::recovery_base(), None);
-        assert!(left.buffers.is_empty(), "the copy is not a crash draft");
+        // A saved note on a marker line is a hand merge as well.
+        conflict(None);
+        let marked = |marker: &str| {
+            let git_wrote = disk();
+            let line = git_wrote.lines().find(|line| line.starts_with(marker)).unwrap();
+            git_wrote.replacen(line, &format!("{line} % merged by hand, keep Eq. 7"), 1)
+        };
+        for hand in [marked("<<<<<<<"), marked("|||||||"), marked(">>>>>>>"), text("merged by hand")] {
+            let _ = std::fs::remove_dir_all(&kept_folder);
+            conflict(Some(&hand));
+            let dialog = ask();
+            assert_eq!(dialog.text().as_deref(), Some(tr1(lang, "git.resolve_confirm", "main.tex").as_str()));
+            assert!(button(dialog.upcast_ref(), &theirs).unwrap().has_css_class("destructive-action"));
+            assert!(button(dialog.upcast_ref(), &ours).is_none());
+            dialog.response(gtk4::ResponseType::Cancel);
+            drive_until("Cancel", &idle);
+            ask().close();
+            drive_until("the closed question", &idle);
+            assert_eq!((disk(), shown(), status()), (hand.clone(), hand.clone(), "UU main.tex\n".into()));
+            assert!(!kept_folder.exists());
 
+            // The file changes while the question is up.
+            let dialog = ask();
+            let newer = hand.replace("by hand", "by hand twice");
+            std::fs::write(&main, &newer).unwrap();
+            dialog.response(gtk4::ResponseType::Accept);
+            drive_until("the refusal", &|| idle() && state.borrow().model.git_error.is_some());
+            assert_eq!((disk(), status()), (newer.clone(), "UU main.tex\n".into()));
+
+            // No copy, no change.
+            std::fs::write(&kept_folder, "").unwrap();
+            conflict(Some(&newer));
+            ask().response(gtk4::ResponseType::Accept);
+            drive_until("the failed copy", &|| idle() && state.borrow().model.git_error.is_some());
+            assert!(state.borrow().model.git_error.as_ref().unwrap().starts_with(tr1(lang, "git.resolve_copy_failed", "").as_str()));
+            assert_eq!((disk(), status()), (newer.clone(), "UU main.tex\n".into()));
+            std::fs::remove_file(&kept_folder).unwrap();
+
+            LAST_TOAST.take();
+            ask().response(gtk4::ResponseType::Accept);
+            drive_until("theirs", &|| idle() && disk() == text("theirs"));
+            assert_eq!(state.borrow().model.git_error, None);
+            assert_eq!((shown(), status()), (text("theirs"), "M  main.tex\n".into()));
+            let copy = copies().remove(0);
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), newer);
+            assert_eq!(LAST_TOAST.take(), tr1(lang, "git.resolve_copy_kept", &copy.display().to_string()));
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept_folder).unwrap().permissions()) & 0o777, 0o700);
+            let left = document_session_core::Orphans::find(&crate::buffer_recovery::recovery_base(), None);
+            assert!(left.buffers.is_empty(), "the copy is not a crash draft");
+        }
+
+        let hand = text("merged by hand");
         // The other side deleted the file; a second copy gets its own place.
         git(&project, &["reset", "-q", "--hard"]);
         git(&project, &["switch", "-q", "-c", "deletes"]);
