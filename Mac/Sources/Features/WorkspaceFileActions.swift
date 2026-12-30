@@ -503,7 +503,7 @@ extension WorkspaceModel {
             }
         }
 
-        guard let migration = await prepareOpenDocumentsForMove(from: relativePath, to: newRelativePath, isDirectory: isDirectory) else {
+        guard let migration = await prepareOpenDocumentsForMove(from: relativePath, to: newRelativePath) else {
             return false
         }
 
@@ -796,8 +796,7 @@ extension WorkspaceModel {
             }
             guard let migration = await prepareOpenDocumentsForMove(
                 from: item.sourcePath,
-                to: item.destinationPath,
-                isDirectory: item.isDirectory
+                to: item.destinationPath
             ) else { continue }
 
             let dstURL = root.appendingPathComponent(item.destinationPath).standardizedFileURL
@@ -1110,16 +1109,36 @@ extension WorkspaceModel {
         let root: URL
         let oldPrefix: String
         let newPrefix: String
-        let isDirectory: Bool
         let wasActiveOldURL: URL?
         let affectedOldURLs: [URL]
+        /// Path before the move → path after it, for each affected document and the build target.
+        let newPaths: [String: String]
         let savedPinnedOldURL: URL?
     }
 
-    private func prepareOpenDocumentsForMove(from oldPath: String, to newPath: String, isDirectory: Bool) async -> OpenDocumentMigration? {
+    private func prepareOpenDocumentsForMove(from oldPath: String, to newPath: String) async -> OpenDocumentMigration? {
         guard let root = projectURL else { return nil }
         await flushEditors()
         let affected = affectedOpenDocuments(for: [oldPath], root: root)
+        let savedPinned = pinnedBuildTarget.flatMap { pinned in
+            Self.isURL(pinned, coveredBy: [oldPath], root: root) ? pinned.standardizedFileURL : nil
+        }
+        // Decided before the move: a document opened as `sec/a.tex` whose folder is now spelled `Sec`
+        // may be known by its file alone, and that file is gone from its old path afterwards.
+        // What is below the moved item takes the spelling the sidebar lists.
+        let depth = WorkspacePathRules.normalizedComponents(oldPath).count
+        let caseInsensitive = Self.volumeIsCaseSensitive(root) == false
+        var newPaths: [String: String] = [:]
+        for url in affected + [savedPinned].compactMap({ $0 }) {
+            guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { continue }
+            var spelled = rel
+            if let listed = matchingProjectFile(for: url), let path = try? Self.relativePath(for: listed, root: root).rawValue,
+               WorkspacePathRules.isPath(path, coveredBy: [rel], caseInsensitive: caseInsensitive) {
+                spelled = path
+            }
+            let own = WorkspacePathRules.normalizedComponents(spelled).prefix(depth).joined(separator: "/")
+            newPaths[rel] = WorkspacePathRules.movedPath(spelled, from: own, to: newPath)
+        }
         // A conflict is resolved first: a reopened session would drop it. A draft headed for a name
         // the editor will not show (not a source file, hidden, pruned, or one it cannot address) is
         // saved first, as every draft once was, so a save that fails refuses the move.
@@ -1127,12 +1146,11 @@ extension WorkspaceModel {
         for session in registeredSessions {
             let snapshot = await session.snapshot()
             let rel = snapshot.path.rawValue
-            guard rel == oldPath || (isDirectory && rel.hasPrefix(oldPath + "/")) else { continue }
+            guard let newRel = newPaths[rel] else { continue }
             if snapshot.saveState == .conflicted {
                 workspaceOperationNotice = "The file \(rel) has an unresolved external-change conflict. Resolve it before moving it."
                 return nil
             }
-            let newRel = newPath + String(rel.dropFirst(oldPath.count))
             let shown = Self.isSourceFile(URL(fileURLWithPath: newRel))
                 && (try? NormalizedRelativePath(rawValue: newRel)) != nil
                 && !newRel.split(separator: "/").contains { $0.hasPrefix(".") || Self.prunedDirectoryNames.contains($0.lowercased()) }
@@ -1159,41 +1177,29 @@ extension WorkspaceModel {
             stopWatcher(for: url)
             lastOwnWrite[url.standardizedFileURL] = nil
         }
-        let savedPinned: URL?
-        if let pinned = pinnedBuildTarget?.standardizedFileURL,
-           Self.isURL(pinned, coveredBy: [oldPath], root: root) {
-            savedPinned = pinned
-        } else {
-            savedPinned = nil
-        }
         return OpenDocumentMigration(
             root: root,
             oldPrefix: oldPath,
             newPrefix: newPath,
-            isDirectory: isDirectory,
             wasActiveOldURL: wasActive,
             affectedOldURLs: affected,
+            newPaths: newPaths,
             savedPinnedOldURL: savedPinned
         )
     }
 
     private func restorePreparedOpenDocuments(_ migration: OpenDocumentMigration, moved: Bool) async {
-        func isAffected(_ url: URL) -> Bool {
-            guard let rel = try? Self.relativePath(for: url, root: migration.root).rawValue else { return false }
-            return rel == migration.oldPrefix || (migration.isDirectory && rel.hasPrefix(migration.oldPrefix + "/"))
+        let caseInsensitive = Self.volumeIsCaseSensitive(migration.root) == false
+        func newPath(_ url: URL) -> String? {
+            guard let rel = try? Self.relativePath(for: url, root: migration.root).rawValue else { return nil }
+            return migration.newPaths[rel] ?? WorkspacePathRules.movedPath(
+                rel, from: migration.oldPrefix, to: migration.newPrefix, caseInsensitive: caseInsensitive
+            )
         }
-
+        func isAffected(_ url: URL) -> Bool { newPath(url) != nil }
         func mapURL(_ url: URL) -> URL {
-            guard moved, let rel = try? Self.relativePath(for: url, root: migration.root).rawValue else { return url }
-            let mappedRel: String
-            if rel == migration.oldPrefix {
-                mappedRel = migration.newPrefix
-            } else if migration.isDirectory && rel.hasPrefix(migration.oldPrefix + "/") {
-                mappedRel = migration.newPrefix + "/" + String(rel.dropFirst(migration.oldPrefix.count + 1))
-            } else {
-                return url
-            }
-            return migration.root.appendingPathComponent(mappedRel).standardizedFileURL
+            guard moved, let path = newPath(url) else { return url }
+            return migration.root.appendingPathComponent(path).standardizedFileURL
         }
 
         // Reconcile any documents/sessions opened under `migration.oldPrefix`
@@ -1221,7 +1227,8 @@ extension WorkspaceModel {
             }
             var seen: Set<URL> = []
             openDocuments = openDocuments.map(mapURL).filter { seen.insert($0.standardizedFileURL).inserted }
-            for oldURL in affectedOldURLs {
+            // Tabs come before sessions here, so the caret of the tab wins over one kept under another spelling.
+            for oldURL in affectedOldURLs.reversed() {
                 stopWatcher(for: oldURL)
                 lastOwnWrite[oldURL.standardizedFileURL] = nil
                 let newURL = mapURL(oldURL)
@@ -1253,8 +1260,14 @@ extension WorkspaceModel {
             }
             let snapshot = await old.snapshot()
             let url = mapURL(oldURL)
+            let newPath = try? Self.relativePath(for: url, root: migration.root)
+            // Back to the spelling it was opened with: the session has the right path already.
+            if newPath == oldPath {
+                startWatcher(for: url)
+                continue
+            }
             if snapshot.saveState != .clean {
-                if let path = try? Self.relativePath(for: url, root: migration.root),
+                if let path = newPath,
                    let documentID = try? StableDocumentID(rawValue: Self.documentID(for: path.rawValue)),
                    let session = try? await registry.open(
                        projectRoot: migration.root,
@@ -1513,7 +1526,9 @@ extension WorkspaceModel {
             } else {
                 current = try? Self.readExactUTF8(url)
             }
-            guard let original = planned.originals[update.fileRelativePath], current?.sameUTF8(original) == true else {
+            // A draft opened under another spelling of this name (`sec/a.tex`, now `Sec/a.tex`) is not in the plan's text.
+            guard let original = planned.originals[update.fileRelativePath], current?.sameUTF8(original) == true,
+                  !dirtyBefore.contains(where: { $0 != currentRel && Self.isURL(url, coveredBy: [$0], root: root) }) else {
                 skippedChanged.append(currentRel)
                 continue
             }
@@ -1672,7 +1687,8 @@ extension WorkspaceModel {
             } else {
                 current = try? Self.readExactUTF8(url)
             }
-            guard current?.sameUTF8(pair.updated) == true else { continue }
+            guard current?.sameUTF8(pair.updated) == true,
+                  !dirtyBefore.contains(where: { $0 != currentRel && Self.isURL(url, coveredBy: [$0], root: root) }) else { continue }
             guard ProjectContainment.resolvedRelativePath(of: url, in: root) != nil else { continue }
             if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
                 let editable = textView.isEditable
@@ -1972,8 +1988,7 @@ extension WorkspaceModel {
         for step in steps {
             guard let migration = await prepareOpenDocumentsForMove(
                 from: step.from,
-                to: step.to,
-                isDirectory: step.isDirectory
+                to: step.to
             ) else { continue }
             let srcURL = root.appendingPathComponent(step.from).standardizedFileURL
             let dstURL = root.appendingPathComponent(step.to).standardizedFileURL
@@ -2150,12 +2165,14 @@ extension WorkspaceModel {
         return result
     }
 
+    private static func volumeIsCaseSensitive(_ root: URL) -> Bool? {
+        (try? root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames
+    }
+
     private static func isURL(_ url: URL, coveredBy relativePaths: [String], root: URL) -> Bool {
         guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { return false }
-        let volumeCaseSensitive = (try? root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
-            .volumeSupportsCaseSensitiveNames
-        let caseInsensitive = volumeCaseSensitive == false
-        if WorkspacePathRules.isPath(rel, coveredBy: relativePaths, caseInsensitive: caseInsensitive) {
+        let volumeCaseSensitive = volumeIsCaseSensitive(root)
+        if WorkspacePathRules.isPath(rel, coveredBy: relativePaths, caseInsensitive: volumeCaseSensitive == false) {
             return true
         }
         let relComponents = WorkspacePathRules.normalizedComponents(rel)

@@ -113,6 +113,16 @@ public enum WorkspacePathRules {
         }
     }
 
+    /// Where `path` is once the item at `oldPath` is at `newPath`, or nil when that move
+    /// leaves it alone. Names compare as in `isPath`; what is below the item keeps its spelling.
+    public static func movedPath(
+        _ path: String, from oldPath: String, to newPath: String, caseInsensitive: Bool = false
+    ) -> String? {
+        guard isPath(path, coveredBy: [oldPath], caseInsensitive: caseInsensitive) else { return nil }
+        let below = normalizedComponents(path).dropFirst(normalizedComponents(oldPath).count)
+        return ([newPath] + below).joined(separator: "/")
+    }
+
     public static func topLevelPaths(_ paths: [String]) -> [String] {
         let sorted = Array(Set(paths)).sorted()
         var result: [String] = []

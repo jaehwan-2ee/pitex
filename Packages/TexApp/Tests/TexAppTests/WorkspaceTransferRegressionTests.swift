@@ -189,4 +189,32 @@ final class WorkspaceTransferRegressionTests: XCTestCase {
         XCTAssertFalse(WorkspacePathRules.isPath("", coveredBy: ["b"], caseInsensitive: true))
         XCTAssertFalse(WorkspacePathRules.isPath("b/foo.tex", coveredBy: [""], caseInsensitive: true))
     }
+
+    /// R20D-01: a document opened as `sec/a.tex` follows its folder, which is spelled `Sec` by now.
+    func testMovedPathComparesNamesAsTheVolumeDoes() {
+        func moved(_ path: String, _ from: String, _ to: String, caseInsensitive: Bool = true) -> String? {
+            WorkspacePathRules.movedPath(path, from: from, to: to, caseInsensitive: caseInsensitive)
+        }
+        XCTAssertEqual(moved("sec/a.tex", "Sec", "chapters"), "chapters/a.tex")
+        XCTAssertEqual(moved("sec/a.tex", "sec/A.tex", "sec/b.tex"), "sec/b.tex")
+        XCTAssertEqual(moved("sec/Sub/a.tex", "SEC", "other/Sec"), "other/Sec/Sub/a.tex")
+        // A rename that changes only the case, and one back to the name the document was opened with.
+        XCTAssertEqual(moved("sec/a.tex", "sec", "Sec"), "Sec/a.tex")
+        XCTAssertEqual(moved("sec/a.tex", "Sec", "sec"), "sec/a.tex")
+
+        // On a case-sensitive volume `sec` and `Sec` are two folders.
+        XCTAssertNil(moved("sec/a.tex", "Sec", "chapters", caseInsensitive: false))
+        XCTAssertEqual(moved("sec/a.tex", "sec", "chapters", caseInsensitive: false), "chapters/a.tex")
+
+        // Whole names only.
+        XCTAssertNil(moved("section/a.tex", "sec", "chapters"))
+        XCTAssertNil(moved("sec/a.tex.bak", "sec/a.tex", "sec/b.tex"))
+        XCTAssertNil(moved("other/sec/a.tex", "sec", "chapters"))
+
+        // Both Unicode forms are one name on every volume, and they differ in length.
+        for caseInsensitive in [true, false] {
+            XCTAssertEqual(moved("caf\u{E9}/a.tex", "cafe\u{301}", "bar", caseInsensitive: caseInsensitive), "bar/a.tex")
+            XCTAssertEqual(moved("cafe\u{301}/a.tex", "caf\u{E9}", "bar", caseInsensitive: caseInsensitive), "bar/a.tex")
+        }
+    }
 }
