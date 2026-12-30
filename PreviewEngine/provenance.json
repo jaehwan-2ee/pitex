@@ -1916,7 +1916,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/postscript.rs",
-   "sha256": "49f1fadc570bece9081b6a0d0e9a46c0557839f55a2dd0949a39a42d28851a1a"
+   "sha256": "a11d885fe28f1b16e192679bb87ab49baaeda42cb7306cf5d5af3e3b836cbb2b"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",

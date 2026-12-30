@@ -120,6 +120,42 @@ const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 /// What a page keeps of a figure that hit a limit. Every edit writes and packs it again.
 const MAX_PARTIAL: usize = 32 * 1024 * 1024;
 
+/// What the native stack keeps free for one more level and the deepest recursion
+/// that does not go through `nested`: 256 procedures inside each other.
+const STACK_RESERVE: usize = 1024 * 1024;
+/// Whether the stack of this thread nears its end. An unoptimized build needs some
+/// 80 KB for each level of a program, so counting the levels is not enough.
+fn stack_is_low() -> bool {
+    thread_local!(static FLOOR: usize = {
+        let (low, size) = stack_bounds();
+        low + STACK_RESERVE.min(size / 2)
+    });
+    let here = 0u8;
+    (&raw const here as usize) < FLOOR.with(|floor| *floor)
+}
+/// The lowest address and the size of this thread's stack; zeros when unknown.
+#[cfg(target_os = "macos")]
+fn stack_bounds() -> (usize, usize) {
+    let (top, size) = unsafe {
+        let thread = libc::pthread_self();
+        (libc::pthread_get_stackaddr_np(thread) as usize, libc::pthread_get_stacksize_np(thread))
+    };
+    (top.saturating_sub(size), size)
+}
+#[cfg(target_os = "linux")]
+fn stack_bounds() -> (usize, usize) {
+    let (mut low, mut size) = (std::ptr::null_mut(), 0);
+    unsafe {
+        let mut attributes = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attributes) != 0 {
+            return (0, 0);
+        }
+        libc::pthread_attr_getstack(&attributes, &mut low, &mut size);
+        libc::pthread_attr_destroy(&mut attributes);
+    }
+    (low as usize, size)
+}
+
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -1336,7 +1372,7 @@ impl Interpreter {
     /// All that can run itself again goes through here: the native stack is not endless.
     fn nested(&mut self, run: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         self.depth += 1;
-        let result = if self.depth > 256 { Err("limitcheck: recursion".into()) } else { run(self) };
+        let result = if self.depth > 256 || stack_is_low() { Err("limitcheck: recursion".into()) } else { run(self) };
         self.depth -= 1;
         result
     }
@@ -3041,10 +3077,28 @@ mod tests {
             // The encrypted program is `s //eexec`.
             "/s <D9D66F632CF8B8292A6A885B5145> def s eexec",
         ] {
-            // With the stack of a main thread; that of a test is smaller.
-            let thread = std::thread::Builder::new().stack_size(8 << 20);
-            let error = thread.spawn(|| error(program)).unwrap().join().unwrap();
-            assert!(error.contains("limitcheck: recursion"), "{program}: {error}");
+            // The stack of a main thread, and that of another one.
+            for size in [8 << 20, 2 << 20] {
+                let thread = std::thread::Builder::new().stack_size(size);
+                let error = thread.spawn(|| error(program)).unwrap().join().unwrap();
+                assert!(error.contains("limitcheck: recursion"), "{program}: {error}");
+            }
+        }
+    }
+    /// The work that recurses by itself must fit behind the last level, too.
+    #[test]
+    fn deep_work_at_the_recursion_limit_fits_the_stack() {
+        let (open, close) = ("{".repeat(255), "}".repeat(255));
+        for program in [
+            format!("/s {{({open}{close}) cvx exec pop s}} def s"),
+            format!("/s (({open}{close}) token pop bind pop pop s //exec) def s exec"),
+        ] {
+            for size in [8 << 20, 2 << 20] {
+                let program = program.clone();
+                let thread = std::thread::Builder::new().stack_size(size);
+                let error = thread.spawn(move || error(&program)).unwrap().join().unwrap();
+                assert!(error.contains("limitcheck: recursion"), "{error}");
+            }
         }
     }
     #[test]
@@ -3073,7 +3127,9 @@ mod tests {
             let result = i.special("PSfile=\"slow\"", at.0, at.1, |_| Some(program.as_bytes().to_vec()));
             (result.err(), i.take_partial(), start.elapsed())
         };
-        let program = "1 1 9000000 {pop} for 0 0 5 5 rectfill mystery";
+        // Longer than SLOW and much shorter than MAX_TIME, also without optimization.
+        let turns = if cfg!(debug_assertions) { 900_000 } else { 9_000_000 };
+        let program = &format!("1 1 {turns} {{pop}} for 0 0 5 5 rectfill mystery");
         let (error, first, time) = draw("", (1., 2.), program);
         assert!(error.unwrap().contains("mystery") && first.contains("1.000000 2.000000 m"), "{first}");
         // The next conversion has it at another place.
