@@ -4,7 +4,7 @@
 // implementations are vendored.
 use super::*;
 use std::{
-    ffi::{c_char, c_int, c_long, c_uint, c_void, CString},
+    ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString},
     rc::Rc,
 };
 #[repr(C)]
@@ -94,6 +94,7 @@ extern "C" {
     ) -> c_int;
     fn FT_Done_Face(face: *mut FaceHeader) -> c_int;
     fn FT_Get_Char_Index(face: *mut FaceHeader, code: usize) -> c_uint;
+    fn FT_Get_Postscript_Name(face: *mut FaceHeader) -> *const c_char;
     fn FT_Get_Name_Index(face: *mut FaceHeader, name: *const c_char) -> c_uint;
     fn FT_Get_Glyph_Name(face: *mut FaceHeader, glyph: c_uint, name: *mut c_char, size: c_uint) -> c_int;
     fn FT_Select_Charmap(face: *mut FaceHeader, encoding: c_uint) -> c_int;
@@ -179,40 +180,76 @@ impl Drop for Library {
         }
     }
 }
+/// The Unicode value of a glyph name, by the tables of the two standard encodings.
+/// shortcut: ASCII and Latin-1 names only; use a glyph list when a figure needs more.
+fn character(name: &str) -> Option<usize> {
+    let find = |table: super::Array| {
+        let position = table.borrow().iter().position(|v| v.name().is_ok_and(|n| n == name));
+        position
+    };
+    find(super::standard_encoding())
+        .filter(|c| *c < 127)
+        .or_else(|| find(super::iso_latin1_encoding()).filter(|c| *c < 127 || *c > 160))
+}
 pub struct Font {
     face: *mut FaceHeader,
     _library: Rc<Library>,
     _data: Vec<u8>,
+    /// Characters are Unicode, not the font's own encoding.
+    unicode: bool,
+    /// The one width of all characters, whatever font stands in for Courier.
+    width: Option<f64>,
     pub units: f64,
 }
 impl Font {
     pub fn new(data: Vec<u8>) -> Result<Self, String> {
+        Self::named(data, "")
+    }
+    /// The face of a collection (.ttc) that has this PostScript name, else the
+    /// first one.
+    pub fn named(data: Vec<u8>, name: &str) -> Result<Self, String> {
         unsafe {
             let mut library = std::ptr::null_mut();
             if FT_Init_FreeType(&mut library) != 0 {
                 return Err("FreeType initialization failed".into());
             }
             let library = Rc::new(Library(library));
-            let mut face = std::ptr::null_mut();
-            let error =
-                FT_New_Memory_Face(library.0, data.as_ptr(), data.len() as c_long, 0, &mut face);
-            if error != 0 {
-                return Err(format!(
-                    "PostScript font format unsupported (FreeType {error})"
-                ));
+            let open = |index| {
+                let mut face: *mut FaceHeader = std::ptr::null_mut();
+                let length = data.len() as c_long;
+                match FT_New_Memory_Face(library.0, data.as_ptr(), length, index, &mut face) {
+                    0 => Ok(face),
+                    error => Err(format!(
+                        "PostScript font format unsupported (FreeType {error})"
+                    )),
+                }
+            };
+            let named = |face| {
+                let found = FT_Get_Postscript_Name(face);
+                !found.is_null() && CStr::from_ptr(found).to_bytes() == name.as_bytes()
+            };
+            let mut face = open(0)?;
+            if (*face).num_faces > 1 && !named(face) {
+                for other in (1..(*face).num_faces.min(64)).filter_map(|i| open(i).ok()) {
+                    if named(other) {
+                        FT_Done_Face(std::mem::replace(&mut face, other));
+                        break;
+                    }
+                    FT_Done_Face(other);
+                }
             }
             // Type 1 strings address the font's encoding, not Unicode.
             // Explicit PostScript Encoding arrays still select glyph names.
             // OpenType fallback fonts retain their Unicode charmap when the
             // installed face does not provide an Adobe standard charmap.
             // Symbol and other pi fonts have an encoding of their own.
-            if FT_Select_Charmap(face, u32::from_be_bytes(*b"ADOB")) != 0 {
-                FT_Select_Charmap(face, u32::from_be_bytes(*b"ADBC"));
-            }
+            let unicode = [*b"ADOB", *b"ADBC"].iter().all(|map| FT_Select_Charmap(face, u32::from_be_bytes(*map)) != 0);
             Ok(Self {
                 face,
                 _library: library,
                 _data: data,
+                unicode,
+                width: name.starts_with("Courier").then(|| (*face).units as f64 * 0.6),
                 units: (*face).units.max(1) as f64,
             })
         }
@@ -252,8 +289,12 @@ impl Font {
     pub fn glyph(&self, code: u8, name: Option<&str>) -> Result<(f64, Vec<Command>), String> {
         let index = unsafe {
             if let Some(name) = name {
-                let name = CString::new(name).map_err(|_| "invalid glyph name")?;
-                FT_Get_Name_Index(self.face, name.as_ptr())
+                let c_name = CString::new(name).map_err(|_| "invalid glyph name")?;
+                match FT_Get_Name_Index(self.face, c_name.as_ptr()) {
+                    // A system font need not have glyph names.
+                    0 if self.unicode => character(name).map_or(0, |c| FT_Get_Char_Index(self.face, c)),
+                    index => index,
+                }
             } else {
                 FT_Get_Char_Index(self.face, code as usize)
             }
@@ -298,7 +339,7 @@ impl Font {
             if !c.path.is_empty() {
                 c.path.push(Command::Close)
             }
-            Ok((advance as f64, c.path))
+            Ok((self.width.unwrap_or(advance as f64), c.path))
         }
     }
 }
@@ -506,7 +547,7 @@ impl Interpreter {
             _ => {
                 let name = get(INSTALLED).or(get("FontName")).ok_or("invalidfont: name")?.name()?;
                 let name = self.resolve_font(&name)?;
-                Shapes::Named(self.fonts[&name].clone())
+                Shapes::Named(self.fonts.get(&name).ok_or("invalidfont: no outlines")?.clone())
             }
         };
         Ok(Face { dict, matrix, encoding, shapes })

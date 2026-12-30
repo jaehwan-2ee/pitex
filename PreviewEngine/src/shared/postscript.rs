@@ -346,6 +346,8 @@ struct Graphics {
     color_definition: Value,
     color_resource: String,
     color_values: Vec<f64>,
+    /// The page size that setpagedevice asked for.
+    page_size: Option<(f64, f64)>,
 }
 impl std::fmt::Debug for Graphics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -376,6 +378,7 @@ impl Default for Graphics {
             color_definition: Value::Array(vec![Value::Name("DeviceGray".into())].into()),
             color_resource: "/DeviceGray".into(),
             color_values: vec![0.],
+            page_size: None,
         }
     }
 }
@@ -390,6 +393,47 @@ impl Graphics {
             + self.clip_stack.iter().map(|c| clips(c)).sum::<usize>();
         std::mem::size_of::<Self>() + segments * std::mem::size_of::<Segment>() + self.dash.len() * 8
     }
+}
+/// The first box comment of a file. epstopdf, which pdfLaTeX runs, reads only
+/// %%BoundingBox.
+fn bounding_box(text: &str, epstopdf: bool) -> Vec<f64> {
+    // Files from older Mac programs end their lines with CR alone.
+    text.split(['\n', '\r'])
+        .filter_map(|l| {
+            l.strip_prefix("%%BoundingBox:")
+                .or_else(|| l.strip_prefix("%%HiResBoundingBox:").filter(|_| !epstopdf))
+        })
+        .filter_map(|l| {
+            l.split_whitespace()
+                .map(str::parse::<f64>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+        })
+        .find(|a| a.len() == 4)
+        .unwrap_or(vec![0., 0., 100., 100.])
+}
+/// The page size of an EPS file whose program calls setpagedevice, which wins
+/// over its %%BoundingBox when epstopdf converts the file. Both TeX, for the size
+/// of the figure, and the drawing take the box from here. The program runs only
+/// up to its first mark, without fonts, so the answer depends on nothing else.
+/// shortcut: a page size set after the first mark is ignored; run the whole
+/// program when a real file does that.
+pub fn eps_page_size(bytes: &[u8]) -> Option<(f64, f64)> {
+    // Without showpage the page ends after epstopdf's own grestore, which brings
+    // the first page size back.
+    let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
+    if !has(b"setpagedevice") || !has(b"showpage") {
+        return None;
+    }
+    let bbox = bounding_box(&String::from_utf8_lossy(bytes), true);
+    let mut probe = Interpreter::new();
+    // Steps only: with a time limit TeX and the drawing could find different sizes.
+    probe.budget = 2_000_000;
+    probe.probing = true;
+    probe.new_page = Some((Graphics::default(), (bbox[2] - bbox[0], bbox[3] - bbox[1])));
+    // An error ends the probe like a mark does; the drawing reports it.
+    let _ = probe.execute_loaded(bytes, &mut |_| None);
+    probe.graphics.page_size
 }
 fn transform(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
@@ -586,6 +630,11 @@ pub struct Interpreter {
     /// Outlines of the fonts that programs define, by the address of their glyphs.
     embedded: BTreeMap<usize, fonts::Embedded>,
     dvi_global: bool,
+    /// What setpagedevice starts a page with, and the size that the page has
+    /// before; None where the operator has no effect.
+    new_page: Option<(Graphics, (f64, f64))>,
+    /// Stop at the first mark: only the page size is wanted.
+    probing: bool,
     current_file: Option<File>,
     shadings: Vec<shading::Shading>,
     vm: vm::Vm,
@@ -626,6 +675,8 @@ impl Interpreter {
             fonts: BTreeMap::new(),
             embedded: BTreeMap::new(),
             dvi_global: false,
+            new_page: None,
+            probing: false,
             current_file: None,
             shadings: Vec::new(),
             vm: vm::Vm::default(),
@@ -790,6 +841,7 @@ impl Interpreter {
             self.dicts.truncate(prior_dicts);
             self.stack.truncate(prior_stack);
         }
+        self.new_page = None;
         if let Err(e) = result {
             // What was drawn so far stays in `output`; see `take_partial`.
             self.stack.truncate(prior_stack);
@@ -828,26 +880,16 @@ impl Interpreter {
                 }
             }
         }
-        // Files from older Mac programs end their lines with CR alone.
-        let bbox = text
-            .split(['\n', '\r'])
-            .filter_map(|l| {
-                l.strip_prefix("%%HiResBoundingBox:")
-                    .or_else(|| l.strip_prefix("%%BoundingBox:"))
-            })
-            .filter_map(|l| {
-                l.split_whitespace()
-                    .map(str::parse::<f64>)
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()
-            })
-            .find(|a| a.len() == 4)
-            .unwrap_or(vec![0., 0., 100., 100.]);
+        let epstopdf = args.split_whitespace().any(|w| w == "epstopdf");
+        let mut bbox = bounding_box(&text, epstopdf);
+        if let Some((width, height)) = epstopdf.then(|| eps_page_size(&bytes)).flatten() {
+            bbox = vec![0., 0., width, height];
+        }
         // Like xdvipdfmx, which converts with Ghostscript's -dEPSCrop, the
         // given box is relative to the lower left of the file's BoundingBox.
         // Ghostscript does not see a box at the end of the file; epstopdf, which
         // pdfLaTeX runs (its specials say so), does.
-        let at_end = !args.split_whitespace().any(|w| w == "epstopdf")
+        let at_end = !epstopdf
             && text
                 .split(['\n', '\r'])
                 .find_map(|l| l.strip_prefix("%%BoundingBox:"))
@@ -920,6 +962,13 @@ impl Interpreter {
             corners: [(l, b), (r, b), (r, t), (l, t)].map(|(x, y)| transform(m, x, y)),
             unit: 1. / EPS_PIXELS,
         };
+        if epstopdf {
+            // A new page has its origin where the box has its lower left corner.
+            let mut page = self.graphics.clone();
+            page.matrix = multiply(m, [1., 0., 0., 1., left, bottom]);
+            page.start = None;
+            self.new_page = Some((page, (bbox[2] - bbox[0], bbox[3] - bbox[1])));
+        }
         // Each figure is a job of its own: neither its definitions nor an
         // unmatched save or grestore reaches the text and the next figure.
         let job = self.vm.save(&self.graphics, &self.saved, true);
@@ -1046,15 +1095,47 @@ impl Interpreter {
                 data = load(&format!("{name}.{ext}"));
             }
         }
+        if let (None, Some(urw)) = (&data, aliases.last()) {
+            // Ghostscript always has the standard fonts, TeX does not: look where
+            // Linux and macOS keep theirs, then take the clones and the Latin
+            // Modern of a small TeX Live. All but the last have the same widths.
+            let base = name.split('-').next().unwrap_or(name);
+            let (gyre, modern) = match name {
+                "Times-Roman" => ("qtmr", "lmroman10-regular"),
+                "Times-Bold" => ("qtmb", "lmroman10-bold"),
+                "Times-Italic" => ("qtmri", "lmroman10-italic"),
+                "Times-BoldItalic" => ("qtmbi", "lmroman10-bolditalic"),
+                "Helvetica" => ("qhvr", "lmsans10-regular"),
+                "Helvetica-Bold" => ("qhvb", "lmsans10-bold"),
+                "Helvetica-Oblique" => ("qhvri", "lmsans10-oblique"),
+                "Helvetica-BoldOblique" => ("qhvbi", "lmsans10-boldoblique"),
+                "Courier" => ("qcrr", "lmmono10-regular"),
+                "Courier-Bold" => ("qcrb", "lmmonolt10-bold"),
+                "Courier-Oblique" => ("qcrri", "lmmonolt10-oblique"),
+                "Courier-BoldOblique" => ("qcrbi", "lmmonolt10-boldoblique"),
+                _ => return Ok(false),
+            };
+            data = [
+                format!("/usr/share/fonts/opentype/urw-base35/{urw}"),
+                format!("/usr/share/fonts/urw-base35/{urw}"),
+                format!("/usr/share/fonts/gsfonts/{urw}"),
+                format!("/System/Library/Fonts/{base}.ttc"),
+                format!("{gyre}.pfb"),
+                format!("{modern}.otf"),
+            ]
+            .iter()
+            .find_map(|file| load(file));
+        }
         if let Some(data) = data {
-            self.fonts.insert(name.into(), Rc::new(fonts::Font::new(data)?));
+            self.fonts.insert(name.into(), Rc::new(fonts::Font::named(data, name)?));
             Ok(true)
         } else {
             Ok(false)
         }
     }
     fn resolve_font(&mut self, name: &str) -> Result<String, String> {
-        if self.load_font_by_name(name)? {
+        // Text ends a probe, and no font is needed until then.
+        if self.probing || self.load_font_by_name(name)? {
             return Ok(name.into());
         }
         // Per Adobe PLRM §5.1 / Ghostscript, substitute Courier when an unknown font is requested.
@@ -1081,6 +1162,9 @@ impl Interpreter {
     fn tick(&mut self) -> Result<(), String> {
         if self.budget == 0 {
             return self.fatal("execution budget");
+        }
+        if self.probing && !self.output.is_empty() {
+            return self.fatal("page size found");
         }
         self.budget -= 1;
         if self.stack.len() > MAX_STACK {
@@ -1501,9 +1585,10 @@ impl Interpreter {
                     }
                 }
                 let resolved = self.resolve_font(&name)?;
-                let font = self.fonts[&resolved].clone();
-                let units = font.units;
-                let mut dict = font.entries();
+                // A probe for the page size has no fonts.
+                let font = self.fonts.get(&resolved).cloned();
+                let units = font.as_ref().map_or(1000., |font| font.units);
+                let mut dict = font.map_or_else(BTreeMap::new, |font| font.entries());
                 dict.insert(fonts::INSTALLED.into(), Value::Name(resolved.as_str().into()));
                 dict.insert("FontName".into(), Value::Name(resolved.as_str().into()));
                 dict.insert("FontType".into(), Value::Number(1.));
@@ -2623,16 +2708,45 @@ impl Interpreter {
             "print" => {
                 self.pop()?;
             }
+            "showpage" if self.probing => self.output.push('\n'),
             "flush" | "flushpage" | "showpage" | "copypage" => {}
             "erasepage" => self.output.clear(),
             "setpagedevice" => {
-                self.pop()?;
+                let request = self.pop()?;
+                if let Some((page, _)) = &self.new_page {
+                    let Value::Dict(request) = request else {
+                        return Err("typecheck: setpagedevice".into());
+                    };
+                    let mut page_size = self.graphics.page_size;
+                    if let Some(size) = request.borrow().get("PageSize") {
+                        let (Value::Array(size) | Value::Proc(size)) = size else {
+                            return Err("typecheck: PageSize".into());
+                        };
+                        page_size = match &size.borrow()[..] {
+                            // TeX has no larger lengths.
+                            [Value::Number(w), Value::Number(h)]
+                                if [w, h].iter().all(|n| **n > 0. && **n < 16_000.) =>
+                            {
+                                Some((*w, *h))
+                            }
+                            _ => return Err("rangecheck: PageSize".into()),
+                        };
+                    }
+                    self.graphics = Graphics {
+                        page_size,
+                        font: self.graphics.font.take(),
+                        ..page.clone()
+                    };
+                    self.page.matrix = self.graphics.matrix;
+                }
             }
             "currentpagedevice" => {
-                let pair = |a: f64, b: f64| Value::Array(vec![Value::Number(a), Value::Number(b)].into());
+                let pair = |(a, b): (f64, f64)| Value::Array(vec![Value::Number(a), Value::Number(b)].into());
+                let size = self.new_page.as_ref().map_or((612., 792.), |(_, size)| *size);
                 self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([
-                    ("PageSize".into(), pair(612., 792.)),
-                    ("HWResolution".into(), pair(720., 720.)),
+                    ("PageSize".into(), pair(self.graphics.page_size.unwrap_or(size))),
+                    ("HWResolution".into(), pair((720., 720.))),
+                    ("ImagingBBox".into(), Value::Null),
                 ])))));
             }
             "token" => {
@@ -2766,6 +2880,149 @@ mod tests {
         let eps = b"%!PS-Adobe-3.0 EPSF-3.0\r%%BoundingBox: 50 40 410 302\r%%EndComments\r50 40 180 262 rectfill\r";
         let p = i.special("PSfile=\"g.eps\"", 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
         assert!(p.contains("10.000000 20.000000 m"), "{p}");
+    }
+    /// The sizes are those of the PDF that epstopdf (Ghostscript 10.02) writes.
+    #[test]
+    fn epstopdf_page_size_is_the_one_the_program_sets_before_it_draws() {
+        let page = "<< /PageSize [400 200] /ImagingBBox null >> setpagedevice";
+        let changed = "<< /PageSize [400 200] >> { /v exch def /k exch def \
+            currentpagedevice k known { currentpagedevice k get 0 get v 0 get ne \
+            { << k v >> setpagedevice } if } if } forall";
+        let set = Some((400., 200.));
+        for (program, size) in [
+            (page.into(), set),
+            (format!("/s {{ {page} }} def s"), set),
+            (format!("10 20 translate 2 2 scale {page}"), set),
+            (format!("{{ {page} }} stopped pop"), set),
+            (format!("<< /PageSize [30 40] >> setpagedevice {page}"), set),
+            (format!("/F /Helvetica findfont 9 scalefont def {page}"), set),
+            (changed.into(), set),
+            (changed.replace("400 200", "360 262"), None),
+            (format!("/s {{ {page} }} def"), None),
+            (format!("false {{ {page} }} if"), None),
+            (format!("% {page}"), None),
+            (format!("save {page} restore"), None),
+            ("<< /Policies << /PageSize 3 >> >> setpagedevice".into(), None),
+            ("<< /PageSize [0 200] >> setpagedevice".into(), None),
+            ("<< /PageSize [1e300 200] >> setpagedevice".into(), None),
+            ("<< /PageSize [400] >> setpagedevice".into(), None),
+            ("<< /PageSize null >> setpagedevice".into(), None),
+            ("setpagedevice".into(), None),
+            (format!("{{}} loop {page}"), None),
+        ] {
+            let eps = format!("%!PS-Adobe-3.0\n%%BoundingBox: 50 40 410 302\n{program}\n0 0 5 5 rectfill showpage\n");
+            assert_eq!(eps_page_size(eps.as_bytes()), size, "{program}");
+        }
+        // Only the first page is included, and only showpage ends a page in time.
+        for program in [format!("showpage {page}"), format!("{page} 0 0 5 5 rectfill")] {
+            let eps = format!("%!PS\n%%BoundingBox: 0 0 9 9\n{program}\n");
+            assert_eq!(eps_page_size(eps.as_bytes()), None, "{program}");
+        }
+    }
+    #[test]
+    fn epstopdf_draws_on_the_page_that_the_program_sets() {
+        let draw = |setup: &str, args: &str| {
+            let eps = format!("%!PS-Adobe-3.0\n%%HiResBoundingBox: 50.4 40.4 409.6 301.6\n%%BoundingBox: 50 40 410 302\n{setup}\n85 65 20 50 rectfill showpage\n");
+            Interpreter::new()
+                .special(&format!("PSfile=\"g.eps\" {args}"), 10., 20., |_| Some(eps.clone().into_bytes()))
+                .unwrap()
+                .unwrap()
+        };
+        let page = "3 setlinewidth 5 7 translate 2 2 scale 0 0 1 1 rectclip << /PageSize [400 200] >> setpagedevice";
+        let clipped = |w: f64, h: f64| {
+            format!("10.000000 20.000000 m\n{0:.6} 20.000000 l\n{0:.6} {1:.6} l\n10.000000 {1:.6} l\nh\nW n\n0 g 0 G\n1.000000 w\n", 10. + w, 20. + h)
+        };
+        // The clip is the whole page and the program's own set-up is gone.
+        let drawn = draw(page, "clip epstopdf");
+        assert_eq!(drawn.matches("W n").count(), 1, "{drawn}");
+        assert!(drawn.contains(&clipped(400., 200.)), "{drawn}");
+        assert!(drawn.contains("95.000000 85.000000 m"), "{drawn}");
+        // Without a page size the box stays, but the origin moves all the same.
+        let drawn = draw("<< /Policies << /PageSize 3 >> >> setpagedevice", "clip epstopdf");
+        assert!(drawn.contains(&clipped(360., 262.)), "{drawn}");
+        assert!(drawn.contains("95.000000 85.000000 m"), "{drawn}");
+        let drawn = draw("", "clip epstopdf");
+        assert!(drawn.contains(&clipped(360., 262.)), "{drawn}");
+        assert!(drawn.contains("45.000000 45.000000 m"), "{drawn}");
+        // What an earlier figure defines does not count.
+        let mut i = Interpreter::new();
+        let drawn = ["userdict /setpagedevice /pop load put", "<< /PageSize [400 200] >> setpagedevice"].map(|setup| {
+            let eps = format!("%!PS-Adobe-3.0\n%%BoundingBox: 50 40 410 302\n{setup}\n85 65 20 50 rectfill showpage\n");
+            i.special("PSfile=\"g.eps\" clip epstopdf", 10., 20., |_| Some(eps.clone().into_bytes())).unwrap().unwrap()
+        });
+        assert!(drawn[0].contains("45.000000 45.000000 m"), "{}", drawn[0]);
+        assert!(drawn[1].contains("95.000000 85.000000 m"), "{}", drawn[1]);
+        // xdvipdfmx crops to the box comment.
+        assert_eq!(draw("<< /PageSize [400 200] >> setpagedevice", "clip"), draw("", "clip"));
+    }
+    /// One TrueType collection: a face per name, with no glyph names and with one
+    /// glyph for "A", a square whose side is 100 times the number of the face.
+    fn collection(names: &[&str]) -> Vec<u8> {
+        let words = |v: &[i32]| v.iter().flat_map(|n| (*n as u16).to_be_bytes()).collect::<Vec<u8>>();
+        let longs = |v: &[u32]| v.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+        let mut out = [b"ttcf".to_vec(), longs(&[0x10000, names.len() as u32]), vec![0; 4 * names.len()]].concat();
+        for (face, name) in names.iter().enumerate() {
+            let side = 100 * (face as i32 + 1);
+            let glyph = [words(&[1, 0, 0, side, side, 3, 0]), vec![1; 4], words(&[0, side, 0, -side, 0, 0, side, 0])].concat();
+            let tables = [
+                (b"cmap", [words(&[0, 1, 3, 10]), longs(&[12]), words(&[12, 0]), longs(&[28, 0, 1, 65, 65, 1])].concat()),
+                (b"glyf", glyph.clone()),
+                (b"head", [longs(&[0x10000, 0x10000, 0, 0x5F0F3CF5]), words(&[0, 1000]), vec![0; 16], words(&[0, 0, side, side, 0, 8, 2, 1, 0])].concat()),
+                (b"hhea", [longs(&[0x10000]), words(&[800, -200, 0, 500, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, 2])].concat()),
+                (b"hmtx", words(&[500, 0, 500, 0])),
+                (b"loca", longs(&[0, 0, glyph.len() as u32])),
+                (b"maxp", [longs(&[0x10000]), words(&[2, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])].concat()),
+                (b"name", [words(&[0, 1, 18, 1, 0, 0, 6, name.len() as i32, 0]), name.as_bytes().to_vec()].concat()),
+                (b"post", [longs(&[0x30000]), vec![0; 28]].concat()),
+            ];
+            let start = out.len() as u32;
+            out[12 + 4 * face..][..4].copy_from_slice(&start.to_be_bytes());
+            out.extend([longs(&[0x10000]), words(&[tables.len() as i32, 0, 0, 0])].concat());
+            let mut offset = out.len() + 16 * tables.len();
+            for (tag, data) in &tables {
+                out.extend_from_slice(*tag);
+                out.extend(longs(&[0, offset as u32, data.len() as u32]));
+                offset += data.len().next_multiple_of(4);
+            }
+            for (_, mut data) in tables {
+                data.resize(data.len().next_multiple_of(4), 0);
+                out.extend(data);
+            }
+        }
+        out
+    }
+    #[test]
+    fn standard_fonts_fall_back_to_the_system_collections() {
+        let show = |font: &str, files: &[(&str, &[&str])]| {
+            let program = format!("pst: 0 0 moveto /{font} findfont 1000 scalefont setfont (A) show currentpoint pop 0 0 5 5 rectfill 1 1 moveto 0 rlineto stroke");
+            Interpreter::new().special(&program, 0., 0., |file| {
+                files.iter().find(|(name, _)| *name == file).map(|(_, faces)| collection(faces))
+            })
+        };
+        let helvetica = ("/System/Library/Fonts/Helvetica.ttc", &["Helvetica", "Helvetica-Bold", "Helvetica-Oblique"][..]);
+        let courier = ("/System/Library/Fonts/Courier.ttc", &["Courier", "Courier-Bold"][..]);
+        for (font, files, side, width) in [
+            ("Helvetica", vec![helvetica], 100, 500),
+            ("Helvetica-Bold", vec![helvetica], 200, 500),
+            ("Helvetica-Oblique", vec![helvetica, courier], 300, 500),
+            ("Helvetica-BoldOblique", vec![helvetica], 100, 500), // no such face: the first
+            ("Courier-Bold", vec![helvetica, courier], 200, 600),
+            ("Unknown", vec![helvetica, courier], 100, 600),
+            // What TeX and Ghostscript have comes first.
+            ("Helvetica", vec![helvetica, ("uhvr8a.pfb", &["x", "Helvetica"])], 200, 500),
+            ("Helvetica", vec![helvetica, ("/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf", &["x", "Helvetica"])], 200, 500),
+            // A small TeX Live only; Courier keeps its width.
+            ("Helvetica-Bold", vec![("lmsans10-bold.otf", &["LMSans10-Bold"])], 100, 500),
+            ("Courier-Oblique", vec![("lmmonolt10-oblique.otf", &["LMMonoLt10-Oblique"])], 100, 600),
+            ("Times-Italic", vec![("qtmri.pfb", &["TeXGyreTermes-Italic"])], 100, 500),
+        ] {
+            let drawn = show(font, &files).unwrap().unwrap();
+            assert!(drawn.contains(&format!("{side}.000000 {side}.000000 l")), "{font}: {drawn}");
+            assert!(drawn.contains(&format!("{}.000000 1.000000 l", width + 1)), "{font}: {drawn}");
+        }
+        for font in ["Helvetica", "Symbol"] {
+            assert!(show(font, &[]).unwrap_err().contains("invalidfont"), "{font}");
+        }
     }
     #[test]
     fn bounded_execution() {
