@@ -6608,7 +6608,16 @@ final class WorkspaceModel: ObservableObject {
                 case .absent: notes.append(String(localized: "submission.recorder_absent"))
                 case .used: break
                 }
+                // R20D-15: the reader may not expect any comment in the archive.
+                if report.text.keptComments > 0 {
+                    notes.append(String(format: String(localized: "submission.comments_kept"), String(report.text.keptComments)))
+                }
                 alert.alertStyle = notes.isEmpty ? .informational : .warning
+                // R20D-04: what the paper does not print stayed out.
+                if report.text.cutAfterEnd { notes.append(String(localized: "submission.text_after_end")) }
+                if report.text.emptiedBlocks > 0 {
+                    notes.append(String(format: String(localized: "submission.hidden_blocks"), String(report.text.emptiedBlocks)))
+                }
                 if !notes.isEmpty { alert.informativeText = notes.joined(separator: "\n\n") }
                 alert.runModal()
             } catch {

@@ -960,6 +960,9 @@
 "submission.unreadable_input" = "%@ could not be read. Check that it still exists, then export again.";
 "submission.recorder_stale" = "A source changed after the last build, so the bundle holds only the files the sources name. Build the project, then export again to include every file the build reads.";
 "submission.recorder_absent" = "No file list from a build (.fls) was found, so the bundle holds only the files the sources name. Build the project, then export again to include every file the build reads.";
+"submission.comments_kept" = "Comments still in the .tex files of the bundle: %@. Removing them could change the paper, so read them before you submit.";
+"submission.text_after_end" = "The text after \\end{document} was left out of the bundle.";
+"submission.hidden_blocks" = "Blocks between \\iffalse and \\fi whose text was left out of the bundle: %@";
 "submission.unsaved_title" = "Save changes before exporting?";
 "submission.unsaved_detail" = "Some open documents have unsaved edits. Save them so the submission bundle includes your latest changes.";
 "submission.save_and_export" = "Save and Export";

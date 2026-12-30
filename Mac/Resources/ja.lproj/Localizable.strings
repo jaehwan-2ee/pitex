@@ -961,6 +961,9 @@
 "submission.unreadable_input" = "%@ を読み込めませんでした。ファイルがまだあることを確認してから、もう一度書き出してください。";
 "submission.recorder_stale" = "前回のビルドの後にソースが変更されたため、バンドルにはソースに書かれたファイルだけが入っています。ビルドが読むファイルをすべて入れるには、プロジェクトをビルドしてからもう一度書き出してください。";
 "submission.recorder_absent" = "ビルドのファイル一覧（.fls）が見つからないため、バンドルにはソースに書かれたファイルだけが入っています。ビルドが読むファイルをすべて入れるには、プロジェクトをビルドしてからもう一度書き出してください。";
+"submission.comments_kept" = "バンドルの .tex ファイルに残っているコメント: %@件。削除すると論文が変わる可能性があるため、そのままにしました。提出する前に内容を確認してください。";
+"submission.text_after_end" = "\\end{document} より後のテキストはバンドルに含めていません。";
+"submission.hidden_blocks" = "\\iffalse と \\fi の間のテキストをバンドルから除いた箇所: %@";
 "submission.unsaved_title" = "書き出す前に変更を保存しますか？";
 "submission.unsaved_detail" = "未保存の編集があるドキュメントが開いています。最新の変更を提出バンドルに含めるために保存してください。";
 "submission.save_and_export" = "保存して書き出す";

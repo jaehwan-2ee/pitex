@@ -2313,4 +2313,131 @@ final class SubmissionBundleTests: XCTestCase {
             )
         }
     }
+
+    // MARK: - Round-20 fixes
+
+    /// The bundle of the `files` as `name: text`, and what `changed` told.
+    private func bundle(_ files: [(String, String)], listings: [String] = [], in given: URL? = nil) throws -> (texts: [String: String], changes: SubmissionBundle.TextChanges) {
+        let root = try given ?? project(files)
+        var changes = SubmissionBundle.TextChanges()
+        let list = try SubmissionBundle.bundleEntries(
+            root: root, main: root.appendingPathComponent("main.tex"), files: files.map { root.appendingPathComponent($0.0) },
+            flattened: nil, bbl: nil, listings: listings.map { root.appendingPathComponent($0) }, changed: { changes = $0 }
+        )
+        return (Dictionary(uniqueKeysWithValues: list.map {
+            ($0.path, String(decoding: bytes($0.content), as: UTF8.self))
+        }), changes)
+    }
+
+    /// R20D-04: what stands behind the `\end{document}` that ends the paper stays out, and nothing else.
+    func testNoTextBehindTheEndOfThePaperShips() throws {
+        let head = "\\documentclass{article}\n\\begin{document}\nText.\n"
+        let end = "\\end{document}"
+        for (source, shipped, told) in [
+            (head + end + "\nReply to the referees\n", head + end + "\n", true),
+            (head + end + " % note\r\n\\section{Old}\r\n", head + end + "\r\n", true),
+            (head + "\\begin{verbatim}\n" + end + "\n\\end{verbatim}\n" + end + "\n\\input{old}\n", head + "\\begin{verbatim}\n" + end + "\n\\end{verbatim}\n" + end + "\n", true),
+            // Nothing but comments behind it: they go as every comment does.
+            (head + end + "\n% Local Variables:\n", head + end + "\n", false),
+            (head + end + "\n", head + end + "\n", false),
+            (head + end, head + end, false),
+            // These do not end the paper.
+            (head + "\\verb|" + end + "|\nMore.\n", nil, false),
+            (head + "\\newcommand{\\stop}{\n" + end + "\n}\nMore.\n", nil, false),
+            (head + "\\ifdraft\n" + end + "\n\\fi\nMore.\n" + end + "\n", nil, false),
+            (head + "\\begin{sample}\n" + end + "\n\\end{sample}\nMore.\n", nil, false),
+        ] as [(String, String?, Bool)] {
+            let result = try bundle([("main.tex", source), ("ch.tex", head + end + "\nA chapter goes on\n")])
+            XCTAssertEqual(result.texts["main.tex"], shipped ?? source, source)
+            XCTAssertEqual(result.changes.cutAfterEnd, told, source)
+            XCTAssertEqual(result.texts["ch.tex"], head + end + "\nA chapter goes on\n")
+        }
+        // A paper that prints its own source, and one whose `%` may print.
+        let own = head + "\\lstinputlisting{main.tex}\n" + end + "\nBehind % note\n"
+        XCTAssertEqual(try bundle([("main.tex", own)], listings: ["main.tex"]).texts["main.tex"], own)
+        let percent = head + "{\\catcode`\\%=12 50% kept\n}\n" + end + "\n"
+        XCTAssertEqual(try bundle([("main.tex", percent + "Behind\n")]).texts["main.tex"], percent)
+    }
+
+    /// R20D-04: `\iffalse … \fi` ships without its text, so TeX reads what it read before,
+    /// and stays as written where its end is in doubt.
+    func testNoTextThatIffalseHidesShips() throws {
+        let cases: [(source: String, shipped: String?)] = [
+            ("a \\iffalse old claim \\fi b\n", "a \\iffalse\\fi b\n"),
+            ("a\\iffalse old\\fi{}b\n", "a\\iffalse\\fi{}b\n"),
+            ("a\n\\iffalse\n\nold % \\fi\n\n\\fi\nb\n", "a\n\\iffalse\\fi\nb\n"),
+            ("\\iffalse old \\else live \\fi b\n", "\\iffalse\\else live \\fi b\n"),
+            ("\\footnote{a\\iffalse {\\bf old} $x \\iff y$ \\{ \\fi}\n", "\\footnote{a\\iffalse\\fi}\n"),
+            ("\\iffalse one \\fi \\iffalse two \\fi\n", "\\iffalse\\fi \\iffalse\\fi\n"),
+            ("\\verb|\\iffalse| shown \\verb|\\fi| \\iffalse old \\fi\n", "\\verb|\\iffalse| shown \\verb|\\fi| \\iffalse\\fi\n"),
+            ("\\iffalse \\ifnum1=1 a \\else b \\fi c \\fi\n", nil),
+            ("\\iffalse \\csname fi\\endcsname c \\fi\n", nil),
+            ("{\\iffalse{\\fi a}\n", nil),
+            ("\\expandafter\\iffalse a\\fi b\n", nil),
+            ("\\iffalse\n\\begin{verbatim}\n\\fi\n\\end{verbatim}\n\\fi\n", nil),
+            ("\\begin{verbatim}\n\\iffalse shown \\fi\n\\end{verbatim}\n", nil),
+            ("\\begin{code}\n\\iffalse shown \\fi\n\\end{code}\n", nil),
+            ("\\newcommand{\\hide}{\\iffalse}\\newcommand{\\shown}{\\fi}\n\\hide a \\fi b\n", nil),
+            ("\\newif\\ifdraft\\let\\ifpaper\\iffalse \\ifpaper a \\fi\\ifdraft b \\fi\n", nil),
+            ("\\makeatletter\\iffalse@x a \\fi b\\fi@x\\makeatother\n", nil),
+            ("\\iffalse never closed\n", nil),
+        ]
+        for (source, shipped) in cases {
+            for file in ["main.tex", "ch.tex"] {
+                let other = file == "main.tex" ? "ch.tex" : "main.tex"
+                let result = try bundle([(file, source), (other, "Text\n"), ("defs.sty", "\\lstnewenvironment{code}{}{}\n")])
+                XCTAssertEqual(result.texts[file], SubmissionBundle.stripComments(shipped ?? source, verbatimEnvironments: ["code"]), source)
+                XCTAssertEqual(result.changes.emptiedBlocks > 0, shipped != nil, source)
+            }
+        }
+        XCTAssertEqual(try bundle([("main.tex", cases[5].source), ("ch.tex", cases[0].source)]).changes.emptiedBlocks, 3)
+    }
+
+    /// R20D-04: the flattener gets the same text, so an input that only hidden text
+    /// names is no part of the paper, and the report counts the same.
+    func testAFlattenedPaperHoldsNoUnreadText() throws {
+        let files = [("main.tex", "\\begin{document}\n\\input{ch}\n\\end{document}\nBehind\n"),
+                     ("ch.tex", "A \\iffalse \\input{old} hidden \\fi b\n"), ("old.tex", "Old\n")]
+        let root = try project(files)
+        let main = root.appendingPathComponent("main.tex"), urls = files.map { root.appendingPathComponent($0.0) }
+        let flattened = try XCTUnwrap(SubmissionBundle.flatten(
+            root: root, main: main, files: urls, bbl: nil, path: try fakeLatexpand("/usr/bin/sed 's/\\\\input{ch}/Ch/' main.tex; /bin/cat ch.tex", in: root)
+        ))
+        XCTAssertFalse(flattened.contains("Behind") || flattened.contains("hidden"), flattened)
+        var changes = SubmissionBundle.TextChanges()
+        let result = entries(try SubmissionBundle.bundleEntries(
+            root: root, main: main, files: urls, flattened: flattened, bbl: nil, changed: { changes = $0 }))
+        XCTAssertEqual(result.keys.sorted(), ["main.tex", "old.tex"], "only `ch` is in the flattened text")
+        XCTAssertTrue(changes.cutAfterEnd)
+        XCTAssertEqual(changes.emptiedBlocks, 1)
+        XCTAssertEqual(changes.keptComments, 0)
+    }
+
+    /// R20D-15: comments in front of the place where the main file itself gives `%` a new
+    /// meaning go; behind it, and wherever a macro or another file does it, they stay and count.
+    func testCommentsBeforeAPercentChangeGoAndTheOthersCount() throws {
+        let change = "\\catcode`\\%=12 50% kept\n\\catcode`\\%=14\n"
+        let before = "% private\n\\iffalse old \\fi Text % note\n", stripped = "\\iffalse\\fi Text %\n"
+        let result = try bundle([("main.tex", before + change + "More % last\n%\n"), ("ch.tex", "Ch % one\n% two\n")])
+        XCTAssertEqual(result.texts, ["main.tex": stripped + change + "More % last\n%\n", "ch.tex": "Ch % one\n% two\n"])
+        // Read as a comment, the printed `% kept` counts too.
+        XCTAssertEqual(result.changes.keptComments, 4)
+        XCTAssertEqual(try bundle([("main.tex", before + "\\MakeShortVerb{\\|} |50 % x|\n")]).texts["main.tex"], stripped + "\\MakeShortVerb{\\|} |50 % x|\n")
+
+        let macro = "\\newcommand{\\pc}{\\catcode`\\%=12\\relax}\n"
+        for files in [
+            [("main.tex", before + macro + "More % last\n")],
+            [("main.tex", before + "{\\catcode`\\%=12 50% kept}\n")],
+            [("main.tex", before + "\\NewDocumentCommand{\\x}\n  % a listing\n  {v}{}\n\\x|50 % kept|\n" + change)],
+            [("main.tex", before + "\\input{setup}\n" + change), ("setup.tex", change)],
+            [("main.tex", before + "\\usepackage{setup}\n" + change), ("setup.sty", macro)],
+        ] {
+            let kept = try bundle(files)
+            XCTAssertEqual(kept.texts, Dictionary(uniqueKeysWithValues: files), files[0].1)
+            XCTAssertGreaterThanOrEqual(kept.changes.keptComments, 3, files[0].1)
+        }
+        // Behind the end of the paper nothing changes a meaning.
+        XCTAssertEqual(try bundle([("main.tex", "\\begin{document}\nA % note\n\\end{document}\n" + change)]).texts["main.tex"],
+                       "\\begin{document}\nA %\n\\end{document}\n")
+    }
 }
