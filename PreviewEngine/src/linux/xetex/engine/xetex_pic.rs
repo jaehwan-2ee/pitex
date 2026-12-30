@@ -568,6 +568,12 @@ unsafe extern "C" fn transform_concat(
     r.y = (*t1).x * (*t2).b + (*t1).y * (*t2).d + 1.0f64 * (*t2).y;
     *t1 = r;
 }
+/// The shift in bp that puts a picture's corner, `min` pt, at the reference point.
+/// XeTeX cuts `min` to whole points first; pdfTeX does not.
+fn picture_origin(min: ::core::ffi::c_double, pdftex: bool) -> ::core::ffi::c_double {
+    let min = if pdftex { min } else { min.trunc() };
+    -min * 72.0f64 / 72.27f64
+}
 #[no_mangle]
 pub unsafe extern "C" fn load_picture(mut is_pdf: bool) {
     let mut pic_path: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<
@@ -1017,8 +1023,8 @@ pub unsafe extern "C" fn load_picture(mut is_pdf: bool) {
     }
     make_translation(
         &raw mut t2,
-        (-(xmin as int32_t) * 72 as int32_t) as ::core::ffi::c_double / 72.27f64,
-        (-(ymin as int32_t) * 72 as int32_t) as ::core::ffi::c_double / 72.27f64,
+        picture_origin(xmin, crate::xetex_main_main::byte_characters),
+        picture_origin(ymin, crate::xetex_main_main::byte_characters),
     );
     transform_concat(&raw mut t, &raw mut t2);
     if result == 0 as int32_t {
@@ -1097,3 +1103,19 @@ pub const true_0: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
 pub const false_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
 pub const PIC_NODE: ::core::ffi::c_int = 43 as ::core::ffi::c_int;
 pub const PDF_NODE: ::core::ffi::c_int = 44 as ::core::ffi::c_int;
+
+#[cfg(test)]
+mod picture_origin_tests {
+    use super::picture_origin;
+
+    #[test]
+    fn pdftex_puts_the_exact_corner_at_the_reference_point() {
+        for corner in [255.0, 0.7, -30.6, 1.0, 0.0] {
+            let points = corner * 72.27 / 72.0;
+            assert!((picture_origin(points, true) + corner).abs() < 1e-9, "{corner}");
+        }
+        // XeTeX cuts 255.956 pt to 255 pt, and -30.715 pt to -30 pt.
+        assert!((picture_origin(255.0 * 72.27 / 72.0, false) + 255.0 * 72.0 / 72.27).abs() < 1e-9);
+        assert!((picture_origin(-30.6 * 72.27 / 72.0, false) - 30.0 * 72.0 / 72.27).abs() < 1e-9);
+    }
+}

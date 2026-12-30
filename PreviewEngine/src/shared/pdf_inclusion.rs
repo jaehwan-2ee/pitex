@@ -325,9 +325,12 @@ mod tests {
         };
         // Big-endian TIFF with XResolution = YResolution = 300 per inch.
         let exif = segment(0xe1, b"Exif\0\0MM\0*\0\0\0\x08\0\x02\x01\x1a\0\x05\0\0\0\x01\0\0\0\x26\x01\x1b\0\x05\0\0\0\x01\0\0\0\x26\0\0\0\0\0\0\x01\x2c\0\0\0\x01");
-        let dpi = |segments: &[&[u8]]| unsafe {
+        let jpeg = |segments: &[&[u8]]| {
             let frame = segment(0xc0, &[8, 0, 40, 0, 60, 1, 1, 0x11, 0]);
-            let file = [&[0xff, 0xd8], segments.concat().as_slice(), &frame].concat();
+            [&[0xff, 0xd8], segments.concat().as_slice(), &frame].concat()
+        };
+        let dpi = |segments: &[&[u8]]| unsafe {
+            let file = jpeg(segments);
             let mut info: crate::shared_imginfo::pitex_img_info = std::mem::zeroed();
             assert_eq!(crate::shared_imginfo::pitex_img_info_read(file.as_ptr(), file.len(), &mut info), 0);
             assert_eq!((info.width, info.height), (60, 40));
@@ -338,6 +341,97 @@ mod tests {
         // Without a unit the header gives no resolution, only the default.
         assert_eq!(dpi(&[&jfif(0, 1, 1), &exif]), (72., 72.));
         assert_eq!(dpi(&[&jfif(0, 1, 2)]), (72., 72.));
+        // pdfTeX cuts dots per centimetre to whole dots per inch; XeTeX does not.
+        let density = |body: &[u8], pdftex: bool| unsafe {
+            let file = jpeg(&[body]);
+            let mut info: crate::shared_imginfo::pitex_img_info = std::mem::zeroed();
+            (info.xdpi, info.ydpi) = (72., 72.);
+            assert_eq!(crate::shared_imginfo::jpeg_info(file.as_ptr(), file.len(), &mut info, pdftex), 0);
+            (info.xdpi, info.ydpi)
+        };
+        assert_eq!(density(&jfif(2, 118, 79), true), (299., 200.));
+        assert_eq!(density(&jfif(2, 118, 79), false), (118. * 2.54, 79. * 2.54));
+        assert_eq!(density(&jfif(1, 150, 96), true), (150., 96.));
+        // The same TIFF with a unit, and tenths / 10 dots.
+        let resolution = |unit: u8, tenths: u16| {
+            segment(0xe1, &[
+                b"Exif\0\0MM\0*\0\0\0\x08\0\x03\x01\x1a\0\x05\0\0\0\x01\0\0\0\x32\x01\x1b\0\x05\0\0\0\x01\0\0\0\x32\x01\x28\0\x03\0\0\0\x01\0".as_slice(),
+                &[unit, 0, 0, 0, 0, 0, 0, 0, 0], &tenths.to_be_bytes(), &[0, 0, 0, 10],
+            ].concat())
+        };
+        // It cuts the EXIF value first: 118.9 per cm is 118, and 299.72 is 299.
+        assert_eq!(density(&resolution(3, 1189), true), (299., 299.));
+        assert_eq!(density(&resolution(2, 3009), true), (300., 300.));
+        assert_eq!(density(&resolution(2, 3009), false), (300.9, 300.9));
+        // Less than one dot is no density.
+        assert_eq!(density(&resolution(2, 5), true), (72., 72.));
+    }
+    /// Imports the resources of page 1 of a PDF made of `objects` (3 is the page) and
+    /// returns the new objects.
+    unsafe fn imported(objects: &[&str]) -> String {
+        let mut file = String::from("%PDF-1.5\n");
+        let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for (index, body) in objects.iter().enumerate() {
+            table += &format!("{:010} 00000 n \n", file.len());
+            file += &format!("{} 0 obj\n{body}\nendobj\n", index + 1);
+        }
+        let start = file.len();
+        file += &format!("{table}trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n", objects.len() + 1);
+        let doc = pr_open(file.as_ptr(), file.len());
+        let mut info: pr_page_info = std::mem::zeroed();
+        assert!(pr_page(doc, 0, PR_BOX_CROP as i32, &mut info));
+        let mut out: pbuf = std::mem::zeroed();
+        let mut resources: pbuf = std::mem::zeroed();
+        let writer = pdfw_new(&raw mut out);
+        let imp = pdfw_import_begin(writer, doc);
+        pdfw_import_value(imp, &raw mut resources, info.resources);
+        pdfw_import_end(imp);
+        let text = [&resources, &out].map(|b| String::from_utf8_lossy(std::slice::from_raw_parts(b.data, b.len)).into_owned());
+        pbuf_free(&raw mut resources);
+        pbuf_free(&raw mut out);
+        pdfw_free(writer);
+        pr_close(doc);
+        text.concat()
+    }
+    #[test]
+    fn resources_may_have_the_names_of_page_entries() {
+        for name in ["B", "Parent", "Metadata", "Thumb", "Annots", "PieceInfo", "StructParents"] {
+            let fonts = format!("<</{name} 5 0 R>>");
+            let glyphs = format!("<</{name} 6 0 R>>");
+            let page = |fonts: &str| format!(
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</Font {fonts}/ExtGState<</{name}<</LW 7>>>>>>>>");
+            for (font_map, glyph_map) in [("4 0 R", "7 0 R"), (fonts.as_str(), glyphs.as_str())] {
+                let text = unsafe { imported(&[
+                    "<</Type/Catalog/Pages 2 0 R>>",
+                    "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+                    &page(font_map),
+                    &fonts,
+                    &format!("<</Type/Font/Subtype/Type3/CharProcs {glyph_map}>>"),
+                    "<</Length 6>>\nstream\n(mark)\nendstream",
+                    &glyphs,
+                ]) };
+                assert!(text.contains(&format!("/{name} <</LW 7>>")), "{text}");
+                assert_eq!(text.matches(&format!("/{name} ")).count(), 3, "{text}");
+                assert!(text.contains("/Subtype /Type3") && text.contains("(mark)"), "{text}");
+            }
+        }
+    }
+    #[test]
+    fn importing_resources_does_not_reach_the_page_tree() {
+        // A form and an optional-content dictionary that lead to pages, and a page met on the way.
+        let text = unsafe { imported(&[
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R 6 0 R]/Count 2>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</Parent 2 0 R/XObject<</X 4 0 R>>/Properties<</P 5 0 R>>>>>>",
+            "<</Type/XObject/Subtype/Form/BBox[0 0 9 9]/StructParents 1/PieceInfo<</Page 6 0 R>>/Metadata 7 0 R/Length 0>>\nstream\n\nendstream",
+            "<</Type/OCG/Name(layer)/Parent 2 0 R/Page 3 0 R>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Second true>>",
+            "<</Length 3>>\nstream\nXMP\nendstream",
+        ]) };
+        assert!(text.contains("(layer)") || text.contains("<6C61796572>"), "{text}");
+        for absent in ["/Parent", "/Pages", "/Kids", "/Second", "/PieceInfo", "/StructParents", "XMP"] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
     }
     #[test]
     fn image_bbox_selects_the_part_that_fills_the_size() {
