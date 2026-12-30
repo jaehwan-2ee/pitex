@@ -80,6 +80,7 @@ That format reads input as bytes, loads `pdftexconfig.tex`, defines the three id
 LaTeX then decodes UTF-8 with inputenc, uses OT1/T1 TFM fonts, and packages load their pdftex drivers (`hpdftex.def`, `pdftex.def`, `l3backend-pdftex.def`), which the backported pdfTeX commands implement.
 pdfLaTeX converts an EPS figure by running `epstopdf`; the preview does not run it. It uses the `-eps-converted-to.pdf` of the last build unless the EPS is newer, and otherwise draws the EPS with its own PostScript interpreter, as in the XeLaTeX format. As in `epstopdf`, the page size that the EPS sets with `setpagedevice` before its first mark wins over its `%%BoundingBox`; the XeLaTeX format uses the box, as `xdvipdfmx` does.
 Where TeX has no URW copy of Times, Helvetica or Courier, EPS text uses the system's copy (`urw-base35` on Linux, `/System/Library/Fonts` on macOS), then TeX Gyre, then Latin Modern.
+A paper name in the EPS (`letter`, `a4`), which `dvips` writes, sets the page size like `setpagedevice`. Only the first page of the file is shown. Tiling patterns are left out, with a warning.
 Hyphenation patterns are the UTF-8 ones a Unicode engine loads, so non-ASCII hyphenation can differ from pdfLaTeX's 8-bit patterns.
 The core remains XeTeX; fontspec and other XeTeX-only packages stop with their usual "requires XeTeX or LuaTeX" error, as under pdfLaTeX.
 

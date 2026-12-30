@@ -758,8 +758,7 @@ impl Interpreter {
             // width height shift orientation; dvips asks for its paper with it.
             let program = b"pop pop 2 array astore << exch /PageSize exch >> setpagedevice";
             let program = Reader { bytes: program, pos: 0, one: false }.values(None).unwrap();
-            let program = s.bind_procedure(Value::Proc(program.into())).unwrap();
-            status.borrow_mut().insert("setpageparams".into(), program);
+            status.borrow_mut().insert("setpageparams".into(), Value::Proc(program.into()));
         }
         if let Some(Value::Dict(error)) = s.system.borrow().get("$error") {
             error.borrow_mut().insert("newerror".into(), Value::Bool(false));
@@ -2414,7 +2413,7 @@ impl Interpreter {
                 self.catching += 1;
                 let result = self.run(p);
                 self.catching -= 1;
-                if self.fatal {
+                if self.fatal || self.page.done {
                     return result;
                 }
                 if let Err(error) = &result {
@@ -2872,7 +2871,7 @@ impl Interpreter {
             // TeX includes the first page only, and what follows is on the next one.
             "showpage" if self.page.unit != 1. => {
                 self.page.done = true;
-                return self.fatal("end of the page");
+                return Err("end of the page".into());
             }
             "flush" | "flushpage" | "showpage" | "copypage" => {}
             "erasepage" => self.output.clear(),
@@ -3143,6 +3142,8 @@ mod tests {
             ("statusdict /setpageparams known {statusdict begin 400 200 0 1 setpageparams end} if".into(), set),
             ("% letter".into(), None),
             ("/letter {} def letter".into(), None),
+            // ps2eps switches setpagedevice off.
+            ("userdict /setpagedevice /pop load put letter statusdict begin 400 200 0 1 setpageparams end".into(), None),
             (format!("<< /PageSize [30 40] >> setpagedevice {page}"), set),
             (format!("/F /Helvetica findfont 9 scalefont def {page}"), set),
             (changed.into(), set),

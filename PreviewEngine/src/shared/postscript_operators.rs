@@ -246,7 +246,8 @@ impl Interpreter {
             let size = Value::Array(size.map(Value::Number).to_vec().into());
             let request = BTreeMap::from([("PageSize".into(), size)]);
             self.stack.push(Value::Dict(Rc::new(RefCell::new(request))));
-            return self.operator("setpagedevice");
+            // By name: programs replace setpagedevice to keep their page.
+            return self.execute(Value::Word("setpagedevice".into()));
         }
         let procedure = |source: &[u8]| -> Result<Value, String> {
             Ok(Value::Proc(Reader { bytes: source, pos: 0, one: false }.values(None)?.into()))
