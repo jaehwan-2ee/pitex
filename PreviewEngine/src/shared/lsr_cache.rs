@@ -776,6 +776,9 @@ mod unix {
         pub fn other_case(&self, name: &[u8]) -> Option<PathBuf> {
             let path = Path::new(OsStr::from_bytes(name));
             if !self.casefold || name.ends_with(b"/") || path.is_file() { return None; }
+            // pdfLaTeX hands the name as written to epstopdf, which does not find the file.
+            let eps = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("eps"));
+            if eps && crate::select_program(None) == "pdflatex" { return None; }
             let (folder, wanted) = (path.parent()?, path.file_name()?.as_bytes().to_ascii_lowercase());
             let place = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
             let time = directory_time(place)?;

@@ -333,6 +333,9 @@ fn letter_case_is_ignored_as_kpathsea_does() {
     assert_eq!(other("figs/"), None);
     assert_eq!(other(""), None);
     assert_eq!(trees.other_case(b""), None);
+    put("figs/Draw.eps");
+    let converted = pitex_preview_engine::select_program(None) == "pdflatex";
+    assert_eq!(other("figs/draw.eps"), at("figs/Draw.eps").filter(|_| !converted), "epstopdf wants the exact name");
     // A file that arrives, changes its case or goes is seen at the next question.
     put("figs/New.PNG");
     assert_eq!(other("figs/new.png"), at("figs/New.PNG"));
