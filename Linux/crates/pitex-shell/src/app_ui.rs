@@ -20968,6 +20968,8 @@ mod recovery_tests {
         };
         crash("alpha");
         crash("beta");
+        // The Save As dialog must open in this process, not in a desktop portal.
+        std::env::set_var("GDK_DEBUG", "no-portals");
         adw::init().unwrap();
         let app = adw::Application::builder().application_id("app.pitex.RecoveryTwoProjects").build();
         app.register(None::<&gio::Cancellable>).unwrap();
@@ -21058,15 +21060,19 @@ mod recovery_tests {
         let detail = |dialog: &gtk4::MessageDialog| dialog.property::<Option<String>>("secondary-text").unwrap_or_default();
         let app = adw::Application::builder().application_id("app.pitex.RecoveryUnplaced").build();
         app.register(None::<&gio::Cancellable>).unwrap();
+        // By title: a chooser closed while it reads a folder leaves a GTK alert behind.
+        let titled = |title: &str| {
+            let find = || dialogs().into_iter().find(|dialog| dialog.text().as_deref() == Some(title));
+            drive(title, &|| find().is_some());
+            find().unwrap()
+        };
+        let offered = tr(resolve_language(crate::settings::AppLanguage::System), "recovery.title");
         // A new window; Restore is pressed, and the next dialog names the rest.
         let restore = |title: &str| {
             build_window(&app, "recovery-unplaced-test");
             let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
-            drive("restore offered", &|| !dialogs().is_empty());
-            dialogs()[0].response(gtk4::ResponseType::Accept);
-            drive("the drafts left over", &|| dialogs().iter().any(|dialog| dialog.text().as_deref() == Some(title)));
-            assert_eq!(dialogs().len(), 1);
-            (state, dialogs().remove(0))
+            titled(&offered).response(gtk4::ResponseType::Accept);
+            (state, titled(title))
         };
         let quit = |state: Rc<RefCell<AppState>>| {
             state.borrow_mut().close_recovery();
@@ -21084,6 +21090,8 @@ mod recovery_tests {
             drive("Save As", &|| choosers().first().is_some_and(|c| c.current_name().as_deref() == Some(name)));
             let chooser = choosers().remove(0);
             let Some(target) = target else { return chooser.response(gtk4::ResponseType::Cancel) };
+            // It opens where the last one ended. If that folder is gone, it moves on by itself.
+            drive("a first folder", &|| chooser.current_folder().is_some());
             chooser.set_current_folder(target.parent().map(gio::File::for_path).as_ref()).unwrap();
             chooser.set_current_name(&target.file_name().unwrap().to_string_lossy());
             drive("the chosen file", &|| chooser.file().and_then(|f| f.path()).as_deref() == Some(target));
