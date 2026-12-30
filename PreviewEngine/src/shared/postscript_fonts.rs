@@ -359,8 +359,7 @@ pub(super) const INSTALLED: &str = ".installed";
 pub(super) fn strip_pfb(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let mut out = Vec::new();
     let mut rest = bytes;
-    while let [0x80, kind @ (1 | 2), a, b, c, d, tail @ ..] = rest {
-        let _ = kind;
+    while let [0x80, 1 | 2, a, b, c, d, tail @ ..] = rest {
         let length = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
         let (segment, next) = tail.split_at(length.min(tail.len()));
         out.extend_from_slice(segment);
