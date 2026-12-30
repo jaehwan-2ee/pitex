@@ -10,6 +10,8 @@ mod shared_postscript;
 mod embedded_aux;
 #[path = "../shared/backend_definitions.rs"]
 mod backend_definitions;
+#[path = "../shared/mktexpk.rs"]
+mod mktexpk;
 #[path = "../shared/pdf_metadata.rs"]
 mod pdf_metadata;
 

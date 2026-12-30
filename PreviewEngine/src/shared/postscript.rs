@@ -6,6 +6,8 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 mod fonts;
 #[path = "postscript_images.rs"]
 mod images;
+#[path = "postscript_operators.rs"]
+mod operators;
 #[path = "postscript_color.rs"]
 mod color;
 #[path = "postscript_shading.rs"]
@@ -17,19 +19,44 @@ use vm::{Access,Sequence};
 type Dict = Rc<RefCell<BTreeMap<String, Value>>>;
 type Array = Sequence<Value>;
 type File = vm::File;
+/// The text of a name; programs copy names all the time.
+#[derive(Clone, Debug, PartialEq, PartialOrd)]
+struct Name(Rc<str>);
+impl std::ops::Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl<T: Into<Rc<str>>> From<T> for Name {
+    fn from(text: T) -> Self {
+        Self(text.into())
+    }
+}
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+impl PartialEq<str> for Name {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
 #[derive(Clone, Debug)]
 enum Value {
     Number(f64),
     Bool(bool),
-    Name(String),
-    Word(String),
-    Op(String),
+    Name(Name),
+    Word(Name),
+    Op(&'static str),
     String(Sequence<u8>),
     File(File),
     Array(Array),
     Proc(Array),
     Save(u64),
     Dict(Dict),
+    State(Rc<RefCell<Graphics>>),
     Mark,
     Null,
 }
@@ -43,9 +70,30 @@ impl Value {
     }
     fn name(&self) -> Result<String, String> {
         match self {
-            Self::Name(n) | Self::Word(n) | Self::Op(n) => Ok(n.clone()),
+            Self::Name(n) | Self::Word(n) => Ok(n.to_string()),
+            Self::Op(n) => Ok(n.to_string()),
             Self::String(s) => {s.read()?;Ok(String::from_utf8_lossy(&s.borrow()).into())},
             _ => Err("typecheck: expected name".into()),
+        }
+    }
+    /// Dictionary keys may be any object but null; what is not a name is kept apart from names.
+    fn key(&self) -> Result<Name, String> {
+        match self {
+            Self::Name(n) | Self::Word(n) => Ok(n.clone()),
+            Self::Number(n) => Ok(format!("{OTHER_KEY}{n}").into()),
+            Self::Bool(b) => Ok(format!("{OTHER_KEY}{b}").into()),
+            other => Ok(match vm::Vm::key(other) {
+                Some((kind, address)) if !matches!(other, Self::String(_)) => {
+                    format!("{OTHER_KEY}{kind}@{address}").into()
+                }
+                _ => other.name()?.into(),
+            }),
+        }
+    }
+    fn from_key(key: &str) -> Self {
+        match key.strip_prefix(OTHER_KEY).and_then(|n| n.parse().ok()) {
+            Some(n) => Self::Number(n),
+            None => Self::Name(key.into()),
         }
     }
     fn boolean(&self) -> Result<bool, String> {
@@ -58,6 +106,55 @@ impl Value {
 }
 
 const MAX_PS_DEPTH: usize = 256;
+/// Device pixels per point inside an EPS figure.
+const EPS_PIXELS: f64 = 10.;
+const PRODUCT: &[u8] = b"Pitex embedded PostScript";
+const OTHER_KEY: char = '\u{1}';
+/// One special may run this long and this many steps, whichever ends first.
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_STEPS: usize = 100_000_000;
+const MAX_STACK: usize = 100_000;
+/// Bytes one special may keep alive in PostScript objects, and bytes of page content it may write.
+const MAX_MEMORY: usize = 256 * 1024 * 1024;
+const MAX_OUTPUT: usize = 256 * 1024 * 1024;
+/// What a page keeps of a figure that hit a limit. Every edit writes and packs it again.
+const MAX_PARTIAL: usize = 32 * 1024 * 1024;
+
+/// What the native stack keeps free for one more level and the deepest recursion
+/// that does not go through `nested`: 256 procedures inside each other.
+const STACK_RESERVE: usize = 1024 * 1024;
+/// Whether the stack of this thread nears its end. An unoptimized build needs some
+/// 80 KB for each level of a program, so counting the levels is not enough.
+fn stack_is_low() -> bool {
+    thread_local!(static FLOOR: usize = {
+        let (low, size) = stack_bounds();
+        low + STACK_RESERVE.min(size / 2)
+    });
+    let here = 0u8;
+    (&raw const here as usize) < FLOOR.with(|floor| *floor)
+}
+/// The lowest address and the size of this thread's stack; zeros when unknown.
+#[cfg(target_os = "macos")]
+fn stack_bounds() -> (usize, usize) {
+    let (top, size) = unsafe {
+        let thread = libc::pthread_self();
+        (libc::pthread_get_stackaddr_np(thread) as usize, libc::pthread_get_stacksize_np(thread))
+    };
+    (top.saturating_sub(size), size)
+}
+#[cfg(target_os = "linux")]
+fn stack_bounds() -> (usize, usize) {
+    let (mut low, mut size) = (std::ptr::null_mut(), 0);
+    unsafe {
+        let mut attributes = std::mem::zeroed();
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut attributes) != 0 {
+            return (0, 0);
+        }
+        libc::pthread_attr_getstack(&attributes, &mut low, &mut size);
+        libc::pthread_attr_destroy(&mut attributes);
+    }
+    (low as usize, size)
+}
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -174,13 +271,18 @@ impl<'a> Reader<'a> {
                     }
                     Value::String(Rc::new(RefCell::new(s)).into())
                 }
+                b'<' if self.bytes.get(self.pos) == Some(&b'~') => {
+                    let (data, length) = images::decode(&self.bytes[self.pos + 1..], "ASCII85Decode")?;
+                    self.pos += 1 + length;
+                    Value::String(data.into())
+                }
                 b'<' => {
-                    let mut hex = String::new();
+                    let mut hex = Vec::new();
                     while self.pos < self.bytes.len() && self.bytes[self.pos] != b'>' {
                         let c = self.bytes[self.pos];
                         self.pos += 1;
                         if !c.is_ascii_whitespace() {
-                            hex.push(c as char)
+                            hex.push((c as char).to_digit(16).ok_or("syntaxerror: hexadecimal")? as u8)
                         }
                     }
                     if self.pos == self.bytes.len() {
@@ -188,21 +290,17 @@ impl<'a> Reader<'a> {
                     }
                     self.pos += 1;
                     if hex.len() % 2 != 0 {
-                        hex.push('0')
+                        hex.push(0)
                     }
-                    let s = (0..hex.len())
-                        .step_by(2)
-                        .map(|i| {
-                            u8::from_str_radix(&hex[i..i + 2], 16)
-                                .map_err(|_| "syntaxerror: hexadecimal".to_string())
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let s = hex.chunks(2).map(|p| p[0] * 16 + p[1]).collect::<Vec<_>>();
                     Value::String(Rc::new(RefCell::new(s)).into())
                 }
                 b'}' | b')' | b'>' => return Err("syntaxerror: unexpected delimiter".into()),
                 _ => {
-                    let literal = b == b'/';
+                    let immediate = b == b'/' && self.bytes.get(self.pos) == Some(&b'/');
+                    let literal = b == b'/' && !immediate;
                     let start = if literal { self.pos } else { self.pos - 1 };
+                    self.pos += immediate as usize;
                     while self.pos < self.bytes.len()
                         && !self.bytes[self.pos].is_ascii_whitespace()
                         && !b"()<>[]{}/%".contains(&self.bytes[self.pos])
@@ -221,21 +319,18 @@ impl<'a> Reader<'a> {
                         }
                     }
                     if literal {
-                        Value::Name(s)
+                        Value::Name(s.into())
                     } else if let Some(n) = s.parse::<f64>().ok().filter(|n| n.is_finite()) {
                         Value::Number(n)
                     } else if let Some((base, digits)) = s.split_once('#') {
-                        let radix: u32 = base
-                            .parse()
-                            .ok()
-                            .filter(|r| (2..=36).contains(r))
-                            .ok_or("syntaxerror: radix")?;
-                        Value::Number(
-                            i64::from_str_radix(digits, radix)
-                                .map_err(|_| "syntaxerror: number")? as f64,
-                        )
+                        // What is not a number after all is a name.
+                        let radix = base.parse().ok().filter(|r| (2..=36).contains(r));
+                        match radix.and_then(|r| i64::from_str_radix(digits, r).ok()) {
+                            Some(n) => Value::Number(n as f64),
+                            None => Value::Word(s.into()),
+                        }
                     } else {
-                        Value::Word(s)
+                        Value::Word(s.into())
                     }
                 }
             };
@@ -256,6 +351,16 @@ enum Segment {
     Curve([f64; 6]),
     Close,
 }
+impl Segment {
+    fn scaled(&self, by: f64) -> Self {
+        match self {
+            Self::Move(x, y) => Self::Move(x * by, y * by),
+            Self::Line(x, y) => Self::Line(x * by, y * by),
+            Self::Curve(a) => Self::Curve(a.map(|v| v * by)),
+            Self::Close => Self::Close,
+        }
+    }
+}
 #[derive(Clone)]
 struct Graphics {
     matrix: [f64; 6],
@@ -272,12 +377,22 @@ struct Graphics {
     fill_alpha: f64,
     stroke_alpha: f64,
     clips: Vec<(Vec<Segment>, bool)>,
+    clip_stack: Vec<Vec<(Vec<Segment>, bool)>>,
     font: Option<Dict>,
     image_components: usize,
     color_space: color::Space,
     color_definition: Value,
     color_resource: String,
     color_values: Vec<f64>,
+    /// What to paint with while `color` is empty.
+    pattern: Option<Dict>,
+    /// The page size that setpagedevice asked for.
+    page_size: Option<(f64, f64)>,
+}
+impl std::fmt::Debug for Graphics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Graphics({:?})", self.matrix)
+    }
 }
 impl Default for Graphics {
     fn default() -> Self {
@@ -296,14 +411,73 @@ impl Default for Graphics {
             fill_alpha: 1.,
             stroke_alpha: 1.,
             clips: vec![],
+            clip_stack: vec![],
             font: None,
             image_components: 1,
             color_space: color::Space::Gray,
             color_definition: Value::Array(vec![Value::Name("DeviceGray".into())].into()),
             color_resource: "/DeviceGray".into(),
             color_values: vec![0.],
+            pattern: None,
+            page_size: None,
         }
     }
+}
+impl Graphics {
+    /// Bytes of a copy, for the memory limit.
+    fn weight(&self) -> usize {
+        let clips = |clips: &[(Vec<Segment>, bool)]| {
+            clips.iter().map(|(p, _)| p.len() + 1).sum::<usize>()
+        };
+        let segments = self.path.len()
+            + clips(&self.clips)
+            + self.clip_stack.iter().map(|c| clips(c)).sum::<usize>();
+        std::mem::size_of::<Self>() + segments * std::mem::size_of::<Segment>() + self.dash.len() * 8
+    }
+}
+/// The first box comment of a file. epstopdf, which pdfLaTeX runs, reads only
+/// %%BoundingBox.
+fn bounding_box(text: &str, epstopdf: bool) -> Vec<f64> {
+    // Files from older Mac programs end their lines with CR alone.
+    text.split(['\n', '\r'])
+        .filter_map(|l| {
+            l.strip_prefix("%%BoundingBox:")
+                .or_else(|| l.strip_prefix("%%HiResBoundingBox:").filter(|_| !epstopdf))
+        })
+        .filter_map(|l| {
+            l.split_whitespace()
+                .map(str::parse::<f64>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+        })
+        .find(|a| a.len() == 4)
+        .unwrap_or(vec![0., 0., 100., 100.])
+}
+/// The page size of an EPS file whose program calls setpagedevice, which wins
+/// over its %%BoundingBox when epstopdf converts the file. Both TeX, for the size
+/// of the figure, and the drawing take the box from here. The program runs only
+/// up to its first mark, without fonts, so the answer depends on nothing else.
+/// shortcut: a page size set after the first mark is ignored; run the whole
+/// program when a real file does that.
+pub fn eps_page_size(bytes: &[u8]) -> Option<(f64, f64)> {
+    // Without showpage the page ends after epstopdf's own grestore, which brings
+    // the first page size back.
+    let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
+    let sets_page = has(b"setpage") || operators::PAPERS.iter().any(|(name, _)| has(name.as_bytes()));
+    if !sets_page || !has(b"showpage") {
+        return None;
+    }
+    let bbox = bounding_box(&String::from_utf8_lossy(bytes), true);
+    let mut probe = Interpreter::new();
+    // These steps take a fraction of a second, so TeX and the drawing find the same
+    // size. The time is for steps that take long, such as copies of huge strings.
+    probe.budget = 2_000_000;
+    probe.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    probe.probing = true;
+    probe.new_page = Some((Graphics::default(), (bbox[2] - bbox[0], bbox[3] - bbox[1])));
+    // An error ends the probe like a mark does; the drawing reports it.
+    let _ = probe.execute_loaded(bytes, &mut |_| None);
+    probe.graphics.page_size
 }
 fn transform(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
@@ -332,10 +506,10 @@ fn inverse(m: [f64; 6]) -> Result<[f64; 6], String> {
         (m[1] * m[4] - m[0] * m[5]) / d,
     ])
 }
-fn format_path(path: &[Segment]) -> String {
+fn format_path(path: &[Segment], unit: f64) -> String {
     let mut s = String::new();
     for p in path {
-        match p {
+        match p.scaled(unit) {
             Segment::Move(x, y) => s += &format!("{x:.6} {y:.6} m\n"),
             Segment::Line(x, y) => s += &format!("{x:.6} {y:.6} l\n"),
             Segment::Curve(v) => {
@@ -355,6 +529,17 @@ struct PendingFilter {
     source: Value,
     name: String,
     parameters: BTreeMap<String, Value>,
+}
+
+/// Set an entry; most of the time it is there already.
+fn put(dict: &Dict, key: &str, value: Value) {
+    let mut dict = dict.borrow_mut();
+    match dict.get_mut(key) {
+        Some(slot) => *slot = value,
+        None => {
+            dict.insert(key.into(), value);
+        }
+    }
 }
 
 fn encoding_array(extra: &[(usize, &str)], minus_45: bool) -> Array {
@@ -435,6 +620,47 @@ fn iso_latin1_encoding() -> Array {
     encoding_array(EXTRA, true)
 }
 
+#[derive(Clone)]
+struct Page {
+    matrix: [f64; 6],
+    clips: Vec<(Vec<Segment>, bool)>,
+    corners: [(f64, f64); 4],
+    /// Points of the PDF page per unit of the matrix.
+    unit: f64,
+    /// showpage ended the page of a figure.
+    done: bool,
+    /// Something was painted with a pattern, which the preview leaves out.
+    patterns: bool,
+}
+impl Default for Page {
+    fn default() -> Self {
+        Self {
+            matrix: [1., 0., 0., 1., 0., 0.],
+            clips: vec![],
+            corners: [(0., 0.), (612., 0.), (612., 792.), (0., 792.)],
+            unit: 1.,
+            done: false,
+            patterns: false,
+        }
+    }
+}
+
+/// A figure that took long to draw. Every edit writes the whole document again,
+/// so without this one slow figure would hold up each of them.
+struct Drawn {
+    /// The special, a hash of the file, and what the interpreter numbers its resources by.
+    key: (String, u64, usize, Vec<(String, f64, f64)>, u64),
+    at: (f64, f64),
+    output: String,
+    result: Result<(), String>,
+    shadings: Vec<shading::Shading>,
+    alphas: Vec<(String, f64, f64)>,
+    random: u64,
+}
+static DRAWN: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new(Vec::new());
+/// Figures that take less are simply drawn again.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub struct Interpreter {
     stack: Vec<Value>,
     dicts: Vec<Dict>,
@@ -444,7 +670,24 @@ pub struct Interpreter {
     saved: Vec<Graphics>,
     output: String,
     budget: usize,
+    deadline: Option<std::time::Instant>,
+    /// A limit was hit: no `stopped` may catch the error.
+    fatal: bool,
+    /// The box of the page (user space of the special) and what initmatrix, initclip and clippath go back to.
+    page: Page,
+    /// How many shadings and saves belong to earlier specials.
+    prior_shadings: usize,
+    /// Depth of `stopped`: only there does anybody see the operands an error leaves.
+    catching: usize,
+    /// Where the current file stood when it was closed.
+    closed_at: Option<usize>,
+    /// Width a Type 3 glyph procedure gave to setcachedevice or setcharwidth.
+    glyph_width: (f64, f64),
+    /// Collects the shapes of Type 3 glyphs for charpath.
+    glyph_path: Option<Vec<Segment>>,
     depth: usize,
+    /// Bytes that running operators keep outside the PostScript objects.
+    held: usize,
     exit: bool,
     x: f64,
     y: f64,
@@ -452,12 +695,24 @@ pub struct Interpreter {
     headers: std::collections::BTreeSet<String>,
     random: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
+    /// Outlines of the fonts that programs define, by the address of their glyphs.
+    embedded: BTreeMap<usize, fonts::Embedded>,
     dvi_global: bool,
+    /// No special but figures ran, so nothing outside a figure changes what it draws.
+    only_figures: bool,
+    /// What setpagedevice starts a page with, and the size that the page has
+    /// before; None where the operator has no effect.
+    new_page: Option<(Graphics, (f64, f64))>,
+    /// Stop at the first mark: only the page size is wanted.
+    probing: bool,
     current_file: Option<File>,
     shadings: Vec<shading::Shading>,
+    /// The CIE-based colour spaces this special has selected, which take long to
+    /// work out and which some programs select before every word.
+    spaces: Vec<(Array, color::Space, String)>,
     vm: vm::Vm,
     global: Dict,
-    executing: Vec<Value>,
+    executing: Vec<Array>,
     loader: Option<*mut dyn FnMut(&str) -> Option<Vec<u8>>>,
     pending_filters: BTreeMap<usize, PendingFilter>,
 }
@@ -475,7 +730,16 @@ impl Interpreter {
             saved: vec![],
             output: String::new(),
             budget: 0,
+            deadline: None,
+            fatal: false,
+            page: Page::default(),
+            prior_shadings: 0,
+            catching: 0,
+            closed_at: None,
+            glyph_width: (0., 0.),
+            glyph_path: None,
             depth: 0,
+            held: 0,
             exit: false,
             x: 0.,
             y: 0.,
@@ -483,16 +747,21 @@ impl Interpreter {
             headers: Default::default(),
             random: 1,
             fonts: BTreeMap::new(),
+            embedded: BTreeMap::new(),
             dvi_global: false,
+            only_figures: true,
+            new_page: None,
+            probing: false,
             current_file: None,
             shadings: Vec::new(),
+            spaces: Vec::new(),
             vm: vm::Vm::default(),
             global,
             executing: Vec::new(),
             loader: None,
             pending_filters: BTreeMap::new(),
         };
-        let ops="add sub mul div idiv mod neg abs sqrt exp ln log sin cos atan floor ceiling round truncate cvi cvr dup exch pop copy index roll clear count mark cleartomark counttomark [ ] << >> dict begin end def store load where known currentdict systemdict userdict globaldict get put getinterval putinterval length array string aload astore forall repeat for loop exit if ifelse exec bind cvx cvlit xcheck type eq ne lt le gt ge and or xor not bitshift true false null matrix currentmatrix defaultmatrix setmatrix concat translate scale rotate transform dtransform itransform idtransform concatmatrix invertmatrix newpath moveto lineto rmoveto rlineto curveto rcurveto closepath currentpoint arc arcn arct arcto gsave grestore grestoreall save restore stroke fill eofill clip eoclip initclip rectfill rectstroke rectclip pathbbox pathforall flattenpath setgray currentgray setrgbcolor currentrgbcolor setcmykcolor currentcmykcolor sethsbcolor setlinewidth currentlinewidth setlinecap currentlinecap setlinejoin currentlinejoin setmiterlimit currentmiterlimit setdash currentdash setflat currentflat setglobal currentglobal rcheck wcheck gcheck packedarray readonly executeonly noaccess setpacking currentpacking stopped stop print flush flushpage showpage copypage erasepage revision languagelevel version product rand srand rrand realtime usertime statusdict setpagedevice currentpagedevice .setopacityalpha .setfillconstantalpha .setstrokeconstantalpha .setshapealpha .setalphaisshape token makepattern setpattern";
+        let ops="add sub mul div idiv mod neg abs sqrt exp ln log sin cos atan floor ceiling round truncate cvi cvr dup exch pop copy index roll clear count mark cleartomark counttomark [ ] << >> dict begin end def store load where known currentdict get put getinterval putinterval length array string aload astore forall repeat for loop exit if ifelse exec bind cvx cvlit xcheck type eq ne lt le gt ge and or xor not bitshift true false null matrix currentmatrix defaultmatrix setmatrix concat translate scale rotate transform dtransform itransform idtransform concatmatrix invertmatrix newpath moveto lineto rmoveto rlineto curveto rcurveto closepath currentpoint arc arcn arct arcto gsave grestore grestoreall save restore stroke fill eofill clip eoclip initclip rectfill rectstroke rectclip pathbbox pathforall flattenpath setgray currentgray setrgbcolor currentrgbcolor setcmykcolor currentcmykcolor sethsbcolor setlinewidth currentlinewidth setlinecap currentlinecap setlinejoin currentlinejoin setmiterlimit currentmiterlimit setdash currentdash setflat currentflat setglobal currentglobal rcheck wcheck gcheck packedarray readonly executeonly noaccess setpacking currentpacking stopped stop print flush flushpage showpage copypage erasepage rand srand rrand realtime usertime setpagedevice currentpagedevice .setopacityalpha .setfillconstantalpha .setstrokeconstantalpha .setshapealpha .setalphaisshape token makepattern setpattern";
         for op in ops.split_whitespace() {
             s.system
                 .borrow_mut()
@@ -504,9 +773,41 @@ impl Interpreter {
         for op in "findfont selectfont scalefont makefont setfont currentfont definefont undefinefont stringwidth show ashow widthshow awidthshow charpath".split_whitespace() {
             s.system.borrow_mut().insert(op.into(), Value::Op(op.into()));
         }
+        for op in operators::names() {
+            s.system.borrow_mut().insert(op.into(), Value::Op(op.into()));
+        }
+        for name in ["statusdict", "errordict", "$error", operators::RESOURCES, operators::INTERNAL] {
+            s.system.borrow_mut().insert(name.into(), Value::Dict(Default::default()));
+        }
+        s.system.borrow_mut().extend([
+            ("systemdict".into(), Value::Dict(s.system.clone())),
+            ("userdict".into(), Value::Dict(s.user.clone())),
+            ("globaldict".into(), Value::Dict(s.global.clone())),
+            ("languagelevel".into(), Value::Number(3.)),
+            ("revision".into(), Value::Number(1000.)),
+            ("version".into(), Value::String(b"1.0".to_vec().into())),
+            ("product".into(), Value::String(PRODUCT.to_vec().into())),
+        ]);
+        if let Some(Value::Dict(status)) = s.system.borrow().get("statusdict") {
+            status.borrow_mut().insert("product".into(), Value::String(PRODUCT.to_vec().into()));
+            status.borrow_mut().insert("processcolors".into(), Value::Number(4.));
+            // width height shift orientation; dvips asks for its paper with it.
+            let program = b"pop pop 2 array astore << exch /PageSize exch >> setpagedevice";
+            let program = Reader { bytes: program, pos: 0, one: false }.values(None).unwrap();
+            status.borrow_mut().insert("setpageparams".into(), Value::Proc(program.into()));
+        }
+        if let Some(Value::Dict(error)) = s.system.borrow().get("$error") {
+            error.borrow_mut().insert("newerror".into(), Value::Bool(false));
+        }
+        if let Some(Value::Dict(handlers)) = s.system.borrow().get("errordict") {
+            handlers.borrow_mut().extend(
+                operators::ERRORS.split_whitespace().map(|e| (e.into(), Value::Proc(vec![Value::Op("stop")].into()))),
+            );
+        }
         let font_dir = Rc::new(RefCell::new(BTreeMap::new()));
         s.system.borrow_mut().insert("FontDirectory".into(), Value::Dict(font_dir.clone()));
-        s.system.borrow_mut().insert("GlobalFontDirectory".into(), Value::Dict(font_dir));
+        s.system.borrow_mut().insert("GlobalFontDirectory".into(), Value::Dict(font_dir.clone()));
+        s.system.borrow_mut().insert("SharedFontDirectory".into(), Value::Dict(font_dir));
         let std_enc = Value::Array(standard_encoding());
         let iso_enc = Value::Array(iso_latin1_encoding());
         s.system.borrow_mut().insert("StandardEncoding".into(), std_enc.clone());
@@ -558,22 +859,36 @@ impl Interpreter {
             return Ok(None);
         }
         self.output.clear();
-        self.budget = 2_000_000;
+        self.budget = MAX_STEPS;
+        self.deadline = Some(std::time::Instant::now() + MAX_TIME);
+        self.fatal = false;
+        self.catching = 0;
+        self.prior_shadings = self.shadings.len();
+        self.spaces.clear();
         self.x = x;
         self.y = y;
         self.exit = false;
+        self.only_figures &= s.starts_with("PSfile=") || s.starts_with("psfile=");
         if let Some(file) = s.strip_prefix("header=") {
             let file = file.trim_matches('"');
             if self.headers.contains(file) {
                 return Ok(Some(String::new()));
             }
             let data = load(file).ok_or_else(|| format!("PostScript header not found: {file}"))?;
-            self.execute_loaded(&data, &mut load)?;
+            // Once is enough for a header that fails, too: every page names it again.
             self.headers.insert(file.into());
+            let (dicts, stack) = (self.dicts.len(), self.stack.len());
+            if let Err(e) = self.execute_loaded(&data, &mut load) {
+                self.output.clear();
+                self.stack.truncate(stack);
+                self.dicts.truncate(dicts);
+                return Err(e);
+            }
             return Ok(Some(std::mem::take(&mut self.output)));
         }
         let prior_graphics = self.graphics.clone();
         let prior_saved = self.saved.len();
+        let prior_saves = self.vm.saves();
         let prior_dicts = self.dicts.len();
         let prior_stack = self.stack.len();
         let isolated = s.starts_with("pst:")
@@ -607,16 +922,23 @@ impl Interpreter {
         if isolated {
             self.graphics = prior_graphics;
             self.saved.truncate(prior_saved);
+            self.vm.forget_saves(prior_saves);
             self.dicts.truncate(prior_dicts);
             self.stack.truncate(prior_stack);
         }
+        self.new_page = None;
         if let Err(e) = result {
-            self.output.clear();
+            // What was drawn so far stays in `output`; see `take_partial`.
             self.stack.truncate(prior_stack);
             self.dicts.truncate(prior_dicts);
             return Err(format!("embedded PostScript: {e}"));
         }
         Ok(Some(std::mem::take(&mut self.output)))
+    }
+    /// The finished part of the drawing after `special` returned an error.
+    /// Every operator writes a balanced `q ... Q`, so it can be used as it is.
+    pub fn take_partial(&mut self) -> String {
+        std::mem::take(&mut self.output)
     }
     fn eps(
         &mut self,
@@ -634,7 +956,55 @@ impl Interpreter {
             (&rest[..i], &rest[i..])
         };
         let bytes = load(file).ok_or_else(|| format!("EPS file not found: {file}"))?;
-        let text = String::from_utf8_lossy(&bytes);
+        if !self.only_figures {
+            return self.draw_eps(&bytes, args, x, y, load);
+        }
+        let hash = {
+            use std::hash::Hasher;
+            let mut hasher = std::hash::DefaultHasher::new();
+            hasher.write(&bytes);
+            hasher.finish()
+        };
+        let key = (s.to_string(), hash, self.shadings.len(), self.alphas.clone(), self.random);
+        let drawn = || DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = drawn().iter().find(|known| known.key == key) {
+            self.output += &format!("q\n1 0 0 1 {:.6} {:.6} cm\n", x - known.at.0, y - known.at.1);
+            self.output += &known.output;
+            self.output += "Q\n";
+            self.shadings.extend(known.shadings.iter().cloned());
+            self.alphas.clone_from(&known.alphas);
+            self.random = known.random;
+            return known.result.clone();
+        }
+        let start = std::time::Instant::now();
+        let result = self.draw_eps(&bytes, args, x, y, load);
+        if start.elapsed() > SLOW {
+            let mut drawn = drawn();
+            // The memory of one special is enough for all that are kept.
+            while drawn.iter().map(|known| known.output.len()).sum::<usize>() + self.output.len() > MAX_MEMORY && !drawn.is_empty() {
+                drawn.remove(0);
+            }
+            drawn.push(Drawn {
+                at: (x, y),
+                output: self.output.clone(),
+                result: result.clone(),
+                shadings: self.shadings[key.2..].to_vec(),
+                alphas: self.alphas.clone(),
+                random: self.random,
+                key,
+            });
+        }
+        result
+    }
+    fn draw_eps(
+        &mut self,
+        bytes: &[u8],
+        args: &str,
+        x: f64,
+        y: f64,
+        load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        let text = String::from_utf8_lossy(bytes);
         let mut opts = BTreeMap::new();
         for word in args.split_whitespace() {
             if let Some((k, v)) = word.split_once('=') {
@@ -643,26 +1013,16 @@ impl Interpreter {
                 }
             }
         }
-        // Files from older Mac programs end their lines with CR alone.
-        let bbox = text
-            .split(['\n', '\r'])
-            .filter_map(|l| {
-                l.strip_prefix("%%HiResBoundingBox:")
-                    .or_else(|| l.strip_prefix("%%BoundingBox:"))
-            })
-            .filter_map(|l| {
-                l.split_whitespace()
-                    .map(str::parse::<f64>)
-                    .collect::<Result<Vec<_>, _>>()
-                    .ok()
-            })
-            .find(|a| a.len() == 4)
-            .unwrap_or(vec![0., 0., 100., 100.]);
+        let epstopdf = args.split_whitespace().any(|w| w == "epstopdf");
+        let mut bbox = bounding_box(&text, epstopdf);
+        if let Some((width, height)) = epstopdf.then(|| eps_page_size(bytes)).flatten() {
+            bbox = vec![0., 0., width, height];
+        }
         // Like xdvipdfmx, which converts with Ghostscript's -dEPSCrop, the
         // given box is relative to the lower left of the file's BoundingBox.
         // Ghostscript does not see a box at the end of the file; epstopdf, which
         // pdfLaTeX runs (its specials say so), does.
-        let at_end = !args.split_whitespace().any(|w| w == "epstopdf")
+        let at_end = !epstopdf
             && text
                 .split(['\n', '\r'])
                 .find_map(|l| l.strip_prefix("%%BoundingBox:"))
@@ -695,7 +1055,17 @@ impl Interpreter {
             x + opts.get("hoffset").copied().unwrap_or(0.),
             y + opts.get("voffset").copied().unwrap_or(0.),
         ];
-        self.graphics.matrix = multiply(rot, [sx, 0., 0., sy, -l * sx, -b * sy]);
+        let m = multiply(rot, [sx, 0., 0., sy, -l * sx, -b * sy]);
+        // Many programs round positions and line widths to device pixels, so
+        // the figure sees a device with the 720 dpi of Ghostscript's PDF output.
+        self.graphics.matrix = m.map(|v| v * EPS_PIXELS);
+        self.graphics.path.clear();
+        self.graphics.point = None;
+        for (path, _) in &mut self.graphics.clips {
+            for segment in path {
+                *segment = segment.scaled(EPS_PIXELS);
+            }
+        }
         if args.split_whitespace().any(|w| w == "clip") {
             let p = vec![
                 Segment::Move(
@@ -718,41 +1088,61 @@ impl Interpreter {
             ];
             self.graphics.clips.push((p, false));
         }
-        self.execute_loaded(&bytes, load)
+        let m = self.graphics.matrix;
+        self.page = Page {
+            matrix: m,
+            clips: self.graphics.clips.clone(),
+            corners: [(l, b), (r, b), (r, t), (l, t)].map(|(x, y)| transform(m, x, y)),
+            unit: 1. / EPS_PIXELS,
+            done: false,
+            patterns: false,
+        };
+        if epstopdf {
+            // A new page has its origin where the box has its lower left corner.
+            let mut page = self.graphics.clone();
+            page.matrix = multiply(m, [1., 0., 0., 1., left, bottom]);
+            page.start = None;
+            self.new_page = Some((page, (bbox[2] - bbox[0], bbox[3] - bbox[1])));
+        }
+        // Each figure is a job of its own: neither its definitions nor an
+        // unmatched save or grestore reaches the text and the next figure.
+        let job = self.vm.save(&self.graphics, &self.saved, true);
+        self.saved.push(self.graphics.clone());
+        let result = self.execute_loaded(bytes, load);
+        if self.fatal && self.output.len() > MAX_PARTIAL {
+            // Up to the end of an operator's `q ... Q`.
+            let kept = &self.output.as_bytes()[..MAX_PARTIAL];
+            let end = kept.windows(3).rposition(|w| w == b"\nQ\n").map_or(0, |at| at + 3);
+            self.output.truncate(end);
+        }
+        let page = std::mem::take(&mut self.page);
+        if let Ok((graphics, saved)) = self.vm.restore(job, &[]) {
+            self.graphics = graphics;
+            self.saved = saved;
+        }
+        if !page.done {
+            result?;
+        }
+        if page.patterns {
+            return Err("pattern fills are left out".into());
+        }
+        Ok(())
     }
     fn execute_loaded(
         &mut self,
         bytes: &[u8],
         load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
-        // A Type 1 font is a data object, not an arbitrary eexec program here.
-        // The installed, replaceable FreeType library reads its encrypted outlines.
-        if let Some(pos) = bytes
-            .windows(b"currentfile eexec".len())
-            .position(|w| w == b"currentfile eexec")
-        {
-            self.execute_bytes(&bytes[..pos])?;
-            let Value::Dict(dict) = self.pop()? else {
-                return Err("typecheck: Type 1 font dictionary".into());
-            };
-            let name = dict
-                .borrow()
-                .get("FontName")
-                .ok_or("invalidfont: missing FontName")?
-                .name()?;
-            let mut data = b"%!PS-AdobeFont-1.0: PitexRuntimeFont 1.0\n".to_vec();
-            data.extend_from_slice(bytes);
-            self.fonts
-                .insert(name.clone(), Rc::new(fonts::Font::new(data)?));
-            let Value::Dict(directory) = self
-                .lookup("FontDirectory")
-                .ok_or("invalidfont: FontDirectory")?
-            else {
-                return Err("invalidfont: FontDirectory".into());
-            };
-            directory.borrow_mut().insert(name, Value::Dict(dict));
-            return Ok(());
-        }
+        let bytes = &*fonts::strip_pfb(bytes);
+        // An EPS file for DOS has the program between a header and a preview picture.
+        let bytes = match bytes {
+            [0xc5, 0xd0, 0xd3, 0xc6, a, b, c, d, e, f, g, h, ..] => {
+                let start = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+                let length = u32::from_le_bytes([*e, *f, *g, *h]) as usize;
+                bytes.get(start..start.saturating_add(length)).unwrap_or(bytes)
+            }
+            _ => bytes,
+        };
         let file:File = Rc::new(RefCell::new((bytes.to_vec(), 0))).into();
         self.vm.set_space(&Value::File(file.clone()),false);
         let dyn_load: &mut dyn FnMut(&str) -> Option<Vec<u8>> = load;
@@ -778,15 +1168,43 @@ impl Interpreter {
             previous_file,
             previous_loader,
         };
+        guard.interp.run_file(&file)
+    }
+    /// Execute the current file from where it stands to its end.
+    fn run_file(&mut self, file: &File) -> Result<(), String> {
         loop {
-            let position = file.borrow().1;
-            let mut reader = Reader { bytes, pos: position, one: true };
-            let tokens = reader.values_delim(None)?;
-            file.borrow_mut().1 = reader.pos;
+            let (tokens, position) = {
+                let data = file.borrow();
+                let mut reader = Reader { bytes: &data.0, pos: data.1, one: true };
+                (self.immediate(reader.values_delim(None)?), reader.pos)
+            };
+            file.borrow_mut().1 = position;
             if tokens.is_empty() { break; }
-            guard.interp.exec_tokens(&tokens)?;
+            self.exec_procedure(&tokens.into())?;
+            if std::mem::take(&mut self.exit) {
+                return Err("invalidexit".into());
+            }
         }
         Ok(())
+    }
+    /// Names written `//name` stand for their value at the time they are read.
+    fn immediate(&self, mut tokens: Vec<Value>) -> Vec<Value> {
+        for token in &mut tokens {
+            match token {
+                Value::Word(name) if name.starts_with("//") => {
+                    // An unknown name stays, and is reported when it is executed.
+                    if let Some(value) = self.lookup(&name[2..]) {
+                        *token = value;
+                    }
+                }
+                Value::Proc(p) => {
+                    let inner = p.borrow().to_vec();
+                    *token = Value::Proc(self.immediate(inner).into());
+                }
+                _ => {}
+            }
+        }
+        tokens
     }
     fn load_font_by_name(&mut self, name: &str) -> Result<bool, String> {
         if self.fonts.contains_key(name) {
@@ -824,15 +1242,47 @@ impl Interpreter {
                 data = load(&format!("{name}.{ext}"));
             }
         }
+        if let (None, Some(urw)) = (&data, aliases.last()) {
+            // Ghostscript always has the standard fonts, TeX does not: look where
+            // Linux and macOS keep theirs, then take the clones and the Latin
+            // Modern of a small TeX Live. All but the last have the same widths.
+            let base = name.split('-').next().unwrap_or(name);
+            let (gyre, modern) = match name {
+                "Times-Roman" => ("qtmr", "lmroman10-regular"),
+                "Times-Bold" => ("qtmb", "lmroman10-bold"),
+                "Times-Italic" => ("qtmri", "lmroman10-italic"),
+                "Times-BoldItalic" => ("qtmbi", "lmroman10-bolditalic"),
+                "Helvetica" => ("qhvr", "lmsans10-regular"),
+                "Helvetica-Bold" => ("qhvb", "lmsans10-bold"),
+                "Helvetica-Oblique" => ("qhvri", "lmsans10-oblique"),
+                "Helvetica-BoldOblique" => ("qhvbi", "lmsans10-boldoblique"),
+                "Courier" => ("qcrr", "lmmono10-regular"),
+                "Courier-Bold" => ("qcrb", "lmmonolt10-bold"),
+                "Courier-Oblique" => ("qcrri", "lmmonolt10-oblique"),
+                "Courier-BoldOblique" => ("qcrbi", "lmmonolt10-boldoblique"),
+                _ => return Ok(false),
+            };
+            data = [
+                format!("/usr/share/fonts/opentype/urw-base35/{urw}"),
+                format!("/usr/share/fonts/urw-base35/{urw}"),
+                format!("/usr/share/fonts/gsfonts/{urw}"),
+                format!("/System/Library/Fonts/{base}.ttc"),
+                format!("{gyre}.pfb"),
+                format!("{modern}.otf"),
+            ]
+            .iter()
+            .find_map(|file| load(file));
+        }
         if let Some(data) = data {
-            self.fonts.insert(name.into(), Rc::new(fonts::Font::new(data)?));
+            self.fonts.insert(name.into(), Rc::new(fonts::Font::named(data, name)?));
             Ok(true)
         } else {
             Ok(false)
         }
     }
     fn resolve_font(&mut self, name: &str) -> Result<String, String> {
-        if self.load_font_by_name(name)? {
+        // Text ends a probe, and no font is needed until then.
+        if self.probing || self.load_font_by_name(name)? {
             return Ok(name.into());
         }
         // Per Adobe PLRM §5.1 / Ghostscript, substitute Courier when an unknown font is requested.
@@ -841,150 +1291,174 @@ impl Interpreter {
         }
         Err(format!("invalidfont: installed font {name} is unavailable"))
     }
-    fn current_font(&self) -> Result<(Rc<fonts::Font>, [f64; 6], Option<Array>), String> {
-        let dict = self
-            .graphics
-            .font
-            .as_ref()
-            .ok_or("invalidfont: no currentfont")?
-            .borrow();
-        let name = dict.get("FontName").ok_or("invalidfont: name")?.name()?;
-        let font = self
-            .fonts
-            .get(&name)
-            .ok_or_else(|| format!("invalidfont: installed font {name} is unavailable"))?
-            .clone();
-        let matrix = Self::matrix_value(dict.get("FontMatrix").ok_or("invalidfont: matrix")?)?;
-        let encoding = match dict.get("Encoding") {
-            Some(Value::Array(a)) => Some(a.clone()),
-            _ => None,
-        };
-        Ok((font, matrix, encoding))
-    }
-    fn glyph_name(encoding: &Option<Array>, code: u8) -> Option<String> {
-        encoding.as_ref()?.borrow().get(code as usize)?.name().ok()
-    }
-    fn text(
-        &mut self,
-        bytes: &[u8],
-        path_only: bool,
-        extra: (f64, f64),
-        space: Option<(u8, f64, f64)>,
-    ) -> Result<(), String> {
-        let (font, matrix, encoding) = self.current_font()?;
-        let (mut x, mut y) = self.current()?;
-        let old_path = self.graphics.path.clone();
-        let old_start = self.graphics.start;
-        if !path_only {
-            self.graphics.path.clear();
-            self.graphics.start = None;
-        }
-        for code in bytes {
-            let (width, path) = font.glyph(*code, Self::glyph_name(&encoding, *code).as_deref())?;
-            let user = multiply([1., 0., 0., 1., x, y], matrix);
-            let device = multiply(self.graphics.matrix, user);
-            for p in path {
-                match p {
-                    fonts::Command::Move(px, py) => {
-                        let p = transform(device, px, py);
-                        self.graphics.path.push(Segment::Move(p.0, p.1));
-                    }
-                    fonts::Command::Line(px, py) => {
-                        let p = transform(device, px, py);
-                        self.graphics.path.push(Segment::Line(p.0, p.1));
-                    }
-                    fonts::Command::Curve(a) => {
-                        let p = transform(device, a[0], a[1]);
-                        let q = transform(device, a[2], a[3]);
-                        let r = transform(device, a[4], a[5]);
-                        self.graphics
-                            .path
-                            .push(Segment::Curve([p.0, p.1, q.0, q.1, r.0, r.1]));
-                    }
-                    fonts::Command::Close => self.graphics.path.push(Segment::Close),
-                }
-            }
-            x += matrix[0] * width + extra.0;
-            y += matrix[1] * width + extra.1;
-            if let Some((c, dx, dy)) = space {
-                if c == *code {
-                    x += dx;
-                    y += dy;
-                }
-            }
-        }
-        if !path_only {
-            self.paint("f");
-            self.graphics.path = old_path;
-            self.graphics.start = old_start;
-        }
-        self.graphics.point = Some(transform(self.graphics.matrix, x, y));
-        Ok(())
-    }
     fn execute_bytes(&mut self, b: &[u8]) -> Result<(), String> {
-        let tokens = Reader { bytes: b, pos: 0, one: false }.values(None)?;
-        self.exec_tokens(&tokens)
-    }
-    fn exec_tokens(&mut self, tokens: &[Value]) -> Result<(), String> {
-        self.depth += 1;
-        if self.depth > 256 {
-            self.depth -= 1;
-            return Err("limitcheck: recursion".into());
-        }
-        let result = (|| {
-            for v in tokens {
-                let mut v=v.clone();
-                if !self.vm.contains(&v) {if let Value::Proc(a)=&mut v {if self.vm.packing {a.packed=true;a.access=Access::ReadOnly;}}}
-                self.vm.track(&v);
-                if self.exit {
-                    break;
-                }
-                if matches!(v, Value::Proc(_)) {
-                    self.stack.push(v.clone())
-                } else {
-                    self.execute(v.clone())?;
-                }
-                if self.stack.len() > 100_000 {
-                    return Err("stackoverflow".into());
-                }
+        let mut reader = Reader { bytes: b, pos: 0, one: true };
+        loop {
+            let tokens = self.immediate(reader.values(None)?);
+            if tokens.is_empty() || self.exit {
+                return Ok(());
             }
-            Ok(())
-        })();
-        self.depth -= 1;
-        result
+            self.exec_procedure(&tokens.into())?;
+        }
     }
-    fn execute(&mut self, v: Value) -> Result<(), String> {
-        self.vm.track(&v);
+    fn fatal<T>(&mut self, message: &str) -> Result<T, String> {
+        self.fatal = true;
+        Err(format!("limitcheck: {message}"))
+    }
+    /// Count one step of the program and hold it to its limits.
+    fn tick(&mut self) -> Result<(), String> {
         if self.budget == 0 {
-            return Err("limitcheck: execution budget".into());
+            return self.fatal("execution budget");
+        }
+        if self.probing && !self.output.is_empty() {
+            return self.fatal("page size found");
         }
         self.budget -= 1;
-        self.depth += 1;
-        if self.depth > 256 {
-            self.depth -= 1;
-            return Err("limitcheck: recursive executable alias".into());
+        if self.stack.len() > MAX_STACK {
+            return Err("stackoverflow".into());
         }
-        let result = (|| match v {
-            Value::Word(n) => {
-                for dict in &self.dicts {self.vm.read(&Value::Dict(dict.clone()))?;}
-                let found = self
-                    .lookup(&n)
-                    .ok_or_else(|| format!("undefined operator {n}"))?;
-                self.execute(found)
-            }
-            Value::Op(n) => self.operator(&n),
-            Value::Proc(p) => {
-                self.vm.execute(&Value::Proc(p.clone()))?;
-                self.executing.push(Value::Proc(p.clone()));
-                let tokens=p.borrow().to_vec();let result=self.exec_tokens(&tokens);self.executing.pop();result
-            },
+        if self.output.len() > MAX_OUTPUT {
+            return self.fatal("size of the drawing");
+        }
+        let path = self.graphics.path.len() + self.glyph_path.as_ref().map_or(0, Vec::len);
+        if path > MAX_MEMORY / std::mem::size_of::<Segment>() {
+            return self.fatal("path length");
+        }
+        if self.vm.full() {
+            self.collect()?;
+        }
+        if self.budget % 64 == 0 {
+            self.check_time()?;
+        }
+        Ok(())
+    }
+    fn check_time(&mut self) -> Result<(), String> {
+        if self.deadline.is_some_and(|end| std::time::Instant::now() > end) {
+            return self.fatal("execution time");
+        }
+        Ok(())
+    }
+    /// Forget dead objects and see how much memory the living ones take.
+    fn collect(&mut self) -> Result<(), String> {
+        self.pending_filters.retain(|_, filter| filter.target.strong_count() > 0);
+        self.embedded.retain(|_, font| font.alive());
+        let other = self.held
+            + self.graphics.weight()
+            + self.embedded.values().map(fonts::Embedded::weight).sum::<usize>()
+            + self.saved.iter().map(Graphics::weight).sum::<usize>()
+            + self.shadings[self.prior_shadings.min(self.shadings.len())..]
+                .iter()
+                .map(shading::Shading::weight)
+                .sum::<usize>();
+        if self.vm.collect(other) > MAX_MEMORY {
+            return self.fatal("memory");
+        }
+        Ok(())
+    }
+    /// Execute an object as `exec` does: a procedure runs.
+    fn execute(&mut self, v: Value) -> Result<(), String> {
+        self.tick()?;
+        self.nested(|s| match v {
+            Value::Word(name) => s.resolve(&name).and_then(|found| s.execute(found)),
+            Value::Op(op) => s.operator(op),
+            Value::Proc(p) => s.exec_procedure(&p),
             _ => {
-                self.stack.push(v);
+                s.vm.track(&v);
+                s.stack.push(v);
                 Ok(())
             }
-        })();
+        })
+    }
+    /// All that can run itself again goes through here: the native stack is not endless.
+    fn nested(&mut self, run: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        self.depth += 1;
+        let result = if self.depth > 256 || stack_is_low() { Err("limitcheck: recursion".into()) } else { run(self) };
         self.depth -= 1;
         result
+    }
+    /// Run code while so many bytes are in use that no PostScript object holds.
+    fn holding<T>(&mut self, bytes: usize, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.held += bytes;
+        self.vm.allocated += bytes;
+        let result = run(self);
+        self.held -= bytes;
+        result
+    }
+    fn exec_procedure(&mut self, procedure: &Array) -> Result<(), String> {
+        if !procedure.access.executable() {
+            return Err("invalidaccess: executable object".into());
+        }
+        self.executing.push(procedure.clone());
+        let length = procedure.borrow().len();
+        let mut result = Ok(());
+        for i in 0..length {
+            // No borrow lasts while a token runs: the procedure may change itself.
+            let tokens = procedure.borrow();
+            result = match &tokens[i] {
+                Value::Number(n) => {
+                    let n = *n;
+                    drop(tokens);
+                    self.tick().map(|()| self.stack.push(Value::Number(n)))
+                }
+                Value::Op(op) => {
+                    let op = *op;
+                    drop(tokens);
+                    self.tick().and_then(|()| self.operator(op))
+                }
+                Value::Proc(p) => {
+                    let p = Value::Proc(p.clone());
+                    drop(tokens);
+                    self.push_procedure(p)
+                }
+                Value::Word(name) => {
+                    let found = self.resolve(name);
+                    drop(tokens);
+                    found.and_then(|found| self.execute(found))
+                }
+                other => {
+                    let other = other.clone();
+                    drop(tokens);
+                    self.execute(other)
+                }
+            };
+            if result.is_err() || self.exit {
+                break;
+            }
+        }
+        self.executing.pop();
+        result
+    }
+    /// A procedure inside another one is data until something executes it.
+    fn push_procedure(&mut self, mut v: Value) -> Result<(), String> {
+        if self.vm.packing && !self.vm.contains(&v) {
+            if let Value::Proc(a) = &mut v {a.packed=true;a.access=Access::ReadOnly;}
+        }
+        self.vm.track(&v);
+        self.stack.push(v);
+        Ok(())
+    }
+    /// Execute an object; a string or a file is a program.
+    fn run(&mut self, v: Value) -> Result<(), String> {
+        self.vm.execute(&v)?;
+        match v {
+            Value::String(s) => {
+                let program = s.borrow().to_vec();
+                self.nested(|s| s.execute_bytes(&program))
+            }
+            Value::File(file) => {
+                self.materialize_file(&file)?;
+                let previous = self.current_file.replace(file.clone());
+                let result = self.nested(|s| s.run_file(&file));
+                self.current_file = previous;
+                result
+            }
+            _ => self.execute(v),
+        }
+    }
+    /// The value of an executable name.
+    fn resolve(&self, name: &str) -> Result<Value, String> {
+        if self.vm.unreadable_dicts {for dict in &self.dicts {self.vm.read(&Value::Dict(dict.clone()))?;}}
+        self.lookup(name).ok_or_else(|| format!("undefined operator {name}"))
     }
     fn lookup(&self, n: &str) -> Option<Value> {
         self.dicts
@@ -993,20 +1467,39 @@ impl Interpreter {
             .find_map(|d| d.borrow().get(n).cloned())
     }
     fn bind_procedure(&self, value: Value) -> Result<Value, String> {
-        self.bind_procedure_depth(value, 0)
+        self.bind_procedure_depth(value, &mut Vec::new(), &mut Default::default())
     }
-    fn bind_procedure_depth(&self, value: Value, depth: usize) -> Result<Value, String> {
-        if depth > MAX_PS_DEPTH {
-            return Err("limitcheck: bind recursion".into());
-        }
+    /// `outer` are the procedures around this one, `seen` all that were visited.
+    fn bind_procedure_depth(
+        &self,
+        value: Value,
+        outer: &mut Vec<usize>,
+        seen: &mut std::collections::BTreeSet<usize>,
+    ) -> Result<Value, String> {
         Ok(match value {
             Value::Proc(values) => {
-                if values.write().is_ok() {
+                let address = Rc::as_ptr(&values.data) as usize;
+                if outer.len() > MAX_PS_DEPTH || outer.first() == Some(&address) {
+                    return Err("limitcheck: bind recursion".into());
+                }
+                // Procedures inside may well contain each other.
+                if values.write().is_ok() && seen.insert(address) {
+                    outer.push(address);
                     let source = values.borrow().to_vec();
                     let bound = source
                         .into_iter()
-                        .map(|v| self.bind_procedure_depth(v, depth + 1))
+                        .map(|v| {
+                            // PLRM: a procedure inside is bound once, then read-only.
+                            let mut v = self.bind_procedure_depth(v, outer, seen)?;
+                            if let Value::Proc(inner) = &mut v {
+                                if inner.access == Access::Unlimited {
+                                    inner.access = Access::ReadOnly;
+                                }
+                            }
+                            Ok::<_, String>(v)
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
+                    outer.pop();
                     values.borrow_mut().clone_from_slice(&bound);
                 }
                 Value::Proc(values)
@@ -1023,6 +1516,10 @@ impl Interpreter {
     }
     fn num(&mut self) -> Result<f64, String> {
         self.pop()?.number()
+    }
+    fn pair(&mut self) -> Result<[f64; 2], String> {
+        let b = self.num()?;
+        Ok([self.num()?, b])
     }
     fn nums(&mut self, n: usize) -> Result<Vec<f64>, String> {
         let mut v = (0..n).map(|_| self.num()).collect::<Result<Vec<_>, _>>()?;
@@ -1059,8 +1556,8 @@ impl Interpreter {
         }
         Err("typecheck: matrix".into())
     }
-    fn set_array_matrix(a: &Array, m: [f64; 6])->Result<(),String> {
-        a.write()?;if a.borrow().len()<6{return Err("rangecheck: matrix destination".into());}
+    fn set_array_matrix(&mut self, a: &Array, m: [f64; 6])->Result<(),String> {
+        self.vm.touch(&Value::Array(a.clone()));a.write()?;if a.borrow().len()<6{return Err("rangecheck: matrix destination".into());}
         a.borrow_mut()[..6].clone_from_slice(&m.map(Value::Number));Ok(())
     }
     fn move_to(&mut self, x: f64, y: f64, line: bool) {
@@ -1087,13 +1584,32 @@ impl Interpreter {
         self.graphics.point = Some(r);
     }
     fn paint(&mut self, op: &str) {
+        if let Some(shape) = &mut self.glyph_path {
+            if op != "S" {
+                shape.append(&mut self.graphics.path);
+            }
+            self.graphics.path.clear();
+            self.graphics.point = None;
+            self.graphics.start = None;
+            return;
+        }
+        if self.graphics.color.is_empty() {
+            if op == "S" || self.pattern_fill(op == "f*").is_err() {
+                self.page.patterns = true;
+            }
+            self.graphics.path.clear();
+            self.graphics.point = None;
+            self.graphics.start = None;
+            return;
+        }
         let scale = (self.graphics.matrix[0] * self.graphics.matrix[3]
             - self.graphics.matrix[1] * self.graphics.matrix[2])
             .abs()
-            .sqrt();
+            .sqrt()
+            * self.page.unit;
         self.output += "q\n";
         for (p, even) in &self.graphics.clips {
-            self.output += &format_path(p);
+            self.output += &format_path(p, self.page.unit);
             self.output += if *even { "W* n\n" } else { "W n\n" };
         }
         self.output += &format!(
@@ -1130,12 +1646,26 @@ impl Interpreter {
                 });
             self.output += &format!("/{key} gs\n");
         }
-        self.output += &format_path(&self.graphics.path);
+        self.output += &format_path(&self.graphics.path, self.page.unit);
         self.output += op;
         self.output += "\nQ\n";
         self.graphics.path.clear();
         self.graphics.point = None;
         self.graphics.start = None;
+    }
+    /// Fill the current path with a shading pattern.
+    fn pattern_fill(&mut self, even: bool) -> Result<(), String> {
+        let pattern = self.graphics.pattern.clone().ok_or("undefined: pattern")?;
+        let pattern = pattern.borrow();
+        let shading = pattern.get("Shading").ok_or("undefined: Shading")?.clone();
+        let matrix = Self::matrix_value(pattern.get("Implementation").ok_or("undefined: Implementation")?)?;
+        let prior = self.graphics.clone();
+        self.graphics.clips.push((prior.path.clone(), even));
+        self.graphics.matrix = matrix;
+        self.stack.push(shading);
+        let result = self.shade();
+        self.graphics = prior;
+        result
     }
     fn arc(
         &mut self,
@@ -1208,20 +1738,42 @@ impl Interpreter {
         Ok(())
     }
     fn operator(&mut self, op: &str) -> Result<(), String> {
+        // An operator that fails puts its operands back, which programs
+        // that catch the error with `stopped` rely on.
+        let kept = (self.catching > 0 && !operators::runs_code(op)).then(|| {
+            let at = self.stack.len().saturating_sub(12);
+            (at, self.stack[at..].to_vec())
+        });
+        let result = self.dispatch(op);
+        if let (Err(_), Some((at, operands))) = (&result, kept) {
+            if self.stack.len() >= at {
+                self.stack.truncate(at);
+                self.stack.extend(operands);
+            }
+        }
+        // New objects are at the top; what lies below was seen before.
+        let top = self.stack.len().saturating_sub(4);
+        for value in &self.stack[top..] {self.vm.track(value);}
+        result
+    }
+    fn dispatch(&mut self, op: &str) -> Result<(), String> {
         self.guard_operator(op)?;
         match op {
             "findfont" => {
-                let name = self.pop()?.name()?;
+                let name = self.pop()?.key()?;
                 if let Some(Value::Dict(directory)) = self.lookup("FontDirectory") {
-                    if let Some(font) = directory.borrow().get(&name).cloned() {
+                    if let Some(font) = directory.borrow().get(&*name).cloned() {
                         self.stack.push(font);
                         return Ok(());
                     }
                 }
                 let resolved = self.resolve_font(&name)?;
-                let units = self.fonts[&resolved].units;
-                let mut dict = BTreeMap::new();
-                dict.insert("FontName".into(), Value::Name(resolved.clone()));
+                // A probe for the page size has no fonts.
+                let font = self.fonts.get(&resolved).cloned();
+                let units = font.as_ref().map_or(1000., |font| font.units);
+                let mut dict = font.map_or_else(BTreeMap::new, |font| font.entries());
+                dict.insert(fonts::INSTALLED.into(), Value::Name(resolved.as_str().into()));
+                dict.insert("FontName".into(), Value::Name(resolved.as_str().into()));
                 dict.insert("FontType".into(), Value::Number(1.));
                 dict.insert(
                     "FontMatrix".into(),
@@ -1288,21 +1840,24 @@ impl Interpreter {
                 let Value::Dict(font) = self.pop()? else {
                     return Err("typecheck: definefont".into());
                 };
-                let name = self.pop()?.name()?;
+                let name = self.pop()?.key()?;
+                self.vm.read(&Value::Dict(font.clone()))?;
                 let Value::Dict(directory) = self
                     .lookup("FontDirectory")
                     .ok_or("invalidfont: FontDirectory")?
                 else {
                     return Err("invalidfont: FontDirectory".into());
                 };
+                self.vm.touch(&Value::Dict(directory.clone()));
                 directory
                     .borrow_mut()
-                    .insert(name, Value::Dict(font.clone()));
+                    .insert(name.to_string(), Value::Dict(font.clone()));
                 self.stack.push(Value::Dict(font));
             }
             "undefinefont" => {
                 let name = self.pop()?.name()?;
                 if let Some(Value::Dict(directory)) = self.lookup("FontDirectory") {
+                    self.vm.touch(&Value::Dict(directory.clone()));
                     directory.borrow_mut().remove(&name);
                 }
             }
@@ -1311,15 +1866,14 @@ impl Interpreter {
                     return Err("typecheck: stringwidth".into());
                 };
                 bytes.read()?;
-                let (font, matrix, encoding) = self.current_font()?;
-                let mut width = 0.;
-                for code in bytes.borrow().iter() {
-                    width += font
-                        .glyph(*code, Self::glyph_name(&encoding, *code).as_deref())?
-                        .0;
+                let codes = bytes.borrow().to_vec();
+                let mut width = (0., 0.);
+                for w in self.widths(&codes)? {
+                    width.0 += w.0;
+                    width.1 += w.1;
                 }
-                self.pushnum(matrix[0] * width)?;
-                self.pushnum(matrix[1] * width)?;
+                self.pushnum(width.0)?;
+                self.pushnum(width.1)?;
             }
             "show" | "ashow" | "widthshow" | "awidthshow" | "charpath" => {
                 let path_only = op == "charpath";
@@ -1331,22 +1885,27 @@ impl Interpreter {
                 };
                 bytes.read()?;
                 let extra = if op == "ashow" || op == "awidthshow" {
-                    let a = self.nums(2)?;
+                    let a = self.pair()?;
                     (a[0], a[1])
                 } else {
                     (0., 0.)
                 };
                 let space = if op == "widthshow" || op == "awidthshow" {
                     let code = self.num()? as u8;
-                    let a = self.nums(2)?;
+                    let a = self.pair()?;
                     Some((code, a[0], a[1]))
                 } else {
                     None
                 };
-                self.text(&bytes.borrow(), path_only, extra, space)?;
+                let codes = bytes.borrow().to_vec();
+                let glyphs = codes.iter().copied().map(fonts::Glyph::Code).collect::<Vec<_>>();
+                self.text(&glyphs, path_only, &|i, width| {
+                    let space = space.filter(|s| s.0 == codes[i]).map_or((0., 0.), |s| (s.1, s.2));
+                    (width.0 + extra.0 + space.0, width.1 + extra.1 + space.1)
+                })?;
             }
             "add" | "sub" | "mul" | "div" | "idiv" | "mod" | "exp" | "atan" => {
-                let a = self.nums(2)?;
+                let a = self.pair()?;
                 let n = match op {
                     "add" => a[0] + a[1],
                     "sub" => a[0] - a[1],
@@ -1361,7 +1920,14 @@ impl Interpreter {
             }
             "neg" | "abs" | "sqrt" | "ln" | "log" | "sin" | "cos" | "floor" | "ceiling"
             | "round" | "truncate" | "cvi" | "cvr" => {
-                let x = self.num()?;
+                let x = match self.pop()? {
+                    Value::String(s) if op.starts_with("cv") => {
+                        s.read()?;
+                        let token = Reader { bytes: &s.borrow(), pos: 0, one: true }.values(None)?;
+                        token.first().ok_or("syntaxerror: number")?.number()?
+                    }
+                    other => other.number()?,
+                };
                 self.pushnum(match op {
                     "neg" => -x,
                     "abs" => x.abs(),
@@ -1427,7 +1993,7 @@ impl Interpreter {
                         (Value::Dict(a), Value::Dict(b)) => {
                             let values=a.borrow().clone();b.borrow_mut().extend(values)
                         }
-                        (Value::Array(a), Value::Array(b)) => {
+                        (Value::Array(a) | Value::Proc(a), Value::Array(b) | Value::Proc(b)) => {
                             let a = a.borrow().to_vec();
                             if a.len() > b.borrow().len() {
                                 return Err("rangecheck: array copy".into());
@@ -1469,7 +2035,7 @@ impl Interpreter {
                     }
                     let mut d = BTreeMap::new();
                     for pair in a.chunks(2) {
-                        d.entry(pair[0].name()?).or_insert_with(||pair[1].clone());
+                        d.entry(pair[0].key()?.to_string()).or_insert_with(||pair[1].clone());
                     }
                     let value=Value::Dict(Rc::new(RefCell::new(d)));if let Value::Dict(dict)=&value{for item in dict.borrow().values(){self.vm.store(&value,item)?;}}self.stack.push(value)
                 }
@@ -1494,31 +2060,31 @@ impl Interpreter {
             }
             "def" | "store" => {
                 let v = self.pop()?;
-                let key = self.pop()?.name()?;
+                let key = self.pop()?.key()?;
                 let d = if op == "store" {
                     self.dicts
                         .iter()
                         .rev()
-                        .find(|d| d.borrow().contains_key(&key))
+                        .find(|d| d.borrow().contains_key(&*key))
                         .unwrap_or(self.dicts.last().unwrap())
                 } else {
                     self.dicts.last().unwrap()
                 };
                 self.vm.store(&Value::Dict(d.clone()),&v)?;
-                d.borrow_mut().insert(key, v);
+                put(d, &key, v);
             }
             "load" => {
-                let k = self.pop()?.name()?;
+                let k = self.pop()?.key()?;
                 let v = self.lookup(&k).ok_or_else(|| format!("undefined: {k}"))?;
                 self.stack.push(v)
             }
             "where" => {
-                let k = self.pop()?.name()?;
+                let k = self.pop()?.key()?;
                 let d = self
                     .dicts
                     .iter()
                     .rev()
-                    .find(|d| d.borrow().contains_key(&k))
+                    .find(|d| d.borrow().contains_key(&*k))
                     .cloned();
                 if let Some(d) = d {
                     self.stack.push(Value::Dict(d));
@@ -1528,10 +2094,10 @@ impl Interpreter {
                 }
             }
             "known" => {
-                let k = self.pop()?.name()?;
+                let k = self.pop()?.key()?;
                 let d = self.pop()?;
                 if let Value::Dict(d) = d {
-                    let b = d.borrow().contains_key(&k);
+                    let b = d.borrow().contains_key(&*k);
                     self.stack.push(Value::Bool(b))
                 } else {
                     return Err("typecheck: known".into());
@@ -1540,19 +2106,13 @@ impl Interpreter {
             "currentdict" => self
                 .stack
                 .push(Value::Dict(self.dicts.last().unwrap().clone())),
-            "systemdict" => self.stack.push(Value::Dict(self.system.clone())),
-            "userdict" => self.stack.push(Value::Dict(self.user.clone())),
-            "globaldict" => self.stack.push(Value::Dict(self.global.clone())),
-            "statusdict" => self
-                .stack
-                .push(Value::Dict(Rc::new(RefCell::new(BTreeMap::new())))),
             "get" => {
                 let k = self.pop()?;
                 let a = self.pop()?;
                 let v = match a {
                     Value::Dict(d) => d
                         .borrow()
-                        .get(&k.name()?)
+                        .get(&*k.key()?)
                         .cloned()
                         .ok_or("undefined: dictionary key")?,
                     Value::Array(a) | Value::Proc(a) => a
@@ -1575,7 +2135,7 @@ impl Interpreter {
                 let destination=self.pop()?;self.vm.store(&destination,&v)?;
                 match destination {
                     Value::Dict(d) => {
-                        d.borrow_mut().insert(k.name()?, v);
+                        put(&d, &k.key()?, v);
                     }
                     Value::Array(a) | Value::Proc(a) => {
                         *a.borrow_mut()
@@ -1637,7 +2197,7 @@ impl Interpreter {
                 let a = self.pop()?;
                 if let Value::Array(values)|Value::Proc(values)=&v {for item in values.borrow().iter(){self.vm.store(&a,item)?;}}
                 match (a, v) {
-                    (Value::Array(a), Value::Array(b)) => {
+                    (Value::Array(a) | Value::Proc(a), Value::Array(b) | Value::Proc(b)) => {
                         let b = b.borrow().to_vec();
                         a.borrow_mut()
                             .get_mut(i..i.checked_add(b.len()).ok_or("rangecheck")?)
@@ -1645,28 +2205,31 @@ impl Interpreter {
                             .clone_from_slice(&b)
                     }
                     (Value::String(a), Value::String(b)) => {
-                        let b = b.borrow().to_vec();
+                        // The two may be parts of one string.
+                        let copy;
+                        let borrowed;
+                        let b: &[u8] = if Rc::ptr_eq(&a.data, &b.data) {
+                            copy = b.borrow().to_vec();
+                            &copy
+                        } else {
+                            borrowed = b.borrow();
+                            &borrowed
+                        };
                         a.borrow_mut()
                             .get_mut(i..i.checked_add(b.len()).ok_or("rangecheck")?)
                             .ok_or("rangecheck: putinterval")?
-                            .copy_from_slice(&b)
+                            .copy_from_slice(b)
                     }
                     _ => return Err("typecheck: putinterval".into()),
                 }
             }
             "exec" => {
-                let p = self.pop()?;self.vm.execute(&p)?;
-                match p {
-                    Value::String(s) => {
-                        let b = s.borrow().to_vec();
-                        self.execute_bytes(&b)?
-                    }
-                    _ => self.execute(p)?,
-                }
+                let p = self.pop()?;
+                self.run(p)?
             }
             "bind" => {
                 let procedure = self.pop()?;
-                if !matches!(procedure, Value::Proc(_)) {
+                if !matches!(procedure, Value::Proc(_) | Value::Array(_)) {
                     return Err("typecheck: bind".into());
                 }
                 self.vm.execute(&procedure)?;let bound=self.bind_procedure(procedure)?;self.stack.push(bound);
@@ -1687,7 +2250,8 @@ impl Interpreter {
             "cvlit" => {
                 let v = self.pop()?;
                 self.stack.push(match v {
-                    Value::Word(n) | Value::Op(n) => Value::Name(n),
+                    Value::Word(n) => Value::Name(n),
+                    Value::Op(n) => Value::Name(n.into()),
                     Value::Proc(p) => Value::Array(p),
                     v => v,
                 })
@@ -1713,6 +2277,7 @@ impl Interpreter {
                         Value::File(_) => "filetype",
                         Value::Dict(_) => "dicttype",
                         Value::Save(_) => "savetype",
+                        Value::State(_) => "gstatetype",
                         Value::Mark => "marktype",
                         Value::Null => "nulltype",
                     }
@@ -1732,6 +2297,10 @@ impl Interpreter {
                         a.partial_cmp(b)
                     }
                     (Value::String(a), Value::String(b)) => a.borrow().partial_cmp(&b.borrow()),
+                    (Value::String(a), Value::Name(b) | Value::Word(b)) => (*a.borrow()).partial_cmp(b.as_bytes()),
+                    (Value::Name(a) | Value::Word(a), Value::String(b)) => a.as_bytes().partial_cmp(&*b.borrow()),
+                    (Value::Op(a), Value::Op(b)) => a.partial_cmp(b),
+                    (Value::Mark, Value::Mark) => Some(std::cmp::Ordering::Equal),
                     (Value::Save(a),Value::Save(b))=>a.partial_cmp(b),
                     (Value::File(a),Value::File(b)) if Rc::ptr_eq(&a.data,&b.data)=>Some(std::cmp::Ordering::Equal),
                     (Value::Dict(a), Value::Dict(b)) if Rc::ptr_eq(a, b) => {
@@ -1808,9 +2377,6 @@ impl Interpreter {
             "repeat" => {
                 let p = self.pop()?;
                 let n = self.num()? as usize;
-                if n > 2_000_000 {
-                    return Err("limitcheck: repeat".into());
-                }
                 for _ in 0..n {
                     self.execute(p.clone())?;
                     if self.exit {
@@ -1852,7 +2418,7 @@ impl Interpreter {
                 let p = self.pop()?;
                 let a = self.pop()?;
                 let items: Vec<Vec<Value>> = match a {
-                    Value::Array(a) => a.borrow().iter().cloned().map(|v| vec![v]).collect(),
+                    Value::Array(a) | Value::Proc(a) => a.borrow().iter().cloned().map(|v| vec![v]).collect(),
                     Value::String(s) => s
                         .borrow()
                         .iter()
@@ -1861,23 +2427,35 @@ impl Interpreter {
                     Value::Dict(d) => d
                         .borrow()
                         .iter()
-                        .map(|(k, v)| vec![Value::Name(k.clone()), v.clone()])
+                        .map(|(k, v)| vec![Value::from_key(k), v.clone()])
                         .collect(),
                     _ => return Err("typecheck: forall".into()),
                 };
-                for v in items {
-                    self.stack.extend(v);
-                    self.execute(p.clone())?;
-                    if self.exit {
-                        self.exit = false;
-                        break;
+                // Each has a list of its own for one or two values.
+                self.holding(items.len() * 3 * std::mem::size_of::<Value>(), |s| {
+                    for v in items {
+                        s.stack.extend(v);
+                        s.execute(p.clone())?;
+                        if s.exit {
+                            s.exit = false;
+                            break;
+                        }
                     }
-                }
+                    Ok::<_, String>(())
+                })?;
             }
             "stopped" => {
                 let p = self.pop()?;
-                let failed = self.execute(p).is_err();
-                self.stack.push(Value::Bool(failed))
+                self.catching += 1;
+                let result = self.run(p);
+                self.catching -= 1;
+                if self.fatal || self.page.done {
+                    return result;
+                }
+                if let Err(error) = &result {
+                    self.record_error(error);
+                }
+                self.stack.push(Value::Bool(result.is_err()))
             }
             "stop" => return Err("stop".into()),
             "matrix" => self.stack.push(Value::Array(Rc::new(RefCell::new(
@@ -1888,12 +2466,12 @@ impl Interpreter {
             )).into())),
             "currentmatrix" | "defaultmatrix" => {
                 let a = self.array()?;
-                Self::set_array_matrix(
+                self.set_array_matrix(
                     &a,
                     if op == "currentmatrix" {
                         self.graphics.matrix
                     } else {
-                        [1., 0., 0., 1., 0., 0.]
+                        self.page.matrix
                     },
                 )?;
                 self.stack.push(Value::Array(a))
@@ -1919,7 +2497,7 @@ impl Interpreter {
                     let a = (if self.dvi_global { -angle } else { angle }).to_radians();
                     [a.cos(), a.sin(), -a.sin(), a.cos(), 0., 0.]
                 } else {
-                    let a = self.nums(2)?;
+                    let a = self.pair()?;
                     if op == "scale" {
                         [a[0], 0., 0., a[1], 0., 0.]
                     } else {
@@ -1927,7 +2505,7 @@ impl Interpreter {
                     }
                 };
                 if let Some(a) = array {
-                    Self::set_array_matrix(&a, m)?;
+                    self.set_array_matrix(&a, m)?;
                     self.stack.push(Value::Array(a))
                 } else {
                     self.graphics.matrix = multiply(self.graphics.matrix, m)
@@ -1946,7 +2524,7 @@ impl Interpreter {
                     m[4] = 0.;
                     m[5] = 0.;
                 }
-                let a = self.nums(2)?;
+                let a = self.pair()?;
                 let p = transform(m, a[0], a[1]);
                 self.pushnum(p.0)?;
                 self.pushnum(p.1)?
@@ -1955,13 +2533,13 @@ impl Interpreter {
                 let dest = self.array()?;
                 let b = Self::matrix_value(&self.pop()?)?;
                 let a = Self::matrix_value(&self.pop()?)?;
-                Self::set_array_matrix(&dest, multiply(b, a))?;
+                self.set_array_matrix(&dest, multiply(b, a))?;
                 self.stack.push(Value::Array(dest))
             }
             "invertmatrix" => {
                 let dest = self.array()?;
                 let a = Self::matrix_value(&self.pop()?)?;
-                Self::set_array_matrix(&dest, inverse(a)?)?;
+                self.set_array_matrix(&dest, inverse(a)?)?;
                 self.stack.push(Value::Array(dest))
             }
             "newpath" => {
@@ -1970,14 +2548,14 @@ impl Interpreter {
                 self.graphics.start = None;
             }
             "moveto" | "lineto" => {
-                let a = self.nums(2)?;
+                let a = self.pair()?;
                 if op == "lineto" && self.graphics.point.is_none() {
                     return Err("nocurrentpoint".into());
                 }
                 self.move_to(a[0], a[1], op == "lineto")
             }
             "rmoveto" | "rlineto" => {
-                let a = self.nums(2)?;
+                let a = self.pair()?;
                 let p = self.current()?;
                 self.move_to(p.0 + a[0], p.1 + a[1], op == "rlineto")
             }
@@ -2043,7 +2621,10 @@ impl Interpreter {
                     }
                 }
             }
-            "gsave" => self.saved.push(self.graphics.clone()),
+            "gsave" => {
+                self.vm.allocated += self.graphics.weight();
+                self.saved.push(self.graphics.clone());
+            }
             "grestore" => {
                 let floor=self.vm.graphics_floor();
                 if self.saved.len()>floor {self.graphics=self.saved.pop().unwrap();}
@@ -2051,13 +2632,12 @@ impl Interpreter {
                 else{self.graphics=Graphics::default();}
             },
             "save" => {
-                for value in self.stack.clone(){self.vm.scan(&value);}for dict in self.dicts.clone(){self.vm.scan(&Value::Dict(dict));}
-                if let Some(font)=&self.graphics.font {self.vm.scan(&Value::Dict(font.clone()));}
-                let id=self.vm.save(&self.graphics,&self.saved);self.saved.push(self.graphics.clone());self.stack.push(Value::Save(id));
+                let id=self.vm.save(&self.graphics,&self.saved,false);self.saved.push(self.graphics.clone());self.stack.push(Value::Save(id));
             },
             "restore" => {
                 let Value::Save(id)=self.pop()?else{return Err("typecheck: restore expects save object".into());};
-                let mut roots=self.stack.clone();roots.extend(self.dicts.iter().cloned().map(Value::Dict));roots.extend(self.executing.clone());
+                let mut roots=self.stack.clone();roots.extend(self.dicts.iter().cloned().map(Value::Dict));
+                // The procedure that calls restore may itself be newer than the save, as in many Type 1 fonts.
                 let (graphics,saved)=self.vm.restore(id,&roots)?;self.graphics=graphics;self.saved=saved;
             }
             "grestoreall" => {
@@ -2070,24 +2650,33 @@ impl Interpreter {
                 "eofill" => "f*",
                 _ => "f",
             }),
-            "clip" | "eoclip" => self
-                .graphics
-                .clips
-                .push((self.graphics.path.clone(), op == "eoclip")),
-            "initclip" => self.graphics.clips.clear(),
+            "clip" | "eoclip" => {
+                self.vm.allocated += self.graphics.path.len() * std::mem::size_of::<Segment>();
+                self.graphics.clips.push((self.graphics.path.clone(), op == "eoclip"))
+            }
+            "initclip" => self.graphics.clips = self.page.clips.clone(),
             "rectfill" | "rectstroke" | "rectclip" => {
-                let a = self.nums(4)?;
-                let old = self.graphics.path.clone();
+                // One rectangle as four numbers, or any number of them in an array.
+                let rectangles = if matches!(self.stack.last(), Some(Value::Number(_))) {
+                    self.nums(4)?
+                } else {
+                    color::numbers(&self.pop()?)?
+                };
+                if rectangles.len() % 4 != 0 {
+                    return Err(format!("typecheck: {op}"));
+                }
+                let old = std::mem::take(&mut self.graphics.path);
                 let point = self.graphics.point;
                 let start = self.graphics.start;
-                self.graphics.path.clear();
-                self.graphics.point = None;
-                self.move_to(a[0], a[1], false);
-                self.move_to(a[0] + a[2], a[1], true);
-                self.move_to(a[0] + a[2], a[1] + a[3], true);
-                self.move_to(a[0], a[1] + a[3], true);
-                self.graphics.path.push(Segment::Close);
+                for a in rectangles.chunks(4) {
+                    self.move_to(a[0], a[1], false);
+                    self.move_to(a[0] + a[2], a[1], true);
+                    self.move_to(a[0] + a[2], a[1] + a[3], true);
+                    self.move_to(a[0], a[1] + a[3], true);
+                    self.graphics.path.push(Segment::Close);
+                }
                 if op == "rectclip" {
+                    self.vm.allocated += self.graphics.path.len() * std::mem::size_of::<Segment>();
                     self.graphics
                         .clips
                         .push((self.graphics.path.clone(), false))
@@ -2101,8 +2690,11 @@ impl Interpreter {
             "pathbbox" => {
                 let inv = inverse(self.graphics.matrix)?;
                 let mut points = Vec::new();
-                for s in &self.graphics.path {
+                let path = &self.graphics.path;
+                for (i, s) in path.iter().enumerate() {
                     match s {
+                        // A moveto that nothing follows is no part of the box.
+                        Segment::Move(..) if path.get(i + 1).map_or(i > 0, |next| matches!(next, Segment::Move(..))) => {}
                         Segment::Move(x, y) | Segment::Line(x, y) => {
                             points.push(transform(inv, *x, *y))
                         }
@@ -2132,20 +2724,24 @@ impl Interpreter {
                 let line = self.pop()?;
                 let mv = self.pop()?;
                 let inv = inverse(self.graphics.matrix)?;
-                for s in self.graphics.path.clone() {
-                    let (a, p) = match s {
-                        Segment::Move(x, y) => (vec![x, y], mv.clone()),
-                        Segment::Line(x, y) => (vec![x, y], line.clone()),
-                        Segment::Curve(a) => (a.to_vec(), curve.clone()),
-                        Segment::Close => (vec![], close.clone()),
-                    };
-                    for a in a.chunks(2) {
-                        let p = transform(inv, a[0], a[1]);
-                        self.pushnum(p.0)?;
-                        self.pushnum(p.1)?
+                let path = self.graphics.path.clone();
+                self.holding(path.len() * std::mem::size_of::<Segment>(), |s| {
+                    for segment in path {
+                        let (a, p) = match segment {
+                            Segment::Move(x, y) => (vec![x, y], mv.clone()),
+                            Segment::Line(x, y) => (vec![x, y], line.clone()),
+                            Segment::Curve(a) => (a.to_vec(), curve.clone()),
+                            Segment::Close => (vec![], close.clone()),
+                        };
+                        for a in a.chunks(2) {
+                            let p = transform(inv, a[0], a[1]);
+                            s.pushnum(p.0)?;
+                            s.pushnum(p.1)?
+                        }
+                        s.execute(p)?;
                     }
-                    self.execute(p)?;
-                }
+                    Ok::<_, String>(())
+                })?;
             }
             "flattenpath" => {
                 let mut path = Vec::new();
@@ -2289,16 +2885,6 @@ impl Interpreter {
             "currentglobal" => self.stack.push(Value::Bool(self.vm.global)),
             "currentpacking" => self.stack.push(Value::Bool(self.vm.packing)),
             "packedarray" => {let n=self.num()? as usize;if n>self.stack.len(){return Err("stackunderflow".into());}let mut array:Array=self.stack.split_off(self.stack.len()-n).into();array.packed=true;array.access=Access::ReadOnly;self.stack.push(Value::Array(array));},
-            "revision" => self.pushnum(1000.)?,
-            "languagelevel" => self.pushnum(3.)?,
-            "version" | "product" => {
-                self.stack
-                    .push(Value::String(Rc::new(RefCell::new(if op == "version" {
-                        b"1.0".to_vec()
-                    } else {
-                        b"Pitex embedded PostScript".to_vec()
-                    })).into()))
-            }
             "rand" => {
                 self.random = self
                     .random
@@ -2317,14 +2903,52 @@ impl Interpreter {
             "print" => {
                 self.pop()?;
             }
+            "showpage" if self.probing => self.output.push('\n'),
+            // TeX includes the first page only, and what follows is on the next one.
+            "showpage" if self.page.unit != 1. => {
+                self.page.done = true;
+                return Err("end of the page".into());
+            }
             "flush" | "flushpage" | "showpage" | "copypage" => {}
             "erasepage" => self.output.clear(),
             "setpagedevice" => {
-                self.pop()?;
+                let request = self.pop()?;
+                if let Some((page, _)) = &self.new_page {
+                    let Value::Dict(request) = request else {
+                        return Err("typecheck: setpagedevice".into());
+                    };
+                    let mut page_size = self.graphics.page_size;
+                    if let Some(size) = request.borrow().get("PageSize") {
+                        let (Value::Array(size) | Value::Proc(size)) = size else {
+                            return Err("typecheck: PageSize".into());
+                        };
+                        page_size = match &size.borrow()[..] {
+                            // TeX has no larger lengths.
+                            [Value::Number(w), Value::Number(h)]
+                                if [w, h].iter().all(|n| **n > 0. && **n < 16_000.) =>
+                            {
+                                Some((*w, *h))
+                            }
+                            _ => return Err("rangecheck: PageSize".into()),
+                        };
+                    }
+                    self.graphics = Graphics {
+                        page_size,
+                        font: self.graphics.font.take(),
+                        ..page.clone()
+                    };
+                    self.page.matrix = self.graphics.matrix;
+                }
             }
-            "currentpagedevice" => self
-                .stack
-                .push(Value::Dict(Rc::new(RefCell::new(BTreeMap::new())))),
+            "currentpagedevice" => {
+                let pair = |(a, b): (f64, f64)| Value::Array(vec![Value::Number(a), Value::Number(b)].into());
+                let size = self.new_page.as_ref().map_or((612., 792.), |(_, size)| *size);
+                self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([
+                    ("PageSize".into(), pair(self.graphics.page_size.unwrap_or(size))),
+                    ("HWResolution".into(), pair((720., 720.))),
+                    ("ImagingBBox".into(), Value::Null),
+                ])))));
+            }
             "token" => {
                 match self.pop()? {
                     Value::String(s) => {
@@ -2332,7 +2956,7 @@ impl Interpreter {
                         let (pos, len, found) = {
                             let bytes = s.borrow();
                             let mut reader = Reader { bytes: &bytes, pos: 0, one: true };
-                            let mut values = reader.values(None)?;
+                            let mut values = self.immediate(reader.values(None)?);
                             (reader.pos, bytes.len(), values.pop())
                         };
                         if let Some(tok) = found {
@@ -2349,7 +2973,7 @@ impl Interpreter {
                             let mut f = file.borrow_mut();
                             let pos = f.1;
                             let mut reader = Reader { bytes: &f.0, pos, one: true };
-                            let mut values = reader.values_delim(None)?;
+                            let mut values = self.immediate(reader.values_delim(None)?);
                             f.1 = reader.pos;
                             values.pop()
                         };
@@ -2364,13 +2988,13 @@ impl Interpreter {
                 }
             }
             "makepattern" => {
-                let matrix = self.pop()?;
-                Self::matrix_value(&matrix)?;
+                let matrix = multiply(self.graphics.matrix, Self::matrix_value(&self.pop()?)?);
                 let Value::Dict(dict) = self.pop()? else {
                     return Err("typecheck: makepattern".into());
                 };
                 let mut cloned = dict.borrow().clone();
-                cloned.insert("Implementation".into(), matrix);
+                // Where the pattern lies on the page, whatever the matrix is later.
+                cloned.insert("Implementation".into(), Value::Array(matrix.map(Value::Number).to_vec().into()));
                 self.stack.push(Value::Dict(Rc::new(RefCell::new(cloned))));
             }
             "setpattern" => {
@@ -2386,13 +3010,17 @@ impl Interpreter {
                     let values = self.nums(self.graphics.image_components)?;
                     self.set_selected_color(values)?;
                 }
+                // shortcut: a figure's tiles are left out, which shows more than one
+                // solid colour over everything; run PaintProc when real figures need it.
+                if self.page.unit != 1. {
+                    self.graphics.color.clear();
+                    self.graphics.pattern = Some(pattern);
+                }
             }
             "shfill" => self.shade()?,
             _ if images::recognizes(op) => self.image_operator(op)?,
-            _ => return Err(format!("unsupported operator {op}")),
+            _ => self.other_operator(op)?,
         }
-        for value in self.stack.clone(){self.vm.track(&value);}
-        for dict in self.dicts.clone(){self.vm.track(&Value::Dict(dict));}
         Ok(())
     }
 }
@@ -2426,11 +3054,108 @@ mod tests {
         assert_eq!(i.num().unwrap(), 14.);
     }
     #[test]
-    fn unsupported_has_no_partial_output() {
+    fn an_error_keeps_the_finished_part_of_the_drawing() {
         let mut i = Interpreter::new();
-        let result = i.special("pst: 0 0 20 20 rectfill mystery", 0., 0., |_| None);
+        let result = i.special("pst: 0 0 20 20 rectfill mystery 0 0 30 30 rectfill", 0., 0., |_| None);
         assert!(result.unwrap_err().contains("mystery"));
+        let kept = i.take_partial();
+        assert!(kept.contains("20.000000 20.000000 l") && !kept.contains("30.000000"), "{kept}");
         assert!(i.output.is_empty());
+        // The page after it is as if the special had not been there.
+        assert!(i.stack.is_empty() && i.saved.is_empty() && i.dicts.len() == 3);
+    }
+    /// How a program ends that has all the steps and time of a special.
+    fn error(program: &str) -> String {
+        Interpreter::new().special(&format!("pst: {program}"), 0., 0., |_| None).err().unwrap_or_default()
+    }
+    #[test]
+    fn programs_that_run_themselves_reach_the_recursion_limit() {
+        for program in [
+            "/s (s //exec) def s exec",
+            "/f {{f} //ufill} def f",
+            "currentfile 200000 {/ASCIIHexDecode filter} repeat 1 string readstring",
+            // The encrypted program is `s //eexec`.
+            "/s <D9D66F632CF8B8292A6A885B5145> def s eexec",
+        ] {
+            // The stack of a main thread, and that of another one.
+            for size in [8 << 20, 2 << 20] {
+                let thread = std::thread::Builder::new().stack_size(size);
+                let error = thread.spawn(|| error(program)).unwrap().join().unwrap();
+                assert!(error.contains("limitcheck: recursion"), "{program}: {error}");
+            }
+        }
+    }
+    /// The work that recurses by itself must fit behind the last level, too.
+    #[test]
+    fn deep_work_at_the_recursion_limit_fits_the_stack() {
+        let (open, close) = ("{".repeat(255), "}".repeat(255));
+        for program in [
+            format!("/s {{({open}{close}) cvx exec pop s}} def s"),
+            format!("/s (({open}{close}) token pop bind pop pop s //exec) def s exec"),
+        ] {
+            for size in [8 << 20, 2 << 20] {
+                let program = program.clone();
+                let thread = std::thread::Builder::new().stack_size(size);
+                let error = thread.spawn(move || error(&program)).unwrap().join().unwrap();
+                assert!(error.contains("limitcheck: recursion"), "{error}");
+            }
+        }
+    }
+    #[test]
+    fn long_chains_are_dropped_without_recursion() {
+        let chain = "/t [0] def /cur t def 100000 {/n [0] def cur 0 n put /cur n def} repeat";
+        assert_eq!(error(&format!("{chain} /t 0 def /cur 0 def /n 0 def 9 {{1000000 array pop}} repeat")), "");
+        assert!(error(&format!("{chain} /x t def")).contains("limitcheck: container nesting"));
+    }
+    #[test]
+    fn memory_counts_wherever_it_is() {
+        for program in [
+            "/r 1000000 array 0 1 999999 {1 index exch 1 put} for def {r rectclip} loop",
+            "/f {1000000 array {pop f} forall} def f",
+            "/s 1000000 string def {<< /ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 1 0 1 0 1] /DataSource s >> shfill} loop",
+        ] {
+            let error = error(program);
+            assert!(error.contains("limitcheck: memory"), "{program}: {error}");
+        }
+    }
+    #[test]
+    fn a_slow_figure_is_drawn_once() {
+        let draw = |before: &str, at: (f64, f64), program: &str| {
+            let mut i = Interpreter::new();
+            i.special(before, 0., 0., |_| None).unwrap();
+            let start = std::time::Instant::now();
+            let result = i.special("PSfile=\"slow\"", at.0, at.1, |_| Some(program.as_bytes().to_vec()));
+            (result.err(), i.take_partial(), start.elapsed())
+        };
+        // Longer than SLOW and much shorter than MAX_TIME, also without optimization.
+        let turns = if cfg!(debug_assertions) { 900_000 } else { 9_000_000 };
+        let program = &format!("1 1 {turns} {{pop}} for 0 0 5 5 rectfill mystery");
+        let (error, first, time) = draw("", (1., 2.), program);
+        assert!(error.unwrap().contains("mystery") && first.contains("1.000000 2.000000 m"), "{first}");
+        // The next conversion has it at another place.
+        let (error, second, again) = draw("", (4., 1.), program);
+        assert!(error.unwrap().contains("mystery"));
+        assert_eq!(second, format!("q\n1 0 0 1 3.000000 -1.000000 cm\n{first}Q\n"));
+        assert!(again < time / 2, "{time:?} {again:?}");
+        // Another file, or a program outside the figure that may change what it draws.
+        assert!(draw("", (1., 2.), &program.replace("5 5", "6 6")).1.contains("7.000000 8.000000 l"));
+        assert!(!draw("pst: 1 pop", (4., 1.), program).1.contains(" cm\n"));
+    }
+    #[test]
+    fn little_is_kept_of_an_endless_drawing() {
+        let mut i = Interpreter::new();
+        let program = b"/r 200000 array 0 1 199999 {1 index exch 1 put} for def {r rectfill} loop";
+        assert!(i.special("PSfile=\"endless\"", 0., 0., |_| Some(program.to_vec())).is_err());
+        let kept = i.take_partial();
+        assert!(kept.len() < MAX_PARTIAL && kept.len() > MAX_PARTIAL / 2, "{}", kept.len());
+        assert!(kept.ends_with("\nQ\n") && kept.matches("q\n").count() == kept.matches("Q\n").count());
+    }
+    #[test]
+    fn slow_steps_do_not_hold_up_the_search_for_the_page_size() {
+        let start = std::time::Instant::now();
+        let slow = b"%!\n/s 1000000 string def 1000000 {s 1000000 string copy pop} repeat << /PageSize [50 50] >> setpagedevice showpage";
+        assert_eq!(eps_page_size(slow), None);
+        assert!(start.elapsed() < MAX_TIME);
     }
     #[test]
     fn eps_box_is_relative_to_bounding_box_origin() {
@@ -2454,6 +3179,194 @@ mod tests {
         let eps = b"%!PS-Adobe-3.0 EPSF-3.0\r%%BoundingBox: 50 40 410 302\r%%EndComments\r50 40 180 262 rectfill\r";
         let p = i.special("PSfile=\"g.eps\"", 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
         assert!(p.contains("10.000000 20.000000 m"), "{p}");
+    }
+    /// The sizes are those of the PDF that epstopdf (Ghostscript 10.02) writes.
+    #[test]
+    fn epstopdf_page_size_is_the_one_the_program_sets_before_it_draws() {
+        let page = "<< /PageSize [400 200] /ImagingBBox null >> setpagedevice";
+        let changed = "<< /PageSize [400 200] >> { /v exch def /k exch def \
+            currentpagedevice k known { currentpagedevice k get 0 get v 0 get ne \
+            { << k v >> setpagedevice } if } if } forall";
+        let set = Some((400., 200.));
+        for (program, size) in [
+            (page.into(), set),
+            (format!("/s {{ {page} }} def s"), set),
+            (format!("10 20 translate 2 2 scale {page}"), set),
+            (format!("{{ {page} }} stopped pop"), set),
+            ("letter".into(), Some((612., 792.))),
+            ("/a4 where {pop a4} if".into(), Some((595., 842.))),
+            ("statusdict /setpageparams known {statusdict begin 400 200 0 1 setpageparams end} if".into(), set),
+            ("% letter".into(), None),
+            ("/letter {} def letter".into(), None),
+            // ps2eps switches setpagedevice off.
+            ("userdict /setpagedevice /pop load put letter statusdict begin 400 200 0 1 setpageparams end".into(), None),
+            (format!("<< /PageSize [30 40] >> setpagedevice {page}"), set),
+            (format!("/F /Helvetica findfont 9 scalefont def {page}"), set),
+            (changed.into(), set),
+            (changed.replace("400 200", "360 262"), None),
+            (format!("/s {{ {page} }} def"), None),
+            (format!("false {{ {page} }} if"), None),
+            (format!("% {page}"), None),
+            (format!("save {page} restore"), None),
+            ("<< /Policies << /PageSize 3 >> >> setpagedevice".into(), None),
+            ("<< /PageSize [0 200] >> setpagedevice".into(), None),
+            ("<< /PageSize [1e300 200] >> setpagedevice".into(), None),
+            ("<< /PageSize [400] >> setpagedevice".into(), None),
+            ("<< /PageSize null >> setpagedevice".into(), None),
+            ("setpagedevice".into(), None),
+            (format!("{{}} loop {page}"), None),
+        ] {
+            let eps = format!("%!PS-Adobe-3.0\n%%BoundingBox: 50 40 410 302\n{program}\n0 0 5 5 rectfill showpage\n");
+            assert_eq!(eps_page_size(eps.as_bytes()), size, "{program}");
+        }
+        // Only the first page is included, and only showpage ends a page in time.
+        for program in [format!("showpage {page}"), format!("{page} 0 0 5 5 rectfill")] {
+            let eps = format!("%!PS\n%%BoundingBox: 0 0 9 9\n{program}\n");
+            assert_eq!(eps_page_size(eps.as_bytes()), None, "{program}");
+        }
+    }
+    #[test]
+    fn epstopdf_draws_on_the_page_that_the_program_sets() {
+        let draw = |setup: &str, args: &str| {
+            let eps = format!("%!PS-Adobe-3.0\n%%HiResBoundingBox: 50.4 40.4 409.6 301.6\n%%BoundingBox: 50 40 410 302\n{setup}\n85 65 20 50 rectfill showpage\n");
+            Interpreter::new()
+                .special(&format!("PSfile=\"g.eps\" {args}"), 10., 20., |_| Some(eps.clone().into_bytes()))
+                .unwrap()
+                .unwrap()
+        };
+        let page = "3 setlinewidth 5 7 translate 2 2 scale 0 0 1 1 rectclip << /PageSize [400 200] >> setpagedevice";
+        let clipped = |w: f64, h: f64| {
+            format!("10.000000 20.000000 m\n{0:.6} 20.000000 l\n{0:.6} {1:.6} l\n10.000000 {1:.6} l\nh\nW n\n0 g 0 G\n1.000000 w\n", 10. + w, 20. + h)
+        };
+        // The clip is the whole page and the program's own set-up is gone.
+        let drawn = draw(page, "clip epstopdf");
+        assert_eq!(drawn.matches("W n").count(), 1, "{drawn}");
+        assert!(drawn.contains(&clipped(400., 200.)), "{drawn}");
+        assert!(drawn.contains("95.000000 85.000000 m"), "{drawn}");
+        // Without a page size the box stays, but the origin moves all the same.
+        let drawn = draw("<< /Policies << /PageSize 3 >> >> setpagedevice", "clip epstopdf");
+        assert!(drawn.contains(&clipped(360., 262.)), "{drawn}");
+        assert!(drawn.contains("95.000000 85.000000 m"), "{drawn}");
+        let drawn = draw("", "clip epstopdf");
+        assert!(drawn.contains(&clipped(360., 262.)), "{drawn}");
+        assert!(drawn.contains("45.000000 45.000000 m"), "{drawn}");
+        // What an earlier figure defines does not count.
+        let mut i = Interpreter::new();
+        let drawn = ["userdict /setpagedevice /pop load put", "<< /PageSize [400 200] >> setpagedevice"].map(|setup| {
+            let eps = format!("%!PS-Adobe-3.0\n%%BoundingBox: 50 40 410 302\n{setup}\n85 65 20 50 rectfill showpage\n");
+            i.special("PSfile=\"g.eps\" clip epstopdf", 10., 20., |_| Some(eps.clone().into_bytes())).unwrap().unwrap()
+        });
+        assert!(drawn[0].contains("45.000000 45.000000 m"), "{}", drawn[0]);
+        assert!(drawn[1].contains("95.000000 85.000000 m"), "{}", drawn[1]);
+        // xdvipdfmx crops to the box comment.
+        assert_eq!(draw("<< /PageSize [400 200] >> setpagedevice", "clip"), draw("", "clip"));
+    }
+    /// The drawing of a figure with a box of 100 by 100, and the warning.
+    fn figure(program: &str) -> (String, Option<String>) {
+        let eps = format!("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n{program}\n");
+        let mut i = Interpreter::new();
+        let result = i.special("PSfile=\"f\"", 0., 0., |_| Some(eps.clone().into_bytes()));
+        match result {
+            Ok(out) => (out.unwrap(), None),
+            Err(error) => (i.take_partial(), Some(error)),
+        }
+    }
+    #[test]
+    fn a_figure_is_its_first_page() {
+        let page = "0 0 30 30 rectfill showpage";
+        let first = figure(page);
+        assert!(first.0.contains("30.000000 30.000000 l") && first.1.is_none());
+        assert_eq!(figure(&format!("{page} 50 50 9 9 rectfill nosuchoperator")), first);
+        assert_eq!(figure(&format!("{{{page}}} stopped {{50 50 9 9 rectfill}} if")), first);
+        assert_eq!(figure(&format!("/showpage {{}} def {page} 9 9 rectfill")).0.matches("Q\n").count(), 1);
+    }
+    #[test]
+    fn pattern_fills_are_shaded_or_left_out() {
+        let box_and = |pattern: &str| figure(&format!("0 0 30 30 rectfill {pattern} makepattern setpattern 50 50 9 9 rectfill 0 setgray 0 0 7 7 rectfill"));
+        let (out, error) = box_and("<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /PaintProc {pop} >> matrix");
+        // Black all over would be worse than nothing.
+        assert!(!out.contains("50.000000 50.000000 m") && out.contains("30.000000 30.000000 l"), "{out}");
+        assert!(out.contains("7.000000 7.000000 l"), "{out}");
+        assert!(error.unwrap().contains("pattern"));
+        let (out, error) = box_and("2 2 scale << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> [3 0 0 3 0 0]");
+        assert_eq!(error, None);
+        assert!(out.contains("W n\n6.0000000000 0.0000000000 0.0000000000 6.0000000000 0.0000000000 0.0000000000 cm\n/PSTshade0 sh"), "{out}");
+    }
+    #[test]
+    fn a_cie_based_space_is_worked_out_once() {
+        let mut i = Interpreter::new();
+        i.special("pst: /s [/CIEBasedABC << /WhitePoint [0.95 1 1.09] /DecodeABC [{dup mul} dup dup] >>] def s setcolorspace 0 setgray s setcolorspace", 0., 0., |_| None).unwrap();
+        assert_eq!(i.shadings.len(), 1);
+        assert_eq!(i.graphics.color_resource, "/DeviceGray");
+    }
+    /// One TrueType collection: a face per name, with no glyph names and with one
+    /// glyph for "A", a square whose side is 100 times the number of the face.
+    fn collection(names: &[&str]) -> Vec<u8> {
+        let words = |v: &[i32]| v.iter().flat_map(|n| (*n as u16).to_be_bytes()).collect::<Vec<u8>>();
+        let longs = |v: &[u32]| v.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+        let mut out = [b"ttcf".to_vec(), longs(&[0x10000, names.len() as u32]), vec![0; 4 * names.len()]].concat();
+        for (face, name) in names.iter().enumerate() {
+            let side = 100 * (face as i32 + 1);
+            let glyph = [words(&[1, 0, 0, side, side, 3, 0]), vec![1; 4], words(&[0, side, 0, -side, 0, 0, side, 0])].concat();
+            let tables = [
+                (b"cmap", [words(&[0, 1, 3, 10]), longs(&[12]), words(&[12, 0]), longs(&[28, 0, 1, 65, 65, 1])].concat()),
+                (b"glyf", glyph.clone()),
+                (b"head", [longs(&[0x10000, 0x10000, 0, 0x5F0F3CF5]), words(&[0, 1000]), vec![0; 16], words(&[0, 0, side, side, 0, 8, 2, 1, 0])].concat()),
+                (b"hhea", [longs(&[0x10000]), words(&[800, -200, 0, 500, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, 2])].concat()),
+                (b"hmtx", words(&[500, 0, 500, 0])),
+                (b"loca", longs(&[0, 0, glyph.len() as u32])),
+                (b"maxp", [longs(&[0x10000]), words(&[2, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])].concat()),
+                (b"name", [words(&[0, 1, 18, 1, 0, 0, 6, name.len() as i32, 0]), name.as_bytes().to_vec()].concat()),
+                (b"post", [longs(&[0x30000]), vec![0; 28]].concat()),
+            ];
+            let start = out.len() as u32;
+            out[12 + 4 * face..][..4].copy_from_slice(&start.to_be_bytes());
+            out.extend([longs(&[0x10000]), words(&[tables.len() as i32, 0, 0, 0])].concat());
+            let mut offset = out.len() + 16 * tables.len();
+            for (tag, data) in &tables {
+                out.extend_from_slice(*tag);
+                out.extend(longs(&[0, offset as u32, data.len() as u32]));
+                offset += data.len().next_multiple_of(4);
+            }
+            for (_, mut data) in tables {
+                data.resize(data.len().next_multiple_of(4), 0);
+                out.extend(data);
+            }
+        }
+        out
+    }
+    #[test]
+    fn standard_fonts_fall_back_to_the_system_collections() {
+        let show = |font: &str, files: &[(&str, &[&str])]| {
+            let program = format!("pst: 0 0 moveto /{font} findfont 1000 scalefont setfont (A) show currentpoint pop 0 0 5 5 rectfill 1 1 moveto 0 rlineto stroke");
+            Interpreter::new().special(&program, 0., 0., |file| {
+                files.iter().find(|(name, _)| *name == file).map(|(_, faces)| collection(faces))
+            })
+        };
+        let helvetica = ("/System/Library/Fonts/Helvetica.ttc", &["Helvetica", "Helvetica-Bold", "Helvetica-Oblique"][..]);
+        let courier = ("/System/Library/Fonts/Courier.ttc", &["Courier", "Courier-Bold"][..]);
+        for (font, files, side, width) in [
+            ("Helvetica", vec![helvetica], 100, 500),
+            ("Helvetica-Bold", vec![helvetica], 200, 500),
+            ("Helvetica-Oblique", vec![helvetica, courier], 300, 500),
+            ("Helvetica-BoldOblique", vec![helvetica], 100, 500), // no such face: the first
+            ("Courier-Bold", vec![helvetica, courier], 200, 600),
+            ("Unknown", vec![helvetica, courier], 100, 600),
+            // What TeX and Ghostscript have comes first.
+            ("Helvetica", vec![helvetica, ("uhvr8a.pfb", &["x", "Helvetica"])], 200, 500),
+            ("Helvetica", vec![helvetica, ("/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf", &["x", "Helvetica"])], 200, 500),
+            // A small TeX Live only; Courier keeps its width.
+            ("Helvetica-Bold", vec![("lmsans10-bold.otf", &["LMSans10-Bold"])], 100, 500),
+            ("Courier-Oblique", vec![("lmmonolt10-oblique.otf", &["LMMonoLt10-Oblique"])], 100, 600),
+            ("Times-Italic", vec![("qtmri.pfb", &["TeXGyreTermes-Italic"])], 100, 500),
+        ] {
+            let drawn = show(font, &files).unwrap().unwrap();
+            assert!(drawn.contains(&format!("{side}.000000 {side}.000000 l")), "{font}: {drawn}");
+            assert!(drawn.contains(&format!("{}.000000 1.000000 l", width + 1)), "{font}: {drawn}");
+        }
+        for font in ["Helvetica", "Symbol"] {
+            assert!(show(font, &[]).unwrap_err().contains("invalidfont"), "{font}");
+        }
     }
     #[test]
     fn bounded_execution() {
@@ -2534,5 +3447,80 @@ mod tests {
         assert!(i.execute_loaded(b"undefined_op_for_guard_test", &mut |_| None).is_err());
         assert!(i.current_file.is_none());
         assert!(i.loader.is_none());
+    }
+    #[test]
+    fn limits_end_every_program_and_cannot_be_caught() {
+        for program in ["{{} loop} stopped 0 0 9 9 rectfill", "{ { {} loop } stopped pop } loop"] {
+            let mut i = Interpreter::new();
+            i.budget = 200_000;
+            let error = i.execute_bytes(program.as_bytes()).unwrap_err();
+            assert!(error.contains("budget"), "{error}");
+            assert!(i.output.is_empty());
+        }
+        let mut i = Interpreter::new();
+        i.budget = MAX_STEPS;
+        i.deadline = Some(std::time::Instant::now());
+        let error = i.execute_bytes(b"{ { {} loop } stopped pop } loop").unwrap_err();
+        assert!(error.contains("time"), "{error}");
+        // An error of the program itself can be caught, over and over.
+        i.fatal = false;
+        i.deadline = None;
+        i.execute_bytes(b"1 1 100 {pop {nosuch} stopped not {stop} if} for").unwrap();
+    }
+    #[test]
+    fn a_program_cannot_take_all_memory() {
+        for program in [
+            "pst: 0 0 9 9 rectfill { 1000000 array } loop",
+            "pst: 0 0 9 9 rectfill /d 9 dict def 0 { 1 add dup 1000000 string d 3 1 roll put } loop",
+            "pst: 0 0 9 9 rectfill 0 0 moveto 1000000 {1 1 lineto} repeat {gsave} loop",
+        ] {
+            let mut i = Interpreter::new();
+            let error = i.special(program, 0., 0., |_| None).unwrap_err();
+            assert!(error.contains("limitcheck: memory"), "{program}: {error}");
+            assert!(i.take_partial().contains("9.000000 9.000000 l"));
+        }
+        // What is thrown away does not count.
+        let mut i = Interpreter::new();
+        i.special("pst: 1000 { 1000000 string pop } repeat", 0., 0., |_| None).unwrap();
+        assert!(i.vm.collect(0) < 1 << 20);
+    }
+    #[test]
+    fn a_figure_leaves_nothing_behind_for_the_next_one() {
+        let mut i = Interpreter::new();
+        let clean = i.special("PSfile=\"next\"", 1., 2., |_| Some(b"0 0 9 9 rectfill".to_vec())).unwrap();
+        for figure in [
+            "/rectfill {} def true setglobal globaldict /moveto {} put currentdict (x) cvn 1 put",
+            "save gsave gsave 5 5 scale 9 dict begin 1 2 3",
+            "grestore grestore grestoreall 1 0 0 setrgbcolor 3 setlinewidth nosuchoperator",
+            "userdict noaccess globaldict noaccess",
+        ] {
+            let _ = i.special("PSfile=\"f\" clip", 1., 2., |_| Some(figure.as_bytes().to_vec()));
+            i.take_partial();
+            assert_eq!(i.special("PSfile=\"next\"", 1., 2., |_| Some(b"0 0 9 9 rectfill".to_vec())).unwrap(), clean, "{figure}");
+            assert!(i.stack.is_empty() && i.saved.is_empty() && i.dicts.len() == 3 && i.vm.saves() == 0, "{figure}");
+        }
+        // Definitions of the TeX page itself stay.
+        i.special("ps: /kept 7 def", 0., 0., |_| None).unwrap();
+        let _ = i.special("PSfile=\"f\"", 0., 0., |_| Some(b"/kept 1 def save".to_vec()));
+        i.special("ps: kept 7 ne {nosuch} if", 0., 0., |_| None).unwrap();
+    }
+    #[test]
+    fn a_figure_rounds_to_fine_device_pixels() {
+        let mut i = Interpreter::new();
+        // What MetaPost writes to make a line half a point wide.
+        let eps = b"%%BoundingBox: 0 0 9 9\n0 0.5 dtransform truncate idtransform setlinewidth pop 0 0 moveto 9 0 lineto stroke".to_vec();
+        let out = i.special("PSfile=\"f\"", 0., 0., |_| Some(eps.clone())).unwrap().unwrap();
+        assert!(out.contains("\n0.500000 w\n") && out.contains("9.000000 0.000000 l"), "{out}");
+    }
+    #[test]
+    fn immediate_names_and_shared_procedures_work() {
+        let mut i = Interpreter::new();
+        i.budget = 10_000;
+        i.execute_bytes(b"/v 3 def /p {//v} def /v 4 def p 3 eq").unwrap();
+        assert!(i.stack.pop().unwrap().boolean().unwrap());
+        // As in the prolog of Ghostscript's ps2write: two procedures contain each other.
+        i.execute_bytes(b"/a {1 pop} def /b {//a exec} def //a 0 //b put /c {//b exec} bind pop").unwrap();
+        i.execute_bytes(b"/8#9 {5} def 8#9 8#17 add 20 eq (a) <~AH~> length 1 eq exch pop and").unwrap();
+        assert!(i.stack.pop().unwrap().boolean().unwrap());
     }
 }

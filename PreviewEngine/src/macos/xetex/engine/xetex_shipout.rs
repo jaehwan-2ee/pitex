@@ -406,6 +406,11 @@ unsafe extern "C" fn dvi_out(mut c: eight_bits) {
         dvi_swap();
     }
 }
+/// XeTeX leaves the size to its driver when a dimension is not set. pdfTeX fits the page
+/// around the box then, which is what `cur_page_width` and `cur_page_height` hold.
+fn page_size_is_default(width: int32_t, height: int32_t, pdftex: bool) -> bool {
+    !pdftex && (width <= 0 || height <= 0)
+}
 #[no_mangle]
 pub unsafe extern "C" fn ship_out(mut p: int32_t) {
     let mut page_loc: int32_t = 0;
@@ -618,33 +623,21 @@ pub unsafe extern "C" fn ship_out(mut p: int32_t) {
         old_setting = selector as ::core::ffi::c_uchar;
         selector = SELECTOR_NEW_STRING;
         print_cstr(b"pdf:pagesize \0" as *const u8 as *const ::core::ffi::c_char);
-        if (*eqtb.offset((DIMEN_BASE + DIMEN_PAR__pdf_page_width) as isize))
-            .b32
-            .s1
-            <= 0 as int32_t
-            || (*eqtb.offset((DIMEN_BASE + DIMEN_PAR__pdf_page_height) as isize))
-                .b32
-                .s1
-                <= 0 as int32_t
-        {
+        if page_size_is_default(
+            (*eqtb.offset((DIMEN_BASE + DIMEN_PAR__pdf_page_width) as isize)).b32.s1,
+            (*eqtb.offset((DIMEN_BASE + DIMEN_PAR__pdf_page_height) as isize)).b32.s1,
+            crate::xetex_main_main::byte_characters,
+        ) {
             print_cstr(b"default\0" as *const u8 as *const ::core::ffi::c_char);
         } else {
             print_cstr(b"width\0" as *const u8 as *const ::core::ffi::c_char);
             print(' ' as i32);
-            print_scaled(
-                (*eqtb.offset((DIMEN_BASE + DIMEN_PAR__pdf_page_width) as isize))
-                    .b32
-                    .s1 as scaled_t,
-            );
+            print_scaled(cur_page_width);
             print_cstr(b"pt\0" as *const u8 as *const ::core::ffi::c_char);
             print(' ' as i32);
             print_cstr(b"height\0" as *const u8 as *const ::core::ffi::c_char);
             print(' ' as i32);
-            print_scaled(
-                (*eqtb.offset((DIMEN_BASE + DIMEN_PAR__pdf_page_height) as isize))
-                    .b32
-                    .s1 as scaled_t,
-            );
+            print_scaled(cur_page_height);
             print_cstr(b"pt\0" as *const u8 as *const ::core::ffi::c_char);
         }
         selector = old_setting as selector_t;
@@ -3297,4 +3290,18 @@ unsafe fn native_word_has_notdef(p: int32_t) -> bool {
     // Glyph info is `count` 8-byte locations followed by `count` glyph IDs.
     !info.is_null()
         && std::slice::from_raw_parts(info.add(8 * count) as *const uint16_t, count).contains(&0)
+}
+
+#[cfg(test)]
+mod page_size_tests {
+    use super::page_size_is_default;
+
+    #[test]
+    fn only_xetex_leaves_an_unset_page_size_to_the_driver() {
+        for (width, height) in [(0, 100), (100, 0), (0, 0)] {
+            assert!(page_size_is_default(width, height, false));
+            assert!(!page_size_is_default(width, height, true));
+        }
+        assert!(!page_size_is_default(100, 100, false));
+    }
 }

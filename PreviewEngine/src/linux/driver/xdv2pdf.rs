@@ -3561,6 +3561,10 @@ unsafe extern "C" fn do_special(
         }
         return;
     }
+    // Pages before the range run only for what they leave to later ones; a figure leaves nothing.
+    if !(*c).render && (special_text.starts_with("PSfile=") || special_text.starts_with("psfile=")) {
+        return;
+    }
     {
         let ps_scale = if (*c).mag > 0. { (*c).mag } else { 1. };
         let ps_result = (*(*c).postscript).special(&special_text,cx / ps_scale,cy / ps_scale,|name| {
@@ -3570,8 +3574,14 @@ unsafe extern "C" fn do_special(
             let bytes=std::slice::from_raw_parts((*b).data,(*b).len).to_vec();
             tbuf_drop(b);Some(bytes)
         });
+        // After an error the page keeps what was drawn before it.
+        let ps_result = ps_result.unwrap_or_else(|error| {
+            let error=std::ffi::CString::new(error.replace('\0'," ")).unwrap();
+            warn_once(c,b"postscript\0".as_ptr().cast(),b"PostScript special: %s\0".as_ptr().cast(),error.as_ptr());
+            Some((*(*c).postscript).take_partial())
+        });
         match ps_result {
-            Ok(Some(ops))=> {
+            Some(ops)=> {
                 if !special_text.starts_with("pst:")
                     && !special_text.starts_with('"')
                     && !special_text.starts_with("PSfile=")
@@ -3607,11 +3617,7 @@ unsafe extern "C" fn do_special(
                 }
                 return;
             },
-            Err(error)=> {
-                let error=std::ffi::CString::new(error.replace('\0'," ")).unwrap();
-                warn_once(c,b"postscript\0".as_ptr().cast(),b"PostScript special: %s\0".as_ptr().cast(),error.as_ptr());return;
-            },
-            Ok(None)=>{},
+            None=>{},
         }
     }
     if end.offset_from(s) as ::core::ffi::c_long as size_t
@@ -6663,7 +6669,7 @@ mod r14_tests {
             xdv.push(139);
             for _ in 0..10 { xdv.extend_from_slice(&0u32.to_be_bytes()); }
             xdv.extend_from_slice(&(-1i32).to_be_bytes());
-            for sp in ["background cmyk 0 0 0.2 0", "src:1 main.tex", "papersize=595bp,842bp"] {
+            for sp in ["background cmyk 0 0 0.2 0", "src:1 main.tex", "PSfile=\"gone.eps\"", "papersize=595bp,842bp"] {
                 xdv.push(242);
                 xdv.extend_from_slice(&(sp.len() as u32).to_be_bytes());
                 xdv.extend_from_slice(sp.as_bytes());
@@ -6698,6 +6704,7 @@ mod r14_tests {
             let warn_text = String::from_utf8_lossy(std::slice::from_raw_parts(warn.data, warn.len));
             assert_eq!(warn_text.matches("unsupported special ignored: postscriptbox").count(), 1);
             assert!(!warn_text.contains("src:"));
+            assert!(!warn_text.contains("PostScript"), "a figure of an unrendered page ran: {warn_text}");
             assert!(!warn_text.contains("papersize"));
             pbuf_free(&raw mut pdf);
             pbuf_free(&raw mut warn);

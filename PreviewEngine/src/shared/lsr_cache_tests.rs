@@ -292,3 +292,76 @@ fn user_trees_follow_kpathsea_order_and_notice_new_files() {
     );
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn letter_case_is_ignored_as_kpathsea_does() {
+    use pitex_preview_engine::lsr_cache::UserTrees;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("pitex-letter-case-{}-{stamp}", std::process::id()));
+    let put = |path: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    };
+    for path in ["figs/plot.png", "figs/\u{e9}t\u{e9}.png", "a/Table.tex", "b/table.tex", "pk/ljfour/public/bbm/bbm10.600pk"] {
+        put(path);
+    }
+    std::fs::create_dir_all(root.join("figs/Folder.png")).unwrap();
+    // On a disk that ignores letter case, as on macOS, every name below exists as written.
+    if root.join("figs/PLOT.png").is_file() {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let r = root.display();
+    // The lines of the other formats, of the installation and of texmf_casefold_search follow.
+    let read = |tex: &str, value: &str| {
+        UserTrees::read(format!("{tex}{}{r}/pk//\n\n\n{value}", "\n".repeat(15)).as_bytes())
+    };
+    let trees = read(&format!(".:{r}/a:{r}/b"), "1");
+    let other = |name: &str| trees.other_case(root.join(name).as_os_str().as_bytes());
+    let at = |path: &str| Some(root.join(path));
+    assert_eq!(other("figs/Plot.PNG"), at("figs/plot.png"));
+    assert_eq!(other("figs/plot.png"), None, "the name as written needs no other");
+    assert_eq!(other("Figs/plot.png"), None, "only the last component is compared without case");
+    assert_eq!(other("figs/plot.pdf"), None);
+    assert_eq!(other("figs/\u{e9}T\u{e9}.png"), at("figs/\u{e9}t\u{e9}.png"));
+    assert_eq!(other("figs/\u{c9}t\u{e9}.png"), None, "strcasecmp folds ASCII letters only");
+    assert_eq!(other("figs/folder.png"), None, "a folder is not a file");
+    assert_eq!(other("figs/"), None);
+    assert_eq!(other(""), None);
+    assert_eq!(trees.other_case(b""), None);
+    put("figs/Draw.eps");
+    let converted = pitex_preview_engine::select_program(None) == "pdflatex";
+    assert_eq!(other("figs/draw.eps"), at("figs/Draw.eps").filter(|_| !converted), "epstopdf wants the exact name");
+    // A file that arrives, changes its case or goes is seen at the next question.
+    put("figs/New.PNG");
+    assert_eq!(other("figs/new.png"), at("figs/New.PNG"));
+    std::fs::rename(root.join("figs/New.PNG"), root.join("figs/new.png")).unwrap();
+    assert_eq!(other("figs/new.png"), None);
+    assert_eq!(other("figs/NEW.png"), at("figs/new.png"));
+    std::fs::remove_file(root.join("figs/new.png")).unwrap();
+    assert_eq!(other("figs/NEW.png"), None);
+
+    // kpathsea ends the search in the first folder that has the name in any case.
+    let missing = || None;
+    assert_eq!(trees.find(b"table.tex", None, missing), at("a/Table.tex"));
+    let system = read(&format!(".:{r}/a:!!/dist/tex//"), "1");
+    assert_eq!(system.find(b"table.tex", None, || Some("/dist/tex/table.tex".into())), at("a/Table.tex"));
+    assert_eq!(system.find(b"other.tex", None, || Some("/dist/tex/other.tex".into())), None);
+    assert_eq!(read(&format!("{r}/a:."), "1").find_before_cwd(b"table.tex", None, missing), at("a/Table.tex"));
+
+    for (value, folds) in [("0", false), ("false", false), ("$texmf_casefold_search", false), ("1", true), ("no", true)] {
+        let trees = read(&format!(".:{r}/a:{r}/b"), value);
+        assert_eq!(trees.other_case(root.join("figs/Plot.PNG").as_os_str().as_bytes()).is_some(), folds, "{value}");
+        assert_eq!(trees.find(b"table.tex", None, missing), at(if folds { "a/Table.tex" } else { "b/table.tex" }), "{value}");
+        assert_eq!(trees.find(b"TABLE.tex", None, missing).is_some(), folds, "{value}");
+    }
+
+    // mktexpk puts the resolution in the extension.
+    assert_eq!(trees.find(b"bbm10.600pk", None, missing), at("pk/ljfour/public/bbm/bbm10.600pk"));
+    assert_eq!(trees.find(b"bbm10.300pk", None, missing), None);
+    std::fs::remove_dir_all(&root).unwrap();
+}

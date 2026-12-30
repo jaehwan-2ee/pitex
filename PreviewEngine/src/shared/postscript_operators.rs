@@ -1,0 +1,837 @@
+// Original Pitex PostScript operators, from the Adobe PLRM: the ones that ask about or set up the
+// interpreter and its device, conversions, resources, and the less common show and path operators.
+// Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
+use super::fonts::Glyph;
+use super::*;
+
+/// Dictionaries of the interpreter's own, kept in systemdict.
+pub(super) const RESOURCES: &str = ".resources";
+pub(super) const INTERNAL: &str = ".internaldict";
+
+/// Operators that set something a preview does not have (halftones, transfer
+/// functions, caches, job parameters) or write to the terminal, and how many operands they take.
+const IGNORED: &[(&str, usize)] = &[
+    ("setscreen", 3), ("setcolorscreen", 12), ("sethalftone", 1), ("settransfer", 1),
+    ("setcolortransfer", 4), ("setblackgeneration", 1), ("setundercolorremoval", 1),
+    ("setcolorrendering", 1), ("setoverprint", 1), ("setstrokeadjust", 1), ("setsmoothness", 1),
+    ("setsystemparams", 1), ("setuserparams", 1), ("setcachelimit", 1), ("vmreclaim", 1),
+    ("setvmthreshold", 1), ("setbbox", 4), ("setobjectformat", 1), ("ucache", 0), ("=", 1),
+    ("==", 1), ("stack", 0), ("pstack", 0), ("handleerror", 0),
+];
+/// Operators that set the page to a paper size. dvips writes them.
+pub(super) const PAPERS: &[(&str, [f64; 2])] = &[
+    ("a3", [842., 1191.]), ("a4", [595., 842.]), ("a5", [420., 595.]), ("b4", [709., 1001.]),
+    ("b5", [499., 709.]), ("letter", [612., 792.]), ("lettersmall", [612., 792.]),
+    ("legal", [612., 1008.]), ("ledger", [1224., 792.]), ("note", [612., 792.]), ("a4small", [595., 842.]),
+];
+/// Entries of errordict; programs look for them and replace them.
+pub(super) const ERRORS: &str = "configurationerror dictfull dictstackoverflow dictstackunderflow \
+    execstackoverflow handleerror interrupt invalidaccess invalidexit invalidfileaccess invalidfont \
+    invalidrestore ioerror limitcheck nocurrentpoint rangecheck stackoverflow stackunderflow \
+    syntaxerror timeout typecheck undefined undefinedfilename undefinedresource undefinedresult \
+    unmatchedmark unregistered VMerror";
+/// Keys of currentsystemparams and currentuserparams whose values are sizes.
+const LIMITS: &str = "MaxDictStack MaxExecStack MaxOpStack MaxLocalVM MaxPatternItem MaxFormItem \
+    MaxScreenItem MaxUPathItem MaxSuperScreen MaxFontItem MinFontCompress VMThreshold MaxFontCache \
+    CurFontCache MaxPatternCache MaxFormCache MaxScreenStorage MaxUPathCache MaxDisplayList \
+    CurDisplayList MaxSourceList MaxOutlineCache MaxDisplayAndSourceList PageCount VMReclaim";
+const OPERATORS: &str = "currentscreen currentcolorscreen currenthalftone currenttransfer \
+    currentcolortransfer currentblackgeneration currentundercolorremoval currentcolorrendering \
+    findcolorrendering currentoverprint currentstrokeadjust currentsmoothness currentsystemparams \
+    currentuserparams currentobjectformat currentcacheparams setcacheparams cachestatus vmstatus \
+    cvn cvs cvrs search anchorsearch undef maxlength countexecstack execstack countdictstack \
+    dictstack cleardictstack internaldict status flushfile eexec currenthsbcolor initgraphics \
+    initmatrix gstate currentgstate setgstate clippath clipsave cliprestore reversepath uappend ufill ueofill ustroke \
+    setcachedevice setcachedevice2 setcharwidth glyphshow xshow yshow xyshow kshow cshow rootfont \
+    identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
+pub(super) fn names() -> impl Iterator<Item = &'static str> {
+    OPERATORS
+        .split_whitespace()
+        .chain(IGNORED.iter().map(|(name, _)| *name))
+        .chain(PAPERS.iter().map(|(name, _)| *name))
+}
+/// Operators that call procedures. When those fail, the operands are long gone.
+pub(super) fn runs_code(op: &str) -> bool {
+    matches!(
+        op,
+        "exec" | "if" | "ifelse" | "for" | "repeat" | "loop" | "forall" | "stopped" | "stop"
+            | "pathforall" | "eexec" | "kshow" | "cshow" | "resourceforall" | "uappend" | "ufill"
+            | "ueofill" | "ustroke" | "restore"
+    )
+}
+/// A number as Ghostscript prints it: whole, or with six significant digits.
+fn number_text(n: f64) -> String {
+    if n.fract() == 0. && n.abs() < 1e15 {
+        return format!("{n:.0}");
+    }
+    let scientific = format!("{n:.5e}");
+    let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent = exponent.parse::<i32>().unwrap_or(0);
+    let trim = |s: &str| s.trim_end_matches('0').trim_end_matches('.').to_string();
+    if (-4..6).contains(&exponent) {
+        trim(&format!("{n:.*}", (5 - exponent) as usize))
+    } else {
+        format!("{}e{exponent:+03}", trim(digits))
+    }
+}
+/// Does `name` match a resource template with `*` and `?`?
+fn matches_template(template: &[u8], name: &[u8]) -> bool {
+    // The last star and where its text ended so far: enough to go back to.
+    let (mut t, mut n, mut star) = (0, 0, None);
+    while n < name.len() {
+        match template.get(t) {
+            Some(b'*') => {
+                star = Some((t, n));
+                t += 1;
+            }
+            Some(c) if *c == b'?' || *c == name[n] => {
+                t += 1;
+                n += 1;
+            }
+            _ => {
+                let Some((at, end)) = star else { return false };
+                star = Some((at, end + 1));
+                t = at + 1;
+                n = end + 1;
+            }
+        }
+    }
+    template[t..].iter().all(|c| *c == b'*')
+}
+fn reversed(path: &[Segment]) -> Vec<Segment> {
+    let mut out = Vec::with_capacity(path.len());
+    let end = |s: &Segment| match s {
+        Segment::Move(x, y) | Segment::Line(x, y) => Some((*x, *y)),
+        Segment::Curve(a) => Some((a[4], a[5])),
+        Segment::Close => None,
+    };
+    let mut at = 0;
+    while at < path.len() {
+        let next = path[at + 1..]
+            .iter()
+            .position(|s| matches!(s, Segment::Move(..)))
+            .map_or(path.len(), |n| at + 1 + n);
+        let closed = matches!(path[next - 1], Segment::Close);
+        let part = &path[at..if closed { next - 1 } else { next }];
+        if let Some((x, y)) = part.last().and_then(end) {
+            out.push(Segment::Move(x, y));
+        }
+        for pair in part.windows(2).rev() {
+            let Some((x, y)) = end(&pair[0]) else { continue };
+            out.push(match pair[1] {
+                Segment::Curve(a) => Segment::Curve([a[2], a[3], a[0], a[1], x, y]),
+                _ => Segment::Line(x, y),
+            });
+        }
+        if closed {
+            out.push(Segment::Close);
+        }
+        at = next;
+    }
+    out
+}
+fn bounds(points: impl Iterator<Item = (f64, f64)>) -> [f64; 4] {
+    points.fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
+        [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]
+    })
+}
+fn points(path: &[Segment]) -> impl Iterator<Item = (f64, f64)> + '_ {
+    path.iter().flat_map(|s| match s {
+        Segment::Move(x, y) | Segment::Line(x, y) => vec![(*x, *y)],
+        Segment::Curve(a) => a.chunks(2).map(|p| (p[0], p[1])).collect(),
+        Segment::Close => vec![],
+    })
+}
+impl Interpreter {
+    fn system_dict(&self, name: &str) -> Result<Dict, String> {
+        match self.system.borrow().get(name) {
+            Some(Value::Dict(dict)) => Ok(dict.clone()),
+            _ => Err(format!("undefined: {name}")),
+        }
+    }
+    /// `$error` after a program caught an error with `stopped`.
+    pub(super) fn record_error(&self, error: &str) {
+        let name = error.split([':', ' ']).next().unwrap_or(error);
+        if name == "stop" {
+            return;
+        }
+        if let Ok(dict) = self.system_dict("$error") {
+            dict.borrow_mut().extend([
+                ("newerror".to_string(), Value::Bool(true)),
+                ("errorname".to_string(), Value::Name(name.into())),
+            ]);
+        }
+    }
+    /// The clip path, exact when one of the clips lies inside all others,
+    /// else the box they have in common.
+    fn clip_outline(&self) -> Vec<Segment> {
+        let page = self.page.corners;
+        let mut common = bounds(page.iter().copied());
+        let mut inner = None;
+        for (path, _) in &self.graphics.clips {
+            let b = bounds(points(path));
+            let inside = (0..2).all(|i| b[i] >= common[i] - 1e-6 && b[i + 2] <= common[i + 2] + 1e-6);
+            inner = if inside { Some(path) } else { None };
+            for i in 0..2 {
+                common[i] = common[i].max(b[i]);
+                common[i + 2] = common[i + 2].min(b[i + 2]);
+            }
+        }
+        if let Some(path) = inner {
+            return path.clone();
+        }
+        if common[0] > common[2] || common[1] > common[3] {
+            return vec![];
+        }
+        let corners = if self.graphics.clips.is_empty() {
+            page
+        } else {
+            [(common[0], common[1]), (common[2], common[1]), (common[2], common[3]), (common[0], common[3])]
+        };
+        let mut path = vec![Segment::Move(corners[0].0, corners[0].1)];
+        path.extend(corners[1..].iter().map(|p| Segment::Line(p.0, p.1)));
+        path.push(Segment::Close);
+        path
+    }
+    /// A resource category as a dictionary; unknown categories are empty.
+    fn resource(&self, category: &str, key: &str) -> Result<Option<Value>, String> {
+        Ok(match category {
+            "Font" => self.system_dict("FontDirectory")?.borrow().get(key).cloned(),
+            "Encoding" if matches!(key, "StandardEncoding" | "ISOLatin1Encoding") => self.system.borrow().get(key).cloned(),
+            // What new categories are made from.
+            "Category" if key == "Generic" => Some(Value::Dict(Default::default())),
+            // The name that findcolorrendering gives.
+            "ColorRendering" if key == "DefaultColorRendering" => Some(Value::Dict(Default::default())),
+            "Filter" if images::is_supported_filter(key) => Some(Value::Name(key.into())),
+            "FontType" if matches!(key.trim_start_matches(OTHER_KEY), "1" | "3" | "42") => Some(Value::from_key(key)),
+            "ColorSpaceFamily"
+                if matches!(key, "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "CIEBasedA" | "CIEBasedABC"
+                    | "CIEBasedDEF" | "CIEBasedDEFG" | "Indexed" | "Separation" | "DeviceN" | "Pattern") =>
+            {
+                Some(Value::Name(key.into()))
+            }
+            _ => match self.system_dict(RESOURCES)?.borrow().get(category) {
+                Some(Value::Dict(entries)) => entries.borrow().get(key).cloned(),
+                _ => None,
+            },
+        })
+    }
+    fn code_string(&mut self) -> Result<Vec<u8>, String> {
+        let Value::String(s) = self.pop()? else {
+            return Err("typecheck: expected string".into());
+        };
+        s.read()?;
+        let bytes = s.borrow().to_vec();
+        Ok(bytes)
+    }
+    /// The string operand of cvs and cvrs, with the text in its first part.
+    fn fill_string(&mut self, target: Value, text: &[u8]) -> Result<(), String> {
+        let Value::String(target) = target else {
+            return Err("typecheck: expected string".into());
+        };
+        target.write()?;
+        let part = target.interval(0, text.len()).map_err(|_| "rangecheck: string is too short")?;
+        part.borrow_mut().copy_from_slice(text);
+        self.stack.push(Value::String(part));
+        Ok(())
+    }
+    pub(super) fn other_operator(&mut self, op: &str) -> Result<(), String> {
+        if let Some((_, operands)) = IGNORED.iter().find(|(name, _)| *name == op) {
+            for _ in 0..*operands {
+                self.pop()?;
+            }
+            return Ok(());
+        }
+        if let Some((_, size)) = PAPERS.iter().find(|(name, _)| *name == op) {
+            let size = Value::Array(size.map(Value::Number).to_vec().into());
+            let request = BTreeMap::from([("PageSize".into(), size)]);
+            self.stack.push(Value::Dict(Rc::new(RefCell::new(request))));
+            // By name: programs replace setpagedevice to keep their page.
+            return self.execute(Value::Word("setpagedevice".into()));
+        }
+        let procedure = |source: &[u8]| -> Result<Value, String> {
+            Ok(Value::Proc(Reader { bytes: source, pos: 0, one: false }.values(None)?.into()))
+        };
+        match op {
+            "currentscreen" | "currentcolorscreen" => {
+                for _ in 0..if op == "currentscreen" { 1 } else { 4 } {
+                    let spot = procedure(b"dup mul exch dup mul add 1 exch sub")?;
+                    self.stack.extend([Value::Number(60.), Value::Number(45.), spot]);
+                }
+            }
+            "currenthalftone" => {
+                let spot = procedure(b"dup mul exch dup mul add 1 exch sub")?;
+                self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([
+                    ("HalftoneType".into(), Value::Number(1.)),
+                    ("Frequency".into(), Value::Number(60.)),
+                    ("Angle".into(), Value::Number(45.)),
+                    ("SpotFunction".into(), spot),
+                ])))));
+            }
+            "currenttransfer" | "currentblackgeneration" | "currentundercolorremoval" => self.stack.push(procedure(b"")?),
+            "currentcolortransfer" => {
+                for _ in 0..4 {
+                    self.stack.push(procedure(b"")?);
+                }
+            }
+            "currentcolorrendering" => self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([(
+                "ColorRenderingType".into(),
+                Value::Number(1.),
+            )]))))),
+            "findcolorrendering" => {
+                self.pop()?.name()?;
+                self.stack.extend([Value::Name("DefaultColorRendering".into()), Value::Bool(false)]);
+            }
+            "currentoverprint" | "currentstrokeadjust" => self.stack.push(Value::Bool(false)),
+            "currentsmoothness" => self.pushnum(0.02)?,
+            "currentobjectformat" => self.pushnum(0.)?,
+            "currentsystemparams" | "currentuserparams" => {
+                let mut entries = BTreeMap::from([
+                    ("AccurateScreens".to_string(), Value::Bool(false)),
+                    ("IdiomRecognition".into(), Value::Bool(false)),
+                    ("ByteOrder".into(), Value::Bool(true)),
+                    ("RealFormat".into(), Value::String(b"IEEE".to_vec().into())),
+                    ("JobName".into(), Value::String(vec![].into())),
+                ]);
+                entries.extend(LIMITS.split_whitespace().map(|key| (key.into(), Value::Number(1_000_000.))));
+                self.stack.push(Value::Dict(Rc::new(RefCell::new(entries))));
+            }
+            "currentcacheparams" => {
+                self.stack.push(Value::Mark);
+                self.stack.extend([1_000_000., 100., 100_000.].map(Value::Number));
+            }
+            "setcacheparams" | "pdfmark" => self.operator("cleartomark")?,
+            "cachestatus" => self.stack.extend([0., 1_000_000., 0., 100., 0., 1000., 100_000.].map(Value::Number)),
+            "vmstatus" => self.stack.extend([self.vm.saves() as f64, 0., MAX_MEMORY as f64].map(Value::Number)),
+            "cvn" => {
+                let name = self.code_string()?;
+                self.stack.push(Value::Name(String::from_utf8_lossy(&name).as_ref().into()));
+            }
+            "cvs" => {
+                let target = self.pop()?;
+                let text = match self.pop()? {
+                    Value::Number(n) => number_text(n).into_bytes(),
+                    Value::Bool(b) => b.to_string().into_bytes(),
+                    Value::String(s) => {
+                        s.read()?;
+                        let bytes = s.borrow().to_vec();
+                        bytes
+                    }
+                    Value::Name(n) | Value::Word(n) => n.as_bytes().to_vec(),
+                    Value::Op(n) => n.into(),
+                    _ => b"--nostringval--".to_vec(),
+                };
+                self.fill_string(target, &text)?;
+            }
+            "cvrs" => {
+                let target = self.pop()?;
+                let radix = self.num()?;
+                let n = self.num()?;
+                if !(2. ..=36.).contains(&radix) {
+                    return Err("rangecheck: radix".into());
+                }
+                let text = if radix == 10. {
+                    number_text(n)
+                } else {
+                    // Negative numbers show their 32 bits, as in the PLRM.
+                    let mut rest = if n < 0. { n as i32 as u32 as u64 } else { n as u64 };
+                    let mut digits = Vec::new();
+                    loop {
+                        let digit = char::from_digit((rest % radix as u64) as u32, radix as u32);
+                        digits.push(digit.unwrap_or('0').to_ascii_uppercase());
+                        rest /= radix as u64;
+                        if rest == 0 { break; }
+                    }
+                    digits.iter().rev().collect()
+                };
+                self.fill_string(target, text.as_bytes())?;
+            }
+            "search" | "anchorsearch" => {
+                let seek = self.code_string()?;
+                let Value::String(text) = self.pop()? else {
+                    return Err("typecheck: search".into());
+                };
+                text.read()?;
+                let at = if op == "anchorsearch" {
+                    text.borrow().starts_with(&seek).then_some(0)
+                } else if seek.is_empty() {
+                    Some(0)
+                } else {
+                    let mut at = None;
+                    for (i, window) in text.borrow().windows(seek.len()).enumerate() {
+                        if window == seek {
+                            at = Some(i);
+                            break;
+                        }
+                        // Two long strings alike would compare for minutes.
+                        if i % 1024 == 1023 {
+                            self.check_time()?;
+                        }
+                    }
+                    at
+                };
+                if let Some(at) = at {
+                    let behind = at + seek.len();
+                    let length = text.borrow().len();
+                    self.stack.push(Value::String(text.interval(behind, length - behind)?));
+                    self.stack.push(Value::String(text.interval(at, seek.len())?));
+                    if op == "search" {
+                        self.stack.push(Value::String(text.interval(0, at)?));
+                    }
+                    self.stack.push(Value::Bool(true));
+                } else {
+                    self.stack.extend([Value::String(text), Value::Bool(false)]);
+                }
+            }
+            "undef" => {
+                let key = self.pop()?.key()?;
+                let dict = self.pop()?;
+                self.vm.write(&dict)?;
+                self.vm.touch(&dict);
+                let Value::Dict(dict) = dict else {
+                    return Err("typecheck: undef".into());
+                };
+                dict.borrow_mut().remove(&*key);
+            }
+            // Dictionaries grow as needed, as in every Level 2 interpreter.
+            "maxlength" => {
+                let Value::Dict(dict) = self.pop()? else {
+                    return Err("typecheck: maxlength".into());
+                };
+                let length = dict.borrow().len();
+                self.pushnum((length + 10) as f64)?;
+            }
+            "countexecstack" => self.pushnum(self.executing.len() as f64)?,
+            "countdictstack" => self.pushnum(self.dicts.len() as f64)?,
+            "execstack" | "dictstack" => {
+                let array = self.array()?;
+                let values: Vec<Value> = if op == "execstack" {
+                    self.executing.iter().cloned().map(Value::Proc).collect()
+                } else {
+                    self.dicts.iter().cloned().map(Value::Dict).collect()
+                };
+                array.write()?;
+                let part = array.interval(0, values.len()).map_err(|_| "rangecheck: array is too short")?;
+                part.borrow_mut().clone_from_slice(&values);
+                self.stack.push(Value::Array(part));
+            }
+            "cleardictstack" => self.dicts.truncate(3),
+            "internaldict" => {
+                if self.num()? != 1183615869. {
+                    return Err("invalidaccess: internaldict".into());
+                }
+                let dict = self.system_dict(INTERNAL)?;
+                self.stack.push(Value::Dict(dict));
+            }
+            "status" => {
+                // No file but the program itself exists here.
+                let open = match self.pop()? {
+                    Value::File(file) => {
+                        let file = file.borrow();
+                        file.1 < file.0.len() || file.0.is_empty()
+                    }
+                    Value::String(_) => false,
+                    _ => return Err("typecheck: status".into()),
+                };
+                self.stack.push(Value::Bool(open));
+            }
+            "flushfile" => {
+                let Value::File(file) = self.pop()? else {
+                    return Err("typecheck: flushfile".into());
+                };
+                self.materialize_file(&file)?;
+                let mut file = file.borrow_mut();
+                file.1 = file.0.len();
+            }
+            "eexec" => self.eexec()?,
+            "currenthsbcolor" => {
+                let rgb = self.current_color_rgb()?;
+                let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
+                let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+                let range = max - min;
+                let hue = if range == 0. {
+                    0.
+                } else if max == r {
+                    ((g - b) / range).rem_euclid(6.)
+                } else if max == g {
+                    (b - r) / range + 2.
+                } else {
+                    (r - g) / range + 4.
+                };
+                self.pushnum(hue / 6.)?;
+                self.pushnum(if max == 0. { 0. } else { range / max })?;
+                self.pushnum(max)?;
+            }
+            "identmatrix" => {
+                let array = self.array()?;
+                self.set_array_matrix(&array, [1., 0., 0., 1., 0., 0.])?;
+                self.stack.push(Value::Array(array));
+            }
+            "initmatrix" => self.graphics.matrix = self.page.matrix,
+            "initgraphics" => {
+                self.graphics = Graphics {
+                    matrix: self.page.matrix,
+                    clips: self.page.clips.clone(),
+                    font: self.graphics.font.take(),
+                    ..Graphics::default()
+                };
+            }
+            "gstate" => self.stack.push(Value::State(Rc::new(RefCell::new(self.graphics.clone())))),
+            "currentgstate" | "setgstate" => {
+                let Value::State(state) = self.pop()? else {
+                    return Err(format!("typecheck: {op}"));
+                };
+                if op == "setgstate" {
+                    self.graphics = state.borrow().clone();
+                } else {
+                    self.vm.allocated += self.graphics.weight();
+                    *state.borrow_mut() = self.graphics.clone();
+                    self.stack.push(Value::State(state));
+                }
+            }
+            "clippath" => {
+                self.graphics.path = self.clip_outline();
+                self.graphics.start = points(&self.graphics.path).next();
+                self.graphics.point = self.graphics.start;
+            }
+            "clipsave" => {
+                self.vm.allocated += self.graphics.weight();
+                self.graphics.clip_stack.push(self.graphics.clips.clone());
+            }
+            "cliprestore" => {
+                if let Some(clips) = self.graphics.clip_stack.pop() {
+                    self.graphics.clips = clips;
+                }
+            }
+            "reversepath" => {
+                self.graphics.path = reversed(&self.graphics.path);
+                let start = self.graphics.path.iter().rfind(|s| matches!(s, Segment::Move(..)));
+                self.graphics.start = start.and_then(|s| points(std::slice::from_ref(s)).next());
+                self.graphics.point = match self.graphics.path.last() {
+                    Some(Segment::Close) => self.graphics.start,
+                    Some(last) => points(std::slice::from_ref(last)).last(),
+                    None => None,
+                };
+            }
+            "uappend" => {
+                let path = self.pop()?;
+                if !matches!(path, Value::Array(_) | Value::Proc(_)) {
+                    return Err("typecheck: user path".into());
+                }
+                self.stack.push(path);
+                self.operator("cvx")?;
+                self.dicts.push(self.system.clone());
+                let result = self.operator("exec");
+                self.dicts.pop();
+                result?;
+            }
+            "ufill" | "ueofill" | "ustroke" => {
+                let path = self.pop()?;
+                self.operator("gsave")?;
+                self.operator("newpath")?;
+                self.stack.push(path);
+                let result = self.operator("uappend").and_then(|()| self.operator(&op[1..]));
+                self.operator("grestore")?;
+                result?;
+            }
+            "setcachedevice" | "setcachedevice2" | "setcharwidth" => {
+                let operands = match op {
+                    "setcharwidth" => 2,
+                    "setcachedevice" => 6,
+                    _ => 10,
+                };
+                let a = self.nums(operands)?;
+                self.glyph_width = (a[0], a[1]);
+            }
+            "glyphshow" => {
+                let name = self.pop()?.name()?;
+                self.text(&[Glyph::Name(name)], false, &|_, width| width)?;
+            }
+            "xshow" | "yshow" | "xyshow" => {
+                let steps = self.pop()?;
+                let codes = self.code_string()?;
+                let steps = color::numbers(&steps)?;
+                let each = if op == "xyshow" { 2 } else { 1 };
+                if steps.len() < codes.len() * each {
+                    return Err(format!("rangecheck: {op}"));
+                }
+                let glyphs = codes.into_iter().map(Glyph::Code).collect::<Vec<_>>();
+                self.text(&glyphs, false, &|i, _| match op {
+                    "xshow" => (steps[i], 0.),
+                    "yshow" => (0., steps[i]),
+                    _ => (steps[2 * i], steps[2 * i + 1]),
+                })?;
+            }
+            "kshow" => {
+                let codes = self.code_string()?;
+                let procedure = self.pop()?;
+                for (i, code) in codes.iter().enumerate() {
+                    self.text(&[Glyph::Code(*code)], false, &|_, width| width)?;
+                    if let Some(next) = codes.get(i + 1) {
+                        self.stack.extend([Value::Number(*code as f64), Value::Number(*next as f64)]);
+                        self.execute(procedure.clone())?;
+                        if std::mem::take(&mut self.exit) { break; }
+                    }
+                }
+            }
+            "cshow" => {
+                let codes = self.code_string()?;
+                let procedure = self.pop()?;
+                for (code, width) in codes.iter().zip(self.widths(&codes)?) {
+                    self.stack.extend([*code as f64, width.0, width.1].map(Value::Number));
+                    self.execute(procedure.clone())?;
+                    if std::mem::take(&mut self.exit) { break; }
+                }
+            }
+            "rootfont" => self.operator("currentfont")?,
+            "findencoding" => {
+                self.stack.push(Value::Name("Encoding".into()));
+                self.operator("findresource")?;
+            }
+            "findresource" => {
+                let category = self.pop()?.name()?;
+                if category == "Font" {
+                    return self.operator("findfont");
+                }
+                let key = self.pop()?.key()?;
+                let value = self.resource(&category, &key)?;
+                self.stack.push(value.ok_or_else(|| format!("undefinedresource: {key} in {category}"))?);
+            }
+            "defineresource" => {
+                let category = self.pop()?.name()?;
+                if category == "Font" {
+                    return self.operator("definefont");
+                }
+                let value = self.pop()?;
+                let key = self.pop()?.key()?;
+                let resources = self.system_dict(RESOURCES)?;
+                let entries = resources
+                    .borrow_mut()
+                    .entry(category)
+                    .or_insert_with(|| Value::Dict(Default::default()))
+                    .clone();
+                self.vm.store(&entries, &value)?;
+                if let Value::Dict(entries) = entries {
+                    entries.borrow_mut().insert(key.to_string(), value.clone());
+                }
+                self.stack.push(value);
+            }
+            "undefineresource" => {
+                let category = self.pop()?.name()?;
+                if category == "Font" {
+                    return self.operator("undefinefont");
+                }
+                let key = self.pop()?.key()?;
+                // A program can make the categories contain themselves: no borrow lasts.
+                let entries = self.system_dict(RESOURCES)?.borrow().get(&category).cloned();
+                if let Some(Value::Dict(entries)) = entries {
+                    self.vm.touch(&Value::Dict(entries.clone()));
+                    entries.borrow_mut().remove(&*key);
+                }
+            }
+            "resourcestatus" => {
+                let category = self.pop()?.name()?;
+                let key = self.pop()?.key()?;
+                let found = self.resource(&category, &key)?.is_some()
+                    || category == "Font" && self.load_font_by_name(&key).unwrap_or(false);
+                if found {
+                    self.stack.extend([Value::Number(0.), Value::Number(0.)]);
+                }
+                self.stack.push(Value::Bool(found));
+            }
+            "resourceforall" => {
+                let category = self.pop()?.name()?;
+                let scratch = self.pop()?;
+                let procedure = self.pop()?;
+                let template = self.code_string()?;
+                if template.len() > images::MAX_PATTERN {
+                    return Err("limitcheck: resource template".into());
+                }
+                let entries = if category == "Font" {
+                    Some(self.system_dict("FontDirectory")?)
+                } else {
+                    match self.system_dict(RESOURCES)?.borrow().get(&category) {
+                        Some(Value::Dict(entries)) => Some(entries.clone()),
+                        _ => None,
+                    }
+                };
+                let keys = entries.map_or(vec![], |e| e.borrow().keys().cloned().collect::<Vec<_>>());
+                for key in &keys {
+                    self.check_time()?;
+                    if !matches_template(&template, key.as_bytes()) { continue; }
+                    self.fill_string(scratch.clone(), key.as_bytes())?;
+                    self.execute(procedure.clone())?;
+                    if std::mem::take(&mut self.exit) { break; }
+                }
+            }
+            _ => return Err(format!("unsupported operator {op}")),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The program leaves one boolean, and nothing else on the stack.
+    fn holds(program: &str) {
+        let mut i = Interpreter::new();
+        i.budget = 1_000_000;
+        i.execute_bytes(program.as_bytes()).unwrap_or_else(|e| panic!("{program}: {e}"));
+        assert!(matches!(i.stack[..], [Value::Bool(true)]), "{program}: {:?}", i.stack);
+    }
+    #[test]
+    fn conversions_and_searches_follow_the_plrm() {
+        for program in [
+            "(abcdef) (cd) search {(ab) eq 3 1 roll (cd) eq exch (ef) eq and and} {false} ifelse",
+            "(abc) (x) search not exch (abc) eq and",
+            "(abc) (ab) anchorsearch {(ab) eq exch (c) eq and} {false} ifelse",
+            "(abc) (bc) anchorsearch not exch (abc) eq and",
+            "(name) cvn /name eq",
+            "123 10 string cvs (123) eq",
+            "1 3 div 10 string cvs (0.333333) eq",
+            "-0.5 10 string cvs (-0.5) eq",
+            "1e10 1 3 div add 20 string cvs (1e+10) eq",
+            "/abc 10 string cvs (abc) eq",
+            "true 10 string cvs (true) eq",
+            "255 16 10 string cvrs (FF) eq",
+            "-1 16 10 string cvrs (FFFFFFFF) eq",
+            "{12345 2 string cvs} stopped exch pop exch pop",
+            "(12.5) cvr 12.5 eq",
+            "(16#ff) cvi 255 eq",
+        ] {
+            holds(program);
+        }
+    }
+    #[test]
+    fn dictionaries_take_any_key_and_forget_entries() {
+        holds("<< /a 1 >> dup /a undef /a known not");
+        holds("5 dict dup 1 (one) put dup 1 get (one) eq exch dup 1 known exch /1 known not and and");
+        holds("5 dict dup [1] 7 put length 1 eq");
+        holds("<< 3 (three) >> {(three) eq exch 3 eq and} forall");
+        holds("<< /a 1 >> dup maxlength exch length ge");
+        holds("countdictstack 5 dict begin countdictstack end 1 sub eq");
+        holds("countdictstack array dictstack dup length 1 sub get currentdict eq");
+        holds("5 dict begin cleardictstack countdictstack 3 eq");
+        holds("1183615869 internaldict /x 1 put 1183615869 internaldict /x known");
+    }
+    #[test]
+    fn missing_things_raise_errors_that_stopped_catches() {
+        holds("{<< /a 1 >> /b get} stopped 3 1 roll pop pop");
+        // The operands are back, as programs with `stopped {pop pop}` expect.
+        holds("{/Nope /ProcSet findresource} stopped {/ProcSet eq exch /Nope eq and} {false} ifelse");
+        holds("{nosuchoperator} stopped $error /errorname get /undefined eq and");
+        holds("errordict /undefined known");
+        holds("{stop} stopped");
+    }
+    #[test]
+    fn resources_are_kept_by_category() {
+        holds("/R 7 /Cat defineresource /R /Cat findresource eq");
+        holds("/R 7 /Cat defineresource pop /R /Cat resourcestatus 3 1 roll pop pop");
+        holds("/R 7 /Cat defineresource pop /R /Cat undefineresource /R /Cat resourcestatus not");
+        holds("/Rab 1 /Cat defineresource pop /Sab 1 /Cat defineresource pop 0 (R*) {pop 1 add} 9 string /Cat resourceforall 1 eq");
+        holds("/FlateDecode /Filter resourcestatus 3 1 roll pop pop");
+        holds("/StandardEncoding findencoding 65 get /A eq");
+        holds("/N /Generic /Category findresource /Category defineresource pop true");
+        // The categories may contain themselves.
+        holds(".resources /Cat .resources put /k /Cat undefineresource true");
+        holds("{2000 string {} 9 string /Cat resourceforall} stopped $error /errorname get /limitcheck eq and {clear true} if");
+    }
+    #[test]
+    fn boxes_and_bound_procedures_follow_the_plrm() {
+        holds("0 0 moveto 5 6 moveto 10 20 lineto 50 50 moveto pathbbox 20 eq exch 10 eq and exch 6 eq and exch 5 eq and");
+        holds("3 4 moveto pathbbox pop pop 4 eq exch 3 eq and");
+        // A second bind must not see later meanings of the names inside.
+        holds("/p {1 {M} 2} bind def /M /add load def /p load bind 1 get dup wcheck not exch 0 get /M eq and");
+    }
+    #[test]
+    fn templates_match_whole_names() {
+        for (template, name, expected) in [
+            ("*", "", true),
+            ("*a", "banana", true),
+            ("b*n?", "banana", true),
+            ("b*n", "banana", false),
+            ("a?", "a", false),
+            ("**x**", "axb", true),
+        ] {
+            assert_eq!(matches_template(template.as_bytes(), name.as_bytes()), expected, "{template} {name}");
+        }
+    }
+    #[test]
+    fn device_settings_are_accepted_and_can_be_asked_for() {
+        for (op, operands) in IGNORED.iter().copied().chain(PAPERS.iter().map(|(name, _)| (*name, 0))) {
+            let mut i = Interpreter::new();
+            i.budget = 1000;
+            i.execute_bytes(format!("/left {} {op}", "0 ".repeat(operands)).as_bytes())
+                .unwrap_or_else(|e| panic!("{op}: {e}"));
+            assert_eq!(i.stack.len(), 1, "{op}");
+        }
+        for program in [
+            "currentscreen setscreen",
+            "currentcolorscreen setcolorscreen",
+            "currenthalftone sethalftone",
+            "currenttransfer settransfer",
+            "currentcolortransfer setcolortransfer",
+            "currentblackgeneration setblackgeneration",
+            "currentundercolorremoval setundercolorremoval",
+            "currentcolorrendering setcolorrendering",
+            "currentoverprint setoverprint",
+            "currentstrokeadjust setstrokeadjust",
+            "currentsmoothness setsmoothness",
+            "currentsystemparams /MaxFontCache get pop",
+            "currentuserparams setuserparams",
+            "currentcacheparams setcacheparams",
+            "gstate currentgstate setgstate",
+            "/RelativeColorimetric findcolorrendering pop /ColorRendering findresource pop",
+            "$error /newerror get pop",
+            "vmstatus pop pop pop",
+            "cachestatus 7 {pop} repeat",
+            "[ /Title (x) /DOCINFO pdfmark",
+        ] {
+            holds(&format!("{program} true"));
+        }
+        holds("0.2 0.4 0.6 setrgbcolor currenthsbcolor sethsbcolor currentrgbcolor 0.6 sub abs 1e-6 lt 3 1 roll 0.4 sub abs 1e-6 lt exch 0.2 sub abs 1e-6 lt and and");
+    }
+    #[test]
+    fn no_operator_reaches_files_or_programs() {
+        for op in ["file", "deletefile", "renamefile", "filenameforall", "run"] {
+            holds(&format!("{{(%pipe%true) (r) {op}}} stopped 3 1 roll pop pop"));
+            assert!(!Interpreter::new().system.borrow().contains_key(op));
+        }
+    }
+    #[test]
+    fn a_figure_without_a_clip_sees_its_own_box() {
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 10 20 110 70\n20 30 10 10 rectclip gsave initclip clippath pathbbox grestore clippath pathbbox\n8 array astore aload pop\nclippath fill initclip clippath fill\n";
+        let mut i = Interpreter::new();
+        let out = i.special("PSfile=\"f\"", 0., 0., |_| Some(eps.to_vec())).unwrap().unwrap();
+        assert!(out.contains("10.000000 10.000000 m\n20.000000 10.000000 l\n20.000000 20.000000 l"), "{out}");
+        assert!(out.contains("0.000000 0.000000 m\n100.000000 0.000000 l\n100.000000 50.000000 l"), "{out}");
+        holds("clipsave 0 0 1 1 rectclip cliprestore clippath pathbbox pop pop pop pop newpath true");
+    }
+    #[test]
+    fn reversed_paths_keep_their_shape() {
+        let path = [
+            Segment::Move(0., 0.),
+            Segment::Line(1., 0.),
+            Segment::Curve([2., 0., 3., 1., 3., 2.]),
+            Segment::Close,
+            Segment::Move(5., 5.),
+            Segment::Line(6., 5.),
+        ];
+        assert_eq!(
+            format_path(&reversed(&path), 1.),
+            format_path(
+                &[
+                    Segment::Move(3., 2.),
+                    Segment::Curve([3., 1., 2., 0., 1., 0.]),
+                    Segment::Line(0., 0.),
+                    Segment::Close,
+                    Segment::Move(6., 5.),
+                    Segment::Line(5., 5.),
+                ],
+                1.
+            )
+        );
+        assert_eq!(format_path(&reversed(&reversed(&path)), 1.), format_path(&path, 1.));
+    }
+}

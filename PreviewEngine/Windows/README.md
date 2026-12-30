@@ -27,7 +27,15 @@ Job Objects own compiler children, and the app owns the helper's whole process
 tree in a separate kill-on-close Job Object. Compiler processes use
 `CREATE_NO_WINDOW`; UTF-8 JSON and native Unicode process arguments preserve
 paths containing spaces and non-ASCII characters. A stuck pass is stopped
-after 60 seconds. Shell escape is disabled for editing previews.
+after 60 seconds. TeX runs with the restricted shell (`-shell-restricted`), as
+the distribution's default build does, and never with `-shell-escape`: a paper
+can start only the programs that TeX Live or MiKTeX trusts, such as `repstopdf`
+(`epstopdf` in MiKTeX) for EPS figures under pdfLaTeX or `latexminted` for
+`minted` 3. A program of the same name in the paper's folder is not one of them:
+the snapshot leaves out `.exe` files, and Windows is told not to look for others
+there. Converted figures (`fig-eps-converted-to.pdf`) stay in the session
+directory, and a figure is converted again when its EPS file changes. A first
+pass that needs longer than 60 seconds for that starts again and goes on from there.
 
 Windows publishes coherent full-pass PDF snapshots after up to three passes
 for cross-reference convergence: another pass runs when the log asks for one or
@@ -76,9 +84,13 @@ XeLaTeX. `PITEX_PREVIEW_TEX_ENGINE` or `--engine` names an explicit executable
 instead. Citations run BibTeX (`\bibdata`) or Biber (a biblatex `.bcf`) between
 the first and second pass, searching the unsaved snapshot first. When the tool
 can read none of the databases and the paper comes with its own `.bbl`, that one
-is used. TeX inputs come from the main file's folder, the files the paper itself
-writes, the opened folder, `TEXINPUTS` and the distribution, and only then from
-the opened folder's other subfolders. `.tex`, `.bib` and `.bst` files the paper
+is used; one that comes with the distribution or the user's own TeX folders
+(`IEEEabrv.bib`) does not count, one in the project does. TeX inputs come from
+the main file's folder, the files the paper itself writes, the opened folder,
+`TEXINPUTS` and the distribution; databases and styles from the same places, what
+the paper writes first. Other folders are not searched, as in the final build: a
+file there needs its path (`figures/plot`) or `\graphicspath`, and is reported as
+missing otherwise. `.tex`, `.bib` and `.bst` files the paper
 writes last for one generation. `--cache` is accepted for protocol compatibility; the
 installed TeX distribution owns its formats and package cache.
 

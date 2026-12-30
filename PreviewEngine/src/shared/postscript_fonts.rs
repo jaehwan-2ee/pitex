@@ -1,8 +1,10 @@
 // Pitex-authored. Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
-// Original FreeType client. Fonts are read from the user's TeX installation;
-// no font programs, metrics, or third-party converter implementations are vendored.
+// Original FreeType client. Fonts are read from the user's TeX installation or from the
+// PostScript program itself; no font programs, metrics, or third-party converter
+// implementations are vendored.
+use super::*;
 use std::{
-    ffi::{c_char, c_int, c_long, c_uint, c_void, CString},
+    ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString},
     rc::Rc,
 };
 #[repr(C)]
@@ -92,7 +94,9 @@ extern "C" {
     ) -> c_int;
     fn FT_Done_Face(face: *mut FaceHeader) -> c_int;
     fn FT_Get_Char_Index(face: *mut FaceHeader, code: usize) -> c_uint;
+    fn FT_Get_Postscript_Name(face: *mut FaceHeader) -> *const c_char;
     fn FT_Get_Name_Index(face: *mut FaceHeader, name: *const c_char) -> c_uint;
+    fn FT_Get_Glyph_Name(face: *mut FaceHeader, glyph: c_uint, name: *mut c_char, size: c_uint) -> c_int;
     fn FT_Select_Charmap(face: *mut FaceHeader, encoding: c_uint) -> c_int;
     fn FT_Load_Glyph(face: *mut FaceHeader, glyph: c_uint, flags: i32) -> c_int;
     fn FT_Get_Advance(
@@ -103,6 +107,15 @@ extern "C" {
     ) -> c_int;
     fn FT_Get_Glyph(slot: *mut c_void, glyph: *mut *mut OutlineGlyph) -> c_int;
     fn FT_Done_Glyph(glyph: *mut OutlineGlyph);
+    fn FT_Get_SubGlyph_Info(
+        slot: *mut c_void,
+        part: c_uint,
+        glyph: *mut c_int,
+        flags: *mut c_uint,
+        arg1: *mut c_int,
+        arg2: *mut c_int,
+        matrix: *mut [c_long; 4],
+    ) -> c_int;
     fn FT_Outline_Decompose(
         outline: *const Outline,
         funcs: *const OutlineFuncs,
@@ -176,49 +189,149 @@ impl Drop for Library {
         }
     }
 }
+/// The Unicode value of a glyph name, by the tables of the two standard encodings.
+/// shortcut: ASCII and Latin-1 names only; use a glyph list when a figure needs more.
+fn character(name: &str) -> Option<usize> {
+    let find = |table: super::Array| {
+        let position = table.borrow().iter().position(|v| v.name().is_ok_and(|n| n == name));
+        position
+    };
+    find(super::standard_encoding())
+        .filter(|c| *c < 127)
+        .or_else(|| find(super::iso_latin1_encoding()).filter(|c| *c < 127 || *c > 160))
+}
 pub struct Font {
     face: *mut FaceHeader,
     _library: Rc<Library>,
     _data: Vec<u8>,
+    /// Characters are Unicode, not the font's own encoding.
+    unicode: bool,
+    /// The one width of all characters, whatever font stands in for Courier.
+    width: Option<f64>,
     pub units: f64,
 }
 impl Font {
     pub fn new(data: Vec<u8>) -> Result<Self, String> {
+        Self::named(data, "")
+    }
+    /// The face of a collection (.ttc) that has this PostScript name, else the
+    /// first one.
+    pub fn named(data: Vec<u8>, name: &str) -> Result<Self, String> {
         unsafe {
             let mut library = std::ptr::null_mut();
             if FT_Init_FreeType(&mut library) != 0 {
                 return Err("FreeType initialization failed".into());
             }
             let library = Rc::new(Library(library));
-            let mut face = std::ptr::null_mut();
-            let error =
-                FT_New_Memory_Face(library.0, data.as_ptr(), data.len() as c_long, 0, &mut face);
-            if error != 0 {
-                return Err(format!(
-                    "PostScript font format unsupported (FreeType {error})"
-                ));
+            let open = |index| {
+                let mut face: *mut FaceHeader = std::ptr::null_mut();
+                let length = data.len() as c_long;
+                match FT_New_Memory_Face(library.0, data.as_ptr(), length, index, &mut face) {
+                    0 => Ok(face),
+                    error => Err(format!(
+                        "PostScript font format unsupported (FreeType {error})"
+                    )),
+                }
+            };
+            let named = |face| {
+                let found = FT_Get_Postscript_Name(face);
+                !found.is_null() && CStr::from_ptr(found).to_bytes() == name.as_bytes()
+            };
+            let mut face = open(0)?;
+            if (*face).num_faces > 1 && !named(face) {
+                for other in (1..(*face).num_faces.min(64)).filter_map(|i| open(i).ok()) {
+                    if named(other) {
+                        FT_Done_Face(std::mem::replace(&mut face, other));
+                        break;
+                    }
+                    FT_Done_Face(other);
+                }
             }
             // Type 1 strings address the font's encoding, not Unicode.
             // Explicit PostScript Encoding arrays still select glyph names.
             // OpenType fallback fonts retain their Unicode charmap when the
             // installed face does not provide an Adobe standard charmap.
-            FT_Select_Charmap(face, u32::from_be_bytes(*b"ADOB"));
+            // Symbol and other pi fonts have an encoding of their own.
+            let unicode = [*b"ADOB", *b"ADBC"].iter().all(|map| FT_Select_Charmap(face, u32::from_be_bytes(*map)) != 0);
             Ok(Self {
                 face,
                 _library: library,
                 _data: data,
+                unicode,
+                width: name.starts_with("Courier").then(|| (*face).units as f64 * 0.6),
                 units: (*face).units.max(1) as f64,
             })
         }
     }
+    /// What programs look up in the dictionary of an installed font.
+    pub(super) fn entries(&self) -> BTreeMap<String, Value> {
+        let name = |glyph: u32| {
+            let mut name = [0u8; 128];
+            let error = unsafe { FT_Get_Glyph_Name(self.face, glyph, name.as_mut_ptr().cast(), name.len() as c_uint) };
+            let length = name.iter().position(|b| *b == 0).unwrap_or(0);
+            (error == 0 && length > 0).then(|| String::from_utf8_lossy(&name[..length]).into_owned())
+        };
+        let face = unsafe { &*self.face };
+        let glyphs = (0..face.num_glyphs.clamp(0, 65536) as u32)
+            .filter_map(|i| Some((name(i)?, Value::Number(i as f64))))
+            .collect::<BTreeMap<_, _>>();
+        let encoding = (0..256)
+            .map(|code| Value::Name(name(unsafe { FT_Get_Char_Index(self.face, code) }).unwrap_or(".notdef".into()).into()))
+            .collect::<Vec<_>>();
+        let info = BTreeMap::from([
+            ("UnderlinePosition".into(), Value::Number(face.underline_position as f64)),
+            ("UnderlineThickness".into(), Value::Number(face.underline_thickness as f64)),
+        ]);
+        let bbox = [face.bbox.x_min, face.bbox.y_min, face.bbox.x_max, face.bbox.y_max].map(|v| Value::Number(v as f64));
+        BTreeMap::from([
+            ("PaintType".into(), Value::Number(0.)),
+            ("FontBBox".into(), Value::Proc(bbox.to_vec().into())),
+            ("FontInfo".into(), Value::Dict(Rc::new(RefCell::new(info)))),
+            ("Encoding".into(), Value::Array(encoding.into())),
+            ("CharStrings".into(), Value::Dict(Rc::new(RefCell::new(glyphs)))),
+        ])
+    }
+    /// About the memory it takes: the data, and FreeType's own tables.
+    pub fn size(&self) -> usize {
+        self._data.len() * 2 + 16 * 1024
+    }
     pub fn glyph(&self, code: u8, name: Option<&str>) -> Result<(f64, Vec<Command>), String> {
-        unsafe {
-            let index = if let Some(name) = name {
-                let name = CString::new(name).map_err(|_| "invalid glyph name")?;
-                FT_Get_Name_Index(self.face, name.as_ptr())
+        let index = unsafe {
+            if let Some(name) = name {
+                let c_name = CString::new(name).map_err(|_| "invalid glyph name")?;
+                match FT_Get_Name_Index(self.face, c_name.as_ptr()) {
+                    // A system font need not have glyph names.
+                    0 if self.unicode => character(name).map_or(0, |c| FT_Get_Char_Index(self.face, c)),
+                    index => index,
+                }
             } else {
                 FT_Get_Char_Index(self.face, code as usize)
-            };
+            }
+        };
+        self.outline(index)
+    }
+    /// Is a TrueType glyph made of few enough others? FreeType loads them by
+    /// recursion without a limit; `left` counts all there may be.
+    fn is_shallow(&self, index: u32, depth: usize, left: &mut usize) -> bool {
+        if depth == 32 || *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        const NO_RECURSE: i32 = 1 << 10;
+        let mut parts = Vec::new();
+        unsafe {
+            if FT_Load_Glyph(self.face, index, NO_RECURSE) != 0 {
+                return true;
+            }
+            let (mut glyph, mut flags, mut arg1, mut arg2, mut matrix) = (0, 0, 0, 0, [0; 4]);
+            while FT_Get_SubGlyph_Info((*self.face).glyph, parts.len() as c_uint, &mut glyph, &mut flags, &mut arg1, &mut arg2, &mut matrix) == 0 {
+                parts.push(glyph as u32);
+            }
+        }
+        parts.into_iter().all(|part| self.is_shallow(part, depth + 1, left))
+    }
+    fn outline(&self, index: u32) -> Result<(f64, Vec<Command>), String> {
+        unsafe {
             let mut advance = 0;
             let flags = 1 | 2 | 8;
             if FT_Get_Advance(self.face, index, flags, &mut advance) != 0
@@ -255,7 +368,7 @@ impl Font {
             if !c.path.is_empty() {
                 c.path.push(Command::Close)
             }
-            Ok((advance as f64, c.path))
+            Ok((self.width.unwrap_or(advance as f64), c.path))
         }
     }
 }
@@ -263,6 +376,611 @@ impl Drop for Font {
     fn drop(&mut self) {
         unsafe {
             FT_Done_Face(self.face);
+        }
+    }
+}
+
+/// Under this key a font dictionary tells which installed font it comes from. A copy made
+/// to change the encoding takes the entry along, whatever name it gets.
+pub(super) const INSTALLED: &str = ".installed";
+
+/// The data of a font in PFB form without the headers of its segments; other files as they are.
+pub(super) fn strip_pfb(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    while let [0x80, 1 | 2, a, b, c, d, tail @ ..] = rest {
+        let length = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+        let (segment, next) = tail.split_at(length.min(tail.len()));
+        out.extend_from_slice(segment);
+        rest = next;
+    }
+    if out.is_empty() { bytes.into() } else { out.into() }
+}
+
+const EEXEC_KEY: u16 = 55665;
+#[cfg(test)]
+const CHARSTRING_KEY: u16 = 4330;
+fn crypt(data: impl Iterator<Item = u8>, mut key: u16, decrypt: bool) -> Vec<u8> {
+    data.map(|byte| {
+        let out = byte ^ (key >> 8) as u8;
+        let cipher = if decrypt { byte } else { out };
+        key = (cipher as u16).wrapping_add(key).wrapping_mul(52845).wrapping_add(22719);
+        out
+    })
+    .collect()
+}
+/// The encrypted part of a font, readable, and for each of its bytes the
+/// position in `data` behind it.
+fn decrypt(data: &[u8]) -> (Vec<u8>, impl Fn(usize) -> usize + '_) {
+    let start = data.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    // The zeros behind the encrypted part end with this word.
+    const END: &[u8] = b"cleartomark";
+    let end = data.windows(END.len()).position(|w| w == END).unwrap_or(data.len()).max(start);
+    let body = &data[start..end];
+    let hex = body.len() >= 4 && body[..4].iter().all(u8::is_ascii_hexdigit);
+    let plain = if hex {
+        let digits = body.iter().filter_map(|b| (*b as char).to_digit(16)).collect::<Vec<_>>();
+        crypt(digits.chunks_exact(2).map(|p| (p[0] * 16 + p[1]) as u8), EEXEC_KEY, true)
+    } else {
+        crypt(body.iter().copied(), EEXEC_KEY, true)
+    };
+    let position = move |used: usize| {
+        if !hex {
+            return start + used.min(body.len());
+        }
+        let digits = body.iter().enumerate().filter(|(_, b)| b.is_ascii_hexdigit());
+        start + if used == 0 { 0 } else { digits.map(|(i, _)| i + 1).nth(used * 2 - 1).unwrap_or(body.len()) }
+    };
+    (plain, position)
+}
+
+/// The outlines of a font that a program defines, made when it is first shown.
+pub(super) struct Embedded {
+    /// The CharStrings; while this exists nothing else gets their address.
+    glyphs: std::rc::Weak<RefCell<BTreeMap<String, Value>>>,
+    /// How many there were. Some programs add glyphs as they need them.
+    count: usize,
+    font: Option<Rc<Font>>,
+}
+impl Embedded {
+    pub(super) fn alive(&self) -> bool {
+        self.glyphs.strong_count() > 0
+    }
+    pub(super) fn weight(&self) -> usize {
+        self.font.as_ref().map_or(0, |font| font.size())
+    }
+}
+/// Largest font a program may define. Its strings can stand there many times,
+/// so little of the program's own memory may give any size.
+const MAX_FONT: usize = 64 * 1024 * 1024;
+/// Font data from the dictionaries of a Type 1 (CharStrings, Private) or Type 42 (sfnts) font.
+fn font_data(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
+    match dict.get("FontType")? {
+        Value::Number(n) if *n == 1. => type1(dict),
+        Value::Number(n) if *n == 42. => sfnt(dict),
+        _ => None,
+    }
+}
+fn sfnt(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
+    let Value::Array(strings) = dict.get("sfnts")? else {
+        return None;
+    };
+    let mut data = Vec::new();
+    for string in strings.borrow().iter() {
+        let Value::String(string) = string else {
+            return None;
+        };
+        // A string of odd length has one more byte as padding.
+        let string = string.borrow();
+        data.extend_from_slice(&string[..string.len() & !1]);
+        if data.len() > MAX_FONT {
+            return None;
+        }
+    }
+    Some(data)
+}
+/// Write the dictionaries back as a font program, the form FreeType reads.
+fn type1(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
+    let (Value::Dict(private), Value::Dict(glyphs)) = (dict.get("Private")?, dict.get("CharStrings")?) else {
+        return None;
+    };
+    let (private, glyphs) = (private.borrow(), glyphs.borrow());
+    let mut out = b"\0\0\0\0dup /Private 8 dict dup begin /RD {string currentfile exch readstring pop} executeonly def /ND {def} def /NP {put} def ".to_vec();
+    let charstring = |out: &mut Vec<u8>, head: String, value: &Value, tail: &[u8]| {
+        if let Value::String(data) = value {
+            let data = data.borrow();
+            out.extend_from_slice(format!("{head} {} RD ", data.len()).as_bytes());
+            out.extend_from_slice(&data);
+            out.extend_from_slice(tail);
+        }
+    };
+    if let Some(Value::Number(n)) = private.get("lenIV") {
+        out.extend_from_slice(format!("/lenIV {n} def ").as_bytes());
+    }
+    if let Some(Value::Array(subrs) | Value::Proc(subrs)) = private.get("Subrs") {
+        let subrs = subrs.borrow();
+        out.extend_from_slice(format!("/Subrs {} array ", subrs.len()).as_bytes());
+        for (i, value) in subrs.iter().enumerate() {
+            charstring(&mut out, format!("dup {i}"), value, b" NP ");
+            if out.len() > MAX_FONT {
+                return None;
+            }
+        }
+        out.extend_from_slice(b"ND ");
+    }
+    out.extend_from_slice(format!("2 index /CharStrings {} dict dup begin ", glyphs.len()).as_bytes());
+    for (name, value) in glyphs.iter() {
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && !b"()<>[]{}/%".contains(&b)) {
+            charstring(&mut out, format!("/{name}"), value, b" ND ");
+            if out.len() > MAX_FONT {
+                return None;
+            }
+        }
+    }
+    out.extend_from_slice(b"end end readonly put noaccess put dup /FontName get exch definefont pop mark currentfile closefile ");
+    let mut data = b"%!PS-AdobeFont-1.0: F\n/FontName /F def /FontType 1 def /PaintType 0 def /FontMatrix [.001 0 0 .001 0 0] def /Encoding StandardEncoding def currentfile eexec\n".to_vec();
+    data.extend(crypt(out.into_iter(), EEXEC_KEY, false));
+    Some(data)
+}
+
+/// One character of a string to show, or a glyph asked for by name.
+pub(super) enum Glyph {
+    Code(u8),
+    Name(String),
+}
+/// The current font, ready to show glyphs with.
+struct Face {
+    dict: Dict,
+    matrix: [f64; 6],
+    encoding: Option<Array>,
+    shapes: Shapes,
+}
+enum Shapes {
+    /// Glyphs by name, or by code in a font without an encoding.
+    Named(Rc<Font>),
+    /// Type 42: CharStrings gives the index of a name.
+    Indexed(Rc<Font>, Dict),
+    /// Type 3: a procedure draws the glyph; it takes the name (BuildGlyph) or the code (BuildChar).
+    Procedure(Value, bool),
+}
+type Advance<'a> = &'a dyn Fn(usize, (f64, f64)) -> (f64, f64);
+impl Interpreter {
+    fn outlines(&mut self, dict: &Dict) -> Option<Rc<Font>> {
+        let dict = dict.borrow();
+        if dict.contains_key(INSTALLED) {
+            return None;
+        }
+        let Some(Value::Dict(glyphs)) = dict.get("CharStrings") else {
+            return None;
+        };
+        let (address, count) = (Rc::as_ptr(glyphs) as usize, glyphs.borrow().len());
+        if let Some(known) = self.embedded.get(&address).filter(|known| known.count == count) {
+            return known.font.clone();
+        }
+        let font = font_data(&dict).and_then(|data| Font::new(data).ok()).map(Rc::new);
+        let known = Embedded { glyphs: Rc::downgrade(glyphs), count, font: font.clone() };
+        self.vm.allocated += known.weight();
+        self.embedded.insert(address, known);
+        font
+    }
+    fn face(&mut self) -> Result<Face, String> {
+        let dict = self.graphics.font.clone().ok_or("invalidfont: no currentfont")?;
+        let get = |key: &str| dict.borrow().get(key).cloned();
+        let mut matrix = Self::matrix_value(&get("FontMatrix").ok_or("invalidfont: matrix")?)?;
+        let encoding = match get("Encoding") {
+            Some(Value::Array(a)) => Some(a),
+            _ => None,
+        };
+        let kind = get("FontType").and_then(|v| v.number().ok()).unwrap_or(1.);
+        let shapes = match (self.outlines(&dict), get("CharStrings")) {
+            _ if kind == 3. => match (get("BuildGlyph"), get("BuildChar")) {
+                (Some(procedure), _) => Shapes::Procedure(procedure, true),
+                (None, Some(procedure)) => Shapes::Procedure(procedure, false),
+                _ => return Err("invalidfont: BuildChar".into()),
+            },
+            _ if kind == 0. => return Err("invalidfont: composite fonts are unsupported".into()),
+            (Some(font), Some(Value::Dict(glyphs))) if kind == 42. => {
+                matrix = multiply(matrix, [1. / font.units, 0., 0., 1. / font.units, 0., 0.]);
+                Shapes::Indexed(font, glyphs)
+            }
+            (Some(font), _) => Shapes::Named(font),
+            _ => {
+                let name = get(INSTALLED).or(get("FontName")).ok_or("invalidfont: name")?.name()?;
+                let name = self.resolve_font(&name)?;
+                Shapes::Named(self.fonts.get(&name).ok_or("invalidfont: no outlines")?.clone())
+            }
+        };
+        Ok(Face { dict, matrix, encoding, shapes })
+    }
+    /// Add the outline of a glyph at `at` to the current path, or let its
+    /// procedure draw it. The result is its width in user space.
+    fn glyph(&mut self, face: &Face, glyph: &Glyph, at: (f64, f64), path_only: bool) -> Result<(f64, f64), String> {
+        self.tick()?;
+        // One glyph of a made-up font may take a third of a second.
+        self.check_time()?;
+        let name = match glyph {
+            Glyph::Name(name) => Some(name.clone()),
+            Glyph::Code(code) => face.encoding.as_ref().and_then(|e| e.borrow().get(*code as usize)?.name().ok()),
+        };
+        let user = multiply([1., 0., 0., 1., at.0, at.1], face.matrix);
+        let code = if let Glyph::Code(code) = glyph { *code } else { 0 };
+        let (width, path) = match &face.shapes {
+            Shapes::Named(font) => font.glyph(code, name.as_deref())?,
+            Shapes::Indexed(font, glyphs) => {
+                let glyphs = glyphs.borrow();
+                let index = name.and_then(|n| glyphs.get(&n)).or(glyphs.get(".notdef"));
+                let index = index.map(Value::number).transpose()?.unwrap_or(0.) as u32;
+                if !font.is_shallow(index, 0, &mut 10_000) {
+                    return Err("limitcheck: composite glyph".into());
+                }
+                font.outline(index)?
+            }
+            Shapes::Procedure(procedure, by_name) => {
+                let glyph = if *by_name {
+                    Value::Name(name.unwrap_or_else(|| ".notdef".into()).into())
+                } else {
+                    Value::Number(code as f64)
+                };
+                let width = self.glyph_procedure(face, procedure, glyph, user, path_only)?;
+                return Ok((
+                    face.matrix[0] * width.0 + face.matrix[2] * width.1,
+                    face.matrix[1] * width.0 + face.matrix[3] * width.1,
+                ));
+            }
+        };
+        let device = multiply(self.graphics.matrix, user);
+        self.graphics.path.extend(path.into_iter().map(|p| match p {
+            Command::Move(x, y) => {
+                let p = transform(device, x, y);
+                Segment::Move(p.0, p.1)
+            }
+            Command::Line(x, y) => {
+                let p = transform(device, x, y);
+                Segment::Line(p.0, p.1)
+            }
+            Command::Curve(a) => {
+                let p = transform(device, a[0], a[1]);
+                let q = transform(device, a[2], a[3]);
+                let r = transform(device, a[4], a[5]);
+                Segment::Curve([p.0, p.1, q.0, q.1, r.0, r.1])
+            }
+            Command::Close => Segment::Close,
+        }));
+        Ok((face.matrix[0] * width, face.matrix[1] * width))
+    }
+    fn glyph_procedure(
+        &mut self,
+        face: &Face,
+        procedure: &Value,
+        glyph: Value,
+        user: [f64; 6],
+        path_only: bool,
+    ) -> Result<(f64, f64), String> {
+        let prior = self.graphics.clone();
+        let (saved, dicts) = (self.saved.len(), self.dicts.len());
+        self.graphics.matrix = multiply(prior.matrix, user);
+        self.graphics.path.clear();
+        self.graphics.point = None;
+        self.graphics.start = None;
+        let output = self.output.len();
+        let outer = path_only.then(|| self.glyph_path.replace(Vec::new()));
+        let outer_width = std::mem::take(&mut self.glyph_width);
+        self.stack.extend([Value::Dict(face.dict.clone()), glyph]);
+        let result = self.holding(prior.weight(), |s| s.execute(procedure.clone()));
+        self.graphics = prior;
+        self.saved.truncate(saved);
+        self.dicts.truncate(dicts);
+        if let Some(outer) = outer {
+            self.output.truncate(output);
+            let shape = std::mem::replace(&mut self.glyph_path, outer);
+            self.graphics.path.extend(shape.unwrap_or_default());
+        }
+        let width = std::mem::replace(&mut self.glyph_width, outer_width);
+        result.map(|()| width)
+    }
+    /// Show glyphs from the current point on, or add them to the current path.
+    /// `advance` turns the width of the glyph with this index into the way to the next one.
+    pub(super) fn text(&mut self, glyphs: &[Glyph], path_only: bool, advance: Advance) -> Result<(), String> {
+        let face = self.face()?;
+        let (mut x, mut y) = self.current()?;
+        let old_path = (!path_only).then(|| std::mem::take(&mut self.graphics.path));
+        let result = self.holding(std::mem::size_of_val(glyphs), |s| {
+            for (i, glyph) in glyphs.iter().enumerate() {
+                let step = advance(i, s.glyph(&face, glyph, (x, y), path_only)?);
+                x += step.0;
+                y += step.1;
+            }
+            Ok(())
+        });
+        let point = transform(self.graphics.matrix, x, y);
+        if let Some(path) = old_path {
+            let start = self.graphics.start;
+            if !self.graphics.path.is_empty() {
+                self.paint("f");
+            }
+            self.graphics.path = path;
+            self.graphics.start = start;
+        }
+        self.graphics.point = Some(point);
+        result
+    }
+    /// The widths of the characters of a string, in user space.
+    pub(super) fn widths(&mut self, codes: &[u8]) -> Result<Vec<(f64, f64)>, String> {
+        let face = self.face()?;
+        let (output, prior) = (self.output.len(), self.graphics.path.len());
+        let widths = codes
+            .iter()
+            .map(|code| self.glyph(&face, &Glyph::Code(*code), (0., 0.), false))
+            .collect();
+        self.output.truncate(output);
+        self.graphics.path.truncate(prior);
+        widths
+    }
+    /// `currentfile eexec`: run the encrypted part of a font where it stands
+    /// and leave the file behind it, so that the drawing goes on.
+    pub(super) fn eexec(&mut self) -> Result<(), String> {
+        let source = self.pop()?;
+        self.vm.read(&source)?;
+        let (data, start) = match &source {
+            Value::File(file) => {
+                self.materialize_file(file)?;
+                let file = file.borrow();
+                (file.0[file.1..].to_vec(), file.1)
+            }
+            Value::String(string) => (string.borrow().to_vec(), 0),
+            _ => return Err("typecheck: eexec".into()),
+        };
+        let (plain, position) = decrypt(&data);
+        let length = plain.len();
+        let first = length.min(4);
+        let file: File = Rc::new(RefCell::new((plain, first))).into();
+        let dicts = self.dicts.len();
+        self.dicts.push(self.system.clone());
+        let previous = self.current_file.replace(file.clone());
+        self.closed_at = None;
+        let result = self.nested(|s| s.run_file(&file));
+        self.current_file = previous;
+        self.dicts.truncate(dicts);
+        let used = self.closed_at.take().unwrap_or(length);
+        if let Value::File(file) = source {
+            file.borrow_mut().1 = start + position(used);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn figure(program: &[u8]) -> (String, Option<String>) {
+        let mut data = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n".to_vec();
+        data.extend_from_slice(program);
+        let mut i = Interpreter::new();
+        match i.special("PSfile=\"f\"", 0., 0., |name| (name == "f").then(|| data.clone())) {
+            Ok(out) => (out.unwrap(), None),
+            Err(e) => (i.take_partial(), Some(e)),
+        }
+    }
+    /// A Type 1 font with a subset name whose glyph /box, at code 65, is a
+    /// square of `side` units, 1000 wide. The order is that of real fonts.
+    fn type1_font(name: &str, side: u8, hex: bool) -> Vec<u8> {
+        let number = |n: i32| {
+            let mut v = vec![255];
+            v.extend(n.to_be_bytes());
+            v
+        };
+        let side = number(side as i32);
+        let back = number(-i32::from_be_bytes(side[1..].try_into().unwrap()));
+        let mut glyph = [vec![0; 4], number(0), number(1000), vec![13], number(0), number(0), vec![21]].concat();
+        glyph.extend([side.clone(), vec![6], side, vec![7], back, vec![6, 9, 14]].concat());
+        let empty = [vec![0; 4], number(0), number(500), vec![13, 14]].concat();
+        let mut private = b"\0\0\0\0dup /Private 8 dict dup begin /RD {string currentfile exch readstring pop} executeonly def /ND {noaccess def} executeonly def /NP {noaccess put} executeonly def /BlueValues [] def /password 5839 def /Subrs 1 array dup 0 5 RD ".to_vec();
+        private.extend(crypt(vec![0, 0, 0, 0, 11].into_iter(), CHARSTRING_KEY, false));
+        private.extend(b" NP ND 2 index /CharStrings 2 dict dup begin ");
+        for (name, code) in [("box", glyph), (".notdef", empty)] {
+            private.extend(format!("/{name} {} RD ", code.len()).bytes());
+            private.extend(crypt(code.into_iter(), CHARSTRING_KEY, false));
+            private.extend(b" ND ");
+        }
+        private.extend(b"end end readonly put noaccess put dup /FontName get exch definefont pop mark currentfile closefile\n");
+        let mut font = format!("%!PS-AdobeFont-1.0: {name}\n11 dict begin /FontName /{name} def /FontType 1 def /PaintType 0 def /FontMatrix [0.001 0 0 0.001 0 0] readonly def /Encoding 256 array 0 1 255 {{1 index exch /.notdef put}} for dup 65 /box put readonly def /FontBBox {{0 0 1000 1000}} readonly def currentdict end\ncurrentfile eexec\n").into_bytes();
+        let cipher = crypt(private.into_iter(), EEXEC_KEY, false);
+        if hex {
+            for line in cipher.chunks(32) {
+                font.extend(line.iter().flat_map(|b| format!("{b:02X}").into_bytes()));
+                font.push(b'\n');
+            }
+        } else {
+            font.extend(cipher);
+        }
+        font.extend(format!("\n{}cleartomark\n", format!("{}\n", "0".repeat(64)).repeat(8)).bytes());
+        font
+    }
+    const SQUARE: &str = "0.000000 0.000000 m\n5.000000 0.000000 l\n5.000000 5.000000 l\n0.000000 5.000000 l";
+    #[test]
+    fn a_font_in_the_figure_does_not_end_it() {
+        for hex in [false, true] {
+            let mut program = b"/before 1 def\n%%BeginFont: A\n".to_vec();
+            program.extend(type1_font("ABCDEF+One", 50, hex));
+            program.extend(b"%%EndFont\nsystemdict begin\n");
+            program.extend(type1_font("ABCDEF+Two", 80, hex));
+            program.extend(b"end\n/ABCDEF+One findfont 100 scalefont setfont 0 0 moveto (A) show (A) stringwidth pop 100 eq {0 0 7 before rectfill} if\n/ABCDEF+Two findfont 100 scalefont setfont 20 0 moveto (A) show 0 0 3 3 rectfill\n");
+            let (out, error) = figure(&program);
+            assert_eq!(error, None);
+            assert!(out.contains(SQUARE), "{out}");
+            assert!(out.contains("28.000000 8.000000 l"), "{out}");
+            assert!(out.contains("7.000000 1.000000 l") && out.contains("3.000000 3.000000 l"), "{out}");
+        }
+    }
+    #[test]
+    fn an_installed_font_is_like_one_that_a_program_defines() {
+        let program = "%!PS\n%%BoundingBox: 0 0 100 100\n/Courier findfont begin [ FontBBox ] length 4 eq end /Courier /Font resourcestatus {pop pop true} {false} ifelse and /Nope /Font resourcestatus not and {0 0 5 5 rectfill} if\n";
+        let out = Interpreter::new().special("PSfile=\"f\"", 0., 0., |name| match name {
+            "f" => Some(program.into()),
+            "Courier" => Some(type1_font("Courier", 50, false)),
+            _ => None,
+        });
+        assert!(out.unwrap().unwrap().contains(SQUARE));
+    }
+    #[test]
+    fn a_header_that_is_only_a_font_loads() {
+        let font = type1_font("Head", 50, false);
+        let split = font.windows(6).position(|w| w == b"eexec\n").unwrap() + 6;
+        let mut pfb = Vec::new();
+        for (kind, part) in [(1, &font[..split]), (2, &font[split..])] {
+            pfb.extend([0x80, kind]);
+            pfb.extend((part.len() as u32).to_le_bytes());
+            pfb.extend(part);
+        }
+        pfb.extend([0x80, 3]);
+        for file in [font, pfb] {
+            let mut i = Interpreter::new();
+            assert_eq!(i.special("header=head.pfb", 0., 0., |_| Some(file.clone())).unwrap().unwrap(), "");
+            let out = i.special("pst: /Head findfont 100 scalefont setfont 0 0 moveto (A) show", 0., 0., |_| None).unwrap().unwrap();
+            assert!(out.contains(SQUARE), "{out}");
+        }
+    }
+    #[test]
+    fn copies_of_a_font_keep_its_outlines() {
+        let mut program = type1_font("Base", 50, true);
+        program.extend(b"/Base findfont dup length dict begin {1 index /FID ne {def} {pop pop} ifelse} forall /FontName /Copy def /Encoding 256 array 0 1 255 {1 index exch /.notdef put} for dup 66 /box put def currentdict end /Copy exch definefont pop\n/Copy findfont 100 scalefont setfont 0 0 moveto (B) show 30 0 moveto /box glyphshow\n");
+        let (out, error) = figure(&program);
+        assert_eq!(error, None);
+        assert!(out.contains(SQUARE) && out.contains("35.000000 5.000000 l"), "{out}");
+    }
+    #[test]
+    fn glyphs_added_after_definefont_are_shown() {
+        let mut program = type1_font("Grow", 50, true);
+        program.extend(b"/Old /Grow findfont /CharStrings get def /New 2 dict def New /.notdef Old /.notdef get put /Grow findfont dup length dict copy dup /CharStrings New put /Grown exch definefont pop\n/Grown findfont 100 scalefont setfont 0 0 moveto (A) show New /box Old /box get put 40 0 moveto (A) show\n");
+        let (out, error) = figure(&program);
+        assert_eq!(error, None);
+        assert!(out.contains("45.000000 5.000000 l") && !out.contains(SQUARE), "{out}");
+    }
+    /// TrueType data with an empty glyph and a square of 1000 of its 1000 units. `parts`
+    /// glyphs stand between the two, each made of the next one.
+    fn truetype(parts: usize) -> Vec<u8> {
+        let shorts = |values: &[i32]| values.iter().flat_map(|v| (*v as i16).to_be_bytes()).collect::<Vec<_>>();
+        let mut glyph = shorts(&[1, 0, 0, 1000, 1000, 3, 0]);
+        glyph.extend([1; 4]);
+        glyph.extend(shorts(&[0, 1000, 0, -1000, 0, 0, 1000, 0]));
+        glyph.resize(glyph.len().next_multiple_of(4), 0);
+        let mut glyphs = Vec::new();
+        for next in 2..parts as i32 + 2 {
+            glyphs.extend(shorts(&[-1, 0, 0, 1000, 1000, 2, next, 0]));
+        }
+        glyphs.extend(glyph);
+        let count = parts as i32 + 2;
+        let starts = [0].into_iter().chain((0..=parts).map(|i| i * 16)).chain([glyphs.len()]);
+        let loca = starts.flat_map(|v| (v as u32).to_be_bytes()).collect();
+        let mut head = [0x10000u32, 0x10000, 0, 0x5f0f3cf5].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>();
+        head.extend(shorts(&[0, 1000]));
+        head.extend([0; 16]);
+        head.extend(shorts(&[0, 0, 1000, 1000, 0, 8, 2, 1, 0]));
+        let mut hhea = 0x10000u32.to_be_bytes().to_vec();
+        hhea.extend(shorts(&[1000, 0, 0, 1000, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, count]));
+        let mut maxp = 0x10000u32.to_be_bytes().to_vec();
+        maxp.extend(shorts(&[count, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let tables = [
+            (b"glyf", glyphs),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", shorts(&vec![1000; parts * 2 + 4])),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        let mut data = 0x10000u32.to_be_bytes().to_vec();
+        data.extend(shorts(&[tables.len() as i32, 64, 2, 32]));
+        let mut body = Vec::new();
+        for (tag, table) in &tables {
+            data.extend(*tag);
+            for v in [0, 12 + 16 * tables.len() + body.len(), table.len()] {
+                data.extend((v as u32).to_be_bytes());
+            }
+            body.extend(table);
+            body.resize(body.len().next_multiple_of(4), 0);
+        }
+        data.extend(body);
+        data
+    }
+    fn type42(parts: usize) -> String {
+        let data = truetype(parts).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        // Two strings, both with the padding byte of the format.
+        let (one, two) = data.split_at(200);
+        format!("8 dict begin /FontType 42 def /FontName /TT def /FontMatrix [1 0 0 1 0 0] def /Encoding 256 array 0 1 255 {{1 index exch /.notdef put}} for dup 65 /box put def /CharStrings << /.notdef 0 /box 1 >> def /sfnts [<{one}00> <{two}00>] def FontName currentdict end definefont pop\n/TT findfont 5 scalefont setfont 0 0 moveto (A) show currentpoint pop round cvi 0 1 1 rectfill 0 0 moveto (z) show 0 0 2 2 rectfill")
+    }
+    #[test]
+    fn type_42_glyphs_are_found_through_charstrings() {
+        let program = type42(0);
+        let (out, error) = figure(program.as_bytes());
+        assert_eq!(error, None);
+        assert_eq!(out.matches("5.000000 5.000000 l").count(), 1, "{out}");
+        assert!(out.contains("5.000000 0.000000 m\n6.000000 0.000000 l"), "{out}");
+    }
+    #[test]
+    fn glyphs_made_of_glyphs_have_a_limit() {
+        let (out, error) = figure(type42(8).as_bytes());
+        assert_eq!(error, None);
+        assert!(out.contains("5.000000 5.000000 l"), "{out}");
+        // FreeType follows such a chain by recursion.
+        let (_, error) = figure(type42(30_000).as_bytes());
+        assert!(error.unwrap().contains("limitcheck: composite glyph"));
+    }
+    #[test]
+    fn a_small_program_cannot_make_a_huge_font() {
+        for font in ["/FontType 42 def /sfnts [20000 {s} repeat]", "/FontType 1 def /Private << /Subrs [20000 {s} repeat] >>"] {
+            let program = format!("/s 1000000 string def 9 dict begin /FontMatrix [1 0 0 1 0 0] def /CharStrings << /.notdef 0 >> def {font} def /F currentdict end definefont setfont 0 0 moveto (A) show");
+            assert!(figure(program.as_bytes()).1.unwrap().contains("invalidfont"), "{font}");
+        }
+    }
+    const TYPE3: &str = "8 dict begin /FontType 3 def /FontMatrix [.01 0 0 .01 0 0] def /FontBBox [0 0 0 0] def /Encoding 256 array 0 1 255 {1 index exch /.notdef put} for dup 65 /box put def /BuildGlyph {100 0 0 0 50 50 setcachedevice exch pop /box eq {0 0 50 50 rectfill} if} def /BuildChar {1 index /Encoding get exch get 1 index /BuildGlyph get exec} def currentdict end /T3 exch definefont pop /T3 findfont 10 scalefont setfont\n";
+    #[test]
+    fn type_3_procedures_draw_measure_and_give_paths() {
+        for (program, expected) in [
+            ("0 0 moveto (A) show", SQUARE),
+            ("0 0 moveto (zA) show", "15.000000 5.000000 l"),
+            ("(AA) stringwidth pop 0 moveto (A) show", "25.000000 5.000000 l"),
+            ("0 0 moveto (A) true charpath pathbbox 4 2 roll pop pop 1 1 rectfill", "5.000000 5.000000 m"),
+            ("0 0 moveto (AA) [3 4] xshow (A) show", "12.000000 5.000000 l"),
+            ("0 0 moveto (AA) [1 2 3 4] xyshow (A) show", "9.000000 11.000000 l"),
+            ("0 0 moveto {pop pop 7 0 rmoveto} (AA) kshow", "22.000000 5.000000 l"),
+            ("5 {pop exch pop add 0 moveto} (A) cshow (A) show", "20.000000 5.000000 l"),
+            ("0 0 moveto /box glyphshow", SQUARE),
+            ("0 0 moveto 2 0 65 1 0 (AA) awidthshow (A) show", "31.000000 5.000000 l"),
+        ] {
+            // The same with a font that has BuildChar only.
+            for font in [TYPE3.to_string(), TYPE3.replace("/BuildGlyph {", "/Glyph {").replace("/BuildGlyph get", "/Glyph get")] {
+                if program.contains("glyphshow") && !font.contains("/BuildGlyph {") {
+                    continue;
+                }
+                let (out, error) = figure(format!("{font}{program}").as_bytes());
+                assert_eq!(error, None, "{program}");
+                assert!(out.contains(expected), "{program}: {out}");
+            }
+        }
+        // A glyph leaves the graphics state and the stacks alone.
+        let (out, error) = figure(format!("{} 0 0 moveto (A) show count 0 eq {{0 0 1 1 rectfill}} if", TYPE3.replace("/box eq {", "/box eq {9 dict begin gsave 1 0 0 setrgbcolor ")).as_bytes());
+        assert_eq!(error, None);
+        assert!(out.contains("1.000000 1.000000 l") && out.ends_with("f\nQ\n"), "{out}");
+        assert_eq!(out.matches("1.000000 0.000000 0.000000 rg").count(), 1, "{out}");
+    }
+    #[test]
+    fn a_glyph_that_shows_itself_is_stopped() {
+        let font = TYPE3.replace("0 0 50 50 rectfill", "0 0 moveto (A) show").replace("[.01 0 0 .01 0 0]", "[1 0 0 1 0 0]").replace("10 scalefont", "1 scalefont");
+        let (_, error) = figure(format!("{font} 0 0 moveto (A) show").as_bytes());
+        let error = error.unwrap();
+        assert!(error.contains("limitcheck"), "{error}");
+    }
+    #[test]
+    fn broken_fonts_are_errors_or_other_fonts_but_never_a_crash() {
+        let font = type1_font("Bad", 50, false);
+        for cut in (60..font.len()).step_by(37) {
+            let mut program = font[..cut].to_vec();
+            program.extend(b"\n/Bad findfont 9 scalefont setfont 0 0 moveto (A) show\n");
+            figure(&program);
+            let mut program = font.clone();
+            program[cut] ^= 0x55;
+            program.extend(b"\n/Bad findfont 9 scalefont setfont 0 0 moveto (A) show\n");
+            figure(&program);
         }
     }
 }

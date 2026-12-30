@@ -133,6 +133,9 @@ their upstream paths and notices.
   full rerun when the `.aux` output is unchanged) and on-disk `.aux` equality
   counts as converged. Dead workers at a rollback boundary are discarded,
   including workers interrupted before their first trace/checkpoint.
+  A change drops the replay fences behind it, and a query that does not fit
+  the driver's state stops the engine, which then runs once more from
+  scratch, instead of aborting the driver.
 - **Paragraph-token compatibility** (`xetex_format.h`, `xetex-xetex0.c`,
   `xetex-ini.c`): `\partokencontext` and `\partokenname` semantics follow
   TeX Live's public-domain [`partoken.ch`](https://github.com/TeX-Live/texlive-source/blob/trunk/texk/web2c/partoken.ch)

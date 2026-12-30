@@ -37,7 +37,46 @@ fn matching_resolution(font: &pk::Font, dpi: i32) -> bool {
     let (horizontal, _) = font.dpi();
     (horizontal - dpi as f64).abs() <= 1.
 }
+/// kpathsea takes the size of a magstep for one that is a dot beside it.
+fn magstep_dpi(dpi: i32, base: i32) -> i32 {
+    let sign = if dpi < base { -1. } else { 1. };
+    (0..40)
+        .map(|half| (base as f64 * 1.2f64.powf(sign * half as f64 / 2.)).round() as i32)
+        .find(|step| (step - dpi).abs() <= 1)
+        .unwrap_or(dpi)
+}
+/// Gives the font to the slot when it has the wanted size.
+unsafe fn accept(c: *mut conv_ctx, slot: *mut font_slot, name: &str, font: pk::Font, dpi: i32) -> bool {
+    if !matching_resolution(&font, dpi) {
+        return false;
+    }
+    if font.checksum != 0
+        && (*(*slot).tfm).checksum != 0
+        && font.checksum != (*(*slot).tfm).checksum
+    {
+        if !(*c).warnings.is_null() {
+            let warning = format!("[pk-checksum] PK checksum differs from TFM for {name}\n");
+            pbuf_append((*c).warnings, warning.as_ptr().cast(), warning.len());
+        }
+    }
+    (*(*c).font_output)
+        .bitmaps
+        .slots
+        .insert(slot as usize, Rc::new(font));
+    (*slot).kind = FS_BITMAP;
+    true
+}
 pub unsafe fn setup(c: *mut conv_ctx, slot: *mut font_slot) -> bool {
+    match (*(*c).document).backend.integer("pdfpkresolution") {
+        base if base > 0 => setup_at(c, slot, base, true),
+        // Without a resolution pdfTeX takes 72 dpi and the driver of XeTeX 600.
+        _ => {
+            let xetex = pitex_preview_engine::select_program(None) == "xelatex";
+            setup_at(c, slot, 72, !xetex) || xetex && setup_at(c, slot, 600, true)
+        }
+    }
+}
+unsafe fn setup_at(c: *mut conv_ctx, slot: *mut font_slot, base: i32, make: bool) -> bool {
     if (*slot).tfm.is_null() || !(*(*slot).tfm).ok || (*(*slot).tfm).design <= 0 {
         return false;
     }
@@ -52,11 +91,10 @@ pub unsafe fn setup(c: *mut conv_ctx, slot: *mut font_slot) -> bool {
         .unwrap_or("")
         .trim()
         .to_owned();
-    let base = options.integer("pdfpkresolution");
-    let base = if base > 0 { base } else { 72 };
     let design_points = (*(*slot).tfm).design as f64 / 1048576.;
     let size_ratio = (*slot).size * (*c).conv / (design_points * 72. / 72.27);
     let dpi = (base as f64 * size_ratio).round().clamp(1., 100000.) as i32;
+    let dpi = magstep_dpi(dpi, base);
     let mut candidates = Vec::new();
     if !mode.is_empty() {
         candidates.extend([
@@ -134,44 +172,26 @@ pub unsafe fn setup(c: *mut conv_ctx, slot: *mut font_slot) -> bool {
             let Ok(requested) = std::ffi::CString::new(candidate.as_str()) else {
                 continue;
             };
-            let resolved = crate::xetex_common_texlive_provider::texlive_file_path(
-                requested.as_ptr(),
-                std::ptr::null_mut(),
-            );
-            if resolved.is_null()
-                || !mode_matches(
-                    std::path::Path::new(
-                        std::ffi::CStr::from_ptr(resolved)
-                            .to_string_lossy()
-                            .as_ref(),
-                    ),
-                    &mode,
-                )
-            {
+            let resolved = crate::xetex_common_texlive_provider::texlive_search(&requested);
+            if !resolved.is_some_and(|path| {
+                mode_matches(std::path::Path::new(path.to_string_lossy().as_ref()), &mode)
+            }) {
                 continue;
             }
         }
         let Some(font) = load(c, &candidate) else {
             continue;
         };
-        if !matching_resolution(&font, dpi) {
-            continue;
+        if accept(c, slot, &name, font, dpi) {
+            return true;
         }
-        if font.checksum != 0
-            && (*(*slot).tfm).checksum != 0
-            && font.checksum != (*(*slot).tfm).checksum
-        {
-            if !(*c).warnings.is_null() {
-                let warning = format!("[pk-checksum] PK checksum differs from TFM for {name}\n");
-                pbuf_append((*c).warnings, warning.as_ptr().cast(), warning.len());
-            }
-        }
-        (*(*c).font_output)
-            .bitmaps
-            .slots
-            .insert(slot as usize, Rc::new(font));
-        (*slot).kind = FS_BITMAP;
-        return true;
+    }
+    if !make {
+        return false;
+    }
+    let request = crate::mktexpk::Request { name: name.clone(), mode, base: base as u32, dpi: dpi as u32 };
+    if let Some(font) = crate::mktexpk::font(request).and_then(|path| load(c, path.to_str()?)) {
+        return accept(c, slot, &name, font, dpi);
     }
     false
 }
@@ -365,4 +385,17 @@ pub unsafe fn write(c: *mut conv_ctx, font: *mut pdf_font, index: i32) {
     }
     append(out, ">>");
     pdfw_end((*c).pw);
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_size_beside_a_magstep_is_the_magstep() {
+        // The resolutions pdfTeX asks mktexpk for.
+        for (dpi, asked) in [(600, 600), (599, 600), (650, 650), (657, 657), (720, 720), (1036, 1037), (1034, 1034), (500, 500), (378, 378), (346, 347)] {
+            assert_eq!(super::magstep_dpi(dpi, 600), asked);
+        }
+        for (dpi, base) in [(1, 1), (100000, 72), (100000, i32::MAX), (1, i32::MAX)] {
+            assert!((super::magstep_dpi(dpi, base) - dpi).abs() <= 1);
+        }
+    }
 }
