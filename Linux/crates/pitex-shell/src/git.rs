@@ -7329,8 +7329,8 @@ mod tests {
         // Git before 2.35 does not know it.
         let zdiff3 = !run_git(&std::env::temp_dir(), ["-c", "merge.conflictStyle=zdiff3", "checkout", "-h"]).is_err_and(|error| error.contains("unknown style"));
         std::thread::scope(|scope| {
-            for (n, redo) in REDO.iter().enumerate() {
-                scope.spawn(move || {
+            for start in 0..4 {
+                scope.spawn(move || for (n, redo) in REDO.iter().enumerate().skip(start).step_by(4) {
                     let style = ["diff3", "zdiff3"][usize::from(zdiff3 && n % 2 == 1)];
                     let project = two_conflicts("merge", "main.tex", &[("merge.conflictStyle", style)]);
                     run_git(&project.0, ["merge", "--abort"]).unwrap();
@@ -7377,8 +7377,8 @@ mod tests {
                 &["checkout", "main", "--", "main.tex"], &["restore", "--staged", "main.tex"], &["switch", "-qm", "incoming"]], &[]),
         ];
         std::thread::scope(|scope| {
-            for case @ (message, commands, after) in &CASES {
-                scope.spawn(move || {
+            for cases in CASES.chunks(3) {
+                scope.spawn(move || for case @ (message, commands, after) in cases {
                     let project = two_conflicts("merge", "main.tex", &[("merge.conflictStyle", "diff3")]);
                     let git = |args: &[&str]| run_git(&project.0, args.iter().copied());
                     std::fs::write(project.0.join(".git/euc-kr"), b"\xb3\xed\xb9\xae (1)\n").unwrap();

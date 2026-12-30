@@ -1916,12 +1916,14 @@ mod tests {
         let other_window = document_session_core::try_lock_file(&lock, true).unwrap().unwrap();
         assert_eq!(claim_install(&root), Err(ANOTHER_WINDOW.to_string()));
         drop(other_window);
-        assert_eq!(claim_install(&root), Ok(()));
+        // A process that another test starts right now holds the lock until it runs its program.
+        let soon = |free: &dyn Fn() -> bool| (0..500).any(|_| free() || { std::thread::sleep(std::time::Duration::from_millis(10)); false });
+        assert!(soon(&|| claim_install(&root).is_ok()));
         // Claiming again in this process keeps the claim it holds.
         assert_eq!(claim_install(&root), Ok(()));
         assert!(document_session_core::try_lock_file(&lock, true).unwrap().is_none(), "another window took it too");
         release_install();
-        assert!(document_session_core::try_lock_file(&lock, true).unwrap().is_some());
+        assert!(soon(&|| document_session_core::try_lock_file(&lock, true).unwrap().is_some()));
         let _ = std::fs::remove_dir_all(&root);
     }
 
