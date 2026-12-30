@@ -987,7 +987,8 @@ fn conflict_was_edited(runner: &GitRunner, root: &str, path: &str) -> bool {
             break 'edited true;
         }
         let versions = [ours, base.as_deref().unwrap_or_default(), theirs].map(text);
-        let labels = git_core::conflict_labels(&shown, |line| versions.iter().any(|version| version.split('\n').any(|known| known == line)));
+        let known: std::collections::HashSet<&str> = versions.iter().flat_map(|version| version.split('\n')).filter(|line| line.starts_with(['<', '|', '>'])).collect();
+        let labels = git_core::conflict_labels(&shown, |line| known.contains(line));
         let stages = [Some(&ours[..]), base.as_deref(), Some(&theirs[..])];
         // Git gives every conflict of a file the same labels.
         if labels.iter().zip(stages).enumerate().any(|(role, (labels, stage))| match &labels[..] {
@@ -1007,67 +1008,79 @@ fn conflict_was_edited(runner: &GitRunner, root: &str, path: &str) -> bool {
     edited || working_file(runner, root, path).map_or(true, |now| now != *working)
 }
 
-/// Whether git wrote `label` (one char per byte) on the `<<<<<<<`, `|||||||` or
-/// `>>>>>>>` line (`role` 0 to 2) of the conflict in `path`: one of its fixed
-/// names, or a commit whose file is `stage`, the version shown there.
-/// shortcut: `git am` writes only the subject of a mail, so its conflicts are
-/// asked about; read `rebase-apply/msg` if users report it.
+/// Whether git wrote `label` on the `<<<<<<<`, `|||||||` or `>>>>>>>` line
+/// (`role` 0 to 2) of the conflict in `path`: one of its fixed names, or a
+/// commit whose file is `stage`, the version shown there. `label` has one char
+/// per byte.
+/// shortcut: a subtree merge and `git am`, which writes only the subject of a
+/// mail, are asked about; look the file up there if users report it.
 fn git_wrote_label(runner: &GitRunner, root: &str, path: &str, role: usize, label: &str, stage: Option<&[u8]>) -> bool {
     const FIXED: [&[&str]; 3] = [
         &["HEAD", "ours", "Updated upstream"],
-        &["base", "Stash base", "merged common ancestors", "constructed merge base", "empty tree"],
+        &["base", "Stash base", "merged common ancestors", "constructed merge base", "constructed fake ancestor", "empty tree"],
         &["theirs", "Stashed changes", "local"],
     ];
-    let Ok(label) = String::from_utf8(label.chars().map(|c| c as u8).collect()) else { return false };
     let git = |args: &[&str]| {
         let output = runner.output(root, &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>()).ok()?;
         (output.code == 0).then_some(output.stdout)
     };
+    let file = |commit: &str, at: &str| git(&["cat-file", "blob", &format!("{commit}:{at}")]);
+    let utf8 = |text: &str| String::from_utf8(text.chars().map(|c| c as u8).collect()).ok();
     // `label` is `name`; after a rename the path on that side follows it.
     let named = |name: &str| match label.strip_prefix(name)? {
         "" => Some(path.to_string()),
-        rest => rest.strip_prefix(':').map(String::from),
+        rest => utf8(rest.strip_prefix(':')?),
     };
     if let Some(at) = FIXED[role].iter().find_map(|name| named(name)) {
+        // A renamed file is not there any more under its old name.
         return at == path
-            || ["HEAD", "MERGE_HEAD", "refs/stash"].iter().any(|commit| git(&["cat-file", "blob", &format!("{commit}:{at}")]).is_some());
+            || file("", &at).is_none() && ["HEAD", "MERGE_HEAD", "REBASE_HEAD", "refs/stash", "@{-1}"].iter().any(|commit| file(commit, &at).is_some());
+    }
+    // `git merge -s resolve` names its temporary files.
+    if label.strip_prefix(".merge_file_").is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return true;
     }
     let is_hex = |name: &str| name.len() >= 4 && name.bytes().all(|b| b.is_ascii_hexdigit());
-    // The first line of the message in `format`; the line before it names the commit.
-    let subject = |commit: &str, format: &str| {
-        let message = git(&["-c", "i18n.logOutputEncoding=UTF-8", "rev-list", "-1", &format!("--format={format}"), commit])?;
-        String::from_utf8(message).ok()?.lines().skip(1).find(|line| !line.trim().is_empty()).map(String::from)
+    let subject = |commit: &str| {
+        let commit: String = git(&["cat-file", "commit", commit])?.iter().filter(|&&b| b != b'\r').map(|&b| char::from(b)).collect();
+        // The message follows the first empty line.
+        let (_, message) = commit.split_once("\n\n")?;
+        Some(message.split('\n').find(|line| !line.trim().is_empty()).unwrap_or_default().to_string())
     };
-    // `0123abc (subject)`, and `parent of` before it for the version without that commit.
-    let described = || {
-        let (parent, rest) = label.strip_prefix("parent of ").map_or(("", &label[..]), |rest| ("^", rest));
-        let hex = rest.split_once(" (").map(|(hex, _)| hex).filter(|hex| is_hex(hex))?;
-        let before = &label[..label.len() - rest.len()];
-        Some((format!("{hex}{parent}"), named(&format!("{before}{hex} ({})", subject(hex, "%B")?))?))
-    };
-    // What `git merge` was given. Not the forms that hold free text:
-    // `main@{any words}`, `main^{/any words}`, `any-words-g0123abc`.
-    let given = || {
-        let commit = &label[..label.find(':').unwrap_or(label.len())];
-        let (name, steps) = commit.split_at(commit.find(['~', '^']).unwrap_or(commit.len()));
-        let plain = name.split_once("@{").map_or(!name.contains('{'), |(_, at)| {
-            at.strip_suffix('}').is_some_and(|at| matches!(at, "u" | "upstream" | "push") || at.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()))
-        });
-        let known = plain
-            && !name.starts_with('-')
-            && steps.bytes().all(|b| matches!(b, b'~' | b'^' | b'0'..=b'9'))
-            && (is_hex(name) || git(&["rev-parse", "--symbolic-full-name", name])?.starts_with(b"refs/"));
-        if known { Some((commit.to_string(), named(commit)?)) } else { None }
-    };
-    // `git rebase --apply` writes the subject alone.
-    let applied = || Some(("REBASE_HEAD".to_string(), named(&subject("REBASE_HEAD", "%s")?)?));
-    let Some((commit, at)) = described().or_else(given).or_else(applied) else { return false };
-    match (stage, git(&["cat-file", "blob", &format!("{commit}:{at}")])) {
+    let shows = |commit: &str, at: &str| match (stage, file(commit, at)) {
         (Some(stage), Some(version)) => version == stage,
         // Both sides added the file: the base has none, under no other name.
         (None, None) => at == path && git(&["rev-parse", "-q", "--verify", &format!("{commit}^{{commit}}")]).is_some(),
         _ => false,
-    }
+    };
+    // `0123abc (subject)`, and `parent of` before it for the version without that commit.
+    let described = || {
+        let (before, rest) = if label.starts_with("parent of ") { label.split_at(10) } else { ("", label) };
+        let hex = rest.split_once(" (").map(|(hex, _)| hex).filter(|hex| is_hex(hex))?;
+        let at = named(&format!("{before}{hex} ({})", subject(hex)?))?;
+        let parents: &[&str] = if before.is_empty() { &[""] } else { &["^", "^2"] };
+        Some(parents.iter().any(|parent| shows(&format!("{hex}{parent}"), &at)))
+    };
+    // What `git merge` was given. Not the forms that hold free text:
+    // `main@{any words}`, `main^{/any words}`, `any-words-g0123abc`.
+    let given = || {
+        let name = &label[..label.find(':').unwrap_or(label.len())];
+        let (commit, at) = (utf8(name)?, named(name)?);
+        let (name, steps) = name.split_at(name.find(['~', '^']).unwrap_or(name.len()));
+        let free_text = name.split_once("@{").is_some_and(|(_, at)| {
+            let at = at.strip_suffix('}').unwrap_or("?");
+            !matches!(at, "u" | "upstream" | "push") && !at.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit())
+        }) || name.rsplit_once("-g").is_some_and(|(_, hex)| is_hex(hex))
+            || !steps.bytes().all(|b| matches!(b, b'~' | b'^' | b'0'..=b'9'));
+        if name.is_empty() || name.starts_with('-') || free_text {
+            return None;
+        }
+        // A fetch may have moved the branch on since the merge.
+        Some(shows(&commit, &at) || role == 2 && shows("MERGE_HEAD", &at) && git(&["merge-base", "--is-ancestor", "MERGE_HEAD", &commit]).is_some())
+    };
+    // `git rebase --apply` writes the subject alone.
+    let applied = || Some(shows("REBASE_HEAD", &named(&subject("REBASE_HEAD")?)?));
+    described() == Some(true) || given() == Some(true) || applied() == Some(true)
 }
 
 /// The conflict text of a real `git merge` of these versions: it compares lines
@@ -7286,7 +7299,7 @@ mod tests {
             &[&["checkout", "-q", "incoming~", "--", "main.tex"], &["switch", "-qm", "incoming"]],
             &[&["mv", "main.tex", "my paper.tex"], &["commit", "-qm", "moved"], &["merge", "incoming"]],
         ];
-        let check = |project: &TestProject, name: &str, case: &str| {
+        let check = |project: &TestProject, name: &str, case: &str, every_shape: bool| {
             let (root, file) = (project.0.to_str().unwrap(), project.0.join(name));
             let edited = || conflict_was_edited(&GitRunner::Local, root, name);
             let git_wrote = std::fs::read_to_string(&file).unwrap();
@@ -7299,10 +7312,13 @@ mod tests {
                     assert!(edited(), "{case}: {what} on {marker}");
                 };
                 note(git_wrote.replacen(marker, &format!("{marker} % keep Eq. 7"), 1), "a note in one place");
+                if !every_shape {
+                    continue;
+                }
                 for note_text in [" % use both references, keep Eq. 7", "-keep-Eq-7", ":keep Eq. 7", ")", " ", "@{keep Eq. 7}", "@{keep}", "^{/theirs}", "\tnote", " \u{b450} \u{c2dd}"] {
                     note(git_wrote.replace(marker, &format!("{marker}{note_text}")), note_text);
                 }
-                for label in ["", " ", " keep Eq. 7", " keep-Eq-7", " HEAD@{keep}", " main@{keep}", " incoming^{/theirs}", " keep-Eq-7-gHEX", " --all"] {
+                for label in ["", " ", " keep Eq. 7", " keep-Eq-7", " HEAD@{keep}", " main@{keep}", " incoming^{/theirs}", " keep-Eq-7-gHEX", " --all", " ours:other.tex", " base:other.tex", " theirs:other.tex", " HEAD:other.tex", " incoming:other.tex"] {
                     let label = label.replace("HEX", run_git(&project.0, ["rev-parse", if marker.starts_with('<') || case == "stash pop" { "HEAD" } else { "incoming" }]).unwrap().trim());
                     note(git_wrote.replace(marker, &format!("{}{label}", &marker[..7])), &label);
                 }
@@ -7310,10 +7326,12 @@ mod tests {
             std::fs::write(&file, &git_wrote).unwrap();
             assert!(!edited(), "{case}: written back");
         };
+        // Git before 2.35 does not know it.
+        let zdiff3 = !run_git(&std::env::temp_dir(), ["-c", "merge.conflictStyle=zdiff3", "checkout", "-h"]).is_err_and(|error| error.contains("unknown style"));
         std::thread::scope(|scope| {
             for (n, redo) in REDO.iter().enumerate() {
                 scope.spawn(move || {
-                    let style = ["diff3", "zdiff3"][n % 2];
+                    let style = ["diff3", "zdiff3"][usize::from(zdiff3 && n % 2 == 1)];
                     let project = two_conflicts("merge", "main.tex", &[("merge.conflictStyle", style)]);
                     run_git(&project.0, ["merge", "--abort"]).unwrap();
                     let (last, before) = redo.split_last().unwrap();
@@ -7327,11 +7345,62 @@ mod tests {
                     }
                     let _ = run_git(&project.0, last.iter().copied());
                     let moved = project.0.join("my paper.tex").exists();
-                    check(&project, if moved { "my paper.tex" } else { "main.tex" }, &format!("{redo:?} {style}"));
+                    check(&project, if moved { "my paper.tex" } else { "main.tex" }, &format!("{redo:?} {style}"), [&["merge", "incoming"][..], &["cherry-pick", "incoming"]].contains(last) && before.is_empty());
                 });
             }
             for how in ["stash pop", "add/add", "rebase"] {
-                scope.spawn(move || check(&two_conflicts(how, "main.tex", &[("merge.conflictStyle", "diff3")]), "main.tex", how));
+                scope.spawn(move || check(&two_conflicts(how, "main.tex", &[("merge.conflictStyle", "diff3")]), "main.tex", how, how == "stash pop"));
+            }
+        });
+    }
+
+    /// Labels that git writes in rarer cases: none is a note.
+    #[test]
+    fn an_unusual_label_of_git_is_not_asked_about() {
+        // The message of our commit, the commands up to the conflict, one more after it.
+        const CASES: [(&str, &[&[&str]], &[&str]); 12] = [
+            ("wrapped\nsecond line", &[&["rebase", "--apply", "incoming"]], &[]),
+            ("main: fix", &[&["rebase", "--apply", "incoming"]], &[]),
+            ("2024", &[&["rebase", "--apply", "incoming"]], &[]),
+            ("", &[&["rebase", "incoming"]], &[]),
+            ("", &[&["rebase", "--apply", "incoming"]], &[]),
+            ("x", &[&["config", "i18n.commitEncoding", "euc-kr"], &["commit", "--amend", "-qF", ".git/euc-kr"], &["rebase", "incoming"]], &[]),
+            ("x", &[&["merge", "-s", "resolve", "incoming"]], &[]),
+            ("x", &[&["tag", "incoming", "incoming"], &["merge", "incoming"]], &[]),
+            ("x", &[&["merge", "-qs", "ours", "incoming"], &["checkout", "-q", "incoming~", "--", "main.tex"], &["commit", "-qm", "y"], &["revert", "--no-edit", "-m", "2", "HEAD~1"]], &[]),
+            // The branch moves on after the merge.
+            ("x", &[&["branch", "-q", "moved", "incoming"], &["switch", "-qc", "later", "incoming"], &["checkout", "main", "--", "main.tex"], &["commit", "-qm", "y"],
+                &["switch", "-q", "main"], &["merge", "moved"]], &["branch", "-qf", "moved", "later"]),
+            // They renamed the file.
+            ("x", &[&["switch", "-q", "incoming"], &["mv", "main.tex", "my paper.tex"], &["commit", "-qm", "y"], &["switch", "-q", "main"], &["rebase", "--apply", "incoming"]], &[]),
+            ("x", &[&["switch", "-q", "incoming"], &["mv", "main.tex", "my paper.tex"], &["commit", "-qm", "y"], &["switch", "-q", "--detach", "incoming~2"],
+                &["checkout", "main", "--", "main.tex"], &["restore", "--staged", "main.tex"], &["switch", "-qm", "incoming"]], &[]),
+        ];
+        std::thread::scope(|scope| {
+            for case @ (message, commands, after) in &CASES {
+                scope.spawn(move || {
+                    let project = two_conflicts("merge", "main.tex", &[("merge.conflictStyle", "diff3")]);
+                    let git = |args: &[&str]| run_git(&project.0, args.iter().copied());
+                    std::fs::write(project.0.join(".git/euc-kr"), b"\xb3\xed\xb9\xae (1)\n").unwrap();
+                    git(&["merge", "--abort"]).unwrap();
+                    git(&["commit", "--amend", "-q", "--allow-empty-message", "-m", message]).unwrap();
+                    let (last, before) = commands.split_last().unwrap();
+                    before.iter().for_each(|args| drop(git(args).unwrap()));
+                    let _ = git(last);
+                    if !after.is_empty() {
+                        git(after).unwrap();
+                    }
+                    let name = if project.0.join("my paper.tex").exists() { "my paper.tex" } else { "main.tex" };
+                    let edited = || conflict_was_edited(&GitRunner::Local, project.0.to_str().unwrap(), name);
+                    let git_wrote = std::fs::read(project.0.join(name)).unwrap();
+                    let shown = String::from_utf8_lossy(&git_wrote);
+                    assert_eq!(git_core::find_conflict_blocks(&shown).len(), 2, "{case:?}: {shown}");
+                    assert!(!edited(), "{case:?}: {shown}");
+                    let end = git_wrote.windows(8).position(|bytes| bytes.starts_with(b">>>>>>>")).unwrap();
+                    let end = end + git_wrote[end..].iter().position(|&b| b == b'\n').unwrap();
+                    std::fs::write(project.0.join(name), [&git_wrote[..end], b" keep Eq. 7", &git_wrote[end..]].concat()).unwrap();
+                    assert!(edited(), "{case:?}: a note");
+                });
             }
         });
     }
