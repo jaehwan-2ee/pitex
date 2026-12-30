@@ -285,7 +285,7 @@ impl Font {
         let bbox = [face.bbox.x_min, face.bbox.y_min, face.bbox.x_max, face.bbox.y_max].map(|v| Value::Number(v as f64));
         BTreeMap::from([
             ("PaintType".into(), Value::Number(0.)),
-            ("FontBBox".into(), Value::Array(bbox.to_vec().into())),
+            ("FontBBox".into(), Value::Proc(bbox.to_vec().into())),
             ("FontInfo".into(), Value::Dict(Rc::new(RefCell::new(info)))),
             ("Encoding".into(), Value::Array(encoding.into())),
             ("CharStrings".into(), Value::Dict(Rc::new(RefCell::new(glyphs)))),
@@ -811,6 +811,16 @@ mod tests {
             assert!(out.contains("28.000000 8.000000 l"), "{out}");
             assert!(out.contains("7.000000 1.000000 l") && out.contains("3.000000 3.000000 l"), "{out}");
         }
+    }
+    #[test]
+    fn an_installed_font_is_like_one_that_a_program_defines() {
+        let program = "%!PS\n%%BoundingBox: 0 0 100 100\n/Courier findfont begin [ FontBBox ] length 4 eq end /Courier /Font resourcestatus {pop pop true} {false} ifelse and /Nope /Font resourcestatus not and {0 0 5 5 rectfill} if\n";
+        let out = Interpreter::new().special("PSfile=\"f\"", 0., 0., |name| match name {
+            "f" => Some(program.into()),
+            "Courier" => Some(type1_font("Courier", 50, false)),
+            _ => None,
+        });
+        assert!(out.unwrap().unwrap().contains(SQUARE));
     }
     #[test]
     fn a_header_that_is_only_a_font_loads() {

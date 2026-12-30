@@ -760,6 +760,10 @@ impl Interpreter {
         let height = image.height;
         let (data, bits) = normalize_12(data, width, height, components, bits);
         let placement = self.image_placement(&image)?;
+        if mask.is_some() && self.graphics.color.is_empty() {
+            self.page.patterns = true;
+            return Ok(());
+        }
         // All that can fail comes before the first output: an error must not leave half an image.
         let colors = if let Some(polarity) = mask {
             format!("/IM true /D [{}] ", if polarity { "1 0" } else { "0 1" })

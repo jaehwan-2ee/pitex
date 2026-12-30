@@ -17,9 +17,12 @@ const IGNORED: &[(&str, usize)] = &[
     ("setsystemparams", 1), ("setuserparams", 1), ("setcachelimit", 1), ("vmreclaim", 1),
     ("setvmthreshold", 1), ("setbbox", 4), ("setobjectformat", 1), ("ucache", 0), ("=", 1),
     ("==", 1), ("stack", 0), ("pstack", 0), ("handleerror", 0),
-    // Paper sizes.
-    ("a3", 0), ("a4", 0), ("a5", 0), ("b4", 0), ("b5", 0), ("letter", 0), ("lettersmall", 0),
-    ("legal", 0), ("ledger", 0), ("note", 0), ("a4small", 0),
+];
+/// Operators that set the page to a paper size. dvips writes them.
+pub(super) const PAPERS: &[(&str, [f64; 2])] = &[
+    ("a3", [842., 1191.]), ("a4", [595., 842.]), ("a5", [420., 595.]), ("b4", [709., 1001.]),
+    ("b5", [499., 709.]), ("letter", [612., 792.]), ("lettersmall", [612., 792.]),
+    ("legal", [612., 1008.]), ("ledger", [1224., 792.]), ("note", [612., 792.]), ("a4small", [595., 842.]),
 ];
 /// Entries of errordict; programs look for them and replace them.
 pub(super) const ERRORS: &str = "configurationerror dictfull dictstackoverflow dictstackunderflow \
@@ -42,7 +45,10 @@ const OPERATORS: &str = "currentscreen currentcolorscreen currenthalftone curren
     setcachedevice setcachedevice2 setcharwidth glyphshow xshow yshow xyshow kshow cshow rootfont \
     identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
-    OPERATORS.split_whitespace().chain(IGNORED.iter().map(|(name, _)| *name))
+    OPERATORS
+        .split_whitespace()
+        .chain(IGNORED.iter().map(|(name, _)| *name))
+        .chain(PAPERS.iter().map(|(name, _)| *name))
 }
 /// Operators that call procedures. When those fail, the operands are long gone.
 pub(super) fn runs_code(op: &str) -> bool {
@@ -194,6 +200,8 @@ impl Interpreter {
             "Encoding" if matches!(key, "StandardEncoding" | "ISOLatin1Encoding") => self.system.borrow().get(key).cloned(),
             // What new categories are made from.
             "Category" if key == "Generic" => Some(Value::Dict(Default::default())),
+            // The name that findcolorrendering gives.
+            "ColorRendering" if key == "DefaultColorRendering" => Some(Value::Dict(Default::default())),
             "Filter" if images::is_supported_filter(key) => Some(Value::Name(key.into())),
             "FontType" if matches!(key.trim_start_matches(OTHER_KEY), "1" | "3" | "42") => Some(Value::from_key(key)),
             "ColorSpaceFamily"
@@ -233,6 +241,12 @@ impl Interpreter {
                 self.pop()?;
             }
             return Ok(());
+        }
+        if let Some((_, size)) = PAPERS.iter().find(|(name, _)| *name == op) {
+            let size = Value::Array(size.map(Value::Number).to_vec().into());
+            let request = BTreeMap::from([("PageSize".into(), size)]);
+            self.stack.push(Value::Dict(Rc::new(RefCell::new(request))));
+            return self.operator("setpagedevice");
         }
         let procedure = |source: &[u8]| -> Result<Value, String> {
             Ok(Value::Proc(Reader { bytes: source, pos: 0, one: false }.values(None)?.into()))
@@ -617,7 +631,8 @@ impl Interpreter {
             "resourcestatus" => {
                 let category = self.pop()?.name()?;
                 let key = self.pop()?.key()?;
-                let found = self.resource(&category, &key)?.is_some();
+                let found = self.resource(&category, &key)?.is_some()
+                    || category == "Font" && self.load_font_by_name(&key).unwrap_or(false);
                 if found {
                     self.stack.extend([Value::Number(0.), Value::Number(0.)]);
                 }
@@ -722,6 +737,13 @@ mod tests {
         holds("{2000 string {} 9 string /Cat resourceforall} stopped $error /errorname get /limitcheck eq and {clear true} if");
     }
     #[test]
+    fn boxes_and_bound_procedures_follow_the_plrm() {
+        holds("0 0 moveto 5 6 moveto 10 20 lineto 50 50 moveto pathbbox 20 eq exch 10 eq and exch 6 eq and exch 5 eq and");
+        holds("3 4 moveto pathbbox pop pop 4 eq exch 3 eq and");
+        // A second bind must not see later meanings of the names inside.
+        holds("/p {1 {M} 2} bind def /M /add load def /p load bind 1 get dup wcheck not exch 0 get /M eq and");
+    }
+    #[test]
     fn templates_match_whole_names() {
         for (template, name, expected) in [
             ("*", "", true),
@@ -736,10 +758,10 @@ mod tests {
     }
     #[test]
     fn device_settings_are_accepted_and_can_be_asked_for() {
-        for (op, operands) in IGNORED {
+        for (op, operands) in IGNORED.iter().copied().chain(PAPERS.iter().map(|(name, _)| (*name, 0))) {
             let mut i = Interpreter::new();
             i.budget = 1000;
-            i.execute_bytes(format!("/left {} {op}", "0 ".repeat(*operands)).as_bytes())
+            i.execute_bytes(format!("/left {} {op}", "0 ".repeat(operands)).as_bytes())
                 .unwrap_or_else(|e| panic!("{op}: {e}"));
             assert_eq!(i.stack.len(), 1, "{op}");
         }
@@ -759,7 +781,8 @@ mod tests {
             "currentuserparams setuserparams",
             "currentcacheparams setcacheparams",
             "gstate currentgstate setgstate",
-            "/RelativeColorimetric findcolorrendering pop pop",
+            "/RelativeColorimetric findcolorrendering pop /ColorRendering findresource pop",
+            "$error /newerror get pop",
             "vmstatus pop pop pop",
             "cachestatus 7 {pop} repeat",
             "[ /Title (x) /DOCINFO pdfmark",

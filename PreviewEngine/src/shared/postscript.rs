@@ -348,6 +348,8 @@ struct Graphics {
     color_definition: Value,
     color_resource: String,
     color_values: Vec<f64>,
+    /// What to paint with while `color` is empty.
+    pattern: Option<Dict>,
     /// The page size that setpagedevice asked for.
     page_size: Option<(f64, f64)>,
 }
@@ -380,6 +382,7 @@ impl Default for Graphics {
             color_definition: Value::Array(vec![Value::Name("DeviceGray".into())].into()),
             color_resource: "/DeviceGray".into(),
             color_values: vec![0.],
+            pattern: None,
             page_size: None,
         }
     }
@@ -424,7 +427,8 @@ pub fn eps_page_size(bytes: &[u8]) -> Option<(f64, f64)> {
     // Without showpage the page ends after epstopdf's own grestore, which brings
     // the first page size back.
     let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
-    if !has(b"setpagedevice") || !has(b"showpage") {
+    let sets_page = has(b"setpage") || operators::PAPERS.iter().any(|(name, _)| has(name.as_bytes()));
+    if !sets_page || !has(b"showpage") {
         return None;
     }
     let bbox = bounding_box(&String::from_utf8_lossy(bytes), true);
@@ -587,6 +591,10 @@ struct Page {
     corners: [(f64, f64); 4],
     /// Points of the PDF page per unit of the matrix.
     unit: f64,
+    /// showpage ended the page of a figure.
+    done: bool,
+    /// Something was painted with a pattern, which the preview leaves out.
+    patterns: bool,
 }
 impl Default for Page {
     fn default() -> Self {
@@ -595,6 +603,8 @@ impl Default for Page {
             clips: vec![],
             corners: [(0., 0.), (612., 0.), (612., 792.), (0., 792.)],
             unit: 1.,
+            done: false,
+            patterns: false,
         }
     }
 }
@@ -661,6 +671,9 @@ pub struct Interpreter {
     probing: bool,
     current_file: Option<File>,
     shadings: Vec<shading::Shading>,
+    /// The CIE-based colour spaces this special has selected, which take long to
+    /// work out and which some programs select before every word.
+    spaces: Vec<(Array, color::Space, String)>,
     vm: vm::Vm,
     global: Dict,
     executing: Vec<Array>,
@@ -705,6 +718,7 @@ impl Interpreter {
             probing: false,
             current_file: None,
             shadings: Vec::new(),
+            spaces: Vec::new(),
             vm: vm::Vm::default(),
             global,
             executing: Vec::new(),
@@ -741,6 +755,14 @@ impl Interpreter {
         if let Some(Value::Dict(status)) = s.system.borrow().get("statusdict") {
             status.borrow_mut().insert("product".into(), Value::String(PRODUCT.to_vec().into()));
             status.borrow_mut().insert("processcolors".into(), Value::Number(4.));
+            // width height shift orientation; dvips asks for its paper with it.
+            let program = b"pop pop 2 array astore << exch /PageSize exch >> setpagedevice";
+            let program = Reader { bytes: program, pos: 0, one: false }.values(None).unwrap();
+            let program = s.bind_procedure(Value::Proc(program.into())).unwrap();
+            status.borrow_mut().insert("setpageparams".into(), program);
+        }
+        if let Some(Value::Dict(error)) = s.system.borrow().get("$error") {
+            error.borrow_mut().insert("newerror".into(), Value::Bool(false));
         }
         if let Some(Value::Dict(handlers)) = s.system.borrow().get("errordict") {
             handlers.borrow_mut().extend(
@@ -807,6 +829,7 @@ impl Interpreter {
         self.fatal = false;
         self.catching = 0;
         self.prior_shadings = self.shadings.len();
+        self.spaces.clear();
         self.x = x;
         self.y = y;
         self.exit = false;
@@ -1036,6 +1059,8 @@ impl Interpreter {
             clips: self.graphics.clips.clone(),
             corners: [(l, b), (r, b), (r, t), (l, t)].map(|(x, y)| transform(m, x, y)),
             unit: 1. / EPS_PIXELS,
+            done: false,
+            patterns: false,
         };
         if epstopdf {
             // A new page has its origin where the box has its lower left corner.
@@ -1055,12 +1080,18 @@ impl Interpreter {
             let end = kept.windows(3).rposition(|w| w == b"\nQ\n").map_or(0, |at| at + 3);
             self.output.truncate(end);
         }
-        self.page = Page::default();
+        let page = std::mem::take(&mut self.page);
         if let Ok((graphics, saved)) = self.vm.restore(job, &[]) {
             self.graphics = graphics;
             self.saved = saved;
         }
-        result
+        if !page.done {
+            result?;
+        }
+        if page.patterns {
+            return Err("pattern fills are left out".into());
+        }
+        Ok(())
     }
     fn execute_loaded(
         &mut self,
@@ -1422,7 +1453,16 @@ impl Interpreter {
                     let source = values.borrow().to_vec();
                     let bound = source
                         .into_iter()
-                        .map(|v| self.bind_procedure_depth(v, outer, seen))
+                        .map(|v| {
+                            // PLRM: a procedure inside is bound once, then read-only.
+                            let mut v = self.bind_procedure_depth(v, outer, seen)?;
+                            if let Value::Proc(inner) = &mut v {
+                                if inner.access == Access::Unlimited {
+                                    inner.access = Access::ReadOnly;
+                                }
+                            }
+                            Ok::<_, String>(v)
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     outer.pop();
                     values.borrow_mut().clone_from_slice(&bound);
@@ -1518,6 +1558,15 @@ impl Interpreter {
             self.graphics.start = None;
             return;
         }
+        if self.graphics.color.is_empty() {
+            if op == "S" || self.pattern_fill(op == "f*").is_err() {
+                self.page.patterns = true;
+            }
+            self.graphics.path.clear();
+            self.graphics.point = None;
+            self.graphics.start = None;
+            return;
+        }
         let scale = (self.graphics.matrix[0] * self.graphics.matrix[3]
             - self.graphics.matrix[1] * self.graphics.matrix[2])
             .abs()
@@ -1568,6 +1617,20 @@ impl Interpreter {
         self.graphics.path.clear();
         self.graphics.point = None;
         self.graphics.start = None;
+    }
+    /// Fill the current path with a shading pattern.
+    fn pattern_fill(&mut self, even: bool) -> Result<(), String> {
+        let pattern = self.graphics.pattern.clone().ok_or("undefined: pattern")?;
+        let pattern = pattern.borrow();
+        let shading = pattern.get("Shading").ok_or("undefined: Shading")?.clone();
+        let matrix = Self::matrix_value(pattern.get("Implementation").ok_or("undefined: Implementation")?)?;
+        let prior = self.graphics.clone();
+        self.graphics.clips.push((prior.path.clone(), even));
+        self.graphics.matrix = matrix;
+        self.stack.push(shading);
+        let result = self.shade();
+        self.graphics = prior;
+        result
     }
     fn arc(
         &mut self,
@@ -2592,8 +2655,11 @@ impl Interpreter {
             "pathbbox" => {
                 let inv = inverse(self.graphics.matrix)?;
                 let mut points = Vec::new();
-                for s in &self.graphics.path {
+                let path = &self.graphics.path;
+                for (i, s) in path.iter().enumerate() {
                     match s {
+                        // A moveto that nothing follows is no part of the box.
+                        Segment::Move(..) if path.get(i + 1).map_or(i > 0, |next| matches!(next, Segment::Move(..))) => {}
                         Segment::Move(x, y) | Segment::Line(x, y) => {
                             points.push(transform(inv, *x, *y))
                         }
@@ -2803,6 +2869,11 @@ impl Interpreter {
                 self.pop()?;
             }
             "showpage" if self.probing => self.output.push('\n'),
+            // TeX includes the first page only, and what follows is on the next one.
+            "showpage" if self.page.unit != 1. => {
+                self.page.done = true;
+                return self.fatal("end of the page");
+            }
             "flush" | "flushpage" | "showpage" | "copypage" => {}
             "erasepage" => self.output.clear(),
             "setpagedevice" => {
@@ -2882,13 +2953,13 @@ impl Interpreter {
                 }
             }
             "makepattern" => {
-                let matrix = self.pop()?;
-                Self::matrix_value(&matrix)?;
+                let matrix = multiply(self.graphics.matrix, Self::matrix_value(&self.pop()?)?);
                 let Value::Dict(dict) = self.pop()? else {
                     return Err("typecheck: makepattern".into());
                 };
                 let mut cloned = dict.borrow().clone();
-                cloned.insert("Implementation".into(), matrix);
+                // Where the pattern lies on the page, whatever the matrix is later.
+                cloned.insert("Implementation".into(), Value::Array(matrix.map(Value::Number).to_vec().into()));
                 self.stack.push(Value::Dict(Rc::new(RefCell::new(cloned))));
             }
             "setpattern" => {
@@ -2903,6 +2974,12 @@ impl Interpreter {
                 if paint_type == 2 {
                     let values = self.nums(self.graphics.image_components)?;
                     self.set_selected_color(values)?;
+                }
+                // shortcut: a figure's tiles are left out, which shows more than one
+                // solid colour over everything; run PaintProc when real figures need it.
+                if self.page.unit != 1. {
+                    self.graphics.color.clear();
+                    self.graphics.pattern = Some(pattern);
                 }
             }
             "shfill" => self.shade()?,
@@ -3061,6 +3138,11 @@ mod tests {
             (format!("/s {{ {page} }} def s"), set),
             (format!("10 20 translate 2 2 scale {page}"), set),
             (format!("{{ {page} }} stopped pop"), set),
+            ("letter".into(), Some((612., 792.))),
+            ("/a4 where {pop a4} if".into(), Some((595., 842.))),
+            ("statusdict /setpageparams known {statusdict begin 400 200 0 1 setpageparams end} if".into(), set),
+            ("% letter".into(), None),
+            ("/letter {} def letter".into(), None),
             (format!("<< /PageSize [30 40] >> setpagedevice {page}"), set),
             (format!("/F /Helvetica findfont 9 scalefont def {page}"), set),
             (changed.into(), set),
@@ -3121,6 +3203,44 @@ mod tests {
         assert!(drawn[1].contains("95.000000 85.000000 m"), "{}", drawn[1]);
         // xdvipdfmx crops to the box comment.
         assert_eq!(draw("<< /PageSize [400 200] >> setpagedevice", "clip"), draw("", "clip"));
+    }
+    /// The drawing of a figure with a box of 100 by 100, and the warning.
+    fn figure(program: &str) -> (String, Option<String>) {
+        let eps = format!("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n{program}\n");
+        let mut i = Interpreter::new();
+        let result = i.special("PSfile=\"f\"", 0., 0., |_| Some(eps.clone().into_bytes()));
+        match result {
+            Ok(out) => (out.unwrap(), None),
+            Err(error) => (i.take_partial(), Some(error)),
+        }
+    }
+    #[test]
+    fn a_figure_is_its_first_page() {
+        let page = "0 0 30 30 rectfill showpage";
+        let first = figure(page);
+        assert!(first.0.contains("30.000000 30.000000 l") && first.1.is_none());
+        assert_eq!(figure(&format!("{page} 50 50 9 9 rectfill nosuchoperator")), first);
+        assert_eq!(figure(&format!("{{{page}}} stopped {{50 50 9 9 rectfill}} if")), first);
+        assert_eq!(figure(&format!("/showpage {{}} def {page} 9 9 rectfill")).0.matches("Q\n").count(), 1);
+    }
+    #[test]
+    fn pattern_fills_are_shaded_or_left_out() {
+        let box_and = |pattern: &str| figure(&format!("0 0 30 30 rectfill {pattern} makepattern setpattern 50 50 9 9 rectfill 0 setgray 0 0 7 7 rectfill"));
+        let (out, error) = box_and("<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /PaintProc {pop} >> matrix");
+        // Black all over would be worse than nothing.
+        assert!(!out.contains("50.000000 50.000000 m") && out.contains("30.000000 30.000000 l"), "{out}");
+        assert!(out.contains("7.000000 7.000000 l"), "{out}");
+        assert!(error.unwrap().contains("pattern"));
+        let (out, error) = box_and("2 2 scale << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> [3 0 0 3 0 0]");
+        assert_eq!(error, None);
+        assert!(out.contains("W n\n6.0000000000 0.0000000000 0.0000000000 6.0000000000 0.0000000000 0.0000000000 cm\n/PSTshade0 sh"), "{out}");
+    }
+    #[test]
+    fn a_cie_based_space_is_worked_out_once() {
+        let mut i = Interpreter::new();
+        i.special("pst: /s [/CIEBasedABC << /WhitePoint [0.95 1 1.09] /DecodeABC [{dup mul} dup dup] >>] def s setcolorspace 0 setgray s setcolorspace", 0., 0., |_| None).unwrap();
+        assert_eq!(i.shadings.len(), 1);
+        assert_eq!(i.graphics.color_resource, "/DeviceGray");
     }
     /// One TrueType collection: a face per name, with no glyph names and with one
     /// glyph for "A", a square whose side is 100 times the number of the face.
