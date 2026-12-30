@@ -8713,17 +8713,17 @@ impl WorkspaceModel {
         active_moved
     }
 
-    /// Reads every `.tex` file in the project, using open buffer text when open.
-    /// Every project `.tex`, `.cls` and `.sty` file with its open session's
-    /// text; a closed file's text is read by the returned closure, off the
-    /// GTK thread.
+    /// Every project file in which TeX can read another one's name, with its open
+    /// session's text; a closed file's text is read by the returned closure,
+    /// off the GTK thread. One that is not UTF-8 comes byte for byte, so the
+    /// ASCII names in it can be found; it is never written back.
     pub fn project_tex_texts(&self) -> impl FnOnce() -> Vec<(PathBuf, String)> + Send + 'static {
         let sources: Vec<(PathBuf, Option<String>)> = self
             .project_files
             .iter()
             .filter(|url| {
                 let ext = url.extension().and_then(|e| e.to_str()).unwrap_or_default();
-                ["tex", "cls", "sty"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+                ["tex", "cls", "sty", "tikz", "pgf", "pdf_tex", "clo", "ldf"].iter().any(|known| ext.eq_ignore_ascii_case(known))
             })
             .map(|url| (url.clone(), self.open_session_snapshot(url).map(|s| s.text.to_string())))
             .collect();
@@ -8731,7 +8731,12 @@ impl WorkspaceModel {
             sources
                 .into_iter()
                 .filter_map(|(url, open)| {
-                    let text = open.or_else(|| read_text_capped(&url))?;
+                    let text = match open {
+                        Some(text) => text,
+                        None => String::from_utf8(read_bytes_capped(&url, MAX_TEXT_BYTES)?)
+                            .unwrap_or_else(|error| latin1_text(error.as_bytes()))
+                            .replace('\0', ""),
+                    };
                     Some((url, text))
                 })
                 .collect()
@@ -10905,6 +10910,11 @@ fn decode_text(data: Vec<u8>) -> Result<String, WorkspaceOpenError> {
 /// source that is not UTF-8.
 pub(crate) fn latin1_text(bytes: &[u8]) -> String {
     bytes.iter().map(|&byte| byte as char).collect()
+}
+
+/// Whether the file on disk holds something `decode_text` refuses.
+pub(crate) fn is_not_utf8(path: &Path) -> bool {
+    read_bytes_capped(path, MAX_TEXT_BYTES).is_some_and(|data| decode_text(data).is_err())
 }
 
 fn read_bytes_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {

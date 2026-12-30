@@ -1611,7 +1611,7 @@ impl AppState {
         self.attach_session(session);
     }
 
-    /// Reads the closed `.tex`, `.cls` and `.sty` files and plans the reference updates on a
+    /// Reads the closed TeX sources and plans the reference updates on a
     /// worker, then asks; the prompt re-checks each file before it writes.
     fn offer_reference_updates(&self, moves: Vec<(PathBuf, PathBuf)>) {
         let Some(root) = self.model.project_url.clone() else {
@@ -1670,6 +1670,26 @@ impl AppState {
                     notices.push(format!(
                         "Check \\include in {}. Its chapters are now outside the main file's folder, where TeX may refuse to write their .aux files. Use \\input or move the chapters too.",
                         names.join(", ")
+                    ));
+                }
+                if !plan.lost_names.is_empty() {
+                    let places: Vec<String> = plan
+                        .lost_names
+                        .iter()
+                        .take(6)
+                        .map(|(f, line)| {
+                            let name = workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string());
+                            format!("{name} line {line}")
+                        })
+                        .collect();
+                    let extra = if plan.lost_names.len() > 6 {
+                        format!(" and {} more", plan.lost_names.len() - 6)
+                    } else {
+                        String::new()
+                    };
+                    notices.push(format!(
+                        "Check the file names in {}{extra}. They no longer fit after the move. Pitex left them unchanged, because it does not know the command there or cannot edit the file.",
+                        places.join(", ")
                     ));
                 }
                 if !notices.is_empty() {
@@ -2730,6 +2750,19 @@ mod gtk_tests {
         }
     }
 
+    /// R20D-14: a command the plan does not know keeps the old name, so the
+    /// move says where, without a question.
+    fn a_move_tells_where_a_name_lost_its_file(state: &Rc<RefCell<AppState>>, project: &Path) {
+        crate::app_ui::LAST_TOAST.take();
+        state.borrow_mut().workspace_rename_entry("figures/plot.png", "chart.png", true).unwrap();
+        drive("lost names told", Duration::from_secs(5), &|| crate::app_ui::LAST_TOAST.with_borrow(|toast| toast.contains("plots.tex")));
+        let toast = crate::app_ui::LAST_TOAST.take();
+        assert!(toast.contains("plots.tex line 1, plots.tex line 2") && toast.contains("line 6 and 2 more"), "{toast}");
+        assert!(!toast.contains("line 7") && dialogs().is_empty(), "{toast}");
+        assert!(std::fs::read_to_string(project.join("plots.tex")).unwrap().contains("figures/plot.png"));
+        state.borrow_mut().workspace_rename_entry("figures/chart.png", "plot.png", false).unwrap();
+    }
+
     fn visible_ws_row_names() -> Vec<String> {
         UI.with(|ui| {
             let mut names = Vec::new();
@@ -2887,6 +2920,7 @@ mod gtk_tests {
         std::fs::write(project.join("refs.tex"), "\\input{chapters/intro}\n").unwrap();
         std::fs::write(project.join("notes.tex"), "\\input{chapters/intro}\n").unwrap();
         std::fs::write(project.join("figures/plot.png"), "original-png").unwrap();
+        std::fs::write(project.join("plots.tex"), "\\plotone{figures/plot.png}\n".repeat(8)).unwrap();
         std::fs::write(project.join("refs.bib"), "@article{k,title={T}}\n").unwrap();
         std::fs::write(external.join("plot.png"), "incoming-png").unwrap();
 
@@ -3114,6 +3148,8 @@ mod gtk_tests {
         assert_eq!(std::fs::read_to_string(project.join("refs.tex")).unwrap(), changed_meanwhile);
         let toast = crate::app_ui::LAST_TOAST.take();
         assert!(toast.contains("Skipped") && toast.contains("refs.tex") && !toast.contains("notes.tex"), "{toast}");
+
+        a_move_tells_where_a_name_lost_its_file(&state, &project);
 
         // 8b. Renaming a file with unsaved edits carries the draft and never saves it (as on the Mac).
         let set_text = |text: &str| {
