@@ -1491,21 +1491,40 @@ fn export_memory_tracks_one_member_not_the_bundle() {
     );
 }
 
-/// A source that is not UTF-8 text: the build reads its bytes, but discovery
-/// cannot see what it includes and the stripper would rewrite it.
+/// R20D-16: a source in Latin-1 is read for the files it names and ships as its
+/// exact bytes, comments too. One TeX cannot read as text stops the export.
 #[test]
-fn export_refuses_a_source_that_is_not_utf8_text_and_names_it() {
+fn export_ships_a_source_that_is_not_utf8_as_its_exact_bytes() {
     let (dir, main) = project(
         "non-utf8",
         &[
-            ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n"),
-            ("child.tex", "Childtext\n"),
+            ("main.tex", "\\documentclass{article}\n\\usepackage[latin1]{inputenc}\n\\usepackage{old}\n\\begin{document}\n\\input{chapter}\n\\input{child} % note\n\\end{document}\n"),
+            ("child.tex", "\\begin{code}\n% Childtext\n\\end{code}\n"),
+            ("grand.tex", "Grandtext\n"),
         ],
     );
-    std::fs::write(dir.0.join("chapter.tex"), b"Caf\xe9 % Latin-1\n\\input{child}\n").unwrap();
+    let chapter = b"Caf\xe9 % Latin-1\n\\input{grand}\n\\iffalse dead \\fi\n";
+    let style = b"% Universit\xe9\n\\RequirePackage{fancyvrb}\n\\DefineVerbatimEnvironment{code}{Verbatim}{}\n";
+    std::fs::write(dir.0.join("chapter.tex"), chapter).unwrap();
+    std::fs::write(dir.0.join("old.sty"), style).unwrap();
     let inputs = TeXProjectResolver::new().submission_inputs(&main);
-    assert_eq!(relative(&dir.0, &inputs.unreadable_sources), ["chapter.tex"]);
+    assert!(inputs.unreadable_sources.is_empty(), "{inputs:?}");
     let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert_eq!((report.kept_comments, report.commented_files), (1, vec!["chapter.tex".to_string()]));
+    assert_eq!(report.kept_text, ["chapter.tex"]);
+    if let Some(read) = read_zip(&zip) {
+        assert_eq!(read["chapter.tex"], chapter);
+        assert_eq!(read["old.sty"], style);
+        assert_eq!(read["child.tex"], std::fs::read(dir.0.join("child.tex")).unwrap(), "old.sty declares `code`");
+        assert!(read.contains_key("grand.tex") && !String::from_utf8_lossy(&read["main.tex"]).contains("note"));
+        if let Some(text) = compiled_text(&read) {
+            assert!(text.contains("Caf") && text.contains("% Childtext") && text.contains("Grandtext"), "{text}");
+        }
+    }
+
+    // UTF-16 names nothing the scan can read.
+    std::fs::write(dir.0.join("chapter.tex"), b"\\\0i\0n\0").unwrap();
     std::fs::write(&zip, b"previous").unwrap();
     match export(&dir.0, &main, &zip) {
         Err(ExportError::Failed(detail)) => assert!(detail.contains("chapter.tex"), "{detail}"),
@@ -1515,6 +1534,7 @@ fn export_refuses_a_source_that_is_not_utf8_text_and_names_it() {
 
     // A `.tex` member that turned undecodable after discovery is refused
     // too, never shipped through a lossy decode.
+    std::fs::write(dir.0.join("chapter.tex"), chapter).unwrap();
     let bad = dir.0.join("chapter.tex");
     let error = write_zip(&zip, &[("chapter.tex".into(), Member::Tex(bad))]).unwrap_err();
     assert!(error.to_string().contains("chapter.tex"), "{error}");
@@ -3496,4 +3516,119 @@ fn r19_stage3_export_ignores_inactive_and_post_end_document_fonts_and_xr_and_gua
     let zip = dir.0.join("out.zip");
     let report = export(&dir.0, &main, &zip).unwrap();
     assert!(!report.latexpand, "braced empty file must disable flattening");
+}
+
+/// The bundle of a paper with `preamble` and `body`, `tail` behind its end and
+/// `files` beside it, and what its export reports. Where TeX is installed the
+/// bundle prints the paper.
+fn exported_paper(
+    tag: &str,
+    preamble: &str,
+    body: &str,
+    tail: &str,
+    files: &[(&str, &str)],
+) -> Option<(BTreeMap<String, String>, pitex_shell::submission::ExportReport)> {
+    let main_text = format!("{}{tail}", paper(preamble, body));
+    let (dir, main) = project(tag, &[&[("main.tex", main_text.as_str())], files].concat());
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    let read = read_zip(&zip)?;
+    if run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "-halt-on-error", "main.tex"]).is_some() {
+        assert_eq!(compiled_text(&read).unwrap(), pdf_text(&dir.0.join("main.pdf")), "{main_text}");
+    }
+    let read = read.into_iter().map(|(name, bytes)| (name, String::from_utf8_lossy(&bytes).into_owned())).collect();
+    Some((read, report))
+}
+
+/// R20D-04: text TeX never reads does not leave with the bundle, and the
+/// report says so.
+#[test]
+fn export_leaves_out_the_text_tex_never_reads() {
+    for (preamble, body, tail) in [
+        ("", "Text", "Reply to the referees: SECRET\n"),
+        ("", "Text", "\\begin{verbatim}\nSECRET\n\\end{verbatim}\n\\end{document}\nSECRET\n"),
+        ("\\newif\\ifdraft\n", "Text", "\\ifdraft SECRET\\fi\\iffalse SECRET\\fi SECRET $a\\iff b$\n"),
+        ("", "Text \\iffalse SECRET \\fi more", ""),
+        ("", "A\n\\iffalse\n\nSECRET % \\fi\nSECRET\n\\else B\\fi C\\footnote{d\\iffalse SECRET {x}\n\ny\\fi e}", ""),
+        ("\\newif\\ifdraft\n", "A \\iffalse \\ifdraft SECRET\\else\\ifnum1<2 SECRET\\fi\\fi SECRET\\fi B", ""),
+        ("", "\\begin{tabular}{l}a\\\\\n\\iffalse SECRET & b\\\\\n\\fi\n\\hline b\\iffalse SECRET\\fi\\\\\\end{tabular}", ""),
+        ("", "$a\\iffalse SECRET_b \\fi^2$", ""),
+        ("", "\\input{ch}", ""),
+    ] {
+        let chapter = ("ch.tex", "Chapter\\iffalse SECRET\\fi\\ one.\n");
+        let Some((read, report)) = exported_paper("unread-text", preamble, body, tail, &[chapter]) else { return };
+        assert!(read.values().all(|text| !text.contains("SECRET")), "{body} {tail}: {read:?}");
+        assert!(report.removed_text && report.kept_text.is_empty(), "{body} {tail}: {report:?}");
+    }
+    let Some((read, report)) = exported_paper("all-read", "\\newif\\ifdraft\n", "Text\n\\ifdraft x\\fi", "% end\n\n", &[]) else { return };
+    assert!(!report.removed_text && report.kept_text.is_empty() && report.kept_comments == 0, "{report:?}");
+    assert_eq!(read["main.tex"], paper("\\newif\\ifdraft\n", "Text\n\\ifdraft x\\fi") + "\n");
+}
+
+/// R20D-04: where the scan cannot be sure that TeX skips a text, it ships as
+/// written and the report names the file, unless the text is printed.
+#[test]
+fn export_keeps_and_names_text_that_tex_may_read() {
+    let listing = "\\usepackage{fancyvrb}\n\\DefineVerbatimEnvironment{code}{Verbatim}{}\n";
+    for (preamble, body, tail, named) in [
+        ("", "A \\verb|\\end{document}| \\verb|\\iffalse| WORD \\verb|\\fi|", "", false),
+        ("", "\\begin{verbatim}\n\\iffalse WORD \\fi\n\\end{document}\n\\end{verbatim}\nWORD", "", false),
+        ("\\usepackage{defs}\n", "\\begin{code}\n\\iffalse WORD \\fi\n\\end{document}\n\\end{code}\nWORD", "", false),
+        ("\\let\\ifdraft\\iffalse\n", "A \\ifdraft WORD \\fi B", "", false),
+        ("\\def\\never{\\end{document}}\n", "A WORD", "", false),
+        ("", "A `\\string\\iffalse' WORD `\\string\\fi'", "", false),
+        // Another conditional, or a macro, hides the first end.
+        ("\\newif\\ifundef\n", "A\n\\ifundef\n\\end{document}\n\\fi\nWORD", "", true),
+        ("\\let\\maybe\\iffalse\n", "A\n\\maybe\n\\end{document}\n$a\\iff b$\\fi\nWORD", "", true),
+        ("\\long\\def\\skipped#1\\endskipped{}\n", "A\n\\skipped\n\\end{document}\n\\endskipped\nWORD", "", true),
+        ("", "A\\makeatletter\\let\\stop\\enddocument\\def\\enddocument{\\let\\enddocument\\stop\\begingroup}\n\\end{document}\nWORD", "", true),
+        ("", "{\\let\\iffalse\\iftrue A \\iffalse WORD \\fi B}", "", true),
+        ("\\def\\hide{\\iffalse}\n", "A \\hide WORD \\fi B", "", true),
+        ("\\newcommand\\draft[1]{\\iffalse #1\\fi}\n", "A \\draft{WORD} B", "", true),
+        ("", "{A \\iffalse{\\fi } WORD", "", true),
+        ("\\def\\two{b\\fi}\n", "A \\expandafter\\iffalse\\two WORD", "", false),
+        ("\\def\\two{b\\fi}\n", "A \\iftrue\\expandafter\\iffalse\\two WORD \\fi B", "", true),
+        // TeX does not count the undefined `\ifnope`, so it reads the WORD.
+        ("", "A \\iftrue\\iffalse \\ifnope a\\fi WORD \\fi B", "", true),
+        ("", "A \\if0 WORD\\fi B", "", true),
+        ("", "A \\iftrue c\\else WORD\\fi B", "", true),
+    ] {
+        let Some((read, report)) = exported_paper("read-text", preamble, body, tail, &[("defs.sty", listing)]) else { return };
+        assert_eq!(read["main.tex"], paper(preamble, body) + tail, "{report:?}");
+        assert!(!report.removed_text, "{body}: {report:?}");
+        assert_eq!(report.kept_text, if named { vec!["main.tex"] } else { vec![] }, "{body}");
+    }
+    let subfile = "\\documentclass[main]{subfiles}\n\\begin{document}\nPart.\n\\end{document}\nWORD\n";
+    let kept = exported_paper("subfile-text", "\\usepackage{subfiles}\n", "\\subfile{part}", "", &[("part.tex", subfile)]);
+    let Some((read, report)) = kept else { return };
+    assert_eq!((read["part.tex"].as_str(), report.kept_text), (subfile, vec!["part.tex".to_string()]));
+
+    // With text behind it on its line, a command the scan does not know may print it.
+    let text = paper("", "A").trim_end().to_string() + " WORD\n";
+    let (dir, main) = project("end-with-text", &[("main.tex", &text)]);
+    let report = export(&dir.0, &main, &dir.0.join("out.zip")).unwrap();
+    assert_eq!((report.removed_text, report.kept_text), (false, vec!["main.tex".to_string()]));
+}
+
+/// R20D-15: what `main` holds before it changes `%` loses its comments; the
+/// report counts those that stay, here and where another file changes `%`.
+#[test]
+fn export_strips_comments_up_to_the_first_change_of_percent_and_counts_the_rest() {
+    let change = "50% \\catcode`\\%=14 % left\n";
+    let body = format!("Text % SECRET\n% SECRET\n\\input{{ch}}\nA \\catcode`\\%=12 {change}% left\nB");
+    let Some((read, report)) = exported_paper("percent-in-main", "% SECRET\n", &body, "% left\n", &[("ch.tex", "Ch % left\n%%%%\n")])
+    else {
+        return;
+    };
+    assert_eq!(read["main.tex"], paper("", &body).replace("% SECRET\n\\input", "\\input").replace("% SECRET", "%") + "% left\n");
+    assert_eq!(read["ch.tex"], "Ch % left\n%%%%\n");
+    assert_eq!((report.kept_comments, report.commented_files), (4, vec!["ch.tex".to_string(), "main.tex".to_string()]));
+
+    let chapter = format!("\\catcode`\\%=12 {change}");
+    let kept = exported_paper("percent-in-chapter", "% left\n", "\\input{ch}\n\\iffalse old\\fi", "", &[("ch.tex", &chapter)]);
+    let Some((read, report)) = kept else { return };
+    assert_eq!(read["main.tex"], paper("% left\n", "\\input{ch}\n\\iffalse old\\fi"));
+    assert_eq!((report.kept_comments, report.commented_files), (2, vec!["ch.tex".to_string(), "main.tex".to_string()]));
+    assert!(!report.removed_text && !report.latexpand);
+    assert_eq!(report.kept_text, ["main.tex"]);
 }

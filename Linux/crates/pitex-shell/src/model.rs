@@ -1331,8 +1331,8 @@ pub struct SubmissionInputs {
     /// Reads whose file the sources alone do not tell (`\input{\dir/x}`), as
     /// written, and frames of an `\animategraphics` that are not there.
     pub unresolved: Vec<String>,
-    /// Sources that are not text by `decode_text`, unreadable or too large:
-    /// what they read is unknown, so no bundle of them is complete.
+    /// Sources that hold a NUL, are unreadable or too large: what they read is
+    /// unknown, so no bundle of them is complete.
     pub unreadable_sources: Vec<PathBuf>,
 }
 
@@ -2017,6 +2017,15 @@ impl TeXProjectResolver {
             let Some((parsed, scan)) = self
                 .snapshot_entry(&file)
                 .map(|(_, parsed, scan)| (parsed.clone(), scan.clone()))
+                .or_else(|| {
+                    // A source in another encoding still names its files in ASCII.
+                    let bytes = read_bytes_capped(&file, MAX_TEXT_BYTES).filter(|bytes| !bytes.contains(&0))?;
+                    let text = latin1_text(&bytes);
+                    let parsed =
+                        LanguageFileSnapshot::parse_structure(&index_source_id(&file), 0, &text, TeXDialect::Latex).ok()?;
+                    let scan = Self::build_snapshot_scan(&parsed.source);
+                    Some((std::sync::Arc::new(parsed), std::sync::Arc::new(scan)))
+                })
             else {
                 if !unreadable_sources.contains(&file) {
                     unreadable_sources.push(file);
@@ -10890,6 +10899,12 @@ fn decode_text(data: Vec<u8>) -> Result<String, WorkspaceOpenError> {
         return Err(WorkspaceOpenError::UnsupportedText);
     }
     String::from_utf8(data).map_err(|_| WorkspaceOpenError::InvalidUtf8)
+}
+
+/// `bytes` with each one as a character: what a scan for commands reads of a
+/// source that is not UTF-8.
+pub(crate) fn latin1_text(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| byte as char).collect()
 }
 
 fn read_bytes_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {

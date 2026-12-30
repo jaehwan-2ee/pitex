@@ -9816,6 +9816,7 @@ impl AppState {
                         msg.push(' ');
                         msg.push_str(&tr(self.language, key));
                     }
+                    msg.push_str(&submission_notes(self.language, &report));
                     self.toast(&msg);
                 }
                 Err(err) => {
@@ -9838,6 +9839,23 @@ impl AppState {
         }
         self.drain_side_effects();
     }
+}
+
+/// What the user should know of the text in an exported bundle, each sentence
+/// after a space.
+fn submission_notes(language: &str, report: &crate::submission::ExportReport) -> String {
+    let mut notes = Vec::new();
+    if report.removed_text {
+        notes.push(tr(language, "submission.removed_text"));
+    }
+    if !report.kept_text.is_empty() {
+        notes.push(tr1(language, "submission.kept_text", &report.kept_text.join(", ")));
+    }
+    if report.kept_comments > 0 {
+        let files = report.commented_files.join(", ");
+        notes.push(trn(language, "submission.kept_comments", &[&report.kept_comments.to_string(), &files]));
+    }
+    notes.iter().map(|note| format!(" {note}")).collect()
 }
 
 /// The toast for a failed lint or format run; `missing` names the
@@ -19563,6 +19581,41 @@ mod remote_save_lifecycle_tests {
             std::process::Command::new("import").args(["-window", "root", &shot]).status().unwrap();
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod submission_note_tests {
+    /// R20D-04, 15: the message after an export says what the bundle still
+    /// holds, and nothing when there is nothing to say.
+    #[test]
+    fn the_export_message_names_what_stays_in_the_bundle() {
+        let clean = crate::submission::ExportReport {
+            files: 1,
+            latexpand: false,
+            missing_figures: Vec::new(),
+            build_first: None,
+            removed_text: false,
+            kept_text: Vec::new(),
+            kept_comments: 0,
+            commented_files: Vec::new(),
+        };
+        assert_eq!(super::submission_notes("en", &clean), "");
+        let report = crate::submission::ExportReport {
+            removed_text: true,
+            kept_text: vec!["a.tex".into(), "b.tex".into()],
+            kept_comments: 7,
+            commented_files: vec!["c.tex".into()],
+            ..clean
+        };
+        let notes = super::submission_notes("en", &report);
+        for part in [
+            " Text TeX never reads (after \\end{document}, or between \\iffalse and \\fi) was left out. Text",
+            " is still in a.tex, b.tex. ",
+            " 7 comments are still in c.tex, because a source changes the meaning of % or is not UTF-8. ",
+        ] {
+            assert!(notes.contains(part), "{notes}");
+        }
     }
 }
 
