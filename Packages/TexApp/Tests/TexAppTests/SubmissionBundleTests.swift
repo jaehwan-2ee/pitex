@@ -2265,6 +2265,11 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(collisions.first?.map { Array($0.utf8) }, [Array("Cafe\u{0301}".utf8), Array("Caf\u{00E9}".utf8)])
         XCTAssertEqual(SubmissionBundle.caseCollidingDirectorySpellings(in: ["Caf\u{00E9}/a.pdf", "Caf\u{00E9}/b.pdf"]), [])
 
+        // R20D-03: so do spellings that only full case folding takes for one.
+        for pair in [["Stra\u{00DF}e", "strasse"], ["\u{03BB}\u{03CC}\u{03B3}\u{03BF}\u{03C2}", "\u{03BB}\u{03CC}\u{03B3}\u{03BF}\u{03C3}"]] {
+            XCTAssertEqual(SubmissionBundle.caseCollidingDirectorySpellings(in: pair.map { $0 + "/a.pdf" }), [pair])
+        }
+
         // DEF-2 (R19M-03): remaining join-hazard edges disable flattening.
         func project(_ files: [(String, String)]) throws -> URL {
             let root = try fixture()

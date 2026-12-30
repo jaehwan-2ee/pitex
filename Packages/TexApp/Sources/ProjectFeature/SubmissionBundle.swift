@@ -67,7 +67,7 @@ public enum SubmissionBundle {
             var prefix = ""
             for dir in parts.dropLast() {
                 prefix = prefix.isEmpty ? String(dir) : prefix + "/" + dir
-                let folded = prefix.precomposedStringWithCanonicalMapping.lowercased()
+                let folded = prefix.foldedFileName
                 let rawBytes = Array(prefix.utf8)
                 byFolded[folded, default: [:]][rawBytes] = prefix
             }
