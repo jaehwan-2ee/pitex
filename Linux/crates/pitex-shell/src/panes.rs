@@ -743,7 +743,7 @@ fn git_change_row_with_openable(change: &GitChange, lang: &str, openable: bool) 
             btn.add_css_class("caption");
             btn.connect_clicked(move |_| {
                 let change = change.clone();
-                with_app_state_mut(move |st| st.git_resolve_conflict(&change, ours));
+                with_app_state_mut(move |st| st.git_resolve_conflict(&change, ours, None));
             });
             hbox.append(&btn);
         }

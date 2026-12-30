@@ -778,6 +778,8 @@ pub struct AppState {
     /// A crashed window's copies being restored, locked until done.
     pub(crate) recovered: Option<document_session_core::Orphans>,
     pub(crate) restoring: Vec<document_session_core::RecoveredBuffer>,
+    /// Drafts the restore found no file for, shown once it ends.
+    pub(crate) unplaced: Vec<document_session_core::RecoveredBuffer>,
     /// The file activated for the first of `restoring`.
     pub(crate) restore_requested: Option<String>,
     pub workspace_selection: crate::workspace_ops::WorkspaceSelection,
@@ -974,6 +976,7 @@ impl AppState {
             recovery_signature: None,
             recovered: None,
             restoring: Vec::new(),
+            unplaced: Vec::new(),
             restore_requested: None,
             workspace_selection: crate::workspace_ops::WorkspaceSelection::default(),
             workspace_visible_order: Vec::new(),
@@ -3368,28 +3371,32 @@ impl AppState {
                     if let Some(error) = st.model.save_as(path.clone(), tx) {
                         st.toast(&error);
                     } else {
-                        st.install_watchers();
-                        // The new file only: the original keeps its unsaved
-                        // edits here and its text on the device. Check via the
-                        // model's pending upload queue / standardized relative
-                        // path so symlinked or differently-cased roots never
-                        // skip the upload (R14L-16).
-                        let save_remote = st.model.remote.is_some()
-                            && (st.model.has_pending_disk_upload(&path)
-                                || st
-                                    .model
-                                    .project_url
-                                    .as_deref()
-                                    .is_some_and(|root| WorkspaceModel::relative_path(&path, root).is_ok()));
-                        if save_remote {
-                            st.model.push_remote();
-                            st.refresh_remote_status();
-                        }
+                        st.after_save_as(&path);
                     }
                 }
                 st.refresh_after_document_change();
             });
         });
+    }
+
+    pub(crate) fn after_save_as(&mut self, path: &Path) {
+        self.install_watchers();
+        // The new file only: the original keeps its unsaved
+        // edits here and its text on the device. Check via the
+        // model's pending upload queue / standardized relative
+        // path so symlinked or differently-cased roots never
+        // skip the upload (R14L-16).
+        let save_remote = self.model.remote.is_some()
+            && (self.model.has_pending_disk_upload(path)
+                || self
+                    .model
+                    .project_url
+                    .as_deref()
+                    .is_some_and(|root| WorkspaceModel::relative_path(path, root).is_ok()));
+        if save_remote {
+            self.model.push_remote();
+            self.refresh_remote_status();
+        }
     }
 
     /// File → New Document: creates `untitled.<ext>` at the project root
@@ -8179,6 +8186,41 @@ impl AppState {
         dialog.present();
     }
 
+    /// Accept Ours/Theirs confirmation for a file edited after the conflict —
+    /// consistent with `git_discard_dialog`.
+    #[allow(deprecated)]
+    fn git_resolve_dialog(&self, change: GitChange, ours: bool, snapshot: crate::git::GitRowSnapshot) {
+        let lang = self.language;
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Warning,
+            gtk4::ButtonsType::None,
+            &tr1(lang, "git.resolve_confirm", &change.path),
+        );
+        dialog.add_button(&tr(lang, "git.cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button(&tr(lang, if ours { "git.resolve_ours" } else { "git.resolve_theirs" }), gtk4::ResponseType::Accept)
+            .add_css_class("destructive-action");
+        let context = self.model.git_context();
+        let pending = RefCell::new(Some((change, snapshot, context)));
+        dialog.connect_response(move |d, response| {
+            // `close` re-enters with a delete-event response: take first.
+            let taken = pending.borrow_mut().take();
+            d.close();
+            let Some((change, snapshot, context)) = taken else { return };
+            if response == gtk4::ResponseType::Accept {
+                with_app_state_mut(move |st| {
+                    if st.model.git_context() == context {
+                        st.git_resolve_conflict(&change, ours, Some(snapshot));
+                    }
+                });
+            }
+        });
+        dialog.present();
+    }
+
     /// Drop Stash confirmation — consistent with `git_discard_dialog`.
     #[allow(deprecated)]
     pub fn git_stash_drop_dialog(&mut self) {
@@ -9218,7 +9260,7 @@ impl AppState {
                     }
                     self.refresh_git();
                     self.arm_embedded_timer();
-                    self.continue_restore();
+                    self.continue_restore(false);
                     let pending = std::mem::take(&mut self.pending_routed_opens);
                     if !pending.is_empty() {
                         self.open_routed_batch(pending);
@@ -9240,6 +9282,7 @@ impl AppState {
                     };
                     self.model.open_failed(message);
                     self.refresh_phase();
+                    self.continue_restore(true);
                     let pending = std::mem::take(&mut self.pending_routed_opens);
                     if !pending.is_empty() {
                         self.open_routed_batch(pending);
@@ -9267,7 +9310,7 @@ impl AppState {
                         self.model.request_embedded_refresh(&self.store);
                         self.model.request_embedded_restart(&self.store);
                         self.arm_embedded_timer();
-                        self.continue_restore();
+                        self.continue_restore(false);
                     }
                     // `activateDocument`'s catch publishes `.failed` — the
                     // workspace never went through a loading phase first.
@@ -9279,7 +9322,7 @@ impl AppState {
                             self.model.phase = crate::model::WorkspacePhase::Failed(e);
                             self.refresh_phase();
                         }
-                        self.continue_restore();
+                        self.continue_restore(true);
                     }
                 }
             }
@@ -9710,6 +9753,16 @@ impl AppState {
                 self.refresh_git();
                 self.refresh_git_panel();
             }
+            WorkspaceMessage::GitResolveConfirm { context, change, ours, snapshot } => {
+                if context != self.model.git_context() { return; }
+                self.model.git_busy = false;
+                self.refresh_git();
+                self.refresh_git_panel();
+                self.git_resolve_dialog(change, ours, snapshot);
+            }
+            WorkspaceMessage::GitReplacedKept(path) => {
+                self.toast(&tr1(self.language, "git.resolve_copy_kept", &path.display().to_string()));
+            }
             WorkspaceMessage::GitSuggestFinished { context, result } => {
                 if context != self.model.git_context() { return; }
                 let started = self.git_suggest_started_message.borrow_mut().take();
@@ -9816,6 +9869,7 @@ impl AppState {
                         msg.push(' ');
                         msg.push_str(&tr(self.language, key));
                     }
+                    msg.push_str(&submission_notes(self.language, &report));
                     self.toast(&msg);
                 }
                 Err(err) => {
@@ -9838,6 +9892,26 @@ impl AppState {
         }
         self.drain_side_effects();
     }
+}
+
+/// What the user should know of the text in an exported bundle, each sentence
+/// after a space.
+fn submission_notes(language: &str, report: &crate::submission::ExportReport) -> String {
+    let mut notes = Vec::new();
+    if report.removed_text {
+        notes.push(tr(language, "submission.removed_text"));
+    }
+    if !report.kept_text.is_empty() {
+        notes.push(tr1(language, "submission.kept_text", &report.kept_text.join(", ")));
+    }
+    if report.kept_comments > 0 {
+        let files = report.commented_files.join(", ");
+        notes.push(trn(language, "submission.kept_comments", &[&report.kept_comments.to_string(), &files]));
+    }
+    if !report.unread_inputs.is_empty() {
+        notes.push(tr1(language, "submission.unread_inputs", &report.unread_inputs.join(", ")));
+    }
+    notes.iter().map(|note| format!(" {note}")).collect()
 }
 
 /// The toast for a failed lint or format run; `missing` names the
@@ -19567,6 +19641,44 @@ mod remote_save_lifecycle_tests {
 }
 
 #[cfg(test)]
+mod submission_note_tests {
+    /// R20D-04, 05, 15: the message after an export says what the bundle still
+    /// holds, and nothing when there is nothing to say.
+    #[test]
+    fn the_export_message_names_what_stays_in_the_bundle() {
+        let clean = crate::submission::ExportReport {
+            files: 1,
+            latexpand: false,
+            missing_figures: Vec::new(),
+            build_first: None,
+            removed_text: false,
+            kept_text: Vec::new(),
+            kept_comments: 0,
+            commented_files: Vec::new(),
+            unread_inputs: Vec::new(),
+        };
+        assert_eq!(super::submission_notes("en", &clean), "");
+        let report = crate::submission::ExportReport {
+            removed_text: true,
+            kept_text: vec!["a.tex".into(), "b.tex".into()],
+            kept_comments: 7,
+            commented_files: vec!["c.tex".into()],
+            unread_inputs: vec!["mnsym".into()],
+            ..clean
+        };
+        let notes = super::submission_notes("en", &report);
+        for part in [
+            " Text TeX never reads (after \\end{document}, or between \\iffalse and \\fi) was left out. Text",
+            " is still in a.tex, b.tex. ",
+            " 7 comments are still in c.tex, because a source changes the meaning of % or is not UTF-8. ",
+            " did not read it: mnsym",
+        ] {
+            assert!(notes.contains(part), "{notes}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tool_card_tests {
     use super::*;
     use crate::agent::{AgentTranscriptEntry, ToolDetail, TranscriptRole, TranscriptStatus};
@@ -20856,6 +20968,8 @@ mod recovery_tests {
         };
         crash("alpha");
         crash("beta");
+        // The Save As dialog must open in this process, not in a desktop portal.
+        std::env::set_var("GDK_DEBUG", "no-portals");
         adw::init().unwrap();
         let app = adw::Application::builder().application_id("app.pitex.RecoveryTwoProjects").build();
         app.register(None::<&gio::Cancellable>).unwrap();
@@ -20893,7 +21007,167 @@ mod recovery_tests {
         assert_eq!(left, [format!("draft of {first}\n")], "{second} was discarded");
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        for draft in &Orphans::find(&base, None).buffers {
+            draft.discard().unwrap();
+        }
+        drafts_without_a_file_are_saved_where_the_user_says(&root.canonicalize().unwrap());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R20D-19: Restore names the drafts whose file is gone or does not open.
+    /// Each is written only where the user says, and only then loses its copy.
+    #[allow(deprecated)]
+    fn drafts_without_a_file_are_saved_where_the_user_says(root: &Path) {
+        use document_session_core::{Orphans, RecoveredBuffer, RecoveryStore};
+        let base = crate::buffer_recovery::recovery_base();
+        let paper = root.join("paper");
+        std::fs::create_dir_all(paper.join("sub")).unwrap();
+        std::fs::write(paper.join("main.tex"), MAIN).unwrap();
+        std::fs::write(paper.join("latin.tex"), b"caf\xe9\n").unwrap();
+        let crash = |name: &str, text: &str| {
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new("draft").unwrap(),
+                path: tex_domain::NormalizedRelativePath::new(name).unwrap(),
+            };
+            let session = DocumentSession::new(&file, "saved\n".into(), None);
+            let revision = session.snapshot().revision;
+            session.apply(DocumentMutation::ReplaceText(text.into()), revision).unwrap();
+            RecoveryStore::open(&base).unwrap().record(&[RecoveredBuffer::of(&paper, &session.snapshot()).unwrap()]).unwrap();
+            std::thread::sleep(Duration::from_millis(20)); // the next copy is newer
+        };
+        crash("part.tex", "part, older\n");
+        for name in ["main.tex", "part.tex", "sub/notes.tex", "latin.tex"] {
+            crash(name, &format!("draft of {name}\n"));
+        }
+        let copies = || {
+            let mut left: Vec<String> = walk(&base).into_iter()
+                .filter(|path| path.extension().is_some_and(|e| e == "json"))
+                .filter_map(|path| serde_json::from_slice::<RecoveredBuffer>(&std::fs::read(path).ok()?).ok())
+                .map(|draft| draft.text).collect();
+            left.sort();
+            left
+        };
+        let drive = |label: &str, condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !condition() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+                while glib::MainContext::default().pending() {
+                    glib::MainContext::default().iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let detail = |dialog: &gtk4::MessageDialog| dialog.property::<Option<String>>("secondary-text").unwrap_or_default();
+        let app = adw::Application::builder().application_id("app.pitex.RecoveryUnplaced").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        // By title: a chooser closed while it reads a folder leaves a GTK alert behind.
+        let titled = |title: &str| {
+            let find = || dialogs().into_iter().find(|dialog| dialog.text().as_deref() == Some(title));
+            drive(title, &|| find().is_some());
+            find().unwrap()
+        };
+        let offered = tr(resolve_language(crate::settings::AppLanguage::System), "recovery.title");
+        // A new window; Restore is pressed, and the next dialog names the rest.
+        let restore = |title: &str| {
+            build_window(&app, "recovery-unplaced-test");
+            let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+            titled(&offered).response(gtk4::ResponseType::Accept);
+            (state, titled(title))
+        };
+        let quit = |state: Rc<RefCell<AppState>>| {
+            state.borrow_mut().close_recovery();
+            state.borrow_mut().allow_window_close = true;
+            state.borrow_mut().shutdown_agent();
+            UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        };
+        let choosers = || -> Vec<gtk4::FileChooserDialog> {
+            gtk4::Window::list_toplevels().into_iter()
+                .filter_map(|window| window.downcast::<gtk4::FileChooserDialog>().ok())
+                .filter(|chooser| chooser.is_visible()).collect()
+        };
+        // Answers the Save As dialog that proposes `name`.
+        let choose = |name: &str, target: Option<&Path>| {
+            drive("Save As", &|| choosers().first().is_some_and(|c| c.current_name().as_deref() == Some(name)));
+            let chooser = choosers().remove(0);
+            let Some(target) = target else { return chooser.response(gtk4::ResponseType::Cancel) };
+            // It opens where the last one ended. If that folder is gone, it moves on by itself.
+            drive("a first folder", &|| chooser.current_folder().is_some());
+            chooser.set_current_folder(target.parent().map(gio::File::for_path).as_ref()).unwrap();
+            chooser.set_current_name(&target.file_name().unwrap().to_string_lossy());
+            drive("the chosen file", &|| chooser.file().and_then(|f| f.path()).as_deref() == Some(target));
+            chooser.response(gtk4::ResponseType::Accept);
+        };
+        let title = tr(resolve_language(crate::settings::AppLanguage::System), "recovery.unplaced_title");
+        let files = || {
+            let mut files = walk(&paper);
+            files.sort();
+            files
+        };
+        let before = files();
+
+        // Not Now: nothing is written and every copy stays.
+        let (state, dialog) = restore(&title);
+        let text = detail(&dialog);
+        assert!(text.contains(&*paper.to_string_lossy()) && text.contains("latin.tex\npart.tex\nsub/notes.tex"), "{text}");
+        assert!(!text.contains("main.tex"), "{text}");
+        assert_eq!(session_text(&state, "main.tex").unwrap().0, "draft of main.tex\n");
+        let own = state.borrow().recovery.as_ref().unwrap().dir().to_path_buf();
+        assert!(Orphans::find(&base, Some(&own)).buffers.is_empty(), "another window is not offered them too");
+        dialog.response(gtk4::ResponseType::Cancel);
+        drive("Not Now", &|| dialogs().is_empty());
+        assert_eq!(Orphans::find(&base, Some(&own)).buffers.len(), 4, "offered again at the next start");
+        assert_eq!(files(), before);
+        // Another project was opened while this one loaded: its files are not missing.
+        {
+            let mut st = state.borrow_mut();
+            st.restoring = std::mem::take(&mut Orphans::find(&base, Some(&own)).buffers);
+            let paper = st.model.project_url.replace(root.join("other"));
+            st.continue_restore(false);
+            st.model.project_url = paper;
+            assert!(st.restoring.is_empty() && dialogs().is_empty());
+        }
+        assert_eq!(Orphans::find(&base, Some(&own)).buffers.len(), 4);
+        quit(state);
+
+        // Save As: one is skipped, one cannot be written, one is saved.
+        let (state, dialog) = restore(&title);
+        dialog.response(gtk4::ResponseType::Accept);
+        choose("latin.tex", None);
+        choose("part.tex", Some(&paper.join("part-2.tex")));
+        drive("the next Save As", &|| choosers().first().is_some_and(|c| c.current_name().as_deref() == Some("notes.tex")));
+        assert_eq!(std::fs::read_to_string(paper.join("part-2.tex")).unwrap(), "draft of part.tex\n");
+        assert!(state.borrow().model.project_files.contains(&paper.join("part-2.tex")));
+        let locked = paper.join("sub");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        LAST_TOAST.take();
+        choose("notes.tex", Some(&locked.join("notes.tex")));
+        drive("the last answer", &|| choosers().is_empty());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root writes into a read-only folder as well.
+        let refused = !locked.join("notes.tex").exists();
+        assert_eq!(!LAST_TOAST.take().is_empty(), refused);
+        let mut left = vec!["draft of latin.tex\n", "part, older\n"];
+        if refused {
+            left.insert(1, "draft of sub/notes.tex\n");
+        }
+        assert_eq!(copies(), left);
+        assert_eq!(std::fs::read(paper.join("latin.tex")).unwrap(), b"caf\xe9\n");
+        quit(state);
+
+        // The whole project is gone: its drafts can still be saved.
+        std::fs::remove_dir_all(&paper).unwrap();
+        let (state, dialog) = restore(&title);
+        dialog.response(gtk4::ResponseType::Accept);
+        choose("latin.tex", Some(&root.join("rescued.tex")));
+        choose("part.tex", None);
+        if refused {
+            choose("notes.tex", None);
+        }
+        drive("the last answer", &|| choosers().is_empty() && root.join("rescued.tex").exists());
+        assert_eq!(std::fs::read_to_string(root.join("rescued.tex")).unwrap(), "draft of latin.tex\n");
+        assert_eq!(copies(), left[1..]);
+        assert!(!paper.exists());
+        quit(state);
     }
 
     /// A window killed with unsaved edits in two files; the next launch
@@ -21849,6 +22123,7 @@ mod git_panel_tests {
         a_repository_git_refuses_shows_its_reason_and_no_initialize(&state, &root.join("owned"));
         a_failed_pull_still_lists_the_files_it_brought(&state, &root);
         the_stash_list_is_rebuilt_only_when_it_changed(&state, &root.join("stashes"));
+        accept_theirs_asks_before_it_replaces_a_hand_merge(&state, &root);
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
@@ -21960,6 +22235,172 @@ mod git_panel_tests {
         drive_until("the new stash is listed", &|| state.borrow().model.git_stashes.len() == 2);
         assert_eq!(rows().len(), 4);
         assert!(rows().iter().all(|row| !before.contains(row)));
+    }
+
+    fn button(widget: &gtk4::Widget, label: &str) -> Option<gtk4::Button> {
+        if let Some(found) = widget.downcast_ref::<gtk4::Button>().filter(|b| b.label().as_deref() == Some(label)) {
+            return Some(found.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if let Some(found) = button(&c, label) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    #[allow(deprecated)]
+    fn dialogs() -> Vec<gtk4::MessageDialog> {
+        gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk4::MessageDialog>().ok())
+            .filter(|dialog| dialog.is_visible())
+            .collect()
+    }
+
+    /// R20D-02: an untouched conflict takes one click. A file merged by hand
+    /// is replaced only after a question, and its text is kept.
+    #[allow(deprecated)]
+    fn accept_theirs_asks_before_it_replaces_a_hand_merge(state: &Rc<RefCell<AppState>>, root: &Path) {
+        let project = root.join("merge");
+        let main = project.join("main.tex");
+        let text = |side: &str| format!("Intro {side}.\n\nCommon.\n\nCommon.\n\nCommon.\n\nEnd {side}.\n");
+        repository(&project);
+        git(&project, &["config", "merge.conflictStyle", "diff3"]);
+        for (branch, side) in [("theirs", "theirs"), ("main", "ours")] {
+            git(&project, &["switch", "-q", "-C", branch, "main"]);
+            std::fs::write(&main, text(side)).unwrap();
+            git(&project, &["commit", "-qam", side]);
+        }
+        let window: gtk4::Widget = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone().upcast());
+        let lang = state.borrow().language;
+        let (theirs, ours) = (tr(lang, "git.resolve_theirs"), tr(lang, "git.resolve_ours"));
+        let disk = || std::fs::read_to_string(&main).unwrap();
+        let shown = || {
+            let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        };
+        let status = || git(&project, &["status", "--porcelain", "main.tex"]);
+        let idle = || !state.borrow().model.git_busy && dialogs().is_empty();
+        let listed = |state: &Rc<RefCell<AppState>>| {
+            let unstaged = state.borrow().model.git_status.as_ref().map(|s| s.unstaged.clone()).unwrap_or_default();
+            unstaged.into_iter().find(|change| change.path == "main.tex" && change.kind == git_core::GitChangeKind::Conflicted)
+        };
+        // A new conflict in main.tex, with `edit` saved over it.
+        let conflict = |edit: Option<&str>| {
+            let _ = std::process::Command::new("git").args(["merge", "--abort"]).current_dir(&project).output();
+            git(&project, &["reset", "-q", "--hard", "main"]);
+            assert!(!std::process::Command::new("git").args(["merge", "theirs"]).current_dir(&project).output().unwrap().status.success());
+            if let Some(edit) = edit {
+                std::fs::write(&main, edit).unwrap();
+            }
+            open_git_panel(state, &project);
+            drive_until("the conflicted row", &|| listed(state).is_some() && button(&window, &theirs).is_some());
+            drive_until("the editor", &|| shown() == disk());
+        };
+        let ask = || {
+            button(&window, &theirs).unwrap().emit_clicked();
+            assert!(state.borrow().model.git_busy);
+            drive_until("the question", &|| !dialogs().is_empty());
+            assert!(!state.borrow().model.git_busy, "the pane stays usable");
+            dialogs().remove(0)
+        };
+        let kept_folder = crate::buffer_recovery::recovery_base().with_file_name("Replaced");
+
+        conflict(None);
+        button(&window, &theirs).unwrap().emit_clicked();
+        drive_until("theirs in one click", &|| {
+            assert!(dialogs().is_empty(), "an untouched conflict is not asked about");
+            !state.borrow().model.git_busy
+        });
+        assert_eq!((disk(), status()), (text("theirs"), "M  main.tex\n".into()));
+        assert!(!kept_folder.exists());
+
+        let copies = || -> Vec<PathBuf> {
+            let Ok(folders) = std::fs::read_dir(&kept_folder) else { return Vec::new() };
+            folders.map(|folder| folder.unwrap().path().join("main.tex")).collect()
+        };
+        // A saved note on a marker line is a hand merge as well.
+        conflict(None);
+        let marked = |marker: &str| {
+            let git_wrote = disk();
+            let line = git_wrote.lines().find(|line| line.starts_with(marker)).unwrap();
+            git_wrote.replacen(line, &format!("{line} % merged by hand, keep Eq. 7"), 1)
+        };
+        for hand in [marked("<<<<<<<"), marked("|||||||"), marked(">>>>>>>"), text("merged by hand")] {
+            let _ = std::fs::remove_dir_all(&kept_folder);
+            conflict(Some(&hand));
+            let dialog = ask();
+            assert_eq!(dialog.text().as_deref(), Some(tr1(lang, "git.resolve_confirm", "main.tex").as_str()));
+            assert!(button(dialog.upcast_ref(), &theirs).unwrap().has_css_class("destructive-action"));
+            assert!(button(dialog.upcast_ref(), &ours).is_none());
+            dialog.response(gtk4::ResponseType::Cancel);
+            drive_until("Cancel", &idle);
+            ask().close();
+            drive_until("the closed question", &idle);
+            assert_eq!((disk(), shown(), status()), (hand.clone(), hand.clone(), "UU main.tex\n".into()));
+            assert!(!kept_folder.exists());
+
+            // The file changes while the question is up.
+            let dialog = ask();
+            let newer = hand.replace("by hand", "by hand twice");
+            std::fs::write(&main, &newer).unwrap();
+            dialog.response(gtk4::ResponseType::Accept);
+            drive_until("the refusal", &|| idle() && state.borrow().model.git_error.is_some());
+            assert_eq!((disk(), status()), (newer.clone(), "UU main.tex\n".into()));
+
+            // No copy, no change.
+            std::fs::write(&kept_folder, "").unwrap();
+            conflict(Some(&newer));
+            ask().response(gtk4::ResponseType::Accept);
+            drive_until("the failed copy", &|| idle() && state.borrow().model.git_error.is_some());
+            assert!(state.borrow().model.git_error.as_ref().unwrap().starts_with(tr1(lang, "git.resolve_copy_failed", "").as_str()));
+            assert_eq!((disk(), status()), (newer.clone(), "UU main.tex\n".into()));
+            std::fs::remove_file(&kept_folder).unwrap();
+
+            LAST_TOAST.take();
+            ask().response(gtk4::ResponseType::Accept);
+            drive_until("theirs", &|| idle() && disk() == text("theirs"));
+            assert_eq!(state.borrow().model.git_error, None);
+            assert_eq!((shown(), status()), (text("theirs"), "M  main.tex\n".into()));
+            let copy = copies().remove(0);
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), newer);
+            assert_eq!(LAST_TOAST.take(), tr1(lang, "git.resolve_copy_kept", &copy.display().to_string()));
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept_folder).unwrap().permissions()) & 0o777, 0o700);
+            let left = document_session_core::Orphans::find(&crate::buffer_recovery::recovery_base(), None);
+            assert!(left.buffers.is_empty(), "the copy is not a crash draft");
+        }
+
+        let hand = text("merged by hand");
+        // The other side deleted the file; a second copy gets its own place.
+        git(&project, &["reset", "-q", "--hard"]);
+        git(&project, &["switch", "-q", "-c", "deletes"]);
+        git(&project, &["rm", "-q", "main.tex"]);
+        git(&project, &["commit", "-qm", "deletes"]);
+        git(&project, &["switch", "-q", "main"]);
+        std::fs::write(&main, text("later")).unwrap();
+        git(&project, &["commit", "-qam", "later"]);
+        assert!(!std::process::Command::new("git").args(["merge", "deletes"]).current_dir(&project).output().unwrap().status.success());
+        std::fs::write(&main, "rescued\n").unwrap();
+        open_git_panel(state, &project);
+        drive_until("the conflicted row", &|| listed(state).is_some() && button(&window, &theirs).is_some());
+        ask().response(gtk4::ResponseType::Accept);
+        drive_until("the deletion", &|| idle() && !main.exists());
+        assert_eq!(copies().len(), 2);
+        assert!(copies().iter().any(|copy| std::fs::read_to_string(copy).unwrap() == "rescued\n"));
+
+        // Another project opens while the question is up.
+        conflict(Some(&hand));
+        let dialog = ask();
+        open_git_panel(state, &root.join("stashes"));
+        drive_until("the other project", &|| state.borrow().model.git_status.as_ref().is_some_and(|s| s.root.ends_with("stashes")));
+        dialog.response(gtk4::ResponseType::Accept);
+        drive_until("the late answer", &idle);
+        assert_eq!((disk(), status()), (hand, "UU main.tex\n".into()));
+        assert_eq!(state.borrow().model.git_error, None);
     }
 }
 
@@ -22598,6 +23039,8 @@ mod fold_multi_cursor_tests {
         a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
         a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
+        a_rename_shows_what_another_program_wrote_just_before_it();
+        a_rename_does_not_take_the_apps_own_save_for_an_outside_change();
         an_open_document_follows_a_name_a_pull_changed();
         a_jump_from_another_tab_shows_the_line_the_caret_is_on();
         folding_switched_off_shows_the_folds_of_other_tabs();
@@ -22744,6 +23187,101 @@ mod fold_multi_cursor_tests {
         state.borrow_mut().model.rescan_project();
         show("third.tex");
         drive_until("the closed document's buffer is freed", || kept.upgrade().is_none());
+        close(state, root);
+    }
+
+    fn session(state: &Rc<RefCell<AppState>>, name: &str) -> (String, DocumentSaveState) {
+        let state = state.borrow();
+        let session = state.model.registered_sessions.iter().find(|s| s.path().raw_value() == name).unwrap();
+        let snapshot = session.snapshot();
+        (snapshot.text.to_string(), snapshot.save_state)
+    }
+
+    /// R20D-18: the rename dropped the change that waited for the watcher.
+    fn a_rename_shows_what_another_program_wrote_just_before_it() {
+        let (state, root) = open("RenameOutside", "main\n");
+        std::fs::create_dir(root.join("parts")).unwrap();
+        for name in ["a.tex", "b.tex", "c.tex"] {
+            std::fs::write(root.join("parts").join(name), "saved\n").unwrap();
+        }
+        state.borrow_mut().model.rescan_project();
+        let rename = |old: &str, new: &str| state.borrow_mut().workspace_rename_entry(old, new, false);
+        let outside = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+
+        outside("main.tex", "outside\n");
+        rename("main.tex", "paper.tex").unwrap();
+        assert_eq!(text(editor(&state).buffer()), "outside\n");
+        assert_eq!(session(&state, "paper.tex"), ("outside\n".into(), DocumentSaveState::Clean));
+
+        // A failed rename has stopped the watchers too.
+        outside("paper.tex", "outside again\n");
+        assert!(rename("paper.tex", "parts").is_err());
+        assert_eq!(text(editor(&state).buffer()), "outside again\n");
+
+        // A folder with tabs in it: a clean one, one with unsaved text, and
+        // the one beside the editor.
+        activate(&state, &root, "parts/a.tex");
+        activate(&state, &root, "parts/c.tex");
+        state.borrow_mut().toggle_split_editor();
+        activate(&state, &root, "parts/b.tex");
+        editor(&state).buffer().insert_interactive_at_cursor("typed ", true);
+        drain();
+        for name in ["parts/a.tex", "parts/b.tex", "parts/c.tex"] {
+            outside(name, "outside\n");
+        }
+        rename("parts", "chapters").unwrap();
+        for name in ["chapters/a.tex", "chapters/c.tex"] {
+            assert_eq!(session(&state, name), ("outside\n".into(), DocumentSaveState::Clean), "{name}");
+        }
+        let typed = text(editor(&state).buffer());
+        assert!(typed.contains("typed "));
+        assert_eq!(session(&state, "chapters/b.tex"), (typed, DocumentSaveState::Conflicted), "unsaved text is kept");
+        let beside = UI.with(|ui| ui.split_view.borrow().clone().unwrap().buffer());
+        assert_eq!(beside.text(&beside.start_iter(), &beside.end_iter(), true), "outside\n");
+        close(state, root);
+    }
+
+    /// The rename waits for a save under way: it is not an outside change
+    /// under the new name, and the old name stays gone.
+    fn a_rename_does_not_take_the_apps_own_save_for_an_outside_change() {
+        use remote_core::{MirrorWriteGate, MirrorWrites};
+        let (state, root) = open("RenameOwnSave", "saved\n");
+        let buffer = editor(&state).buffer().clone();
+        buffer.insert_interactive_at_cursor("one ", true);
+        drain();
+        // Holds the save back until well after the rename was asked for.
+        MirrorWrites::shared().begin_sync_commit();
+        let release = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            MirrorWrites::shared().end_sync_commit();
+        });
+        state.borrow_mut().save_action();
+        state.borrow_mut().workspace_rename_entry("main.tex", "paper.tex", false).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("paper.tex")).unwrap(), text(&buffer));
+        assert_eq!(session(&state, "paper.tex"), (text(&buffer), DocumentSaveState::Clean));
+
+        // Typed and saved again and again, with more typed before the rename.
+        let mut name = "paper.tex".to_string();
+        for round in 0..6 {
+            buffer.insert_interactive_at_cursor("two ", true);
+            drain();
+            state.borrow_mut().save_action();
+            buffer.insert_interactive_at_cursor("three ", true);
+            std::thread::sleep(Duration::from_millis(round));
+            let next = format!("round{round}.tex");
+            state.borrow_mut().workspace_rename_entry(&name, &next, false).unwrap();
+            drain();
+            let (kept, save_state) = session(&state, &next);
+            assert_eq!(kept, text(&buffer), "round {round}");
+            assert_ne!(save_state, DocumentSaveState::Conflicted, "round {round}");
+            assert!(!root.join(&name).exists(), "round {round}: the save wrote the old name again");
+            name = next;
+        }
+        while buffer.can_undo() {
+            buffer.undo();
+        }
+        assert_eq!(text(&buffer), "saved\n");
         close(state, root);
     }
 

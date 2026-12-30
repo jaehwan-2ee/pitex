@@ -2,10 +2,10 @@
 //! comment stripping, optional `latexpand` flattening, bundle entry assembly,
 //! and deflate+CRC32 zip writer (Linux + Windows).
 
-use crate::model::{standardize, SubmissionInputs, TeXProjectResolver};
+use crate::model::{source_text, standardize, SubmissionInputs, TeXProjectResolver};
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +21,16 @@ pub struct ExportReport {
     /// The message that a build would tell which files the names built from
     /// macros in `missing_figures` read, when one can.
     pub build_first: Option<&'static str>,
+    /// Text TeX never reads (`without_unread_text`) was left out.
+    pub removed_text: bool,
+    /// The members that still hold such text.
+    pub kept_text: Vec<String>,
+    /// The comments left in `.tex` members, and those members: a `%` may be
+    /// printed there, or the file is not UTF-8.
+    pub kept_comments: usize,
+    pub commented_files: Vec<String>,
+    /// Inputs the project does not have and the last build did not ask for.
+    pub unread_inputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +45,7 @@ pub enum ExportError {
 /// the line still joins the next. Magic `% !TeX` lines at the top stay.
 /// Printed text (`language_core::TexCommentScan`) is never cut.
 pub fn strip_comments(source: &str) -> String {
-    if has_unclassifiable_comment_syntax(source) {
+    if unclassifiable_comment_syntax(source).is_some() {
         return source.to_string();
     }
     strip_comments_with_declarations(source, &[])
@@ -55,13 +65,14 @@ const PRINTED_PERCENT: &str = concat!(
 
 /// TeX integer forms after `\catcode` (decimal, octal `'`, hex `"`, backtick
 /// character constant, optional leading `+` signs, or a macro argument).
-/// Conservatively returns `true` when the argument may evaluate to 37 (`%`).
-fn may_change_percent_catcode(text: &str, raw: &str) -> bool {
+/// Conservatively returns the first one whose argument may evaluate to 37 (`%`).
+fn may_change_percent_catcode(text: &str, raw: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let raw_bytes = raw.as_bytes();
     let mut i = 0;
     while let Some(rel) = text[i..].find("\\catcode") {
-        let cmd_end = i + rel + "\\catcode".len();
+        let command = i + rel;
+        let cmd_end = command + "\\catcode".len();
         i = cmd_end;
         if bytes
             .get(cmd_end)
@@ -81,7 +92,7 @@ fn may_change_percent_catcode(text: &str, raw: &str) -> bool {
             }
         }
         let Some(&first) = bytes.get(p) else {
-            return true;
+            return Some(command);
         };
         let continues_number = |end: usize| {
             bytes.get(end).is_some_and(|b| matches!(b, b'\\' | b'%'))
@@ -135,33 +146,33 @@ fn may_change_percent_catcode(text: &str, raw: &str) -> bool {
             _ => true,
         };
         if may_be_percent {
-            return true;
+            return Some(command);
         }
     }
-    false
+    None
 }
 
-/// Whether `source` has a `PRINTED_PERCENT` command outside inert spans, so
-/// that a `%` after it cannot be safely classified as a comment.
-fn has_unclassifiable_comment_syntax(source: &str) -> bool {
+/// The first `PRINTED_PERCENT` command of `source` outside inert spans: a `%`
+/// after it cannot be safely classified as a comment.
+fn unclassifiable_comment_syntax(source: &str) -> Option<usize> {
     let pattern = regex::Regex::new(PRINTED_PERCENT).unwrap();
     // Most sources name none of these at all.
     if !pattern.is_match(source) && !source.contains("\\catcode") {
-        return false;
+        return None;
     }
     let active = language_core::blank_inert(source);
-    pattern.is_match(&active) || may_change_percent_catcode(&active, source)
+    pattern.find(&active).map(|m| m.start()).into_iter().chain(may_change_percent_catcode(&active, source)).min()
 }
 
-/// Whether some source in `layout` may print a `%` this code would take for a
-/// comment, in its own text or in another file's. Then only TeX can tell which
-/// `%` starts a comment, and every source must ship as written. A copy of a
-/// style TeX's own tree has says nothing about the paper: the styles of that
-/// tree change catcodes for their own use, as the `.bbl` of a REVTeX paper and
-/// each label of a Matplotlib `.pgf` figure do.
+/// The sources in `layout` that may print a `%` this code would take for a
+/// comment, in their own text or in another file's. Then only TeX can tell which
+/// `%` starts a comment, and every source that may run after them must ship as
+/// written. A copy of a style TeX's own tree has says nothing about the paper:
+/// the styles of that tree change catcodes for their own use, as the `.bbl` of a
+/// REVTeX paper and each label of a Matplotlib `.pgf` figure do.
 /// shortcut: a personal style also installed under TEXMFHOME counts as TeX's.
-fn may_print_percent(layout: &Layout, path_env: &str) -> bool {
-    layout.members.iter().any(|(name, target)| {
+fn may_print_percent<'a>(layout: &'a Layout, path_env: &str) -> Vec<&'a str> {
+    let prints = |(name, target): &&(String, PathBuf)| {
         let rel = Path::new(name);
         if layout.listings.contains(name)
             || has_extension(rel, &["bib", "bst", "pgf", "pdf_tex"])
@@ -170,12 +181,13 @@ fn may_print_percent(layout: &Layout, path_env: &str) -> bool {
         {
             return false;
         }
-        read_file(target).is_ok_and(|bytes| has_unclassifiable_comment_syntax(&String::from_utf8_lossy(&bytes)))
+        read_file(target).is_ok_and(|bytes| unclassifiable_comment_syntax(&String::from_utf8_lossy(&bytes)).is_some())
             && !(has_extension(rel, &["sty", "cls"])
                 && rel.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
                     kpsewhich_finds(&std::env::temp_dir(), name, path_env) == Some(true)
                 }))
-    })
+    };
+    layout.members.iter().filter(prints).map(|(name, _)| name.as_str()).collect()
 }
 
 /// `strip_comments` for a source of a paper that prints no other `%`
@@ -221,6 +233,21 @@ fn strip_comments_with_declarations(source: &str, decl_lines: &[String]) -> Stri
     out
 }
 
+/// The comments of `text` that say something, as `strip_comments` finds them.
+fn comment_count(text: &str, decl_lines: &[String]) -> usize {
+    let mut scan = language_core::TexCommentScan::default();
+    for decl in decl_lines {
+        let _ = scan.comment_start(decl);
+    }
+    tex_domain::line_end::lines_with_breaks(text)
+        .map(|(start, content_end, _)| &text[start..content_end])
+        .filter(|line| {
+            scan.comment_start(line)
+                .is_some_and(|at| !line[at..].trim_matches(['%', ' ', '\t']).is_empty() && !is_magic_comment(line))
+        })
+        .count()
+}
+
 /// Collects lines declaring custom verbatim environments across `.tex`, `.sty`,
 /// and `.cls` members of `layout` so comment stripping and inert-span checks in
 /// included files recognize environments declared in the preamble or local styles.
@@ -243,8 +270,7 @@ fn collect_verbatim_declarations(layout: &Layout) -> Vec<String> {
             continue;
         }
         let Ok(bytes) = read_file(target) else { continue };
-        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
-        for line in text.lines() {
+        for line in source_text(bytes).lines() {
             if DECL_CMDS.iter().any(|cmd| line.contains(cmd)) {
                 decls.push(line.to_string());
             }
@@ -1300,8 +1326,16 @@ pub struct Layout {
     /// A `%` may be printed text (`may_print_percent`): no comment is
     /// stripped, and every source ships as written.
     as_written: bool,
+    /// Only `main` itself makes it so: what it holds before that place is
+    /// read with `%` as a comment.
+    main_changes_percent: bool,
     /// Figures that resolve outside the project, which the bundle leaves out.
     pub external_figures: Vec<String>,
+    /// The folder the member names start from.
+    base: PathBuf,
+    /// Folders of the project that a name passes through and leaves again
+    /// (`runs/a/../x.dat`): the system needs them to follow it.
+    folders: Vec<String>,
 }
 
 /// Lays out `inputs` for `main` in `root`. A file keeps the name the build
@@ -1391,8 +1425,35 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
         listings,
         unflattened,
         as_written: false,
+        main_changes_percent: false,
         external_figures,
+        base,
+        folders: Vec::new(),
     })
+}
+
+/// The folders that `name`, read in `directory`, enters and leaves by `..`.
+fn folders_passed(directory: &Path, name: &str) -> Vec<PathBuf> {
+    let mut at = directory.to_path_buf();
+    let mut entered = 0usize;
+    let mut passed = Vec::new();
+    for part in Path::new(name).components() {
+        match part {
+            std::path::Component::ParentDir => {
+                if entered > 0 {
+                    passed.push(at.clone());
+                    entered -= 1;
+                }
+                at.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => {
+                at.push(part);
+                entered += 1;
+            }
+        }
+    }
+    passed
 }
 
 /// Blank comments, inline literals and verbatim environments (including
@@ -1531,6 +1592,8 @@ fn redefines_bibliography(layout: &Layout, decl_lines: &[String], path_env: &str
 struct StaticTexInclude {
     target: String,
     is_input: bool,
+    /// The offset after a braced argument; TeX eats the space after a plain one.
+    braced_end: Option<usize>,
     in_body: bool,
     in_frame: bool,
     brace_depth: usize,
@@ -1839,9 +1902,11 @@ fn scan_static_tex_includes(
                 let is_input = cmd == "input";
                 let mut target = None;
                 let mut after = end;
+                let mut braced_end = None;
                 if let Some((arg, next)) = read_braced(p) {
                     target = Some(arg);
                     after = next;
+                    braced_end = Some(next);
                 } else if is_input {
                     while p < n && matches!(bytes[p], b' ' | b'\t') {
                         p += 1;
@@ -1859,6 +1924,7 @@ fn scan_static_tex_includes(
                     includes.push(StaticTexInclude {
                         target,
                         is_input,
+                        braced_end,
                         in_body,
                         in_frame: frame_depth > 0,
                         brace_depth,
@@ -2162,29 +2228,36 @@ fn ends_with_join_hazard_recursive<'a>(
     false
 }
 
-/// Blanks `\iffalse ... \fi` inactive branches (preserving line breaks and byte
-/// offsets) so export-time scanners never read dead conditional branches.
-fn blank_inactive_branches(text: &str) -> String {
+/// The inactive branches of `text` (`\iffalse ... \fi`), which export-time
+/// scanners never read, as byte ranges.
+fn inactive_ranges(text: &str) -> Vec<(usize, usize)> {
     let Ok(parsed) = language_core::LanguageFileSnapshot::parse_structure(
         "submission.tex",
         0,
         text,
         language_core::TeXDialect::Latex,
     ) else {
-        return text.to_string();
+        return Vec::new();
     };
-    if parsed.inactive_branches.is_empty() {
-        return text.to_string();
-    }
+    parsed
+        .inactive_branches
+        .iter()
+        .map(|range| {
+            let start = (range.utf8_offset.max(0) as usize).min(text.len());
+            let end = (range.end_utf8_offset().max(0) as usize).min(text.len());
+            (start, end)
+        })
+        .filter(|(start, end)| start < end)
+        .collect()
+}
+
+/// Blanks `ranges` of `text`, preserving line breaks and byte offsets.
+fn blank_ranges(text: &str, ranges: &[(usize, usize)]) -> String {
     let mut bytes = text.as_bytes().to_vec();
-    for range in &parsed.inactive_branches {
-        let start = (range.utf8_offset.max(0) as usize).min(bytes.len());
-        let end = (range.end_utf8_offset().max(0) as usize).min(bytes.len());
-        if start < end {
-            for b in &mut bytes[start..end] {
-                if !matches!(*b, b'\n' | b'\r') {
-                    *b = b' ';
-                }
+    for &(start, end) in ranges {
+        for b in &mut bytes[start..end] {
+            if !matches!(*b, b'\n' | b'\r') {
+                *b = b' ';
             }
         }
     }
@@ -2194,8 +2267,9 @@ fn blank_inactive_branches(text: &str) -> String {
 
 /// Byte offset where TeX stops reading `cleaned` (already blanked for inactive
 /// branches, comments, and verbatim): top-level `\endinput` (end of line) or,
-/// for `is_main`, the `\end{document}` ending the paper.
-fn active_export_cutoff(cleaned: &str, is_main: bool) -> usize {
+/// for `is_main`, the `\end{document}` ending the paper, with whether the
+/// paper surely ends at that one.
+fn active_export_cutoff(cleaned: &str, is_main: bool) -> (usize, bool) {
     let bytes = cleaned.as_bytes();
     let n = bytes.len();
     let is_word = |b: u8| b.is_ascii_alphabetic() || b == b'@';
@@ -2289,7 +2363,7 @@ fn active_export_cutoff(cleaned: &str, is_main: bool) -> usize {
                 while line_end < n && !matches!(bytes[line_end], b'\n' | b'\r') {
                     line_end += 1;
                 }
-                return doc_end.map_or(line_end, |d| d.min(line_end));
+                return (doc_end.map_or(line_end, |d| d.min(line_end)), false);
             }
             "begin" if brace_depth == 0 => {
                 if let Some((env, next)) = skip_env(end) {
@@ -2310,7 +2384,7 @@ fn active_export_cutoff(cleaned: &str, is_main: bool) -> usize {
                         doc_end = Some(next);
                         let rest = cleaned[next..].split(['\n', '\r']).next().unwrap_or("");
                         if conditionals == 0 && open == ["document"] && rest.trim().is_empty() {
-                            return next;
+                            return (next, true);
                         }
                     }
                     if conditionals == 0 && open != ["document"] && open.last() == Some(&env) {
@@ -2358,21 +2432,199 @@ fn active_export_cutoff(cleaned: &str, is_main: bool) -> usize {
             _ => i = end,
         }
     }
-    if is_main {
-        doc_end.unwrap_or(n)
-    } else {
-        n
-    }
+    (doc_end.filter(|_| is_main).unwrap_or(n), false)
 }
 
 /// Returns the active (executable) portion of `text`: `\iffalse ... \fi`
 /// branches, comments, and verbatim environments blanked, and everything after
 /// `\end{document}` (on `main`) or top-level `\endinput` truncated.
 fn active_export_source(text: &str, is_main: bool, decl_lines: &[String]) -> String {
-    let after_inactive = blank_inactive_branches(text);
+    let after_inactive = blank_ranges(text, &inactive_ranges(text));
     let cleaned = blank_inert_with_declarations(&after_inactive, decl_lines);
-    let cutoff = active_export_cutoff(&cleaned, is_main);
+    let (cutoff, _) = active_export_cutoff(&cleaned, is_main);
     cleaned[..cutoff].to_string()
+}
+
+/// The control words of `text`, with `@` as a letter, outside its comments.
+fn control_words(text: &str) -> Vec<(usize, &str)> {
+    let words = regex::Regex::new(r"%[^\r\n]*|\\(?:([A-Za-z@]+)|(?s:.))").unwrap();
+    words
+        .captures_iter(text)
+        .filter_map(|found| Some((found.get(0)?.start(), found.get(1)?.as_str())))
+        .collect()
+}
+
+/// Whether `word` is a conditional: one of TeX's own, or one `before` declares.
+fn is_conditional(word: &str, before: &[(usize, &str)]) -> bool {
+    const CONDITIONALS: &[&str] = &[
+        "if", "ifcat", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode", "ifinner", "ifvoid", "ifhbox",
+        "ifvbox", "ifx", "ifeof", "iftrue", "iffalse", "ifcase", "ifdefined", "ifcsname", "iffontchar",
+    ];
+    CONDITIONALS.contains(&word)
+        || word.starts_with("if") && before.windows(2).any(|pair| pair[0].1 == "newif" && pair[1].1 == word)
+}
+
+/// The parts of `text`, `cleaned` by `blank_inert_with_declarations`, that may print their text as
+/// written in a way no scan here knows: in an environment that is not surely an
+/// ordinary one, or by the paper's own name for `\verb`.
+fn may_print_as_written(text: &str, cleaned: &str) -> Vec<std::ops::Range<usize>> {
+    const ORDINARY: &[&str] = &[
+        "document", "abstract", "titlepage", "appendix", "keywords", "IEEEkeywords", "acknowledgments", "acknowledgements",
+        "widetext", "figure", "figure*", "wrapfigure", "subfigure", "sidewaysfigure", "table", "table*", "sidewaystable",
+        "threeparttable", "tablenotes", "center", "flushleft", "flushright", "quote", "quotation", "minipage",
+        "adjustwidth", "itemize", "enumerate", "description", "tabular", "tabular*", "tabularx", "longtable", "array",
+        "equation", "equation*", "align", "align*", "gather", "gather*", "multline", "multline*", "eqnarray", "eqnarray*",
+        "subequations", "split", "aligned", "cases", "matrix", "pmatrix", "bmatrix", "theorem", "lemma", "proof",
+        "corollary", "proposition", "definition", "remark", "example", "thebibliography", "frame", "block", "column",
+        "columns", "tikzpicture", "scope", "axis",
+    ];
+    let own_verb = regex::Regex::new(
+        r"\\(?:[A-Za-z]*[vV]erb|lstinline|mintinline)\*?\s*(?:\[[^\]]*\]\s*)?\}|\\let\s*\\[A-Za-z@]+\s*=?\s*\\(?:[A-Za-z]*[vV]erb|lstinline)\b",
+    )
+    .unwrap();
+    if let Some(found) = own_verb.find(text) {
+        return vec![found.start()..cleaned.len()];
+    }
+    let theorem = regex::Regex::new(r"\\newtheorem\*?\s*\{([^{}]*)\}").unwrap();
+    let theorems: HashSet<&str> = theorem.captures_iter(cleaned).filter_map(|found| Some(found.get(1)?.as_str())).collect();
+    let environment = regex::Regex::new(r"\\(begin|end)\s*\{([^{}]*)\}").unwrap();
+    let mut ranges = Vec::new();
+    let mut open: Option<(&str, usize)> = None;
+    for found in environment.captures_iter(cleaned) {
+        let (at, name) = (found.get(0).map_or(0, |all| all.start()), found.get(2).map_or("", |name| name.as_str()));
+        match open {
+            Some((unknown, start)) if unknown == name && &found[1] == "end" => {
+                ranges.push(start..at);
+                open = None;
+            }
+            None if &found[1] == "begin"
+                && !ORDINARY.contains(&name)
+                && !theorems.contains(name)
+                && !language_core::VERBATIM_ENVIRONMENTS.contains(&name) =>
+            {
+                open = Some((name, at));
+            }
+            _ => {}
+        }
+    }
+    ranges.extend(open.map(|(_, start)| start..cleaned.len()));
+    ranges
+}
+
+/// Whether TeX, skipping from the end of an `\iffalse` at `start` of `text`,
+/// surely stops at `end`, and a macro argument around it holds the same braces
+/// without that part. While it skips, TeX counts each of the control `words`
+/// that is a conditional.
+fn surely_skipped(text: &str, words: &[(usize, &str)], braces: &regex::Regex, start: usize, end: usize) -> bool {
+    let (before, rest) = words.split_at(words.partition_point(|&(at, _)| at < start));
+    if before.len() > 1 && matches!(before[before.len() - 2].1, "expandafter" | "unless")
+        || before.windows(2).any(|pair| matches!(pair[0].1, "let" | "def" | "newif") && pair[1].1 == "iffalse")
+    {
+        return false;
+    }
+    let mut open = 0usize;
+    for &(_, word) in rest.iter().take_while(|&&(at, _)| at < end) {
+        if word == "fi" {
+            let Some(rest) = open.checked_sub(1) else { return false };
+            open = rest;
+        } else if is_conditional(word, before) {
+            open += 1;
+        } else if word.starts_with("if") && !matches!(word, "iff" | "ifthenelse") {
+            return false;
+        }
+    }
+    let mut depth = 0i32;
+    for found in braces.captures_iter(&text[start..end]) {
+        depth += found.get(1).map_or(0, |brace| if brace.as_str() == "{" { 1 } else { -1 });
+        if depth < 0 {
+            return false;
+        }
+    }
+    open == 0 && depth == 0
+}
+
+/// Whether TeX may read past the `\end{document}` that ends at `end` in the
+/// blanked `cleaned`: a `\fi` left over closes a conditional around it, a macro
+/// takes all up to a word that comes later, or the paper changes what it does.
+fn may_read_on(cleaned: &str, end: usize) -> bool {
+    let words = control_words(cleaned);
+    if words.iter().any(|(_, word)| *word == "enddocument") {
+        return true;
+    }
+    let after = words.iter().position(|&(at, _)| at >= end).unwrap_or(words.len());
+    let mut open = 0i32;
+    for (i, &(_, word)) in words.iter().enumerate().skip(after) {
+        let named = matches!(words[i - 1].1, "newif" | "let" | "string");
+        open += i32::from(is_conditional(word, &words[..i]) && !named) - i32::from(word == "fi");
+        if open < 0 {
+            return true;
+        }
+    }
+    let delimited = regex::Regex::new(r"\\[gex]?def\s*\\[A-Za-z@]+[^{}\r\n]*#\d\s*\\([A-Za-z@]+)").unwrap();
+    let found = delimited.captures_iter(&cleaned[..end]).any(|found| words[after..].iter().any(|(_, word)| *word == &found[1]));
+    found
+}
+
+/// `text`, a `.tex` member, without what TeX never reads: what lies between
+/// `\iffalse` and its `\else` or `\fi`, and in `main` what follows the
+/// `\end{document}` line. Where that is not certain the text stays; the second
+/// value tells whether some did.
+fn without_unread_text(text: &str, is_main: bool, decl_lines: &[String]) -> (String, bool) {
+    const IFFALSE: &str = "\\iffalse";
+    let clean = |text: &str, ranges: &[(usize, usize)]| {
+        blank_inert_with_declarations(&blank_ranges(text, ranges), decl_lines)
+    };
+    let mut skipped = inactive_ranges(text);
+    let mut cleaned = clean(text, &skipped);
+    // One in a verbatim environment that another file declares is printed.
+    while let Some(printed) =
+        skipped.iter().position(|&(start, _)| text.as_bytes().get(start - 1) != cleaned.as_bytes().get(start - 1))
+    {
+        skipped.remove(printed);
+        cleaned = clean(text, &skipped);
+    }
+    // An `\iffalse` in a macro's definition, or one without an end. `\let\ifdraft\iffalse` only names it.
+    let words = control_words(&cleaned);
+    let mut kept = words.iter().enumerate().any(|(i, &(at, word))| {
+        let after = at + IFFALSE.len();
+        word == "iffalse"
+            && !skipped.iter().any(|&(start, _)| start == after)
+            && !["\\fi", "\\else"].iter().any(|end| cleaned[after..].trim_start().starts_with(end))
+            && !words[i.saturating_sub(2)..i].iter().any(|(_, word)| matches!(*word, "let" | "endcsname" | "string" | "ifx"))
+            && words[i..].iter().any(|(_, word)| *word == "fi")
+    });
+    let all_words = control_words(text);
+    let printed = may_print_as_written(text, &cleaned);
+    let braces = regex::Regex::new(r"%[^\r\n]*|\\(?s:.)|([{}])").unwrap();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (start, end) in skipped {
+        if text[start..end].trim().is_empty() {
+            continue;
+        }
+        if text[..start].ends_with(IFFALSE)
+            && !printed.iter().any(|part| part.contains(&start))
+            && surely_skipped(text, &all_words, &braces, start, end)
+        {
+            out.push_str(&text[from..start]);
+            from = end;
+        } else {
+            kept = true;
+        }
+    }
+    out.push_str(&text[from..]);
+
+    let cleaned = clean(&out, &inactive_ranges(&out));
+    let (end, certain) = active_export_cutoff(&cleaned, true);
+    if !strip_comments_with_declarations(&out[end..], decl_lines).trim().is_empty() {
+        if is_main && certain && !may_read_on(&cleaned, end) {
+            out.truncate(end);
+            out.push('\n');
+        } else {
+            kept = true;
+        }
+    }
+    (out, kept)
 }
 
 /// Parses `fontspec` font-loading commands and `\defaultfontfeatures` in
@@ -2814,8 +3066,12 @@ pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<St
         if other_bbls.contains(&rel.with_extension("")) {
             return None;
         }
-        let bytes = read_file(target).ok()?;
-        let text = std::str::from_utf8(&bytes).ok()?;
+        let (text, _) = without_unread_text(
+            &String::from_utf8(read_file(target).ok()?).ok()?,
+            *name == layout.main_name,
+            &decl_lines,
+        );
+        let text = text.as_str();
         if !includes_stay_within_base(text, main_rel_dir, rel.parent().unwrap_or(Path::new(""))) {
             return None;
         }
@@ -2831,7 +3087,7 @@ pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<St
         if loads_biblatex(text) {
             uses_biblatex = true;
         }
-        staged_tex.push((name, bytes));
+        staged_tex.push((name, text.as_bytes().to_vec()));
     }
 
     // Check R19M-01 (`\endinput`), R19M-02 (non-main `\documentclass`/`\begin{document}`),
@@ -2981,6 +3237,21 @@ pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<St
         if *name != layout.main_name && !matches!(bytes.last(), Some(b'\n' | b'\r')) {
             bytes.push(b'\n');
         }
+        // latexpand writes the space TeX reads after `\input{x}` at the start of
+        // a line, where TeX skips it: `\detokenize{}` prints nothing and keeps it.
+        let text = std::str::from_utf8(bytes).ok()?;
+        let (includes, ..) = scan_static_tex_includes(text, *name == layout.main_name, &decl_lines);
+        let spaced: Vec<usize> = includes
+            .iter()
+            // One in a preamble's definition runs in the body.
+            .filter(|inc| inc.is_input && (inc.in_body || inc.brace_depth > 0))
+            .filter(|inc| resolve_staged_tex_name(&inc.target, main_rel_dir, &known_tex_names).is_some())
+            .filter_map(|inc| inc.braced_end)
+            .filter(|&end| matches!(bytes.get(end), None | Some(b' ' | b'\t' | b'\r' | b'\n')))
+            .collect();
+        for end in spaced.into_iter().rev() {
+            bytes.splice(end..end, *b"\\detokenize{}");
+        }
     }
 
     let main_name = main_rel.file_name()?.to_string_lossy().into_owned();
@@ -3063,12 +3334,15 @@ pub enum Member {
     /// A TeX file, shipped without its comments.
     Tex(PathBuf),
     File(PathBuf),
+    /// An empty folder; its name ends in `/`.
+    Folder,
 }
 
 impl Member {
     pub fn read(&self) -> std::io::Result<Vec<u8>> {
         match self {
             Member::Bytes(bytes) => Ok(bytes.clone()),
+            Member::Folder => Ok(Vec::new()),
             // A lossy decode would ship other bytes than the build reads.
             Member::Tex(path) => String::from_utf8(read_file(path)?)
                 .map(|text| strip_comments(&text).into_bytes())
@@ -3081,8 +3355,8 @@ impl Member {
 /// The archive members of `layout`: the comment-stripped flattened `main`
 /// in place of every `.tex` member when there is one, the other members,
 /// and `bbl` as `main`'s `.bbl`. A listing the build prints keeps its exact
-/// bytes, whatever its suffix, and so does every source when a `%` may be
-/// printed text. Fails when `main` has no entry.
+/// bytes, whatever its suffix, and so does a source that is not UTF-8, and
+/// every source when a `%` may be printed text. Fails when `main` has no entry.
 pub fn bundle_entries(
     layout: &Layout,
     flattened: Option<&str>,
@@ -3102,23 +3376,42 @@ pub fn bundle_entries(
             continue;
         }
         let is_main = name == &layout.main_name;
-        let member = if is_tex && (!decl_lines.is_empty() || !is_main) {
+        let member = if is_tex {
             let bytes = read_file(target)
                 .map_err(|e| ExportError::Failed(format!("{name}: {e}")))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| ExportError::Failed(format!("{name}: not UTF-8 text")))?;
-            let mut stripped = strip_comments_with_declarations(&text, &decl_lines);
-            // R19M-42: a comment-only included `.tex` file must not become 0 bytes (TeX reads 0 bytes as `\par`).
-            if !is_main && stripped.is_empty() && !text.is_empty() {
-                stripped = "%\n".to_string();
+            match String::from_utf8(bytes) {
+                Ok(text) => {
+                    let (shipped, _) = without_unread_text(&text, is_main, &decl_lines);
+                    let mut stripped = strip_comments_with_declarations(&shipped, &decl_lines);
+                    // R19M-42: a comment-only included `.tex` file must not become 0 bytes (TeX reads 0 bytes as `\par`).
+                    if !is_main && stripped.is_empty() && !text.is_empty() {
+                        stripped = "%\n".to_string();
+                    }
+                    if decl_lines.is_empty() && stripped != "%\n" && shipped == text {
+                        Member::Tex(target.clone())
+                    } else {
+                        Member::Bytes(stripped.into_bytes())
+                    }
+                }
+                // In another encoding a `%` byte may be part of a letter.
+                Err(_) => Member::File(target.clone()),
             }
-            if decl_lines.is_empty() && stripped != "%\n" {
-                Member::Tex(target.clone())
-            } else {
-                Member::Bytes(stripped.into_bytes())
+        } else if is_main && layout.main_changes_percent {
+            // The lines before the one that changes `%` lose their comments, up
+            // to text that may print one in a way no scan knows.
+            let text = read_file(target)
+                .map_err(|e| ExportError::Failed(format!("{name}: {e}")))
+                .map(String::from_utf8)?;
+            match text.ok().and_then(|text| Some((unclassifiable_comment_syntax(&text)?, text))) {
+                Some((at, text)) => {
+                    let printed = may_print_as_written(&text, &blank_inert_with_declarations(&text, &decl_lines));
+                    let at = printed.first().map_or(at, |part| at.min(part.start));
+                    let line = text[..at].rfind(['\n', '\r']).map_or(0, |at| at + 1);
+                    let stripped = strip_comments_with_declarations(&text[..line], &decl_lines);
+                    Member::Bytes((stripped + &text[line..]).into_bytes())
+                }
+                None => Member::File(target.clone()),
             }
-        } else if is_tex {
-            Member::Tex(target.clone())
         } else {
             Member::File(target.clone())
         };
@@ -3130,6 +3423,12 @@ pub fn bundle_entries(
             .to_string_lossy()
             .replace('\\', "/");
         map.insert(name, Member::Bytes(bbl.to_vec()));
+    }
+    for folder in &layout.folders {
+        let name = format!("{folder}/");
+        if !map.keys().any(|member| member.starts_with(&name)) {
+            map.insert(name, Member::Folder);
+        }
     }
     if !map.contains_key(&layout.main_name) {
         return Err(ExportError::Failed(format!(
@@ -3204,14 +3503,20 @@ pub fn write_zip(destination: &Path, entries: &[(String, Member)]) -> std::io::R
             crc.update(&data);
             let checksum = crc.sum();
 
-            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(&data)?;
-            drop(data);
-            let compressed = encoder.finish()?;
+            // An empty folder is stored: method 0, with the DOS directory attribute.
+            let is_folder = matches!(member, Member::Folder);
+            let compressed = if is_folder {
+                data
+            } else {
+                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(&data)?;
+                drop(data);
+                encoder.finish()?
+            };
             let comp_len = u32::try_from(compressed.len()).map_err(|_| overflow())?;
             let local_offset = u32::try_from(offset).map_err(|_| overflow())?;
             let flags: u16 = 0x0800; // UTF-8 filename encoding
-            let method: u16 = 8; // DEFLATE
+            let method: u16 = if is_folder { 0 } else { 8 }; // DEFLATE
 
             // Local file header
             let mut header: Vec<u8> = Vec::with_capacity(30 + name_bytes.len());
@@ -3247,7 +3552,7 @@ pub fn write_zip(destination: &Path, entries: &[(String, Member)]) -> std::io::R
             central.extend_from_slice(&0u16.to_le_bytes()); // comment len
             central.extend_from_slice(&0u16.to_le_bytes()); // disk start
             central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-            central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            central.extend_from_slice(&if is_folder { 0x10u32 } else { 0 }.to_le_bytes()); // external attrs
             central.extend_from_slice(&local_offset.to_le_bytes());
             central.extend_from_slice(name_bytes);
         }
@@ -3323,6 +3628,44 @@ struct RecorderInputs {
     /// A bibliography, index or glossary that build read and that is not here:
     /// an SSH live build does not fetch every output.
     absent: Vec<String>,
+    /// The names of all files that build read, without their folders.
+    read: HashSet<String>,
+    /// The log of that build, its line breaks removed, when it is newer than
+    /// every source and tells of an output and no error (`clean_log`).
+    log: Option<String>,
+    /// The folders its names pass through (`folders_passed`).
+    passed: Vec<PathBuf>,
+}
+
+impl RecorderInputs {
+    /// Whether the last build shows that these sources never ask for `name`, a
+    /// file that is not there. The recorder lists no file TeX failed to open;
+    /// the log names it, as an error or as `No file x.tex.` for an `\include`.
+    fn never_asked_for(&self, name: &str) -> bool {
+        let file = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+        !self.stale
+            && !self.orphaned
+            && !self.read.contains(&file)
+            && !self.read.contains(&format!("{file}.tex"))
+            && self
+                .log
+                .as_ref()
+                .is_some_and(|log| !log.contains(&format!("No file {name}")) && !log.contains(&format!("File `{name}")))
+    }
+}
+
+/// The text of `log` without line breaks, which TeX puts inside names too, if
+/// that run wrote its output without an error. An error starts with `!`, or
+/// with `file:line: ` under `-file-line-error`, which a line break may split.
+fn clean_log(log: &Path) -> Option<String> {
+    let bytes = read_file(log).ok()?;
+    let error = regex::Regex::new(r"(?m)^(?:!|.*:\d+(?:\r?\n)?: |:?\d+: )").unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.lines().any(|line| line.starts_with("Output written on ")) || error.is_match(&text) {
+        return None;
+    }
+    let joined: Vec<u8> = bytes.into_iter().filter(|b| !matches!(b, b'\n' | b'\r')).collect();
+    Some(String::from_utf8_lossy(&joined).into_owned())
 }
 
 /// Reads the newest `<stem>.fls` recorder file from the last build (next to
@@ -3335,7 +3678,16 @@ fn fls_extra_inputs(
     sources: &[PathBuf],
     existing_files: &[PathBuf],
 ) -> RecorderInputs {
-    let none = || RecorderInputs { files: Vec::new(), stale: false, orphaned: false, found: false, absent: Vec::new() };
+    let none = || RecorderInputs {
+        files: Vec::new(),
+        stale: false,
+        orphaned: false,
+        found: false,
+        absent: Vec::new(),
+        read: HashSet::new(),
+        log: None,
+        passed: Vec::new(),
+    };
     const BUILD_ARTIFACT_EXTS: &[&str] = &[
         "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "bcf", "blg",
         "synctex", "gz", "nav", "snm", "vrb", "idx", "ilg", "glo", "glg", "acn",
@@ -3457,6 +3809,15 @@ fn fls_extra_inputs(
         let tail = recorded(line_pwd, raw).strip_prefix(device_root.as_deref()?)?.to_string();
         resolve_candidate(&remote_core::join_relative(&root_canon, &tail))
     };
+    let passed = raw_inputs
+        .iter()
+        .filter(|(_, raw)| raw.contains("/../"))
+        .flat_map(|(line_pwd, raw)| {
+            // TeX runs in `main_dir`, also where the recorder names a device's folder.
+            let pwd = line_pwd.and_then(|dir| std::fs::canonicalize(dir).ok()).map(standardize);
+            folders_passed(pwd.as_deref().unwrap_or(main_dir), raw)
+        })
+        .collect();
     let outputs: HashSet<PathBuf> = raw_outputs
         .into_iter()
         .filter_map(|(line_pwd, raw)| resolve(line_pwd, raw))
@@ -3469,6 +3830,10 @@ fn fls_extra_inputs(
     let git_root = root_canon.join(".git");
     let own_bbl = Path::new(&name).with_extension("bbl");
     let own_bbls = [main_dir.join(&own_bbl), live.join(&own_bbl)];
+    let read = raw_inputs
+        .iter()
+        .map(|(_, raw)| raw.rsplit('/').next().unwrap_or(raw).to_lowercase())
+        .collect();
     let mut seen = HashSet::new();
     let mut extras = Vec::new();
     let mut absent = Vec::new();
@@ -3538,7 +3903,17 @@ fn fls_extra_inputs(
     let outdated = extras
         .iter()
         .any(|p| has_extension(p, &["bbl"]) && is_secondary_bbl_outdated(p, built, main_dir, &root_canon, &bib_files, &bst_files));
-    RecorderInputs { files: extras, stale: stale || outdated, orphaned, found: true, absent }
+    // The log of the same run closes with its recorder.
+    let log_path = fls_path.with_extension("log");
+    let same_run = |log: SystemTime, fls: SystemTime| {
+        log.duration_since(fls).or_else(|_| fls.duration_since(log)).is_ok_and(|gap| gap.as_secs() < 2)
+            && newest_any_tex.is_none_or(|t| log >= t)
+    };
+    let log = modified(&log_path)
+        .zip(modified(&fls_path))
+        .filter(|&(log, fls)| same_run(log, fls))
+        .and_then(|_| clean_log(&log_path));
+    RecorderInputs { files: extras, stale: stale || outdated, orphaned, found: true, absent, read, log, passed }
 }
 
 /// Whether BibTeX ran by hand in the folder of `bbl`, where it reads that
@@ -3688,15 +4063,16 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
             names.join(", ")
         )));
     }
-    for path in recorded.files {
-        if has_extension(&path, &["tex"]) {
+    for path in &recorded.files {
+        if has_extension(path, &["tex"]) {
             inputs.unflattened.push(path.clone());
         }
-        if has_extension(&path, &["tex", "sty", "cls"]) && !inputs.sources.contains(&path) {
+        if has_extension(path, &["tex", "sty", "cls"]) && !inputs.sources.contains(path) {
             inputs.sources.push(path.clone());
         }
-        inputs.files.push(path);
+        inputs.files.push(path.clone());
     }
+    let mut passed = recorded.passed.clone();
     // R19M-05 (fontspec `Path=` referenced fonts) & R19M-09 (`xr` `\externaldocument` `.aux`).
     {
         let root_canon = std::fs::canonicalize(root)
@@ -3709,29 +4085,27 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         let mut decl_lines = Vec::new();
         for src in &inputs.sources {
             if let Ok(bytes) = read_file(src) {
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    let src_canon = std::fs::canonicalize(src)
-                        .map(standardize)
-                        .unwrap_or_else(|_| standardize(src.clone()));
-                    let active_for_decls = active_export_source(text, src_canon == main_canon, &[]);
-                    for line in active_for_decls.lines() {
-                        if [
-                            "\\lstnewenvironment",
-                            "\\DefineVerbatimEnvironment",
-                            "\\RecustomVerbatimEnvironment",
-                            "\\newtcblisting",
-                            "\\renewtcblisting",
-                            "\\NewTCBListing",
-                            "\\RenewTCBListing",
-                            "\\ProvideTCBListing",
-                            "\\DeclareTCBListing",
-                            "\\newminted",
-                        ]
-                        .iter()
-                        .any(|cmd| line.contains(cmd))
-                        {
-                            decl_lines.push(line.to_string());
-                        }
+                let src_canon = std::fs::canonicalize(src)
+                    .map(standardize)
+                    .unwrap_or_else(|_| standardize(src.clone()));
+                let active_for_decls = active_export_source(&source_text(bytes), src_canon == main_canon, &[]);
+                for line in active_for_decls.lines() {
+                    if [
+                        "\\lstnewenvironment",
+                        "\\DefineVerbatimEnvironment",
+                        "\\RecustomVerbatimEnvironment",
+                        "\\newtcblisting",
+                        "\\renewtcblisting",
+                        "\\NewTCBListing",
+                        "\\RenewTCBListing",
+                        "\\ProvideTCBListing",
+                        "\\DeclareTCBListing",
+                        "\\newminted",
+                    ]
+                    .iter()
+                    .any(|cmd| line.contains(cmd))
+                    {
+                        decl_lines.push(line.to_string());
                     }
                 }
             }
@@ -3742,13 +4116,13 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
             .filter_map(|p| std::fs::canonicalize(p).map(standardize).ok())
             .collect();
         let sources_snapshot = inputs.sources.clone();
+        let written_path = regex::Regex::new(r#"[^{}\[\]\\"%\#~=,\r\n]*/\.\./"#).unwrap();
         for src in &sources_snapshot {
             let Ok(bytes) = read_file(src) else { continue };
-            let Ok(text) = std::str::from_utf8(&bytes) else { continue };
             let src_canon = std::fs::canonicalize(src)
                 .map(standardize)
                 .unwrap_or_else(|_| standardize(src.clone()));
-            let active = active_export_source(text, src_canon == main_canon, &decl_lines);
+            let active = active_export_source(&source_text(bytes), src_canon == main_canon, &decl_lines);
             let (font_refs, font_unresolved) = fontspec_fonts(&active, &decl_lines);
             for candidates in font_refs {
                 let mut found = None;
@@ -3777,6 +4151,13 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
                 }
             }
             let src_dir = src.parent().unwrap_or(main_dir);
+            for name in written_path.find_iter(&active) {
+                // A name may hold spaces, or stand behind a word: `\input a/../b`.
+                let name = name.as_str().trim();
+                for name in [name, name.split_whitespace().next_back().unwrap_or(name)] {
+                    passed.extend([main_dir, src_dir].iter().flat_map(|dir| folders_passed(dir, name)));
+                }
+            }
             for aux_name in external_documents(&active, &decl_lines) {
                 let mut found = None;
                 for dir in [main_dir, src_dir] {
@@ -3808,17 +4189,17 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         let names: Vec<String> =
             inputs.unreadable_sources.iter().map(|p| p.display().to_string()).collect();
         return Err(ExportError::Failed(format!(
-            "{} cannot be read as UTF-8 text, so the files it reads cannot be collected",
+            "{} cannot be read as text, so the files it reads cannot be collected",
             names.join(", ")
         )));
     }
     let directory = main.parent().unwrap_or(root);
-    let missing: Vec<&str> = inputs
+    let (unread_inputs, missing): (Vec<String>, Vec<String>) = inputs
         .missing_inputs
         .iter()
-        .map(String::as_str)
         .filter(|name| !supplied_by_tex(directory, name, &path_env))
-        .collect();
+        .cloned()
+        .partition(|name| recorded.never_asked_for(name));
     if !missing.is_empty() {
         return Err(ExportError::Failed(format!(
             "{} cannot be found in the project",
@@ -3826,10 +4207,40 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         )));
     }
     let mut layout = layout(root, main, &inputs)?;
-    layout.as_written = may_print_percent(&layout, &path_env);
+    let printing = may_print_percent(&layout, &path_env);
+    (layout.as_written, layout.main_changes_percent) = (!printing.is_empty(), printing == [layout.main_name.as_str()]);
+    let folders: BTreeSet<String> = passed
+        .iter()
+        .filter(|folder| folder.is_dir())
+        .filter_map(|folder| Some(folder.strip_prefix(&layout.base).ok()?.to_string_lossy().replace('\\', "/")))
+        .filter(|name| !name.is_empty())
+        .collect();
+    layout.folders = folders.into_iter().collect();
     let (bbl, uncited) = bbl_bytes(main, root, &inputs.sources, &inputs.files, &path_env)?.unzip();
     let flattened = flatten(&layout, bbl.as_deref(), &path_env);
     let entries = bundle_entries(&layout, flattened.as_deref(), bbl.as_deref())?;
+    let decl_lines = collect_verbatim_declarations(&layout);
+    let is_tex = |name: &String| has_extension(Path::new(name), &["tex"]) && !layout.listings.contains(name);
+    let removed_text = !layout.as_written
+        && layout.members.iter().any(|(name, target)| {
+            is_tex(name)
+                && read_file(target).ok().and_then(|bytes| String::from_utf8(bytes).ok()).is_some_and(|text| {
+                    without_unread_text(&text, *name == layout.main_name, &decl_lines).0 != text
+                })
+        });
+    let (mut kept_text, mut kept_comments, mut commented_files) = (Vec::new(), 0, Vec::new());
+    for (name, member) in entries.iter().filter(|(name, _)| is_tex(name)) {
+        let text = source_text(member.read().map_err(|e| ExportError::Failed(format!("{name}: {e}")))?);
+        let (shorter, kept) = without_unread_text(&text, *name == layout.main_name, &decl_lines);
+        if kept || shorter != text {
+            kept_text.push(name.clone());
+        }
+        let comments = comment_count(&text, &decl_lines);
+        if comments > 0 {
+            kept_comments += comments;
+            commented_files.push(name.clone());
+        }
+    }
     write_zip(destination, &entries).map_err(|e| ExportError::Failed(e.to_string()))?;
     let mut missing_figures = inputs.missing_figures;
     missing_figures.extend(layout.external_figures);
@@ -3858,10 +4269,15 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     }
     missing_figures.extend(uncited.into_iter().flatten().map(|key| format!("\\cite{{{key}}}")));
     Ok(ExportReport {
-        files: entries.len(),
+        files: entries.iter().filter(|(_, member)| *member != Member::Folder).count(),
         latexpand: flattened.is_some(),
         missing_figures,
         build_first,
+        removed_text,
+        kept_text,
+        kept_comments,
+        commented_files,
+        unread_inputs,
     })
 }
 
@@ -4086,8 +4502,8 @@ mod tests {
         crate::write_test_executable(&tool, script, 0o755);
         let inputs = SubmissionInputs { sources: vec![main.clone()], files: vec![main.clone(), style], ..Default::default() };
         let lay = layout(&dir.0, &main, &inputs).unwrap();
-        assert!(!may_print_percent(&lay, &tool.parent().unwrap().to_string_lossy()));
-        assert!(may_print_percent(&lay, "/nonexistent"), "a style TeX does not know may be the paper's own");
+        assert!(may_print_percent(&lay, &tool.parent().unwrap().to_string_lossy()).is_empty());
+        assert_eq!(may_print_percent(&lay, "/nonexistent"), ["public.sty"], "a style TeX does not know may be the paper's own");
     }
 
     /// R6-29: fresh `.fls` recorder files supply project inputs read by

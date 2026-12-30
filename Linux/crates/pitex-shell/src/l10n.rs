@@ -14,6 +14,121 @@ const ES: &str = include_str!("../../../../Mac/Resources/es.lproj/Localizable.st
 const RU: &str = include_str!("../../../../Mac/Resources/ru.lproj/Localizable.strings");
 const ZH_HANS: &str = include_str!("../../../../Mac/Resources/zh-Hans.lproj/Localizable.strings");
 
+/// `RUST_ONLY`'s columns.
+const LANGUAGES: [&str; 7] = ["en", "ja", "ko", "vi", "es", "ru", "zh-Hans"];
+
+/// Texts only this shell shows, so the macOS bundle does not carry them.
+pub const RUST_ONLY: &[(&str, [&str; 7])] = &[
+    (
+        "submission.removed_text",
+        [
+            "Text TeX never reads (after \\end{document}, or between \\iffalse and \\fi) was left out.",
+            "TeX が読まないテキスト（\\end{document} の後、または \\iffalse と \\fi の間）は除外しました。",
+            "TeX이 읽지 않는 글(\\end{document} 뒤, 또는 \\iffalse와 \\fi 사이)은 뺐습니다.",
+            "Đã bỏ phần văn bản mà TeX không đọc (sau \\end{document}, hoặc giữa \\iffalse và \\fi).",
+            "Se omitió el texto que TeX nunca lee (después de \\end{document} o entre \\iffalse y \\fi).",
+            "Текст, который TeX не читает (после \\end{document} или между \\iffalse и \\fi), не включён.",
+            "已去除 TeX 不会读取的文本（\\end{document} 之后，或 \\iffalse 与 \\fi 之间）。",
+        ],
+    ),
+    (
+        "submission.kept_text",
+        [
+            "Text TeX never reads (after \\end{document}, or between \\iffalse and \\fi) is still in %@. Check it before you submit.",
+            "TeX が読まないテキスト（\\end{document} の後、または \\iffalse と \\fi の間）が %@ に残っています。提出前に確認してください。",
+            "TeX이 읽지 않는 글(\\end{document} 뒤, 또는 \\iffalse와 \\fi 사이)이 %@에 남아 있습니다. 제출하기 전에 확인하세요.",
+            "Phần văn bản mà TeX không đọc (sau \\end{document}, hoặc giữa \\iffalse và \\fi) vẫn còn trong %@. Hãy kiểm tra trước khi nộp.",
+            "El texto que TeX nunca lee (después de \\end{document} o entre \\iffalse y \\fi) sigue en %@. Revíselo antes de enviarlo.",
+            "Текст, который TeX не читает (после \\end{document} или между \\iffalse и \\fi), остался в %@. Проверьте его перед отправкой.",
+            "TeX 不会读取的文本（\\end{document} 之后，或 \\iffalse 与 \\fi 之间）仍保留在 %@ 中。请在提交前检查。",
+        ],
+    ),
+    (
+        "submission.kept_comments",
+        [
+            "%1$@ comments are still in %2$@, because a source changes the meaning of % or is not UTF-8. Check them before you submit.",
+            "% の意味を変えるソース、または UTF-8 でないソースがあるため、コメント %1$@ 件が %2$@ に残っています。提出前に確認してください。",
+            "%의 뜻을 바꾸는 소스이거나 UTF-8이 아닌 소스라서 주석 %1$@개가 %2$@에 남아 있습니다. 제출하기 전에 확인하세요.",
+            "%1$@ chú thích vẫn còn trong %2$@, vì có tệp nguồn thay đổi ý nghĩa của % hoặc không phải UTF-8. Hãy kiểm tra trước khi nộp.",
+            "%1$@ comentarios siguen en %2$@, porque un archivo fuente cambia el significado de % o no es UTF-8. Revíselos antes de enviarlo.",
+            "Комментарии (%1$@) остались в %2$@, так как исходный файл меняет значение % или не в UTF-8. Проверьте их перед отправкой.",
+            "由于某个源文件改变了 % 的含义或不是 UTF-8，仍有 %1$@ 条注释保留在 %2$@ 中。请在提交前检查。",
+        ],
+    ),
+    (
+        "submission.unread_inputs",
+        [
+            "Not in the project, and the last build did not read it: %@",
+            "プロジェクトになく、前回のビルドでも読まれなかったファイル: %@",
+            "프로젝트에 없고 마지막 빌드도 읽지 않은 파일: %@",
+            "Không có trong dự án và lần biên dịch trước không đọc: %@",
+            "No está en el proyecto y la última compilación no lo leyó: %@",
+            "Нет в проекте, и последняя сборка это не читала: %@",
+            "不在项目中，且上次构建未读取：%@",
+        ],
+    ),
+    (
+        "git.resolve_confirm",
+        [
+            "“%@” was edited after the conflict. Replace the whole file? A copy of the current text is kept.",
+            "「%@」は競合の後に編集されています。ファイル全体を置き換えますか？現在のテキストのコピーは保存されます。",
+            "“%@” 파일은 충돌이 난 뒤에 편집되었습니다. 파일 전체를 바꿀까요? 지금 내용은 사본으로 남겨 둡니다.",
+            "“%@” đã được chỉnh sửa sau khi xảy ra xung đột. Thay thế toàn bộ tệp? Một bản sao của văn bản hiện tại sẽ được giữ lại.",
+            "«%@» se editó después del conflicto. ¿Reemplazar todo el archivo? Se guarda una copia del texto actual.",
+            "Файл «%@» был изменён после конфликта. Заменить его целиком? Копия текущего текста сохранится.",
+            "“%@”在冲突发生后被编辑过。要替换整个文件吗？当前文本会保留一份副本。",
+        ],
+    ),
+    (
+        "git.resolve_copy_kept",
+        [
+            "The replaced text was kept at %@.",
+            "置き換えたテキストは %@ に保存しました。",
+            "바꾸기 전 내용은 %@에 남겨 두었습니다.",
+            "Văn bản bị thay thế đã được giữ tại %@.",
+            "El texto reemplazado se guardó en %@.",
+            "Заменённый текст сохранён в %@.",
+            "被替换的文本已保存在 %@。",
+        ],
+    ),
+    (
+        "git.resolve_copy_failed",
+        [
+            "Nothing was changed, because the current text could not be kept: %@",
+            "現在のテキストを保存できなかったため、何も変更していません: %@",
+            "지금 내용을 남겨 둘 수 없어 아무것도 바꾸지 않았습니다: %@",
+            "Không thay đổi gì vì không thể giữ lại văn bản hiện tại: %@",
+            "No se cambió nada porque no se pudo guardar el texto actual: %@",
+            "Ничего не изменено: не удалось сохранить текущий текст: %@",
+            "未做任何更改，因为无法保留当前文本：%@",
+        ],
+    ),
+    (
+        "recovery.unplaced_title",
+        [
+            "Some unsaved text could not be restored",
+            "復元できない未保存のテキストがあります",
+            "복원하지 못한 저장되지 않은 내용이 있습니다",
+            "Không thể khôi phục một số văn bản chưa lưu",
+            "No se pudo restaurar parte del texto sin guardar",
+            "Часть несохранённого текста не удалось восстановить",
+            "部分未保存的文本无法恢复",
+        ],
+    ),
+    (
+        "recovery.unplaced_detail",
+        [
+            "These files are missing from %1$@ or cannot be opened:\n%2$@\nSave the text as a new file, or decide at the next start.",
+            "次のファイルは %1$@ にないか、開けません:\n%2$@\nテキストを新しいファイルとして保存するか、次回の起動時に決めてください。",
+            "다음 파일은 %1$@에 없거나 열 수 없습니다:\n%2$@\n내용을 새 파일로 저장하거나 다음에 시작할 때 결정하세요.",
+            "Các tệp này không có trong %1$@ hoặc không thể mở:\n%2$@\nHãy lưu văn bản thành tệp mới, hoặc quyết định ở lần khởi động sau.",
+            "Estos archivos faltan en %1$@ o no se pueden abrir:\n%2$@\nGuarde el texto como un archivo nuevo o decida en el próximo inicio.",
+            "Этих файлов нет в %1$@, или их нельзя открыть:\n%2$@\nСохраните текст в новый файл или решите при следующем запуске.",
+            "以下文件不在 %1$@ 中或无法打开：\n%2$@\n请将文本另存为新文件，或在下次启动时再决定。",
+        ],
+    ),
+];
+
 static TABLES: OnceLock<HashMap<&'static str, HashMap<String, String>>> = OnceLock::new();
 
 fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
@@ -26,6 +141,11 @@ fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
         m.insert("es", parse_strings(ES));
         m.insert("ru", parse_strings(RU));
         m.insert("zh-Hans", parse_strings(ZH_HANS));
+        for (key, texts) in RUST_ONLY {
+            for (language, text) in LANGUAGES.iter().zip(texts) {
+                m.entry(*language).or_default().insert(key.to_string(), text.to_string());
+            }
+        }
         m
     })
 }
@@ -210,7 +330,18 @@ fn substitute_args(template: &str, args: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_strings, resolve_system_language, substitute_args};
+    use super::{parse_strings, resolve_system_language, substitute_args, tr, trn, LANGUAGES, RUST_ONLY};
+
+    #[test]
+    fn rust_only_texts_take_the_same_arguments_in_every_language() {
+        for (key, _) in RUST_ONLY {
+            let holes = |language: &str| trn(language, key, &["<1>", "<2>"]).matches(['<', '>']).count();
+            for language in LANGUAGES {
+                assert_ne!(tr(language, key), *key, "{language}");
+                assert_eq!(holes(language), holes("en"), "{key} {language}");
+            }
+        }
+    }
 
     #[test]
     fn parses_unicode_escapes() {
