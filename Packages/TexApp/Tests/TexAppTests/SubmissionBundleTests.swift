@@ -2499,4 +2499,32 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: unzipped.appendingPathComponent("runs/a/../shared.dat"), encoding: .utf8), "Data\n")
         #endif
     }
+
+    /// R20D-23: latexpand gets each `\input{…}` that a blank or a line end follows with
+    /// `\detokenize{}` behind it, which keeps the space TeX makes there.
+    func testTheSpaceAfterAnInputSurvivesFlattening() throws {
+        let mark = "\\detokenize{}"
+        for (line, staged) in [
+            ("\\input{part}\n", "\\input{part}\(mark)\n"),
+            ("  \\input{part}  \r\n", "  \\input{part}\(mark)  \r\n"),
+            ("% whole line\n\\input{part} % note\n", "% whole line\n\\input{part}\(mark) % note\n"),
+            ("Text \\input{part} and more\n", "Text \\input{part}\(mark) and more\n"),
+            ("{\\small \\input{part}\n}\n", "{\\small \\input{part}\(mark)\n}\n"),
+            // No space there, or one that latexpand keeps.
+            ("\\input{part}% note\n", nil), ("\\input{part}.\n", nil), ("\\input part\n", nil), ("\\include{part}\n", nil),
+            ("% \\input{part}\n", nil),
+            // latexpand leaves this one in the text.
+            ("\\input{symbols}\n", nil),
+            // tabularray would make a row of it.
+            ("\\begin{longtblr}{ll}\n\\input{part}\n\\end{longtblr}\n", nil),
+        ] as [(String, String?)] {
+            let root = try project([("main.tex", "\\input{part}\n\\begin{document}\n" + line + "\\end{document}\n"), ("part.tex", "Part\n")])
+            let out = SubmissionBundle.flatten(
+                root: root, main: root.appendingPathComponent("main.tex"), files: ["main.tex", "part.tex"].map { root.appendingPathComponent($0) },
+                bbl: nil, path: try fakeLatexpand("/usr/bin/sed 's/input\\([ {]\\)part/XX\\1part/;s/include{/YY{/' main.tex", in: root)
+            )
+            XCTAssertEqual(out?.replacingOccurrences(of: "\\XX", with: "\\input").replacingOccurrences(of: "\\YY", with: "\\include"),
+                           "\\input{part}\n\\begin{document}\n" + (staged ?? line) + "\\end{document}\n", line)
+        }
+    }
 }

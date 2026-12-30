@@ -2980,6 +2980,10 @@ public enum SubmissionBundle {
 
     private struct StaticTeXInclude {
         let target: String
+        /// The UTF-8 offset after the command and its argument.
+        let end: Int
+        /// `\input{…}` in the body, not in a tabularray table, which makes a row of any text after the last.
+        let inRunningText: Bool
         let isInput: Bool
         let inBody: Bool
         let inFrame: Bool
@@ -2997,23 +3001,27 @@ public enum SubmissionBundle {
         isMain: Bool,
         verbatimEnvironments: Set<String>
     ) -> (includes: [StaticTeXInclude], unsafeEndInput: Bool, hasDocumentMarkers: Bool) {
-        let active = blankingLiteralsAndVerbatim(
-            stripComments(text, verbatimEnvironments: verbatimEnvironments),
-            verbatimEnvironments: verbatimEnvironments
-        )
-        let bytes = Array(active.utf8)
+        let bytes = Array(text.utf8)
         let n = bytes.count
 
-        // Mask trailing `%` comments so line-end checks see only active code.
-        var code = bytes
+        // Mask `%` comments so line-end checks see only active code, at the same offsets: one
+        // that has its line to itself goes with the line break, as `stripComments` drops it.
+        var code = Array(blankingLiteralsAndVerbatim(text, verbatimEnvironments: verbatimEnvironments).utf8)
         var k = 0
+        var lineIsBlank = true
         while k < n {
+            let lineBreak = TeXSourceScan.lineBreakLength(bytes, at: k)
             if code[k] == 0x25 {
-                let end = TeXSourceScan.contentEnd(code, from: k)
-                for j in k..<end where code[j] < 0x80 { code[j] = 0x20 }
+                var end = TeXSourceScan.contentEnd(code, from: k)
+                if lineIsBlank { end += TeXSourceScan.lineBreakLength(code, at: end) }
+                for j in k..<end { code[j] = 0x20 }
                 k = end
+            } else if lineBreak > 0 {
+                lineIsBlank = true
+                k += lineBreak
             } else {
-                k += code[k] == 0x5C ? 2 : 1
+                if bytes[k] != 0x20, bytes[k] != 0x09 { lineIsBlank = false }
+                k += code[k] == 0x5C && TeXSourceScan.lineBreakLength(code, at: k + 1) == 0 ? 2 : 1
             }
         }
 
@@ -3114,6 +3122,7 @@ public enum SubmissionBundle {
         var unsafeEndInput = false
         var hasDocumentMarkers = false
         var inBody = !isMain
+        var environments: [String] = []
         var braceDepth = 0
         var frameDepth = 0
         var conditionals = 0
@@ -3146,6 +3155,7 @@ public enum SubmissionBundle {
                 } else if env == "frame" || env == "frame*" {
                     frameDepth += 1
                 }
+                environments.append(env)
                 i = next
                 continue
             }
@@ -3153,6 +3163,7 @@ public enum SubmissionBundle {
                 if env == "frame" || env == "frame*" {
                     frameDepth = max(0, frameDepth - 1)
                 }
+                if let open = environments.lastIndex(of: env) { environments.removeSubrange(open...) }
                 i = next
                 continue
             }
@@ -3239,6 +3250,9 @@ public enum SubmissionBundle {
                 if let target, !target.isEmpty {
                     includes.append(StaticTeXInclude(
                         target: target,
+                        end: after,
+                        inRunningText: isInput && code[after - 1] == 0x7D && inBody
+                            && !environments.contains { $0.hasSuffix("tblr") },
                         isInput: isInput,
                         inBody: inBody,
                         inFrame: frameDepth > 0,
@@ -3669,8 +3683,19 @@ public enum SubmissionBundle {
             }
         }
 
-        for (_, rel, text, rawData) in stagedTex {
+        for (url, rel, original, originalData) in stagedTex {
             let target = stage.appendingPathComponent(rel)
+            // R20D-23: TeX makes a space of the end of the file and another of the blank or line end after
+            // `\input{…}`, which latexpand writes where TeX skips it: at the start of a line. Behind
+            // `\detokenize{}`, which expands to nothing, it stays.
+            var marked = Array(original.utf8)
+            for inc in (scanCache[url.standardizedFileURL.path]?.includes ?? []).reversed()
+            where inc.inRunningText && resolveStagedTeX(inc.target, mainDir: mainDir, known: knownTexURLs) != nil
+                && (inc.end == marked.count || [0x20, 0x09, 0x0A, 0x0D].contains(marked[inc.end])) {
+                marked.insert(contentsOf: "\\detokenize{}".utf8, at: inc.end)
+            }
+            let text = String(decoding: marked, as: UTF8.self)
+            let rawData = marked.count == original.utf8.count ? originalData : Data(marked)
             var stagedData = (stagedBBL != nil && hasCommentedBibliography(text))
                 ? Data(stripComments(text, verbatimEnvironments: environments).utf8)
                 : rawData
