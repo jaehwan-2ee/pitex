@@ -2,15 +2,17 @@
 //! in its own recovery folder, and a new window offers to restore what a
 //! window that ended without a clean exit left behind.
 
-use crate::app_ui::{AppState, STATE, UI};
+use crate::app_ui::{with_app_state_mut, AppState, STATE, UI};
 use crate::l10n::{tr, trn};
 use crate::model::WorkspacePhase;
 use document_session_core::{
-    DocumentMutation, DocumentSnapshot, Orphans, RecoveredBuffer, RecoveryStore,
+    create_private_dir, AtomicDocumentStore, DocumentMutation, DocumentSnapshot, Orphans, RecoveredBuffer,
+    RecoveryStore,
 };
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -23,6 +25,27 @@ pub fn recovery_base() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join(crate::identity::current().xdg_dir_name)
         .join("Recovery")
+}
+
+/// Keeps `bytes`, which Accept Ours/Theirs is about to replace in the file
+/// `name`, in a folder of its own beside the recovery folder: no launch
+/// offers it as a draft. Returns the copy's path.
+pub(crate) fn keep_replaced(name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let base = recovery_base().with_file_name("Replaced");
+    create_private_dir(&base)?;
+    let now = glib::DateTime::now_local().and_then(|now| now.format("%Y-%m-%d %H.%M.%S")).map_err(std::io::Error::other)?;
+    let mut folder = base.join(now.as_str());
+    let mut count = 1;
+    while let Err(error) = std::fs::create_dir(&folder) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+        count += 1;
+        folder = base.join(format!("{now} ({count})"));
+    }
+    let copy = folder.join(name);
+    AtomicDocumentStore::replace_bytes(bytes, &copy).map_err(std::io::Error::other)?;
+    Ok(copy)
 }
 
 const RECORD_INTERVAL: Duration = Duration::from_secs(5);
@@ -242,12 +265,14 @@ impl AppState {
     }
 
     /// Puts recovered text into the buffers of the project that just
-    /// opened, activating each file in turn; called again as each opens.
-    pub(crate) fn continue_restore(&mut self) {
-        let Some(root) = self.model.project_url.clone() else { return };
+    /// opened, activating each file in turn; called again as each opens, or
+    /// `failed` to.
+    pub(crate) fn continue_restore(&mut self, failed: bool) {
+        let root = self.model.project_url.clone();
         let mut restored = Vec::new();
         while let Some(buffer) = self.restoring.first() {
-            let session = (buffer.root == root)
+            let in_root = root.as_ref() == Some(&buffer.root);
+            let session = in_root
                 .then(|| {
                     self.model
                         .registered_sessions
@@ -257,11 +282,16 @@ impl AppState {
                 })
                 .flatten();
             let Some(session) = session else {
-                // Not openable here (moved, deleted, another project): its
-                // copy stays and is offered again at the next launch.
-                let openable = buffer.root == root && self.model.project_files.contains(&buffer.url());
-                if !openable || self.restore_requested.as_ref() == Some(&buffer.path) {
-                    self.restoring.remove(0);
+                let listed = self.model.project_files.contains(&buffer.url());
+                let requested = self.restore_requested.as_ref() == Some(&buffer.path);
+                if !in_root || !listed || requested {
+                    // The user opened something else meanwhile: the copy
+                    // stays and is offered again at the next launch.
+                    let interrupted = if in_root { listed && !failed } else { root.is_some() };
+                    let buffer = self.take_newest_draft();
+                    if !interrupted {
+                        self.unplaced.push(buffer);
+                    }
                     continue;
                 }
                 self.restore_requested = Some(buffer.path.clone());
@@ -270,9 +300,7 @@ impl AppState {
                 self.activate_document(url);
                 return;
             };
-            let buffer = self.restoring.remove(0);
-            // The newest copy wins; older copies of the file stay on disk.
-            self.restoring.retain(|other| other.root != buffer.root || other.path != buffer.path);
+            let buffer = self.take_newest_draft();
             let current = session.snapshot();
             if current.text == buffer.text {
                 restored.push(buffer); // the disk already holds it
@@ -295,7 +323,18 @@ impl AppState {
         }
         self.restore_progress(restored);
         self.restore_requested = None;
-        self.recovered = None;
+        let orphans = self.recovered.take();
+        let unplaced = std::mem::take(&mut self.unplaced);
+        if !unplaced.is_empty() {
+            offer_save_as(self.language, unplaced, orphans);
+        }
+    }
+
+    /// The newest copy wins; older copies of the file stay on disk.
+    fn take_newest_draft(&mut self) -> RecoveredBuffer {
+        let buffer = self.restoring.remove(0);
+        self.restoring.retain(|other| other.root != buffer.root || other.path != buffer.path);
+        buffer
     }
 
     fn restore_progress(&mut self, restored: Vec<RecoveredBuffer>) {
@@ -378,6 +417,73 @@ fn offer(mut orphans: Orphans) {
         }
     });
     dialog.present();
+}
+
+/// Names the drafts the restore could not put into a file and offers to save
+/// each as a new one. `orphans` keeps the copies locked until it is answered.
+#[allow(deprecated)]
+fn offer_save_as(lang: &'static str, drafts: Vec<RecoveredBuffer>, orphans: Option<Orphans>) {
+    let window = UI.with(|ui| ui.window.borrow().clone());
+    let files: Vec<&str> = drafts.iter().map(|draft| draft.path.as_str()).collect();
+    let dialog = gtk4::MessageDialog::new(
+        window.as_ref().map(|window| window.upcast_ref::<gtk4::Window>()),
+        gtk4::DialogFlags::MODAL,
+        gtk4::MessageType::Warning,
+        gtk4::ButtonsType::None,
+        tr(lang, "recovery.unplaced_title").as_str(),
+    );
+    dialog.set_secondary_text(Some(&trn(
+        lang,
+        "recovery.unplaced_detail",
+        &[&drafts[0].root.display().to_string(), &files.join("\n")],
+    )));
+    dialog.add_button(&tr(lang, "recovery.later"), gtk4::ResponseType::Cancel);
+    dialog.add_button(&tr(lang, "command.save_as"), gtk4::ResponseType::Accept);
+    dialog.set_default_response(gtk4::ResponseType::Accept);
+    let pending = RefCell::new(Some((VecDeque::from(drafts), orphans)));
+    dialog.connect_response(move |dialog, response| {
+        // `close` re-enters with a delete-event response: take first.
+        let taken = pending.borrow_mut().take();
+        dialog.close();
+        let Some((drafts, orphans)) = taken else { return };
+        if response == gtk4::ResponseType::Accept {
+            save_drafts_as(drafts, orphans);
+        }
+    });
+    dialog.present();
+}
+
+/// Asks where to save the first draft, then the next. A draft the user skips
+/// or that cannot be written keeps its copy for the next launch.
+fn save_drafts_as(mut drafts: VecDeque<RecoveredBuffer>, orphans: Option<Orphans>) {
+    let Some(draft) = drafts.pop_front() else { return };
+    let window = UI.with(|ui| ui.window.borrow().clone());
+    let name = draft.path.rsplit('/').next().map(str::to_string);
+    let pending = RefCell::new(Some((draft, drafts, orphans)));
+    crate::compat::save_file_or_cancel(
+        window.as_ref().map(|window| window.upcast_ref::<gtk4::Window>()),
+        "Save As",
+        name.as_deref(),
+        move |path| {
+            let Some((draft, drafts, orphans)) = pending.borrow_mut().take() else { return };
+            with_app_state_mut(move |st| {
+                if let Some(path) = path {
+                    match st.model.save_draft_as(&path, &draft.text) {
+                        Some(error) => st.toast(&error),
+                        None => {
+                            st.after_save_as(&path);
+                            st.refresh_editor_from_session();
+                            st.refresh_after_document_change();
+                            if let Err(error) = draft.discard() {
+                                eprintln!("pitex: could not remove a saved recovery copy: {error}");
+                            }
+                        }
+                    }
+                }
+                save_drafts_as(drafts, orphans);
+            });
+        },
+    );
 }
 
 #[cfg(test)]

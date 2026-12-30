@@ -611,6 +611,15 @@ pub enum WorkspaceMessage {
         error: Option<String>,
         clear_commit: bool,
     },
+    /// Accept Ours/Theirs would replace text the user wrote: ask first.
+    GitResolveConfirm {
+        context: crate::git::GitWorkspaceContext,
+        change: git_core::GitChange,
+        ours: bool,
+        snapshot: crate::git::GitRowSnapshot,
+    },
+    /// Where a confirmed Accept Ours/Theirs kept the text it replaced.
+    GitReplacedKept(PathBuf),
     /// `suggestCommitMessage()` — the one-shot `pi --print` run returned a
     /// drafted message (Ok) or an error string for the panel's error line.
     GitSuggestFinished {
@@ -958,6 +967,8 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::AgentFilesScanned { .. } => write!(f, "AgentFilesScanned"),
             Self::GitRefreshed { .. } => write!(f, "GitRefreshed"),
             Self::GitOpFinished { .. } => write!(f, "GitOpFinished"),
+            Self::GitResolveConfirm { .. } => write!(f, "GitResolveConfirm"),
+            Self::GitReplacedKept(path) => write!(f, "GitReplacedKept({path:?})"),
             Self::GitSuggestFinished { .. } => write!(f, "GitSuggestFinished"),
             Self::GitLatexdiffFinished { .. } => write!(f, "GitLatexdiffFinished"),
             Self::GitDiffLoaded { .. } => write!(f, "GitDiffLoaded"),
@@ -1331,8 +1342,8 @@ pub struct SubmissionInputs {
     /// Reads whose file the sources alone do not tell (`\input{\dir/x}`), as
     /// written, and frames of an `\animategraphics` that are not there.
     pub unresolved: Vec<String>,
-    /// Sources that are not text by `decode_text`, unreadable or too large:
-    /// what they read is unknown, so no bundle of them is complete.
+    /// Sources that hold a NUL, are unreadable or too large: what they read is
+    /// unknown, so no bundle of them is complete.
     pub unreadable_sources: Vec<PathBuf>,
 }
 
@@ -2017,6 +2028,15 @@ impl TeXProjectResolver {
             let Some((parsed, scan)) = self
                 .snapshot_entry(&file)
                 .map(|(_, parsed, scan)| (parsed.clone(), scan.clone()))
+                .or_else(|| {
+                    // A source in another encoding still names its files in ASCII.
+                    let bytes = read_bytes_capped(&file, MAX_TEXT_BYTES).filter(|bytes| !bytes.contains(&0))?;
+                    let text = source_text(bytes);
+                    let parsed =
+                        LanguageFileSnapshot::parse_structure(&index_source_id(&file), 0, &text, TeXDialect::Latex).ok()?;
+                    let scan = Self::build_snapshot_scan(&parsed.source);
+                    Some((std::sync::Arc::new(parsed), std::sync::Arc::new(scan)))
+                })
             else {
                 if !unreadable_sources.contains(&file) {
                     unreadable_sources.push(file);
@@ -5550,36 +5570,8 @@ impl WorkspaceModel {
     /// File → Save As…
     pub fn save_as(&mut self, url: PathBuf, sink: Sender<WorkspaceMessage>) -> Option<String> {
         let Some(snapshot) = self.document_snapshot.clone() else { return None };
-        let byte_count = snapshot.text.len() as u64;
-        if byte_count > MAX_TEXT_BYTES {
-            return Some(WorkspaceOpenError::SaveTooLarge(url.display().to_string()).to_string());
-        }
-        // Validate remote mirror destinations BEFORE writing anything so
-        // excluded folders, symlinks, oversized files, and Windows case clashes
-        // are rejected cleanly (R14L-16).
-        let remote_rel = self
-            .project_url
-            .as_ref()
-            .and_then(|root| Self::raw_relative_under(&url, root));
-        let in_project = remote_rel.is_some()
-            || self
-                .project_url
-                .as_ref()
-                .is_some_and(|root| Self::relative_path(&url, root).is_ok());
-        if !self.read_write && in_project {
-            return Some(READ_ONLY_PROJECT.into());
-        }
-        // A hard link outside the project is a project file too: the store
-        // writes through it (R17L-04).
-        if !self.read_write
-            && self.project_files.iter().any(|file| crate::workspace_ops::is_same_filesystem_entry(file, &url))
-        {
-            return Some(READ_ONLY_PROJECT.into());
-        }
-        if let (Some(remote), Some(rel)) = (&self.remote, remote_rel.as_deref()) {
-            if let Err(err) = remote.sync.validate_save_as(rel, byte_count) {
-                return Some(err.to_string());
-            }
+        if let Some(problem) = self.refuse_save_as(&url, snapshot.text.len() as u64) {
+            return Some(problem);
         }
         // Its own name: an ordinary save, so the session takes the new
         // baseline and a change made on disk meanwhile is a conflict (LX-20).
@@ -5595,37 +5587,84 @@ impl WorkspaceModel {
                 return problem;
             }
         }
+        if let Some(problem) = self.write_save_as(&url, snapshot.text.as_bytes()) {
+            return Some(problem);
+        }
+        if self.project_url.as_ref().is_some_and(|root| Self::relative_path(&url, root).is_ok()) {
+            self.activate_document(url, sink);
+        }
+        None
+    }
+
+    /// Saves a recovered draft that has no file here under the name the user
+    /// chose; the error to show when it could not be written.
+    pub fn save_draft_as(&mut self, url: &Path, text: &str) -> Option<String> {
+        self.refuse_save_as(url, text.len() as u64).or_else(|| self.write_save_as(url, text.as_bytes()))
+    }
+
+    fn refuse_save_as(&self, url: &Path, byte_count: u64) -> Option<String> {
+        if byte_count > MAX_TEXT_BYTES {
+            return Some(WorkspaceOpenError::SaveTooLarge(url.display().to_string()).to_string());
+        }
+        // Validate remote mirror destinations BEFORE writing anything so
+        // excluded folders, symlinks, oversized files, and Windows case clashes
+        // are rejected cleanly (R14L-16).
+        let remote_rel = self
+            .project_url
+            .as_ref()
+            .and_then(|root| Self::raw_relative_under(url, root));
+        let in_project = remote_rel.is_some()
+            || self
+                .project_url
+                .as_ref()
+                .is_some_and(|root| Self::relative_path(url, root).is_ok());
+        if !self.read_write && in_project {
+            return Some(READ_ONLY_PROJECT.into());
+        }
+        // A hard link outside the project is a project file too: the store
+        // writes through it (R17L-04).
+        if !self.read_write
+            && self.project_files.iter().any(|file| crate::workspace_ops::is_same_filesystem_entry(file, url))
+        {
+            return Some(READ_ONLY_PROJECT.into());
+        }
+        if let (Some(remote), Some(rel)) = (&self.remote, remote_rel.as_deref()) {
+            if let Err(err) = remote.sync.validate_save_as(rel, byte_count) {
+                return Some(err.to_string());
+            }
+        }
+        None
+    }
+
+    fn write_save_as(&mut self, url: &Path, bytes: &[u8]) -> Option<String> {
+        let root = self.project_url.clone();
         {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            let write_result = if self.remote.is_some() && remote_rel.is_some() {
-                AtomicDocumentStore::replace_bytes(snapshot.text.as_bytes(), &url)
+            let in_mirror =
+                self.remote.is_some() && root.as_ref().is_some_and(|root| Self::raw_relative_under(url, root).is_some());
+            let write_result = if in_mirror {
+                AtomicDocumentStore::replace_bytes(bytes, url)
             } else {
-                AtomicDocumentStore::replace_bytes_following_symlink(snapshot.text.as_bytes(), &url)
+                AtomicDocumentStore::replace_bytes_following_symlink(bytes, url)
             };
             if let Err(error) = write_result {
                 return Some(error);
             }
         }
-        if let Some(root) = self.project_url.clone() {
-            if Self::relative_path(&url, &root).is_ok() {
-                if self.remote.is_some() {
-                    self.pending_disk_uploads.insert(url.clone());
-                    self.pending_save_as_verifications
-                        .insert(url.clone(), snapshot.text.as_bytes().to_vec());
-                }
-                if !self.project_files.contains(&url) {
-                    self.project_files.push(url.clone());
-                    sort_files(&mut self.project_files);
-                    self.files_revision += 1;
-                }
-                // An open tab of the destination still holds what the file
-                // held before: a clean one takes the saved text, one with
-                // unsaved edits gets a conflict to resolve.
-                if Self::relative_path(&url, &root).is_ok_and(|rel| rel != snapshot.path) {
-                    self.process_disk_change(&url);
-                }
-                self.activate_document(url, sink);
+        if root.is_some_and(|root| Self::relative_path(url, &root).is_ok()) {
+            if self.remote.is_some() {
+                self.pending_disk_uploads.insert(url.to_path_buf());
+                self.pending_save_as_verifications.insert(url.to_path_buf(), bytes.to_vec());
             }
+            if !self.project_files.iter().any(|file| file == url) {
+                self.project_files.push(url.to_path_buf());
+                sort_files(&mut self.project_files);
+                self.files_revision += 1;
+            }
+            // An open tab of the destination still holds what the file
+            // held before: a clean one takes the saved text, one with
+            // unsaved edits gets a conflict to resolve.
+            self.process_disk_change(url);
         }
         None
     }
@@ -8704,17 +8743,17 @@ impl WorkspaceModel {
         active_moved
     }
 
-    /// Reads every `.tex` file in the project, using open buffer text when open.
-    /// Every project `.tex`, `.cls` and `.sty` file with its open session's
-    /// text; a closed file's text is read by the returned closure, off the
-    /// GTK thread.
+    /// Every project file in which TeX can read another one's name, with its open
+    /// session's text; a closed file's text is read by the returned closure,
+    /// off the GTK thread. One that is not UTF-8 comes byte for byte, so the
+    /// ASCII names in it can be found; it is never written back.
     pub fn project_tex_texts(&self) -> impl FnOnce() -> Vec<(PathBuf, String)> + Send + 'static {
         let sources: Vec<(PathBuf, Option<String>)> = self
             .project_files
             .iter()
             .filter(|url| {
                 let ext = url.extension().and_then(|e| e.to_str()).unwrap_or_default();
-                ["tex", "cls", "sty"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+                ["tex", "cls", "sty", "tikz", "pgf", "pdf_tex", "clo", "ldf"].iter().any(|known| ext.eq_ignore_ascii_case(known))
             })
             .map(|url| (url.clone(), self.open_session_snapshot(url).map(|s| s.text.to_string())))
             .collect();
@@ -8722,7 +8761,10 @@ impl WorkspaceModel {
             sources
                 .into_iter()
                 .filter_map(|(url, open)| {
-                    let text = open.or_else(|| read_text_capped(&url))?;
+                    let text = match open {
+                        Some(text) => text,
+                        None => source_text(read_bytes_capped(&url, MAX_TEXT_BYTES)?).replace('\0', ""),
+                    };
                     Some((url, text))
                 })
                 .collect()
@@ -10890,6 +10932,17 @@ fn decode_text(data: Vec<u8>) -> Result<String, WorkspaceOpenError> {
         return Err(WorkspaceOpenError::UnsupportedText);
     }
     String::from_utf8(data).map_err(|_| WorkspaceOpenError::InvalidUtf8)
+}
+
+/// The text of a source for a scan for commands: one that is not UTF-8 comes
+/// with each byte as a character.
+pub(crate) fn source_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|error| error.as_bytes().iter().map(|&byte| byte as char).collect())
+}
+
+/// Whether the file on disk holds something `decode_text` refuses.
+pub(crate) fn is_not_utf8(path: &Path) -> bool {
+    read_bytes_capped(path, MAX_TEXT_BYTES).is_some_and(|data| decode_text(data).is_err())
 }
 
 fn read_bytes_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {

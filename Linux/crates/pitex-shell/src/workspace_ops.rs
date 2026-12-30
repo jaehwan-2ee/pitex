@@ -5,7 +5,8 @@
 //! Open-in-Terminal command formatting.
 
 use regex::Regex;
-use std::collections::{BTreeSet, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -2326,17 +2327,104 @@ fn reference_names<'a>(token: &str, default_exts: &[&'a str]) -> Vec<(String, Op
     names
 }
 
+/// The files kpathsea takes for a name no file has exactly: in the same
+/// folder, the name in another ASCII case (`texmf_casefold_search`). It does so
+/// in each folder before it goes on to the next one. A folder's name never
+/// folds. Empty on Windows, whose file system compares names itself.
+#[derive(Default)]
+struct FoldedNames {
+    /// Each folder's files by lowercase name, as they are on disk.
+    now: RefCell<HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>>,
+    /// As before the move, each with its place now, and the ones it put there.
+    before: RefCell<HashMap<PathBuf, HashMap<String, Vec<(Option<PathBuf>, PathBuf)>>>>,
+}
+
+impl FoldedNames {
+    fn list(folder: &Path) -> HashMap<String, Vec<PathBuf>> {
+        let mut files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            if let Some(name) = entry.file_name().to_str().filter(|_| !cfg!(windows)) {
+                files.entry(name.to_ascii_lowercase()).or_default().push(folder.join(name));
+            }
+        }
+        files
+    }
+
+    fn now(&self, path: &Path) -> Vec<PathBuf> {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else { return Vec::new() };
+        let mut folders = self.now.borrow_mut();
+        let files = folders.entry(folder.to_path_buf()).or_insert_with(|| Self::list(folder)).get(&name.to_ascii_lowercase());
+        files.into_iter().flatten().filter(|file| *file != path && file.is_file()).cloned().collect()
+    }
+
+    /// As `now`, before the move, each with its place now; and whether the
+    /// move put such a file there.
+    fn before(&self, path: &Path, moves: &[(PathBuf, PathBuf)]) -> (Vec<(PathBuf, PathBuf)>, bool) {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else { return Default::default() };
+        let mut folders = self.before.borrow_mut();
+        let files = folders.entry(folder.to_path_buf()).or_insert_with(|| {
+            let moved = moves.iter().find_map(|(old, new)| Some(new.join(path_below(folder, old)?)));
+            let was = |now: &Path| match &moved {
+                Some(_) => Some(folder.join(now.file_name()?)),
+                None => (!moves.iter().any(|(_, new)| path_below(now, new).is_some())).then(|| now.to_path_buf()),
+            };
+            let mut files: HashMap<String, Vec<_>> = Self::list(moved.as_deref().unwrap_or(folder))
+                .into_iter()
+                .map(|(name, files)| (name, files.into_iter().map(|now| (was(&now), now)).collect()))
+                .collect();
+            for (old, new) in moves.iter().filter(|(old, _)| !cfg!(windows) && old.parent() == Some(folder)) {
+                if let Some(name) = old.file_name().and_then(|name| name.to_str()) {
+                    files.entry(name.to_ascii_lowercase()).or_default().push((Some(old.clone()), new.clone()));
+                }
+            }
+            files
+        });
+        let mut arrived = false;
+        let mut found = Vec::new();
+        for (before, now) in files.get(&name.to_ascii_lowercase()).into_iter().flatten().filter(|(_, now)| now.is_file()) {
+            match before {
+                Some(before) if before != path => found.push((before.clone(), now.clone())),
+                Some(_) => {}
+                None => arrived = true,
+            }
+        }
+        (found, arrived)
+    }
+}
+
+/// What `rewrite_target_for_move` found for a name before the move.
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    file: bool,
+    /// Several files in another letter case, and a move among them: any may be read.
+    several: bool,
+}
+
+/// Whether a folder with one of `names` exactly is searched no further: TeX
+/// asks for `name.tex` and `name` at once, graphicx for one suffix at a time.
+fn has_exact_name(names: &[(String, Option<&str>)], default_exts: &[&str], exact: impl Fn(&str) -> bool) -> bool {
+    default_exts.len() == 1 && names.iter().any(|(name, _)| exact(name))
+}
+
 /// The file a reference to `token` reads now: the first existing name in
 /// search order across every folder.
-fn resolve_reference(token: &str, default_exts: &[&str], search_bases: &[PathBuf]) -> Option<PathBuf> {
+fn resolve_reference(token: &str, default_exts: &[&str], search_bases: &[PathBuf], folded: &FoldedNames) -> Option<PathBuf> {
     // Nothing is found in a folder that does not exist, not even by `..`.
     let bases: Vec<&PathBuf> = search_bases.iter().filter(|base| base.is_dir()).collect();
-    reference_names(token, default_exts).iter().find_map(|(name, _)| {
-        bases
-            .iter()
-            .map(|base| lexical_normalize(&base.join(name)))
-            .find(|resolved| resolved.is_file())
-    })
+    let names = reference_names(token, default_exts);
+    for (name, _) in &names {
+        for base in &bases {
+            let resolved = lexical_normalize(&base.join(name));
+            if resolved.is_file() {
+                return Some(resolved);
+            }
+            let mut other_case = folded.now(&resolved);
+            if !other_case.is_empty() && !has_exact_name(&names, default_exts, |name| base.join(name).is_file()) {
+                return other_case.pop().filter(|_| other_case.is_empty());
+            }
+        }
+    }
+    None
 }
 
 /// The name to write for `raw_token` after the move, when as written it would
@@ -2349,6 +2437,8 @@ fn resolve_reference(token: &str, default_exts: &[&str], search_bases: &[PathBuf
 /// other way (`\input@path`, TEXINPUTS), whatever folder the source moves to.
 /// Returns `None` when unchanged and still valid, `Some(Some(new))` to rewrite,
 /// or `Some(None)` when the reference broke and no candidate preserves the target.
+/// `seen` is told whether it read a file.
+#[allow(clippy::too_many_arguments)]
 fn rewrite_target_for_move(
     raw_token: &str,
     default_exts: &[&str],
@@ -2357,6 +2447,8 @@ fn rewrite_target_for_move(
     wanted: Option<&str>,
     own: Option<&Folder>,
     moves: &[(PathBuf, PathBuf)],
+    folded: &FoldedNames,
+    seen: &Cell<Seen>,
 ) -> Option<Option<String>> {
     let trimmed = raw_token.trim();
     if trimmed.is_empty() {
@@ -2381,37 +2473,58 @@ fn rewrite_target_for_move(
     // across every folder, as TeX and graphicx search. A moved file was there;
     // one a move put in place was not, but may win now.
     let mut newcomer = false;
+    let stopped = Cell::new(false);
     let mut find = |bases: &[Folder]| {
         // `..` leads nowhere from a folder that does not exist.
         let bases: Vec<&Folder> =
             bases.iter().filter(|(old, new)| !trimmed.starts_with("..") || old.is_dir() || new.is_dir()).collect();
-        names
-            .iter()
-            .flat_map(|(name, ext)| bases.iter().map(move |base| ((*base).clone(), lexical_normalize(&base.0.join(name)), *ext)))
-            .find_map(|(base, resolved, ext)| match moved_to(&resolved) {
-                Some(target) => Some((base, target, true, ext)),
-                None if moves
-                    .iter()
-                    .any(|(_, new_path)| path_below(&resolved, new_path).is_some()) =>
-                {
-                    newcomer = true;
-                    None
+        let arrived = |path: &Path| moves.iter().any(|(_, new_path)| path_below(path, new_path).is_some());
+        for (name, ext) in &names {
+            for base in &bases {
+                let resolved = lexical_normalize(&base.0.join(name));
+                if let Some(target) = moved_to(&resolved) {
+                    return Some(((*base).clone(), target, true, *ext, None));
                 }
-                None => resolved.is_file().then_some((base, resolved, false, ext)),
-            })
+                if arrived(&resolved) {
+                    newcomer = true;
+                } else if resolved.is_file() {
+                    return Some(((*base).clone(), resolved, false, *ext, None));
+                }
+                let (mut files, came) = folded.before(&resolved, moves);
+                newcomer |= came;
+                let exact = |name: &str| {
+                    let path = lexical_normalize(&base.0.join(name));
+                    moved_to(&path).is_some() || (path.is_file() && !arrived(&path))
+                };
+                if files.is_empty() || has_exact_name(&names, default_exts, exact) {
+                    continue;
+                }
+                if files.len() > 1 {
+                    stopped.set(true);
+                    let moved = newcomer || base.0 != base.1 || files.iter().any(|(before, now)| before != now);
+                    seen.set(Seen { several: seen.get().several || moved, ..seen.get() });
+                    return None;
+                }
+                let (before, target) = files.remove(0);
+                let written = resolved.file_name().map(|name| name.to_string_lossy().into_owned());
+                return Some(((*base).clone(), target.clone(), before != target, *ext, written));
+            }
+        }
+        None
     };
     let mut search_bases = search_bases.to_vec();
     let found = find(&search_bases).or_else(|| {
         search_bases.extend_from_slice(fallback);
-        find(fallback)
+        if stopped.get() { None } else { find(fallback) }
     });
-    let (base, target, moved, implied_ext) = found?;
+    let (base, target, moved, implied_ext, written) = found?;
+    seen.set(Seen { file: true, ..seen.get() });
     if !moved && base.0 != base.1 && own == Some(&base) {
         return None;
     }
     let after: Vec<PathBuf> = search_bases.iter().map(|(_, new)| new.clone()).collect();
     let is_target = |found: PathBuf| found == target || is_same_filesystem_entry(&found, &target);
-    if let Some(wanted) = wanted.filter(|name| resolve_reference(name, default_exts, &after).is_some_and(is_target)) {
+    if let Some(wanted) = wanted.filter(|name| resolve_reference(name, default_exts, &after, folded).is_some_and(is_target)) {
         return (wanted != trimmed).then(|| Some(wanted.to_string()));
     }
     let bases_moved = search_bases.iter().any(|(old, new)| old != new);
@@ -2420,7 +2533,7 @@ fn rewrite_target_for_move(
     }
     // Read through a folder that moved too (a `\graphicspath` entry is
     // rewritten itself), or a file that stayed: the name may still be right.
-    if (!moved || base.0 != base.1) && resolve_reference(trimmed, default_exts, &after).is_some_and(is_target) {
+    if (!moved || base.0 != base.1) && resolve_reference(trimmed, default_exts, &after, folded).is_some_and(is_target) {
         return None;
     }
     // The rewritten reference must still read the same file: without its
@@ -2431,16 +2544,18 @@ fn rewrite_target_for_move(
     let new_rel = std::iter::once(&base.1).chain(others).find_map(|base| {
         let full_rel = relative_path_between(base, &target)?;
         let mut candidates = Vec::new();
-        if let Some(ext) = implied_ext {
-            candidates.push(strip_extension_ci(&full_rel, ext).to_string());
-        }
-        if !needs_extension(default_exts) {
-            candidates.push(full_rel);
-        } else if candidates.contains(&full_rel) {
-            return None;
+        // A name in another letter case stays as the author wrote it.
+        let folder = full_rel.rfind('/').map_or(0, |slash| slash + 1);
+        let kept = written.as_ref().filter(|name| name.eq_ignore_ascii_case(&full_rel[folder..]));
+        for full_rel in kept.map(|name| format!("{}{name}", &full_rel[..folder])).into_iter().chain([full_rel.clone()]) {
+            let stem = implied_ext.map(|ext| strip_extension_ci(&full_rel, ext).to_string());
+            candidates.extend(stem.filter(|stem| !needs_extension(default_exts) || *stem != full_rel));
+            if !needs_extension(default_exts) {
+                candidates.push(full_rel);
+            }
         }
         candidates.into_iter().find(|candidate| {
-            let resolved = resolve_reference(candidate, default_exts, &after);
+            let resolved = resolve_reference(candidate, default_exts, &after, folded);
             if target_exists {
                 resolved.is_some_and(is_target)
             } else {
@@ -2472,6 +2587,172 @@ pub struct ReferenceUpdatePlan {
     /// Files with an `\include` that now names a chapter above the main's
     /// folder, where TeX by default refuses to write the chapter's `.aux`.
     pub outside_includes: Vec<PathBuf>,
+    /// The places, file and line, with a name that lost its file: in a
+    /// command this planner does not know, or in a file it cannot edit.
+    pub lost_names: Vec<(PathBuf, usize)>,
+}
+
+/// What the moved files and folders were called, by the last part of their
+/// path in lowercase, the files also without their extension.
+#[derive(Default)]
+struct OldNames<'a> {
+    files: HashMap<String, Vec<&'a Path>>,
+    folders: HashMap<String, Vec<&'a Folder>>,
+}
+
+impl<'a> OldNames<'a> {
+    fn new(moves: &'a [(PathBuf, PathBuf)]) -> Self {
+        let mut names = Self::default();
+        // A name a file still has was only respelled, or is taken again.
+        for moved in moves.iter().filter(|(old, _)| !old.exists()) {
+            let (old, new) = moved;
+            let lower = |name: Option<&std::ffi::OsStr>| name.and_then(|name| name.to_str()).map(str::to_ascii_lowercase);
+            if new.is_dir() {
+                names.folders.entry(lower(old.file_name()).unwrap_or_default()).or_default().push(moved);
+                continue;
+            }
+            for name in [lower(old.file_name()), lower(old.file_stem())].into_iter().flatten().collect::<HashSet<_>>() {
+                names.files.entry(name).or_default().push(old);
+            }
+        }
+        names
+    }
+
+    fn has_part_of(&self, path: &str) -> bool {
+        path.split('/').any(|part| {
+            let part = part.to_ascii_lowercase();
+            self.files.contains_key(&part) || self.folders.contains_key(&part)
+        })
+    }
+}
+
+/// A path as a source writes it, or a word that could be one.
+struct WrittenPath<'a> {
+    at: usize,
+    text: &'a str,
+    /// The command whose argument it is in, or that comes before it.
+    command: &'a str,
+    /// A macro holds what stands before it: `\figs/a.png`, `{\figs a}`.
+    after_macro: bool,
+    /// Within braces or brackets, or the word after a command.
+    in_argument: bool,
+    /// All of an argument in braces, or of an entry in its list.
+    whole: bool,
+}
+
+/// Commands that define another one: their argument can be a folder's name.
+const DEFINITIONS: &[&str] = &["def", "gdef", "edef", "xdef", "newcommand", "renewcommand", "providecommand"];
+
+/// Calls `found` with each path the arguments and words of `source` could be.
+/// shortcut: a name with one of `{}[]=,:"` in it is seen from its last one on.
+fn written_paths<'a>(source: &'a str, mut found: impl FnMut(WrittenPath<'a>)) {
+    let bytes = source.as_bytes();
+    let mut groups: Vec<(u8, &str)> = Vec::new();
+    // The command whose argument just ended: the next one is its own too.
+    let mut last = "";
+    let (mut start, mut left) = (0, b' ');
+    for at in 0..=bytes.len() {
+        let right = bytes.get(at).copied().unwrap_or(b' ');
+        if at < bytes.len() && !matches!(right, b'{' | b'}' | b'[' | b']' | b'=' | b',' | b':' | b'"') {
+            continue;
+        }
+        if source[..at].ends_with('\\') && !source[..at].ends_with("\\\\") {
+            continue; // `\{` is printed.
+        }
+        let piece = &source[start..at];
+        // Each part of `piece` between its commands.
+        let (mut from, mut command) = (start, "");
+        loop {
+            let to = source[from..at].find('\\').map_or(at, |slash| from + slash);
+            let part = &source[from..to];
+            let (group, owner) = groups.last().copied().unwrap_or((b' ', ""));
+            let mut word = |text: &'a str, whole: bool, first: bool| {
+                let at = text.as_ptr() as usize - source.as_ptr() as usize;
+                let whole = whole && group == b'{' && matches!(left, b'{' | b',' | b'=') && matches!(right, b'}' | b',');
+                found(WrittenPath {
+                    at,
+                    text,
+                    command: if command.is_empty() || whole { owner } else { command },
+                    after_macro: !command.is_empty() && (whole || at == from),
+                    in_argument: !groups.is_empty() || (first && !command.is_empty()),
+                    whole,
+                });
+            };
+            let all = part.trim();
+            // Nothing else is in the argument, but for a macro before it.
+            let alone = to == at && source[start..from].trim().len() == if command.is_empty() { 0 } else { command.len() + 1 };
+            let mut words = part.split_ascii_whitespace();
+            if let Some(first) = words.next() {
+                word(first, alone && first.len() == all.len(), true);
+                if first.len() < all.len() {
+                    word(all, alone, true);
+                }
+                words.for_each(|text| word(text, false, false));
+            }
+            if to == at {
+                break;
+            }
+            let end = source[to + 1..at].find(|c: char| !c.is_ascii_alphabetic()).map_or(at, |letters| to + 1 + letters);
+            command = &source[to + 1..end];
+            from = if command.is_empty() { end + source[end..at].chars().next().map_or(0, char::len_utf8) } else { end };
+        }
+        let before = std::mem::take(&mut last);
+        match right {
+            b'{' | b'[' => {
+                let rest = source[from..at].trim_matches(|c: char| c == '*' || c.is_ascii_whitespace());
+                let defines = piece.split('\\').skip(1).find(|name| DEFINITIONS.contains(name));
+                groups.push((right, match defines {
+                    Some(name) => name,
+                    None if rest.is_empty() && !command.is_empty() => command,
+                    None if rest.is_empty() => before,
+                    None => "",
+                }));
+            }
+            b']' if groups.last().is_some_and(|(open, _)| *open == b'[') => last = groups.pop().unwrap().1,
+            b'}' => {
+                if let Some(open) = groups.iter().rposition(|(open, _)| *open == b'{') {
+                    // What follows `\begin{overlay}` belongs to that environment.
+                    last = if groups[open].1 == "begin" { piece } else { groups[open].1 };
+                    groups.truncate(open);
+                }
+            }
+            _ => {}
+        }
+        (start, left) = (at + 1, right);
+    }
+}
+
+/// Whether an argument of `command` is a label or a key.
+fn takes_a_key(command: &str) -> bool {
+    command.ends_with("ref")
+        || command.ends_with("label")
+        || command.contains("cite")
+        || matches!(command, "bibitem" | "begin" | "end" | "hypertarget" | "hyperlink")
+}
+
+/// Whether a word that is all of an argument of `command` is printed, or
+/// names something else: `\title{model}` with a moved `model.png`.
+fn takes_a_word(command: &str) -> bool {
+    command.contains("section")
+        || command.contains("Class")
+        || command.contains("Package")
+        || command.starts_with("text")
+        || command.starts_with("math")
+        || command.starts_with("gls")
+        || command.starts_with("Gls")
+        || command.ends_with("frac")
+        || command.contains("tabular")
+        || command.contains("array")
+        || (command.starts_with("pgf") && !command.contains("image"))
+        || matches!(
+            command,
+            "" | "newtheorem" | "newenvironment" | "title" | "caption" | "emph" | "sqrt" | "multicolumn" | "multirow"
+                | "setcounter" | "cline" | "cmidrule" | "hat" | "widehat" | "tilde" | "widetilde" | "bar" | "vec" | "dot"
+                | "ddot" | "overline" | "underline" | "bm" | "boldsymbol" | "mbox" | "hbox" | "operatorname" | "underset"
+                | "overset" | "xrightarrow" | "tag" | "ac" | "acs" | "acl" | "acf" | "acp" | "index" | "footnote" | "todo"
+                | "part" | "chapter" | "paragraph" | "newcounter" | "restylefloat" | "definecolor" | "color"
+        )
+        || DEFINITIONS.contains(&command)
 }
 
 /// Scans `.tex` files for references to any moved/renamed file or directory and
@@ -2530,6 +2811,9 @@ pub fn plan_reference_updates(
         .iter()
         .map(|(_, text)| language_core::blank_inert(text))
         .collect();
+    let re_macro = Regex::new(r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|[gex]?def)\*?\s*\{?\s*\\([A-Za-z@]+)").unwrap();
+    let own_macros: HashSet<&str> =
+        blanked_per_file.iter().flat_map(|text| re_macro.captures_iter(text)).filter_map(|found| Some(found.get(1)?.as_str())).collect();
     let names_per_file: Vec<Vec<FileName>> = tex_files.iter().map(|(_, text)| file_names(text)).collect();
     let path_to_idx: std::collections::HashMap<PathBuf, usize> = norm_file_paths
         .iter()
@@ -2582,24 +2866,34 @@ pub fn plan_reference_updates(
         })
     };
     let arrived = |path: &Path| norm_moves.iter().any(|(_, new_path)| path_below(path, new_path).is_some());
+    let folded = FoldedNames::default();
+    let seen = Cell::new(Seen::default());
     // The source `token` read before the move, and its path then and now.
     let resolve_included = |token: &str, exts: &[&str], bases: &[Folder]| -> Option<(usize, Folder)> {
         let name = crate::model::TeXProjectResolver::tex_file_name(token.trim());
         if name.is_empty() {
             return None;
         }
-        for (cand, _) in reference_names(&name, exts) {
-            for (base, _) in bases {
-                let before = lexical_normalize(&base.join(&cand));
-                if let Some(after) = moved_lookup(&before) {
-                    if let Some(idx) = file_index(&after) {
-                        return Some((idx, (before, after)));
-                    }
+        let exact = |before: PathBuf| -> Option<(usize, Folder)> {
+            if let Some(after) = moved_lookup(&before) {
+                if let Some(idx) = file_index(&after) {
+                    return Some((idx, (before, after)));
                 }
-                if !arrived(&before) {
-                    if let Some(idx) = file_index(&before) {
-                        return Some((idx, (before.clone(), before)));
-                    }
+            }
+            let idx = file_index(&before).filter(|_| !arrived(&before))?;
+            Some((idx, (before.clone(), before)))
+        };
+        let names = reference_names(&name, exts);
+        for (cand, _) in &names {
+            for (base, _) in bases {
+                let before = lexical_normalize(&base.join(cand));
+                if let Some(found) = exact(before.clone()) {
+                    return Some(found);
+                }
+                let (mut files, _) = folded.before(&before, &norm_moves);
+                if !files.is_empty() && !has_exact_name(&names, exts, |name| exact(lexical_normalize(&base.join(name))).is_some()) {
+                    let file = files.pop().filter(|_| files.is_empty())?;
+                    return Some((file_index(&file.1)?, file));
                 }
             }
         }
@@ -2607,7 +2901,7 @@ pub fn plan_reference_updates(
     };
     // `\import{dir}{file}` after the move, in the folders it is looked up in.
     let rewrite_import = |dir: &str, file: &str, bases: &[Folder], own: Option<&Folder>| -> Option<(String, String)> {
-        let combined = rewrite_target_for_move(&import_name(dir, file), &["tex"], bases, &[], None, own, &norm_moves).flatten()?;
+        let combined = rewrite_target_for_move(&import_name(dir, file), &["tex"], bases, &[], None, own, &norm_moves, &folded, &seen).flatten()?;
         // The folder is where the names inside are looked up. Keep it when the
         // file's half is a path, or that half when only the folder moved.
         let stays = file.contains('/')
@@ -2800,7 +3094,14 @@ pub fn plan_reference_updates(
     let scope_events_per_file: Vec<Vec<(usize, GraphicsScopeEvent)>> = blanked_per_file
         .iter()
         .zip(&excluded_per_file)
-        .map(|(blanked, excluded)| extract_graphics_scope_events(blanked, excluded))
+        .zip(&inputs)
+        .map(|((blanked, excluded), inputs)| {
+            // Groups count around these only: a plot's `.pgf` holds millions.
+            if inputs.is_empty() && !blanked.contains("\\graphicspath") {
+                return Vec::new();
+            }
+            extract_graphics_scope_events(blanked, excluded)
+        })
         .collect();
 
     // Trace each top-level main independently so per-main `(root_dir, graphics_timeline)`
@@ -2946,6 +3247,9 @@ pub fn plan_reference_updates(
         }
     }
 
+    let old_names = OldNames::new(&norm_moves);
+    // What some command adds to a name.
+    let named_exts = [IMG_EXTS, &["tex", "bib", "sty", "cls", "bst"]].concat();
     let mut plan = ReferenceUpdatePlan::default();
     for (idx, (file_path, text)) in tex_files.iter().enumerate() {
         let excluded = &excluded_per_file[idx];
@@ -2986,7 +3290,7 @@ pub fn plan_reference_updates(
             };
             // `wanted` comes as it is written, with its quotes or braces.
             let wanted = wanted.map(|text| text.replace(['"', '{', '}'], ""));
-            let Some(replaced) = rewrite_target_for_move(&file, name.exts, &bases, &fallback, wanted.as_deref(), guess, &norm_moves)? else {
+            let Some(replaced) = rewrite_target_for_move(&file, name.exts, &bases, &fallback, wanted.as_deref(), guess, &norm_moves, &folded, &seen)? else {
                 return Some(None);
             };
             // A space in the old name was read: biblatex's `\bibliography` keeps one.
@@ -3004,6 +3308,7 @@ pub fn plan_reference_updates(
             }))
         };
         // The edits of the `\import`s and the `\graphicspath`s for one owning paper.
+        let places = RefCell::new(BTreeSet::new());
         let edits_from = |(root, from, _, subfiles): &Reader| -> Vec<ReferenceEdit> {
             let guess = guessed_folder(file_dir, root, from);
             let mut edits: Vec<ReferenceEdit> = Vec::new();
@@ -3025,7 +3330,12 @@ pub fn plan_reference_updates(
                             .chunks(1)
                             .find(|base| resolve_included(&name, &["tex"], base).is_some())
                             .unwrap_or(bases);
-                        let Some((new_dir, new_file)) = rewrite_import(dir_core, file_core, bases, guess) else { continue };
+                        seen.take();
+                        let rewritten = rewrite_import(dir_core, file_core, bases, guess);
+                        if seen.get().several {
+                            places.borrow_mut().insert(dir.start());
+                        }
+                        let Some((new_dir, new_file)) = rewritten else { continue };
                         // One edit: half a name reads no file. An empty folder
                         // may still hold a comment: insert before it.
                         let lead = if dir_core.is_empty() { 0 } else { dir.as_str().len() - dir.as_str().trim_start().len() };
@@ -3089,10 +3399,25 @@ pub fn plan_reference_updates(
             }
             edits.retain(|edit| other.contains(edit));
         }
+        // The names that are dealt with: changed, reported, or read elsewhere.
+        let mut settled: Vec<(usize, usize)> = context_edits.iter().flatten().map(|edit| (edit.0, edit.1)).collect();
         let text_at = |at: usize| &text[at..];
+        for cap in [&re_import, &re_subimport].into_iter().flat_map(|re| re.captures_iter(&blanked_per_file[idx])) {
+            if !cap[0][1..].contains(['\\', '#']) {
+                settled.push((cap.get(1).unwrap().start(), cap.get(2).unwrap().end()));
+            }
+        }
         let mut outside = false;
         for name in &names_per_file[idx] {
+            seen.take();
             let texts: Vec<_> = file_contexts[idx].iter().map(|reader| name_edit(reader, name, None)).collect();
+            if seen.get().several {
+                places.borrow_mut().insert(name.range.start);
+            }
+            let in_macro = text_at(name.range.start)[..name.range.len()].contains('#');
+            if seen.get().file || !(name.graphics || in_macro) {
+                settled.push((name.range.start, name.range.end));
+            }
             let text = if texts.iter().all(|text| *text == texts[0]) {
                 texts[0].clone()
             } else {
@@ -3130,6 +3455,7 @@ pub fn plan_reference_updates(
         let hints = re_root_magic.captures_iter(text).map(|cap| (cap.get(2).unwrap(), false));
         let options = re_subfiles_main.captures_iter(&blanked_per_file[idx]).map(|cap| (cap.get(1).unwrap(), true));
         for (target, option) in hints.chain(options) {
+            settled.push((target.start(), target.end()));
             let raw = target.as_str();
             let trimmed = raw.trim();
             let quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
@@ -3171,7 +3497,7 @@ pub fn plan_reference_updates(
                     (candidate != core).then_some(candidate)
                 })
             } else {
-                rewrite_target_for_move(core, &["tex"], &[(file_dir.clone(), file_dir.clone())], &[], None, None, &norm_moves).flatten()
+                rewrite_target_for_move(core, &["tex"], &[(file_dir.clone(), file_dir.clone())], &[], None, None, &norm_moves, &folded, &seen).flatten()
             };
             if let Some(replaced) = replaced {
                 // LaTeX drops a space from an option, and a comma or `]` ends it.
@@ -3192,6 +3518,120 @@ pub fn plan_reference_updates(
                 edits.push((target.start() + leading, target.end() - trailing, formatted, 1));
             }
         }
+
+        let mut places = places.into_inner();
+        // Never edited: the options and languages that LaTeX's own packages
+        // load, and a file the app cannot write back in its encoding.
+        let only_listed = |ext: &str| ["clo", "ldf"].iter().any(|known| ext.eq_ignore_ascii_case(known));
+        if !edits.is_empty()
+            && (file_path.extension().and_then(|e| e.to_str()).is_some_and(only_listed) || crate::model::is_not_utf8(file_path))
+        {
+            places.extend(edits.drain(..).map(|(start, ..)| start));
+        }
+        let folders_moved = file_contexts[idx].iter().any(|(root, from, timeline, _)| {
+            let figures = timeline.iter().flat_map(|(_, (folders, dirs))| folders.iter().chain(dirs));
+            from.iter().chain([root]).chain(figures).any(|(before, now)| before != now)
+        });
+        // Whether a name this planner cannot follow lost its file.
+        let is_lost = |path: &WrittenPath| -> bool {
+            let ext = Path::new(path.text).extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+            let has_folder = path.text.contains('/');
+            let is_path = path.in_argument && (has_folder || named_exts.iter().any(|known| ext.eq_ignore_ascii_case(known)));
+            // `//` starts what is left of a web address, on Windows a network path.
+            if takes_a_key(path.command)
+                || (path.text.starts_with("//") && !path.after_macro)
+                || !(old_names.has_part_of(path.text) || (folders_moved && is_path))
+                || settled.iter().any(|(start, end)| path.at < *end && *start < path.at + path.text.len())
+            {
+                return false;
+            }
+            // `../img/a.png` and `./img/a.png` end in `img/a.png`.
+            let written: Vec<String> = lexical_normalize(Path::new(path.text.trim_start_matches('/')))
+                .components()
+                .filter_map(|part| Some(part.as_os_str().to_str().filter(|part| *part != "..")?.to_string()))
+                .collect();
+            let Some(name) = written.last() else { return false };
+            // Whether `parts` are the last ones of the path `old`.
+            let ends = |old: Option<&Path>, parts: &[String]| {
+                let mut old = old.into_iter().flat_map(Path::iter).rev();
+                parts.iter().rev().all(|part| old.next().is_some_and(|old| old.eq_ignore_ascii_case(part.as_str())))
+            };
+            // The folders it may be read from, for each paper. After a macro
+            // only TeX knows them.
+            let readers: Vec<(Vec<Folder>, Option<&Folder>)> = file_contexts[idx]
+                .iter()
+                .filter(|_| !path.after_macro)
+                .map(|(root, from, timeline, _)| {
+                    let (folders, dirs) = active_graphics_paths_at(timeline, path.at);
+                    let own = &file_dirs[idx];
+                    let bases = from.iter().chain([root]).chain(folders).chain(dirs).chain([own]).cloned().collect();
+                    (bases, guessed_folder(own, root, from))
+                })
+                .collect();
+            let is_found = |exts: &[&str]| {
+                readers.iter().any(|(bases, _)| {
+                    let now: Vec<PathBuf> = bases.iter().map(|(_, now)| now.clone()).collect();
+                    resolve_reference(path.text, exts, &now, &folded).is_some()
+                })
+            };
+            let was_lost = |exts: &[&str]| {
+                readers.iter().any(|(bases, own)| {
+                    rewrite_target_for_move(path.text, exts, bases, &[], None, *own, &norm_moves, &folded, &seen).is_some()
+                })
+            };
+            if folders_moved && is_path && was_lost(&named_exts) {
+                return true;
+            }
+            let old_files = old_names.files.get(&name.to_ascii_lowercase()).filter(|_| !path.text.ends_with('/'));
+            let file = old_files.into_iter().flatten().any(|old| {
+                let ext = old.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+                let full = old.file_name().is_some_and(|old| old.eq_ignore_ascii_case(name.as_str()));
+                let named = match full {
+                    true => has_folder || path.in_argument,
+                    // `algorithm` is a counter, not the package that made it.
+                    false if !has_folder && needs_extension(&[ext]) => false,
+                    false => has_folder || (path.whole && old.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case(name.as_str()))),
+                };
+                let image = [ext];
+                let exts = if IMG_EXTS.iter().any(|known| ext.eq_ignore_ascii_case(known)) { IMG_EXTS } else { &image };
+                // A bare word is a file where it named one, or where a macro of
+                // the project or `\tikzsetnextfilename` may add the folder.
+                let word = !full && !has_folder;
+                let adds_folder = path.after_macro || own_macros.contains(path.command) || path.command.contains("file");
+                named
+                    && !(word && takes_a_word(path.command))
+                    && ends(old.parent(), &written[..written.len() - 1])
+                    && (was_lost(exts) || ((!word || adds_folder) && !is_found(exts)))
+            });
+            file || (0..written.len()).any(|at| {
+                let rest = written[at + 1..].join("/");
+                old_names.folders.get(&written[at].to_ascii_lowercase()).into_iter().flatten().any(|(old, new)| {
+                    if !ends(old.parent(), &written[..at]) {
+                        return false;
+                    }
+                    if rest.is_empty() {
+                        // The folder alone is known by where it was.
+                        return (path.text.ends_with('/') || (path.whole && DEFINITIONS.contains(&path.command)))
+                            && readers.iter().any(|(bases, _)| bases.iter().any(|(before, _)| lexical_normalize(&before.join(path.text)) == *old));
+                    }
+                    let moved_too = rest.contains('#')
+                        || new.join(&rest).exists()
+                        || !folded.now(&new.join(&rest)).is_empty()
+                        || resolve_reference(&rest, &named_exts, std::slice::from_ref(new), &folded).is_some();
+                    moved_too && (was_lost(&named_exts) || !is_found(&named_exts))
+                })
+            })
+        };
+        written_paths(&blanked_per_file[idx], |path| {
+            if is_lost(&path) {
+                places.insert(path.at);
+            }
+        });
+        let lines = tex_domain::line_end::lines_with_breaks(text)
+            .enumerate()
+            .filter(|(_, (start, _, end))| places.range(start..end).next().is_some())
+            .map(|(line, _)| line + 1);
+        plan.lost_names.extend(lines.map(|line| (file_path.clone(), line)));
 
         if edits.is_empty() {
             continue;
@@ -4961,7 +5401,7 @@ mod tests {
     }
 
     /// R12W-13: NTFS finds `figures/plot.pdf` by `Figures/Plot`, so such a
-    /// reference follows the move; on Linux the two spellings are two files.
+    /// reference follows the move; on Linux the two folders are not one.
     #[test]
     fn reference_updates_compare_names_as_the_file_system_does() {
         let main = "\\graphicspath{{Figures/}}\n\\includegraphics{Figures/Plot}\n\\includegraphics{PLOT.pdf}\n\\input{Chapters/Intro}\n\\bibliography{Refs}\n";
@@ -4984,7 +5424,8 @@ mod tests {
             let root = dir.0.canonicalize().unwrap();
             let (moves, texts) = moved_project(&root, &files, &[step]);
             let texts: Vec<String> = updated(&plan_reference_updates(&moves, &root, &texts).updates, &root).into_iter().map(|(_, text)| text).collect();
-            assert_eq!(texts, if cfg!(windows) { expected } else { Vec::new() }, "{step:?}");
+            // kpathsea finds `refs.bib` for `Refs`: it folds the last part.
+            assert_eq!(texts, if cfg!(windows) || step.0 == "refs.bib" { expected } else { Vec::new() }, "{step:?}");
         }
     }
 
@@ -5515,5 +5956,259 @@ mod tests {
         );
         let upd = plan.updates.iter().find(|u| u.file == diagram).expect("diagram.tikz update");
         assert_eq!(upd.updated_text, "\\addplot table {data/new.csv};\n");
+    }
+
+    /// The app's own reading and plan for `moves` in a project of `files`:
+    /// the texts that change, and the places with a name that lost its file.
+    fn planned(files: &[(&str, &[u8])], moves: &[(&str, &str)]) -> (Vec<(String, String)>, Vec<String>) {
+        let dir = TempDir::new("ref-planned");
+        let root = dir.0.canonicalize().unwrap();
+        for (name, bytes) in files {
+            std::fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        let moves: Vec<(PathBuf, PathBuf)> = moves.iter().map(|(from, to)| (root.join(from), root.join(to))).collect();
+        for (from, to) in &moves {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::rename(from, to).unwrap();
+        }
+        let mut model = crate::model::WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        let mut folders = vec![root.clone()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let into = if entry.path().is_dir() { &mut folders } else { &mut model.project_files };
+                into.push(entry.path());
+            }
+        }
+        model.project_files.sort();
+        let plan = plan_reference_updates(&moves, &root, &model.project_tex_texts()());
+        assert!(plan.unwritable.is_empty() && plan.ambiguous.is_empty(), "{plan:?}");
+        let places = plan.lost_names.iter().map(|(file, line)| format!("{}:{line}", relative_posix_path(file, &root).unwrap()));
+        (updated(&plan.updates, &root), places.collect())
+    }
+
+    /// The app cannot write such a file back, so its references are listed.
+    #[test]
+    fn r20d10_a_reference_in_a_file_that_is_not_utf8_is_listed_and_not_edited() {
+        let main = paper("graphicx", "\\input{part}");
+        let part = "% Universit\u{e9}\r\n\\includegraphics{img/a.png}\r\n\\includegraphics{b.png}\r\n";
+        let latin1: Vec<u8> = part.chars().map(|c| c as u8).collect();
+        let utf16: Vec<u8> = "\u{feff}".chars().chain(part.chars()).flat_map(|c| (c as u16).to_le_bytes()).collect();
+        for (text, edited) in [(latin1.as_slice(), false), (&utf16, false), (part.as_bytes(), true)] {
+            for step in [("img/a.png", "pics/a.png"), ("img", "pics")] {
+                let (updates, places) = planned(&[("main.tex", main.as_bytes()), ("part.tex", text), ("img/a.png", b"x"), ("b.png", b"x")], &[step]);
+                if edited {
+                    assert_eq!((updates, places), (vec![("part.tex".into(), part.replace("img/", "pics/"))], vec![]), "{step:?}");
+                } else {
+                    assert_eq!((updates, places), (vec![], vec!["part.tex:2".to_string()]), "{step:?}");
+                }
+            }
+        }
+        // Nothing in it is about what moved.
+        let (updates, places) = planned(&[("main.tex", main.as_bytes()), ("part.tex", &latin1), ("img/a.png", b"x"), ("c.png", b"x")], &[("c.png", "d.png")]);
+        assert_eq!((updates, places), (vec![], vec![]));
+    }
+
+    #[test]
+    fn r20d11_every_kind_of_tex_source_is_read_and_clo_and_ldf_are_only_listed() {
+        let main = paper("graphicx", "x");
+        let text = "\\includegraphics{img/a.png}\n";
+        let kinds = ["fig.tikz", "plot.pgf", "draw.pdf_tex", "local.cls", "local.sty", "UPPER.TIKZ", "size10.clo", "dutch.ldf"];
+        let mut files: Vec<(&str, &[u8])> = kinds.iter().map(|name| (*name, text.as_bytes())).collect();
+        files.extend([("main.tex", main.as_bytes()), ("img/a.png", b"x")]);
+        let (updates, places) = planned(&files, &[("img/a.png", "pics/a.png")]);
+        let mut names: Vec<&str> = updates.iter().map(|(name, _)| name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["UPPER.TIKZ", "draw.pdf_tex", "fig.tikz", "local.cls", "local.sty", "plot.pgf"]);
+        assert!(updates.iter().all(|(_, updated)| *updated == text.replace("img", "pics")));
+        assert_eq!(places, ["dutch.ldf:1", "size10.clo:1"]);
+    }
+
+    #[test]
+    fn r20d11_a_source_over_the_size_limit_is_not_read() {
+        let dir = TempDir::new("ref-large");
+        let path = dir.0.join("plot.pgf");
+        std::fs::File::create(&path).unwrap().set_len(crate::model::MAX_TEXT_BYTES + 1).unwrap();
+        let mut model = crate::model::WorkspaceModel::new();
+        model.project_files = vec![path];
+        assert!(model.project_tex_texts()().is_empty());
+    }
+
+    /// kpathsea takes `a.PNG` for `a.png` when no file has the exact name.
+    /// Each case was built with pdfTeX before and after.
+    #[test]
+    #[cfg(not(windows))]
+    fn r20d12_a_file_name_in_another_letter_case_is_followed() {
+        let doc = |body: &str| paper("graphicx,import", body);
+        for (body, others, step, expected) in [
+            // The author's spelling of the file stays; so does a missing suffix.
+            ("\\includegraphics{img/a.png}", vec!["img/a.PNG"], ("img", "pics"), Ok("\\includegraphics{pics/a.png}")),
+            ("\\includegraphics{./img/a}", vec!["img/A.PNG"], ("img", "pics"), Ok("\\includegraphics{pics/a}")),
+            ("\\includegraphics{a.png}", vec!["A.PNG"], ("A.PNG", "img/A.PNG"), Ok("\\includegraphics{img/a.png}")),
+            ("\\includegraphics{a.png}", vec!["A.PNG"], ("A.PNG", "b.PNG"), Ok("\\includegraphics{b.PNG}")),
+            ("\\includegraphics{a.png}", vec!["A.PNG"], ("A.PNG", "a.png"), Ok("\\includegraphics{a.png}")),
+            ("\\input{sec/Two}", vec!["sec/two.tex"], ("sec", "parts"), Ok("\\input{parts/Two}")),
+            ("\\import{sec/}{TWO.TEX}", vec!["sec/two.tex"], ("sec", "parts"), Ok("\\import{parts/}{TWO.TEX}")),
+            ("\\usepackage{sty/My}", vec!["sty/my.sty"], ("sty", "lib"), Ok("\\usepackage{lib/My}")),
+            // The exact name wins in its folder, whatever else is there.
+            ("\\includegraphics{img/a.png}", vec!["img/a.png", "img/a.PNG"], ("img/a.PNG", "img/b.PNG"), Ok("\\includegraphics{img/a.png}")),
+            ("\\input{sec/two}", vec!["sec/two", "sec/Two.tex"], ("sec/Two.tex", "sec/new.tex"), Ok("\\input{sec/two}")),
+            // A folder is searched for both before the next one.
+            ("\\graphicspath{{p/}{q/}}\\includegraphics{a.png}", vec!["p/A.PNG", "q/a.png"], ("p/A.PNG", "p/b.PNG"), Ok("\\graphicspath{{p/}{q/}}\\includegraphics{b.PNG}")),
+            ("\\graphicspath{{p/}{q/}}\\includegraphics{a}", vec!["p/A.PNG", "q/a.png"], ("q/a.png", "q/b.png"), Ok("\\graphicspath{{p/}{q/}}\\includegraphics{a}")),
+            ("\\includegraphics{a}", vec!["a.PDF", "a.png"], ("a.PDF", "b.PDF"), Ok("\\includegraphics{b}")),
+            // One that comes in may win over the file the name read.
+            ("\\includegraphics{img/a.png}", vec!["img/A.PNG", "a.png"], ("a.png", "img/a.png"), Ok("\\includegraphics{img/A.PNG}")),
+            // Two are not decided, and a folder's name is never folded.
+            ("\\includegraphics{img/a.png}", vec!["img/A.png", "img/a.PNG"], ("img", "pics"), Err("main.tex:4")),
+            ("\\includegraphics{img/a.png}", vec!["img/A.png", "img/a.PNG"], ("img/A.png", "img/b.png"), Err("main.tex:4")),
+            ("\\includegraphics{Img/a.png}", vec!["Img/b.png", "img/a.png"], ("img/a.png", "img/c.png"), Err("main.tex:4")),
+        ] {
+            let main = doc(body);
+            let mut files = vec![("main.tex", main.as_bytes())];
+            files.extend(others.iter().map(|name| (*name, b"x".as_slice())));
+            let (updates, places) = planned(&files, &[step]);
+            let text = updates.first().map_or(main.as_str(), |(_, text)| text);
+            assert_eq!(text, doc(expected.unwrap_or(body)), "{body} {others:?} {step:?}");
+            assert_eq!(places, expected.err().into_iter().collect::<Vec<_>>(), "{body} {others:?} {step:?}");
+        }
+        // The chapter is read by its folded name, so its own names are followed.
+        let main = doc("\\import{sec/}{one}");
+        let files: [(&str, &[u8]); 3] = [("main.tex", main.as_bytes()), ("sec/ONE.TEX", b"\\includegraphics{a.png}\n"), ("sec/a.PNG", b"x")];
+        let (updates, _) = planned(&files, &[("sec/a.PNG", "sec/img/a.PNG")]);
+        assert_eq!(updates, [("sec/ONE.TEX".into(), "\\includegraphics{img/a.png}\n".into())]);
+    }
+
+    /// The commands the planner does not know keep the old name: each place is listed.
+    #[test]
+    fn r20d14_a_name_that_lost_its_file_in_an_unknown_command_is_listed() {
+        let file = ("img/a.png", "pics/a.png");
+        let folder = ("img", "pics");
+        for (body, step, listed) in [
+            ("\\plotone{img/a.png}", file, true),
+            ("\\plotone{ ./img/a.png }", file, true),
+            ("\\fig[width=2cm]{img/a}{The caption}", file, true),
+            ("\\plottwo{x.png}{img/a.png}", file, true),
+            ("\\pgfimage[width=1cm]{img/a}", file, true),
+            ("\\epsfbox{img/a.png}", file, true),
+            ("\\epsfbox img/a.png \\hfill", file, true),
+            ("\\psfig{figure=img/a.png,width=3cm}", file, true),
+            ("\\special{psfile=img/a.png hscale=50}", file, true),
+            ("\\begin{overlay}[width=2cm]{img/a.png}\\end{overlay}", file, true),
+            ("\\def\\pic{img/a.png}\\includegraphics{\\pic}", file, true),
+            ("\\def\\pic{img/a}\\includegraphics{\\pic}", file, true),
+            ("\\includegraphics{\\figs/a.png}", file, true),
+            ("\\includegraphics{\\figs/a}", file, true),
+            ("\\includegraphics{\\figs a.png}", file, true),
+            ("\\includegraphics{\\figs a}", file, true),
+            ("\\newcommand{\\fig}[1]{\\includegraphics{\\figs/#1}}\\fig{a}", file, true),
+            ("\\graphicspath{{\\figs/}}\\includegraphics{a.png}", file, true),
+            ("\\plotone{img/a.png}", folder, true),
+            ("\\plotone{img/a}", folder, true),
+            ("\\newcommand{\\fig}[1]{\\includegraphics{img/#1}}", folder, true),
+            ("\\newcommand{\\figs}{img}\\includegraphics{\\figs/a}", folder, true),
+            ("\\def\\figs{img/}\\includegraphics{\\figs a}", folder, true),
+            // Not the file, or its name still fits.
+            ("\\plotone{img/b.png}", file, false),
+            ("\\plotone{other/a.png}", file, false),
+            ("\\plotone{img/b.png}", ("img/b.png", "img/a2.png"), true),
+            ("\\plotone{img/missing.png}", folder, false),
+            ("\\includegraphics{img/a.png}", file, false),
+            ("% \\plotone{img/a.png}", file, false),
+            ("\\verb|\\plotone{img/a.png}|", file, false),
+            ("\\label{a}\\ref{a}\\eqref{a}\\cite{a}\\cite[see][]{b,a}", file, false),
+            ("\\bibitem{a} \\begin{a}\\end{a} $\\frac{a}{2}$ {\\bf a} \\foo{\\bf see a} \\textbf{a} \\section{a} {a} a", file, false),
+            ("\\newcommand{\\a}{a}", file, false),
+            ("\\begin{tabular}{a}\\end{tabular}", file, false),
+            ("\\pgfusepath{a}", file, false),
+            ("\\arabic{style}", ("style.sty", "look.sty"), false),
+            ("\\RequirePackage{\\dir/style}", ("style.sty", "look.sty"), true),
+            ("\\{img/x\\} and a.png or img", folder, false),
+        ] {
+            let main = paper("graphicx", &format!("{body}\nx"));
+            let files: [(&str, &[u8]); 4] = [("main.tex", main.as_bytes()), ("img/a.png", b"x"), ("img/b.png", b"x"), ("style.sty", b"")];
+            let (_, places) = planned(&files, &[step]);
+            assert_eq!(places, if listed { vec!["main.tex:4"] } else { vec![] }, "{body} {step:?}");
+        }
+    }
+
+    /// Lines are counted in the text after the move, and one line comes once.
+    #[test]
+    fn r20d14_places_are_lines_after_the_updates() {
+        let main = paper("graphicx", "\\includegraphics{img/a.png}\n\\plotone{img/a.png}\\plotone{img/a.png}\n\\includegraphics{img/a.png}\n\\input{part}").replace('\n', "\r\n");
+        let files: [(&str, &[u8]); 3] = [("main.tex", main.as_bytes()), ("part.tex", b"x\r\\plotone{img/a.png}\r"), ("img/a.png", b"x")];
+        let (updates, places) = planned(&files, &[("img/a.png", "a folder/of/pictures/a.png")]);
+        assert_eq!(updates, [("main.tex".into(), main.replace("\\includegraphics{img", "\\includegraphics{a folder/of/pictures"))]);
+        assert_eq!(places, ["main.tex:5", "part.tex:2"]);
+    }
+
+    /// What the plan changes or reports already is not listed once more.
+    #[test]
+    fn r20d14_a_name_the_plan_deals_with_is_not_listed() {
+        let main = paper("subfiles,import", "\\subfile{chapters/one}\n\\import{chapters/}{two}");
+        let chapter = "\\documentclass[../main]{subfiles}\n";
+        for step in [("main.tex", "thesis.tex"), ("chapters", "parts"), ("chapters/one.tex", "parts/deep/one.tex"), ("chapters/two.tex", "chapters/new.tex")] {
+            let files: [(&str, &[u8]); 3] = [("main.tex", main.as_bytes()), ("chapters/one.tex", chapter.as_bytes()), ("chapters/two.tex", b"x")];
+            assert_eq!(planned(&files, &[step]).1, Vec::<String>::new(), "{step:?}");
+        }
+        // TeX cannot read the new name.
+        let dir = TempDir::new("ref-told-once");
+        let root = dir.0.canonicalize().unwrap();
+        let main = paper("graphicx", "\\includegraphics{a}");
+        let (moves, texts) = moved_project(&root, &[("main.tex", &main), ("a.png", "x")], &[("a.png", "50%.png")]);
+        let plan = plan_reference_updates(&moves, &root, &texts);
+        assert_eq!((plan.unwritable, plan.lost_names), (vec![root.join("main.tex")], vec![]));
+    }
+
+    /// A folder of the same name, a word that never named the file and a web
+    /// address are no lost names; a word that did name it is one, in any case.
+    #[test]
+    fn r20d14_only_a_name_that_could_read_the_old_file_is_listed() {
+        for (body, step, lost) in [
+            ("\\graphicspath{{figures/}}\n\\input{figures}", ("figures.tex", "figs.tex"), 0),
+            ("The \\gls{plot} is \\unknown{plot}.", ("figures/plot.png", "figs/plot.png"), 0),
+            ("The \\gls{plot} and \\footnote{plot}.", ("plot.png", "figs/plot.png"), 0),
+            ("\\tikzsetnextfilename{plot}", ("figures/plot.png", "figs/plot.png"), 1),
+            ("\\plotone{Plot}", ("plot.png", "figs/plot.png"), usize::from(!cfg!(windows))),
+            ("\\url{x} https://example.org/a/b.pdf {https://example.org/a/b.pdf}", ("main.tex", "sub/main.tex"), 0),
+        ] {
+            let main = paper("graphicx", body);
+            let files: Vec<(&str, &[u8])> =
+                [("main.tex", main.as_bytes()), ("figures/a.png", b"x"), (step.0, b"x")].into_iter().take(if step.0 == "main.tex" { 2 } else { 3 }).collect();
+            assert_eq!(planned(&files, &[step]).1.len(), lost, "{body}");
+        }
+    }
+
+    /// Two files that differ in case only: TeX reads one of them, and the move
+    /// of the main file takes both out of its reach.
+    #[cfg(unix)]
+    #[test]
+    fn r20d12_an_undecided_name_is_listed_when_the_main_file_moves() {
+        let main = paper("graphicx", "\\includegraphics{img/a.png}");
+        let files: [(&str, &[u8]); 3] = [("main.tex", main.as_bytes()), ("img/A.png", b"x"), ("img/a.PNG", b"x")];
+        assert_eq!(planned(&files, &[("main.tex", "paper/main.tex")]), (vec![], vec!["paper/main.tex:4".to_string()]));
+    }
+
+    /// A name that has a file again is no news: another file took it.
+    #[test]
+    fn r20d14_a_name_that_is_taken_again_is_not_listed() {
+        let main = paper("graphicx", "\\plotone{img/a.png}");
+        let files: [(&str, &[u8]); 3] = [("main.tex", main.as_bytes()), ("img/a.png", b"x"), ("new/a.png", b"x")];
+        let (_, places) = planned(&files, &[("img/a.png", "old/a.png"), ("new/a.png", "img/a.png")]);
+        assert_eq!(places, Vec::<String>::new());
+    }
+
+    /// The main file leaves: a name only an unknown command reads stays behind.
+    #[test]
+    fn r20d14_a_moved_main_file_lists_the_names_it_left() {
+        let main = paper("graphicx", "\\plotone{img/a}\n\\includegraphics{img/a}\nand/or");
+        let files: [(&str, &[u8]); 2] = [("main.tex", main.as_bytes()), ("img/a.png", b"x")];
+        let (updates, places) = planned(&files, &[("main.tex", "paper/main.tex")]);
+        assert_eq!(updates, [("paper/main.tex".into(), main.replace("\\includegraphics{img", "\\includegraphics{../img"))]);
+        assert_eq!(places, ["paper/main.tex:4"]);
+        // With its pictures, nothing changes for it.
+        let files: [(&str, &[u8]); 2] = [("p/main.tex", main.as_bytes()), ("p/img/a.png", b"x")];
+        assert_eq!(planned(&files, &[("p", "q")]), (vec![], vec![]));
     }
 }

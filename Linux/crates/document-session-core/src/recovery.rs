@@ -364,7 +364,7 @@ fn join_relative(root: &Path, relative: &str) -> PathBuf {
 }
 
 /// The copies hold document text: keep them private to the user.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

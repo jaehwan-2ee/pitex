@@ -314,6 +314,20 @@ pub fn save_file(
     initial_name: Option<&str>,
     on_path: impl Fn(PathBuf) + 'static,
 ) {
+    save_file_or_cancel(window, title, initial_name, move |path| {
+        if let Some(path) = path {
+            on_path(path);
+        }
+    });
+}
+
+/// `save_file` that also answers `None` when the user picks no file.
+pub fn save_file_or_cancel(
+    window: Option<&gtk4::Window>,
+    title: &str,
+    initial_name: Option<&str>,
+    on_answer: impl Fn(Option<PathBuf>) + 'static,
+) {
     #[cfg(feature = "modern-gtk")]
     {
         let dialog = gtk4::FileDialog::new();
@@ -323,11 +337,7 @@ pub fn save_file(
             dialog.set_initial_name(Some(name));
         }
         dialog.save(window, gtk4::gio::Cancellable::NONE, move |result| {
-            if let Ok(file) = result {
-                if let Some(path) = file.path() {
-                    on_path(path);
-                }
-            }
+            on_answer(result.ok().and_then(|file| file.path()));
         });
         return;
     }
@@ -338,11 +348,8 @@ pub fn save_file(
             dialog.set_current_name(name);
         }
         dialog.connect_response(move |d, response| {
-            if response == gtk4::ResponseType::Accept {
-                if let Some(path) = d.file().and_then(|f| f.path()) {
-                    on_path(path);
-                }
-            }
+            let chosen = (response == gtk4::ResponseType::Accept).then(|| d.file()).flatten();
+            on_answer(chosen.and_then(|f| f.path()));
             d.destroy();
         });
         dialog.present();
