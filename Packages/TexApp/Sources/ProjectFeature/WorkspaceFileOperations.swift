@@ -405,6 +405,11 @@ public enum TeXReferenceUpdater {
         "table": .tableFile, "file": .unspacedFile, "graphics": .graphics,
     ]
 
+    /// Other commands that read a file and may leave out its extension: `stillNaming` lists them, no edit changes them.
+    private static let listedCommands: Set<String> = [
+        "plotone", "plottwo", "plotfiddle", "epsfbox", "epsffile", "epsfig", "psfig", "pgfimage", "pgfdeclareimage",
+    ]
+
     private static let verbatimEnvironments: Set<String> = TeXSourceScan.verbatimEnvironments
 
     private static let graphicspathRegex = try? NSRegularExpression(
@@ -637,17 +642,23 @@ public enum TeXReferenceUpdater {
     /// because TeX cannot read the new one there. `ambiguous` and `unresolved`
     /// list those whose papers, or an import with a macro in its path, may need
     /// other names. `caseInsensitive` says that the volume finds `figs/plot.pdf`
-    /// by `Figs/Plot.pdf`.
+    /// by `Figs/Plot.pdf`. `stillNaming` lists the lines of `files` and `otherTexts`
+    /// (read for this list alone) with an old name no edit changes: one an unknown
+    /// command reads, or one made with a macro.
     public static func planUpdates(
         files: [String: String],
         moves: [(oldPath: String, newPath: String, isDirectory: Bool)],
         existingPaths: Set<String>,
         buildRootDirectory: String,
         buildSourcePath: String? = nil,
-        caseInsensitive: Bool = false
-    ) -> (updates: [TeXReferenceFileUpdate], unwritable: [String], ambiguous: [String], unresolved: [String], outsideIncludes: [String]) {
+        caseInsensitive: Bool = false,
+        otherTexts: [String: String] = [:]
+    ) -> (
+        updates: [TeXReferenceFileUpdate], unwritable: [String], ambiguous: [String], unresolved: [String], outsideIncludes: [String],
+        stillNaming: [(file: String, lines: [Int])]
+    ) {
         let moves = moves.filter { $0.oldPath != $0.newPath }
-        guard !moves.isEmpty else { return ([], [], [], [], []) }
+        guard !moves.isEmpty else { return ([], [], [], [], [], []) }
         var existing = existingPaths
         for (step, move) in moves.enumerated() where !move.isDirectory {
             if let original = originalPath(of: move.oldPath, before: step, moves: moves, folding: false) { existing.insert(original) }
@@ -659,7 +670,7 @@ public enum TeXReferenceUpdater {
         var foundUnwritable = false
         let hasGraphicsPaths = files.values.contains { $0.contains("\\graphicspath") }
         let graphics = hasGraphicsPaths ? files.mapValues(FigurePaths.init) : [:]
-        let (ownerMap, guessedMap, unresolvedImports, tracedFiles) = computeOwningRoots(
+        let (ownerMap, guessedMap, unresolvedImports, tracedFiles, stripped) = computeOwningRoots(
             files: files,
             graphics: graphics,
             existing: existing,
@@ -712,12 +723,15 @@ public enum TeXReferenceUpdater {
         /// Basenames (with and without `.tex`) of files in `existing` affected by `moves`,
         /// used to warn when an unresolved include (e.g. via `\input@path`) shares a name.
         var movedFileBasenames: Set<String> = []
+        /// The files that move, by their name and by their name without its extension.
+        var movedFiles: [String: [(old: String, new: String)]] = [:]
         for path in existing {
             let finalPath = moves.reduce(path) { moved($0, by: $1, folding: caseInsensitive) ?? $0 }
             if finalPath != path {
                 let base = folded(WorkspacePathRules.lastPathComponent(of: path))
                 movedFileBasenames.insert(base)
                 if base.hasSuffix(".tex") { movedFileBasenames.insert(String(base.dropLast(4))) }
+                for name in Set([base, (base as NSString).deletingPathExtension]) { movedFiles[name, default: []].append((path, finalPath)) }
             }
         }
         /// Directories that exist on disk before each step (derived from `existing` + `moves`),
@@ -1118,6 +1132,127 @@ public enum TeXReferenceUpdater {
             return rel
         }
 
+        /// The folders that move, by their paths before the first move.
+        let movedFolders = moves.enumerated().compactMap { step, move in
+            move.isDirectory ? originalPath(of: move.oldPath, before: step, moves: moves, folding: caseInsensitive) : nil
+        }
+        func isInMovedFolder(_ path: String) -> Bool { WorkspacePathRules.isPath(path, coveredBy: movedFolders, caseInsensitive: caseInsensitive) }
+        func afterMoves(_ path: String) -> String { moves.reduce(path) { moved($0, by: $1, folding: caseInsensitive) ?? $0 } }
+        let wanted = TeXNameScan.Wanted(
+            names: Set(movedFiles.keys).union(movedFolders.map { folded(WorkspacePathRules.lastPathComponent(of: $0)) }),
+            folders: Set(movedFiles.values.joined().map { folded(WorkspacePathRules.lastPathComponent(of: WorkspacePathRules.parentDirectory(of: $0.old))) }),
+            caseInsensitive: caseInsensitive
+        )
+        // A plot saved as .pgf is long and names little: only a text with a name in it is worth blanking.
+        let otherScans = otherTexts.mapValues { text in
+            let scan = TeXNameScan(text, for: wanted)
+            return scan.names.isEmpty ? scan : TeXNameScan(blankingNonCode(text), for: wanted)
+        }
+        let scans = stripped.mapValues { TeXNameScan($0, for: wanted) }.merging(otherScans) { tex, _ in tex }
+        /// The commands that read a file, with the project's own macros that hand them a name,
+        /// and those of the macros that put a folder in front of it.
+        var fileCommands = Set(commands.keys).union(listedCommands)
+        let calls = scans.values.flatMap(\.calls)
+        var completing = Set(calls.filter(\.isPart).map(\.macro))
+        func addCallers(to known: inout Set<String>) {
+            while case let more = calls.filter({ known.contains($0.command) && !known.contains($0.macro) }), !more.isEmpty {
+                known.formUnion(more.map(\.macro))
+            }
+        }
+        addCallers(to: &fileCommands)
+        addCallers(to: &completing)
+        typealias Base = (before: String, after: String)
+        /// The file that `name` reads from the first of `folders` that has one, with the extensions TeX adds.
+        func fileNamed(_ name: String, in folders: [String], before step: Int) -> String? {
+            for folder in folders {
+                guard let path = resolve(name, relativeTo: folder), !path.isEmpty else { continue }
+                if let found = file(at: path, before: step) { return found }
+                for ext in ["tex", "bib"] + TeXLookupOrder.pdfTeXGraphicExtensions + ["ps"] {
+                    if let found = file(at: "\(path).\(ext)", before: step) { return found }
+                }
+            }
+            return nil
+        }
+        /// Whether `name` stands for a file or folder that is not found by it after the moves.
+        /// `isEdited` says that the plan already follows the commands it knows in this file.
+        func isLeftBehind(_ name: TeXNameScan.Name, readers: [[Base]], isEdited: Bool) -> Bool {
+            let command = name.command ?? ""
+            let isKnown = isEdited && commands[command] != nil
+            // A key, not a file: `\label{sec/intro}`.
+            guard command == "href" || !command.hasSuffix("ref"), !command.contains("label"), !command.contains("cite") else { return false }
+            let isAbsolute = name.text.hasPrefix("/")
+            guard name.followsMacro || !isAbsolute else { return false }
+            let parts = folded(name.text).split(separator: "/").map(String.init).filter { $0 != "." && $0 != ".." }
+            guard let last = parts.last else { return false }
+            func endsWithName(_ path: String) -> Bool {
+                let whole = folded(path).split(separator: "/").map(String.init)
+                return whole.count >= parts.count && whole.suffix(parts.count).dropLast().elementsEqual(parts.dropLast())
+                    && (whole[whole.count - 1] == last || (whole[whole.count - 1] as NSString).deletingPathExtension == last)
+            }
+
+            // A folder: `img/`, `img/#1`, or the whole text of a macro.
+            let hasSlash = name.text.dropFirst(isAbsolute ? 1 : 0).contains("/")
+            if hasSlash ? name.text.hasSuffix("/") || name.precedesMacro : TeXNameScan.definitions.contains(command) {
+                let folder = hasSlash ? String(name.text[..<(name.text.lastIndex(of: "/") ?? name.text.endIndex)]) : name.text
+                if name.followsMacro {
+                    if hasSlash, name.text.hasSuffix("/"), movedFolders.contains(where: endsWithName) { return true }
+                } else {
+                    let start = folded(String(name.text.dropFirst(folder.count + 1)))
+                    for bases in readers {
+                        for base in bases {
+                            guard let path = resolve(folder, relativeTo: base.before), !path.isEmpty else { continue }
+                            let now = resolve(folder, relativeTo: base.after).map(folded)
+                            if isInMovedFolder(path) {
+                                if now != folded(afterMoves(path)) { return true }
+                            } else if !start.isEmpty, movedFiles.values.joined().contains(where: {
+                                folded(WorkspacePathRules.parentDirectory(of: $0.old)) == folded(path)
+                                    && folded(WorkspacePathRules.lastPathComponent(of: $0.old)).hasPrefix(start)
+                                    && !(folded(WorkspacePathRules.parentDirectory(of: $0.new)) == now
+                                        && folded(WorkspacePathRules.lastPathComponent(of: $0.new)).hasPrefix(start))
+                            }) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            guard !name.precedesMacro, let candidates = movedFiles[last] else { return false }
+
+            let hasExtension = candidates.contains { folded(WorkspacePathRules.lastPathComponent(of: $0.old)) == last }
+            let readsFile = name.isWhole && fileCommands.contains(command)
+            if !name.followsMacro, !completing.contains(command) {
+                // `\mathbf{a}` is no `a.png`.
+                guard hasExtension || parts.count > 1 || readsFile else { return false }
+                var isFound = false
+                for bases in readers {
+                    guard let read = fileNamed(name.text, in: bases.map(\.before), before: 0) else { continue }
+                    isFound = true
+                    let after = fileNamed(name.text, in: bases.map(\.after), before: moves.count)
+                    if !isKnown, after.map(folded) != folded(afterMoves(read)) { return true }
+                }
+                // The plan decides about the commands it knows, but a macro may name their folder.
+                guard !isFound, !isKnown || commands[command] == .graphics else { return false }
+            }
+            // Another place names the folder: `\figs/a.png` in a moved folder stays right once `\figs` is.
+            guard hasExtension || readsFile else { return false }
+            return candidates.contains { file in
+                guard endsWithName(file.old) else { return false }
+                let folder = file.old.split(separator: "/").dropLast(parts.count).joined(separator: "/")
+                return !(isInMovedFolder(folder) && endsWithName(file.new))
+            }
+        }
+        func linesStillNaming(_ file: String, edits: [TeXReferenceEdit] = [], readers: [[Base]], isEdited: Bool) -> [Int] {
+            guard let scan = scans[file] else { return [] }
+            var lines: [Int] = []
+            let edited = Set(edits.lazy.flatMap { $0.utf16Location..<$0.utf16Location + max($0.utf16Length, 1) })
+            for name in scan.names where lines.last != name.line && !edited.contains(name.utf16Offset)
+                && isLeftBehind(name, readers: readers, isEdited: isEdited) {
+                lines.append(name.line)
+            }
+            return lines
+        }
+
+        var stillNaming: [(file: String, lines: [Int])] = []
         var updates: [TeXReferenceFileUpdate] = []
         var unwritable: [String] = []
         var ambiguous: [String] = []
@@ -1300,6 +1435,20 @@ public enum TeXReferenceUpdater {
                 if foundUnresolved { unresolved.insert(path) }
                 if foundOutsideInclude { outsideIncludes.append(path) }
             }
+            var searched: [[Base]] = []
+            if scans[filePath]?.names.isEmpty == false {
+                for reader in readers {
+                    var bases: [Base] = (reader.importFolders + [reader.mainDirs]).map { (before: $0[0], after: $0[moves.count]) }
+                    for entry in (lists[reader.root] ?? []).joined() {
+                        guard let before = resolve(entry, relativeTo: reader.mainDirs[0]) else { continue }
+                        let written = rewriteDirectory(entry, baseDirs: reader.mainDirs) ?? entry
+                        if let after = resolve(written, relativeTo: reader.mainDirs[moves.count]) { bases.append((before, after)) }
+                    }
+                    searched.append(bases)
+                }
+            }
+            let named = linesStillNaming(filePath, edits: edits, readers: searched, isEdited: true)
+            if !named.isEmpty { stillNaming.append((moves.reduce(filePath) { moved($0, by: $1, folding: false) ?? $0 }, named)) }
             guard !edits.isEmpty else { continue }
             let ns = NSMutableString(string: text)
             for edit in edits.sorted(by: { $0.utf16Location > $1.utf16Location }) {
@@ -1320,7 +1469,20 @@ public enum TeXReferenceUpdater {
                 unresolved.insert(moves.reduce(unread.source) { moved($0, by: $1, folding: caseInsensitive) ?? $0 })
             }
         }
-        return (updates, unwritable, ambiguous, unresolved.sorted(), outsideIncludes)
+        for filePath in otherTexts.keys.sorted() where files[filePath] == nil && !isDisplaced(filePath, by: moves, caseInsensitive: caseInsensitive) {
+            // Its paper is not known: the file's own folder and those above it, then the build root.
+            let now = moves.reduce(filePath) { moved($0, by: $1, folding: false) ?? $0 }
+            var bases: [Base] = [(WorkspacePathRules.parentDirectory(of: filePath), WorkspacePathRules.parentDirectory(of: now))]
+            while let folder = bases.last?.before, !folder.isEmpty {
+                let above = WorkspacePathRules.parentDirectory(of: folder)
+                bases.append((above, afterMoves(above)))
+            }
+            let mainDirs = baseDirsThroughMoves(rootFile: buildSourcePath, rootDir: buildRootDirectory)
+            bases.append((mainDirs[0], mainDirs[moves.count]))
+            let named = linesStillNaming(filePath, readers: [bases], isEdited: false)
+            if !named.isEmpty { stillNaming.append((now, named)) }
+        }
+        return (updates, unwritable, ambiguous, unresolved.sorted(), outsideIncludes, stillNaming)
     }
 
     /// `list` as the main document in `rootDir` would write it: under subfiles its entries
@@ -1384,7 +1546,7 @@ public enum TeXReferenceUpdater {
         spellings: [String: String],
         defaultBuildRoot: String,
         buildSourcePath: String?
-    ) -> (owners: [String: [Paper]], guessed: [String: [Paper]], unresolved: [UnresolvedImport], traced: Set<String>) {
+    ) -> (owners: [String: [Paper]], guessed: [String: [Paper]], unresolved: [UnresolvedImport], traced: Set<String>, stripped: [String: String]) {
         /// `path` spelled as its file is, on a volume that folds case.
         func spelled(_ path: String) -> String { spellings[path.lowercased()] ?? path }
         var standaloneRoots: Set<String> = []
@@ -1406,8 +1568,7 @@ public enum TeXReferenceUpdater {
             let cls = firstDocumentClass(in: stripped)
             // A class or package is never a document, whatever its message texts say. `\NeedsTeXFormat` alone does
             // not make one: a paper may start with it. A class a paper writes with `filecontents` is blank here.
-            if ["cls", "sty"].contains((path as NSString).pathExtension.lowercased())
-                || (cls == nil && ["Class", "Package", "ExplClass", "ExplPackage"].contains { stripped.contains("\\Provides\($0)") }) {
+            if ["cls", "sty"].contains((path as NSString).pathExtension.lowercased()) {
                 packages.insert(path)
                 continue
             }
@@ -1415,7 +1576,11 @@ public enum TeXReferenceUpdater {
                 standaloneRoots.insert(path)
             }
             if cls != "subfiles", stripped.contains("\\begin{document}") {
-                documentFiles.insert(path)
+                if cls == nil, ["Class", "Package", "ExplClass", "ExplPackage"].contains(where: { stripped.contains("\\Provides\($0)") }) {
+                    packages.insert(path)
+                } else {
+                    documentFiles.insert(path)
+                }
             }
         }
 
@@ -1559,7 +1724,7 @@ public enum TeXReferenceUpdater {
                 result[path] = [Paper(root: buildSourcePath, inherited: nil)]
             }
         }
-        return (result, guessed, unresolved, Set(reachableFrom.keys))
+        return (result, guessed, unresolved, Set(reachableFrom.keys), strippedByFile)
     }
 
     private static let inputRegex = try? NSRegularExpression(

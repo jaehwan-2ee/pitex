@@ -1414,9 +1414,10 @@ extension WorkspaceModel {
         // (e.g. `.py`, `.dat`, `.tikz`), and every source scanned off the main actor.
         return await Task.detached(priority: .userInitiated) { [root, sidebarInventory, openTexts, closedFiles, seenClosed] in
             // Synchronous helper closure avoids calling `DirectoryEnumerator.makeIterator` in an async context (Swift 6).
-            let scanDisk = { () -> (Set<String>, [(path: String, url: URL)]) in
+            let scanDisk = { () -> (Set<String>, [(path: String, url: URL)], [(path: String, url: URL)]) in
                 var inventory = sidebarInventory
                 var allClosed = closedFiles
+                var listed: [(path: String, url: URL)] = []
                 var seen = seenClosed
                 let maxDiskFiles = 20_000
                 if let enumerator = FileManager.default.enumerator(
@@ -1440,12 +1441,14 @@ extension WorkspaceModel {
                            openTexts[rel] == nil,
                            seen.insert(rel).inserted {
                             allClosed.append((rel, url))
+                        } else if TeXReferencePlan.listedExtensions.contains(url.pathExtension.lowercased()) {
+                            listed.append((rel, url))
                         }
                     }
                 }
-                return (inventory, allClosed)
+                return (inventory, allClosed, listed)
             }
-            let (inventory, allClosed) = scanDisk()
+            let (inventory, allClosed, listed) = scanDisk()
             var texts = openTexts
             var unreadable: [String] = []
             for file in allClosed {
@@ -1455,6 +1458,15 @@ extension WorkspaceModel {
                     unreadable.append(file.path)
                 }
             }
+            // Read only to list old names, never edited: ASCII names show in any encoding.
+            // shortcut: 16 MB in all, 1 MB each, for folders of plots saved as .pgf; raise it if a name goes unlisted.
+            var otherTexts: [String: String] = [:]
+            var room = 16 << 20
+            for file in listed where room > 0 {
+                guard let data = try? RegularFile.read(file.url, maxBytes: 1 << 20) else { continue }
+                room -= data.count
+                otherTexts[file.path] = String(decoding: data, as: UTF8.self)
+            }
             return TeXReferencePlan(
                 files: texts,
                 moves: moves,
@@ -1462,12 +1474,13 @@ extension WorkspaceModel {
                 buildRootDirectory: buildRootDir,
                 buildSourcePath: buildSourceRel,
                 caseInsensitive: caseInsensitive,
-                unreadable: unreadable.sorted()
+                unreadable: unreadable.sorted(),
+                otherTexts: otherTexts
             )
         }.value
     }
 
-    /// Adds the references that keep the old name, because TeX cannot read the new one, to the notice.
+    /// Adds the references that keep the old name, because TeX cannot read the new one or no edit reaches them, to the notice.
     private func noteUnwritableReferences(_ plan: TeXReferencePlan) {
         // Undo and Redo keep the notice that is showing.
         guard let note = plan.unwritableNotice, workspaceOperationNotice?.contains(note) != true else { return }

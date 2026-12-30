@@ -1738,6 +1738,109 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         }
     }
 
+    /// R20D-14: `\plotone` is no command the update knows, so the rename has to say where the old name stays.
+    func testRenameNoticeNamesAPictureOfAnUnknownCommand() {
+        let plan = TeXReferencePlan(
+            files: ["main.tex": "\\documentclass{aastex}\n\\begin{document}\n\\plotone{img/a.png}\n\\end{document}\n"],
+            moves: [("img/a.png", "pictures/a.png", false)], existingPaths: ["main.tex", "img/a.png"],
+            buildRootDirectory: "", buildSourcePath: "main.tex"
+        )
+        XCTAssertEqual(plan.updates, [])
+        XCTAssertEqual(plan.unwritableNotice?.contains("main.tex (line 3)"), true)
+    }
+
+    /// The lines that keep an old name after moves of a paper with `body` on line 4, as `file:line`.
+    private func stillNaming(
+        _ body: String, preamble: String = "", _ moves: [(String, String, Bool)], existing: Set<String> = ["img/a.png", "img/b.png"],
+        files: [String: String] = [:], other: [String: String] = [:], caseInsensitive: Bool = false
+    ) -> [String] {
+        let main = "\\documentclass{article}\n\(preamble)\n\\begin{document}\n\(body)\n\\end{document}\n"
+        let files = files.merging(["main.tex": main]) { $1 }
+        return TeXReferencePlan(
+            files: files, moves: moves.map { ($0.0, $0.1, $0.2) }, existingPaths: existing.union(files.keys).union(other.keys),
+            buildRootDirectory: "", buildSourcePath: "main.tex", caseInsensitive: caseInsensitive, otherTexts: other
+        ).stillNaming.flatMap { place in place.lines.map { "\(place.file):\($0)" } }
+    }
+
+    /// A name that no edit reaches is listed, not changed.
+    func testReferencePlanListsNamesOfUnknownCommands() {
+        let rename = [("img/a.png", "pictures/a.png", false)], folder = [("img", "pictures", true)]
+        for body in ["\\plotone{img/a.png}", "\\plotone{img/a}", "\\plottwo{img/a}{img/b}", "\\epsfbox{./img/a.png}", "\\epsfbox img/a.png",
+                     "\\pgfimage[width=2cm]{img/a}", "\\psfig{file=img/a.png,width=2cm}", "\\mbox{\\fig{0.5}{img/a.png}}", "\\fig[img/a.png]",
+                     "\\plotone{\"img/a.png\"}"] {
+            XCTAssertEqual(stillNaming(body, rename), ["main.tex:4"], body)
+            XCTAssertEqual(stillNaming(body, folder), ["main.tex:4"], body)
+        }
+        // A name without its folder: a `\graphicspath` entry, an own macro, a name on the top level.
+        XCTAssertEqual(stillNaming("\\plotone{a}", preamble: "\\graphicspath{{img/}}", rename), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\fig{a}", preamble: "\\newcommand{\\fig}[1]{\\includegraphics{img/#1}}", rename), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\fig{a}", preamble: "\\def\\fig#1{\\plotone{img/#1}}", rename), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\fig{a}", preamble: "\\def\\fig#1{\\big{#1}}\\def\\big#1{\\plotone{img/#1}}", rename), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\fig{a.png}", preamble: "\\newcommand{\\fig}[1]{\\includegraphics{img/#1}}", rename, existing: ["img/a.png", "a.png"]), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\plotone{f1}", [("f1.eps", "f2.eps", false)], existing: ["f1.eps"]), ["main.tex:4"])
+        // A folder kept in a macro, or completed by one.
+        XCTAssertEqual(stillNaming("\\includegraphics{\\figs/a.png}", preamble: "\\newcommand\\figs{img}", rename), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\includegraphics{\\figs a}", preamble: "\\newcommand{\\figs}{img/}", rename), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\includegraphics{\\figs/a.png}", preamble: "\\newcommand\\figs{img}", folder), ["main.tex:2"])
+        XCTAssertEqual(stillNaming("\\fig{a}", preamble: "\\newcommand{\\fig}[1]{\\includegraphics{img/#1}}", folder), ["main.tex:2"])
+        XCTAssertEqual(stillNaming("\\includegraphics{img/fig-\\n.png}", [("img/fig-1.png", "img/x.png", false)], existing: ["img/fig-1.png"]), ["main.tex:4"])
+        // A name with a space in it.
+        XCTAssertEqual(stillNaming("\\plotone{img/my fig.png}", [("img/my fig.png", "img/new.png", false)], existing: ["img/my fig.png"]), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\includegraphics{\\figs/my fig}", [("img/my fig.png", "img/new.png", false)], existing: ["img/my fig.png"]), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\plotone{caf\u{E9}.png}", [("cafe\u{301}.png", "bar.png", false)], existing: ["cafe\u{301}.png"]), ["main.tex:4"])
+
+        // Files that no update edits, in the folder of their figure or read from the paper's.
+        XCTAssertEqual(stillNaming("\\input{img/a.pdf_tex}", [("img/a.pdf", "img/b.pdf", false)], existing: ["img/a.pdf"],
+                                   other: ["img/a.pdf_tex": "%% a.pdf\n\\put(0,0){\\includegraphics[page=1]{a.pdf}}\n"]), ["img/a.pdf_tex:2"])
+        XCTAssertEqual(stillNaming("", rename, other: ["own.clo": "\\def\\logo{\\includegraphics{img/a}}\n"]), ["own.clo:1"])
+        // Several files at once, each by its own name.
+        XCTAssertEqual(stillNaming("\\plotone{img/a}\n\\plotone{img/b}\n\\plotone{img/c}",
+                                   [("img/a.png", "x.png", false), ("img/b.png", "img/y.png", false)], existing: ["img/a.png", "img/b.png", "img/c.png"]),
+                       ["main.tex:4", "main.tex:5"])
+    }
+
+    func testReferencePlanListsNoOtherNames() {
+        let rename = [("img/a.png", "pictures/a.png", false)], folder = [("img", "pictures", true)]
+        for body in ["\\plotone{bigimg/a.png}", "\\plotone{img/a.pngx}", "\\plotone{img/aa.png}", "\\plotone{img/a-b}", "\\plotone{img/b.png}",
+                     "\\plotone{https://example.org/img/a.png}",
+                     "% \\plotone{img/a.png}", "\\verb|img/a.png|", "\\begin{verbatim}\nimg/a.png\n\\end{verbatim}",
+                     "\\includegraphics{img/a.png}", "\\begin{overpic}{img/a.png}\\end{overpic}",
+                     "A word a, $\\mathbf{a}/\\hat{a}$, \\textbf{a}, \\section{a}, \\label{img/a}, \\ref{img/a}, $\\alpha/a$."] {
+            XCTAssertEqual(stillNaming(body, rename), [], body)
+        }
+        XCTAssertEqual(stillNaming("\\pic{see a here}{img/b}", preamble: "\\newcommand{\\pic}[2]{#1 \\includegraphics{#2}}", rename), [])
+        // The name still finds the file: a folder that `\graphicspath` lists too, a folder whose entry the
+        // update changes, a rename of the case alone where the volume folds it, a file moved with its reader.
+        XCTAssertEqual(stillNaming("\\plotone{a.png}", preamble: "\\graphicspath{{img/}{pictures/}}", rename), [])
+        XCTAssertEqual(stillNaming("\\plotone{a.png}", preamble: "\\graphicspath{{img/}}", folder), [])
+        XCTAssertEqual(stillNaming("\\plotone{img/a.png}", [("img/a.png", "img/A.png", false)], caseInsensitive: true), [])
+        XCTAssertEqual(stillNaming("\\plotone{img/a.png}", [("img/a.png", "img/A.png", false)]), ["main.tex:4"])
+        XCTAssertEqual(stillNaming("\\import{img/}{a.pdf_tex}", folder, existing: ["img/a.pdf"],
+                                   other: ["img/a.pdf_tex": "\\includegraphics{a.pdf}"]), [])
+        XCTAssertEqual(stillNaming("", [("b/img/a.png", "b/x.png", false)], existing: ["a/img/a.png", "b/img/a.png"],
+                                   other: ["a/own.clo": "\\includegraphics{img/a}"]), [])
+        // The name is another file's.
+        XCTAssertEqual(stillNaming("\\plotone{a.png}", rename, existing: ["img/a.png", "a.png"]), [])
+        // A moved file nothing names.
+        XCTAssertEqual(stillNaming("Text.", rename), [])
+    }
+
+    /// The list is short, and what is on it is only listed.
+    func testReferencePlanNoticeNamesPlacesAndEditsNone() {
+        var files = ["main.tex": "\\documentclass{article}\n\\begin{document}\n" + String(repeating: "\\plotone{img/a}\n", count: 9) + "\\end{document}\n"]
+        for number in 1...7 { files["ch\(number).tex"] = "\\plotone{img/a}\n" }
+        let plan = TeXReferencePlan(
+            files: files, moves: [("img/a.png", "img/b.png", false)], existingPaths: Set(files.keys).union(["img/a.png", "a.clo"]),
+            buildRootDirectory: "", buildSourcePath: "main.tex", otherTexts: ["a.clo": "\\includegraphics{img/a.png}"]
+        )
+        XCTAssertEqual(plan.updates, [])
+        XCTAssertEqual(plan.unreadable, [])
+        XCTAssertEqual(plan.unwritableNotice, "Check these places, which may still use the old name and were not changed: ch1.tex (line 1), "
+            + "ch2.tex (line 1), ch3.tex (line 1), ch4.tex (line 1), ch5.tex (line 1) and 4 more.")
+        XCTAssertEqual(plan.stillNaming.last { $0.file == "main.tex" }?.lines, Array(3...11))
+        XCTAssertNil(plan.restricted(to: []).unwritableNotice)
+    }
+
     private var repositoryRoot: URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }
