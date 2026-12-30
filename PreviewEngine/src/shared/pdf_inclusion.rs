@@ -434,6 +434,20 @@ mod tests {
         }
     }
     #[test]
+    fn a_name_map_does_not_lead_to_the_page_tree() {
+        // `Parent` is a name here, and so is copied, but not what it leads to.
+        for map in ["<</Parent 2 0 R/G<</LW 7>>>>", "2 0 R", "3 0 R"] {
+            let text = unsafe { imported(&[
+                "<</Type/Catalog/Pages 2 0 R>>",
+                "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>",
+                &format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Resources<</ExtGState {map}>>>>"),
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]/Second true>>",
+            ]) };
+            assert_eq!(text.contains("/G <</LW 7>>"), map.contains("/G"), "{text}");
+            assert!(!text.contains("/Kids") && !text.contains("/Second"), "{map}: {text}");
+        }
+    }
+    #[test]
     fn image_bbox_selects_the_part_that_fills_the_size() {
         unsafe {
             // A 120 x 80 bp raster trimmed to 20 15 115 70, then 190 bp wide.

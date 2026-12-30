@@ -39,6 +39,7 @@ extern "C" {
         level: ::core::ffi::c_int,
     ) -> ::core::ffi::c_int;
     fn pr_load(doc: *mut pr_doc, num: ::core::ffi::c_int) -> *mut pr_obj;
+    fn pr_get(doc: *mut pr_doc, dict: *mut pr_obj, key: *const ::core::ffi::c_char) -> *mut pr_obj;
     fn pr_stream_raw(
         doc: *mut pr_doc,
         stream: *mut pr_obj,
@@ -688,6 +689,11 @@ unsafe fn holds_names(k: *const ::core::ffi::c_char) -> bool {
             | b"Properties" | b"Shading" | b"XObject"
     )
 }
+/// A node of the page tree leads to every page of the source, and no figure needs one.
+unsafe fn in_page_tree(doc: *mut pr_doc, o: *mut pr_obj) -> bool {
+    let kind = pr_get(doc, o, b"Type\0".as_ptr().cast());
+    !kind.is_null() && (*kind).type_0 == PR_NAME && std::ffi::CStr::from_ptr((*kind).u.str_0.s).to_bytes() == b"Pages"
+}
 unsafe fn import_names(imp: *mut pdfw_import, b: *mut pbuf, o: *mut pr_obj) {
     if !o.is_null() && (*o).type_0 == PR_DICT {
         pbuf_puts(b, b"<<\0".as_ptr().cast());
@@ -793,6 +799,7 @@ pub unsafe extern "C" fn pdfw_import_value(
             if t.is_null()
                 || (*t).type_0 as ::core::ffi::c_uint
                     == PR_NULL as ::core::ffi::c_int as ::core::ffi::c_uint
+                || in_page_tree((*imp).src, t)
             {
                 pbuf_puts(b, b"null\0" as *const u8 as *const ::core::ffi::c_char);
             } else {
