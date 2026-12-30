@@ -37,6 +37,17 @@ for (const [name, skill] of Object.entries(provenance.skills)) {
     if (!skill.adaptedFiles.includes(relative)) assert.equal(createHash('sha256').update(bytes).digest('hex'), checksum, `${name}/${relative} changed without attribution`);
   }
 }
+// R20D-08: no documented command writes to a file that is there already.
+const citation = join(root, 'skills/citation-management');
+for (const relative of ['SKILL.md', 'assets/citation_checklist.md', ...(await readdir(join(citation, 'references'))).map(name => `references/${name}`)]) {
+  const text = (await readFile(join(citation, relative), 'utf8')).replace(/\\\r?\n/g, ' ');
+  assert.doesNotMatch(text, />>\s*\S+\.bib/, relative);
+  const written = new Set();
+  for (const [, script, file, append] of text.matchAll(/scripts\/(\w+\.py)[^\n]*?--(?:output|report) (\S+)( --append)?/g)) {
+    assert.ok(append || !(written.has(file) || ['references.bib', 'refs.bib'].includes(file)), `${relative}: ${script} writes ${file}`);
+    written.add(file);
+  }
+}
 const { normalizeDOI, lookupDOI, toBibTeX } = await import(pathToFileURL(join(root, 'skills/citation-management/scripts/doi_metadata.mjs')));
 assert.equal(normalizeDOI('https://doi.org/10.1038/NPHYS1170'), '10.1038/nphys1170');
 assert.throws(() => normalizeDOI('javascript:alert(1)'));
@@ -130,7 +141,7 @@ fmt = format_bibtex.BibTeXFormatter()
 out46 = fmt.format_file(str(p46))
 assert 'note before zhang' in out46
 assert '@online-video{v,' in out46
-assert '{First}' in out46 and '{Second}' not in out46
+assert out46.index('{First}') < out46.index('{Second}')  # BibTeX reads the first, nothing is deleted
 
 # R19M-47: crossref targets stay after referencing entries on --sort and update on --rekey.
 sorted47 = fmt.format_file(str(p46), sort_by='key')
@@ -181,6 +192,132 @@ dup_entries = [
 ]
 deduped = fmt.deduplicate_entries(dup_entries)
 assert len(deduped) == 2 and deduped[0]['key'] != deduped[1]['key']
+
+# Round 20: the citation scripts never lose or silently change the author's bibliography.
+import doi_to_bibtex, search_google_scholar
+def run(module, *args):
+    streams = sys.argv, sys.stdout, sys.stderr
+    sys.argv, sys.stdout, sys.stderr = [module.__name__, *map(str, args)], io.StringIO(), io.StringIO()
+    code = 0
+    try:
+        module.main()
+    except SystemExit as error:
+        code = error.code if isinstance(error.code, int) else 1
+        if isinstance(error.code, str): print(error.code, file=sys.stderr)
+    finally:
+        output, errors = sys.stdout.getvalue(), sys.stderr.getvalue()
+        sys.argv, sys.stdout, sys.stderr = streams
+    return code, output, errors
+r20 = work / 'r20'
+r20.mkdir()
+bib20 = r20 / 'refs.bib'
+def formatted(text, *options):
+    bib20.write_text(text, encoding='utf-8')
+    code, _, errors = run(format_bibtex, bib20, '--in-place', *options)
+    assert code == 0, errors
+    return bib20.read_text(encoding='utf-8'), errors
+A, Z = '@article{a, title={First paper}, year={2001}}\\n', '@article{z, title={Last paper}, year={1999}}\\n'
+
+# R20D-06: an entry without a key stays as it is, at its place.
+for keyless in ('@article{title={Lost paper}, author={C, D}}', '@misc{, title={Lost note}}'):
+    out, errors = formatted(Z + keyless + '\\n' + A)
+    assert out.index('{z,') < out.index(keyless) < out.index('{a,') and 'line 2' in errors, out
+    for options in (['--sort', 'key'], ['--deduplicate'], ['--rekey', '--deduplicate', '--sort', 'year']):
+        assert keyless in formatted(Z + keyless + '\\n' + A, *options)[0], options
+
+# R20D-07: every field name BibTeX reads is kept as spelled; what it cannot read stays verbatim.
+out, errors = formatted('@article{k, 국문제목={한글 제목}, Ärger={x}, a/B={y}, title={T}}\\n')
+assert all(field in out for field in ('국문제목', 'Ärger', 'a/B', '한글 제목')) and 'Warning' not in errors, out
+for raw in ('@article{k, author={C, D}, 2nd-Title={Second}, title={T}}', '@article{k, title={T}, pages=12-15, note={N}}',
+            '@article{k, % a note\\n  title={T}}', '%@article{k,\\n%  title={T}\\n%}'):
+    out, errors = formatted(A + raw + '\\n')
+    assert raw in out and 'kept unchanged' in errors, out
+out, _ = formatted('@string{m = "One"}\\n@article(p, title={a) b}, journal=m, year=2000)\\n@string{m = "Two"}\\n@comment{c}\\n' + Z)
+assert '{a) b}' in out and out.index('"One"') < out.index('{p,') < out.index('"Two"') < out.index('@comment{c}') < out.index('{z,'), out
+out, errors = formatted('@string{m = "One"}\\n' + Z + '@string{m = "Two"}\\n' + A, '--sort', 'key')
+assert out.index('"One"') < out.index('{z,') < out.index('"Two"') < out.index('{a,') and 'not sorted' in errors, out
+assert formatted('\\ufeff' + Z + A, '--sort', 'key')[0].startswith('\\ufeff@article{a,')
+for data in (b'@article{a, title={caf' + bytes([0xe9]) + b'}}', b'@article{a, title={open}'):
+    bib20.write_bytes(data)
+    run(format_bibtex, bib20, '--in-place')
+    assert bib20.read_bytes() == data
+
+# R20D-08: an existing file is refused before any lookup (the requests stub cannot fetch); only --append adds to it.
+commands = [(doi_to_bibtex, ['10.1000/x']), (extract_metadata, ['--doi', '10.1000/x']), (search_pubmed, ['q']),
+            (search_openalex, ['q']), (search_google_scholar, ['q'])]
+for module, args in commands:
+    bib20.write_text(A, encoding='utf-8')
+    code, _, errors = run(module, *args, '--output', bib20)
+    assert code and 'output already exists; refusing to overwrite' in errors and bib20.read_text(encoding='utf-8') == A, module
+    assert run(module, *args, '--append')[0] and run(module, *args, '--format', 'json', '--output', bib20, '--append')[0]
+for module, option in ((validate_citations, '--report'), (format_bibtex, '--output')):
+    code, _, errors = run(module, bib20, option, bib20)
+    assert code and 'refusing to overwrite' in errors and bib20.read_text(encoding='utf-8') == A, module
+assert run(format_bibtex, bib20, '--output', r20 / 'new.bib')[0] == 0 and (r20 / 'new.bib').is_file()
+lookups = []
+def lookup(self, doi):
+    lookups.append(doi)
+    return '@misc{new,\\n  title = {New}\\n}'
+doi_to_bibtex.DOIConverter.doi_to_bibtex = lookup
+def append():
+    return run(doi_to_bibtex, '10.1000/x', '--output', bib20, '--append')
+bib20.write_bytes(b'@misc{old, title={O}}\\r\\n% last line')
+assert append()[0] == 0
+assert bib20.read_bytes() == b'@misc{old, title={O}}\\r\\n% last line\\r\\n\\r\\n@misc{new,\\r\\n  title = {New}\\r\\n}\\r\\n'
+lookups.clear()
+for data in (b'@misc{old, title={open}', b'@misc{old, title={' + bytes([0xe9]) + b'}}'):
+    bib20.write_bytes(data)
+    assert append()[0] and bib20.read_bytes() == data and not lookups
+bib20.unlink()
+assert append()[0] == 0 and '@misc{new,' in bib20.read_text(encoding='utf-8')
+
+# R20D-09: a failed write leaves the old file and no temporary one; mode and symbolic link stay.
+real_fsync, names = os.fsync, sorted(os.listdir(r20))
+def full_disk(_): raise OSError(28, 'No space left on device')
+bib20.write_text(A, encoding='utf-8')
+os.fsync = full_disk
+try:
+    assert run(format_bibtex, bib20, '--in-place')[0] == 1 and append()[0] == 1
+finally:
+    os.fsync = real_fsync
+assert bib20.read_text(encoding='utf-8') == A and sorted(os.listdir(r20)) == names
+if os.name != 'nt':
+    os.chmod(bib20, 0o640)
+    link = r20 / 'link.bib'
+    link.symlink_to('refs.bib')
+    assert run(format_bibtex, link, '--in-place')[0] == 0
+    assert link.is_symlink() and 'title = {First paper}' in bib20.read_text(encoding='utf-8')
+    assert bib20.stat().st_mode & 0o777 == 0o640
+
+# R20D-20 and R20D-21: author separators only outside braces and entities; end pages only grow.
+for author, expected in (
+    ('M&#252;ller, A. and AT&amp;T', 'Müller, A. and AT\\\\&T'), ('{Foo; Bar Collaboration} and B, A.', '{Foo; Bar Collaboration} and B, A.'),
+    ('Foo, A.; Bar, B.;', 'Foo, A. and Bar, B.'), ('Foo, A.;Bar, B. & Baz, C.', 'Foo, A. and Bar, B. and Baz, C.'),
+    ('AT\\\\&T; Doe, J.', 'AT\\\\&T and Doe, J.'), ('{Smith &amp; Sons}', '{Smith \\\\& Sons}'), ('Foo, A. &amp; Bar, B.', 'Foo, A. and Bar, B.'),
+):
+    out, _ = formatted('@article{k, author={' + author + '}}\\n')
+    assert 'author = {' + expected + '}' in out, out
+for pages, expected in (('1123-30', '1123--1130'), ('431--57', '431--457'), ('134--1', '134--1'), ('38--3', '38--3'),
+                        ('15-1', '15--1'), ('2410--0', '2410--0'), ('12-2', '12--2'), ('583--589', '583--589')):
+    assert _common.format_pages(pages) == expected, pages
+
+# R20D-22: a missing comma leaves the entry alone; joined values and '=' inside a value do not count.
+broken = '@inproceedings{one,\\n  title={Some learning},\\n  author={Yan, S.}\\n  booktitle={BMVC}\\n}'
+for options in ([], ['--sort', 'year'], ['--deduplicate'], ['--rekey']):
+    out, errors = formatted(broken + '\\n' + A, *options)
+    assert broken in out and 'missing comma before "booktitle"' in errors, out
+out, errors = formatted('@article{k, month = 1 # "~" # jan, title={a} # { x = {y}}, note="b = {c}", journal=jgr}\\n')
+assert 'Warning' not in errors and '= {a} # { x = {y}}' in out and '= jgr' in out and '{b = {c}}' in out, out
+
+# R20D-25: one DOI on two works drops nothing; the same work under two keys is reported and followed.
+B1 = '@incollection{ch1, title={Storage, part I}, doi={10.1/b}}\\n'
+out, errors = formatted(B1 + B1.replace('ch1', 'ch2').replace('part I', 'part II'), '--deduplicate')
+assert '{ch1,' in out and '{ch2,' in out and 'Shared DOI 10.1/b' in errors, out
+child = '@misc{child, crossref={CH2}}\\n'
+out, errors = formatted(child + B1 + '% my note\\n' + B1.replace('ch1', 'ch2'), '--deduplicate')
+assert '{ch2,' not in out and 'ch2 -> ch1' in errors and 'crossref = {ch1}' in out and '% my note' in out, out
+out, errors = formatted(B1 + B1, '--deduplicate')
+assert out.count('@incollection') == 1 and '->' not in errors, out
 
 # R19M-50 & R19M-51: case-insensitive !TeX root, only pick roots that include target, replace non-UTF8.
 sys.path.insert(0, str(skills / 'latex-compile/scripts'))

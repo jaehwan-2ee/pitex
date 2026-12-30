@@ -557,7 +557,7 @@ python scripts/extract_metadata.py --doi 10.1038/s41586-021-03819-2
 python scripts/extract_metadata.py \
   --doi 10.1038/nature12345 \
   --doi 10.1126/science.abc1234 \
-  --output refs.bib
+  --output doi_refs.bib
 ```
 
 **Process**:
@@ -580,7 +580,7 @@ python scripts/extract_metadata.py --pmid 34265844
 python scripts/extract_metadata.py \
   --pmid 34265844 \
   --pmid 28445112 \
-  --output refs.bib
+  --output pmid_refs.bib
 ```
 
 **Process**:
@@ -655,7 +655,7 @@ https://arxiv.org/pdf/2103.14030.pdf
 
 python scripts/extract_metadata.py \
   --input identifiers.txt \
-  --output references.bib
+  --output extracted_refs.bib
 ```
 
 **Process**:

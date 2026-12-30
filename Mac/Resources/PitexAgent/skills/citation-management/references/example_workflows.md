@@ -29,8 +29,8 @@ python scripts/extract_metadata.py \
   --output medical.bib
 
 # Step 3: Add specific papers you already know
-python scripts/doi_to_bibtex.py 10.1038/s41586-021-03819-2 >> specific.bib
-python scripts/doi_to_bibtex.py 10.1126/science.aam9317 >> specific.bib
+python scripts/doi_to_bibtex.py 10.1038/s41586-021-03819-2 --output specific.bib
+python scripts/doi_to_bibtex.py 10.1126/science.aam9317 --output specific.bib --append
 
 # Step 4: Combine all BibTeX files
 cat transformers.bib medical.bib specific.bib > combined.bib
@@ -50,7 +50,7 @@ python scripts/validate_citations.py formatted.bib \
 cat validation.json | grep -A 3 '"errors"'
 
 # Step 8: Use in LaTeX
-# \bibliography{final_references}
+# \bibliography{formatted}
 ```
 
 ### Example 2: Converting a List of DOIs
@@ -63,10 +63,10 @@ cat validation.json | grep -A 3 '"errors"'
 # 10.1016/j.cell.2023.01.001
 
 # Convert all to BibTeX
-python scripts/doi_to_bibtex.py --input dois.txt --output references.bib
+python scripts/doi_to_bibtex.py --input dois.txt --output doi_references.bib
 
 # Validate the result
-python scripts/validate_citations.py references.bib --verbose
+python scripts/validate_citations.py doi_references.bib --verbose
 ```
 
 ### Example 3: Cleaning an Existing BibTeX File

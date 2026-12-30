@@ -87,14 +87,15 @@ python scripts/search_pubmed.py \
 
 #### Quick DOI to BibTeX Conversion
 
-For single DOIs, use the quick conversion tool:
+For single DOIs, use the quick conversion tool. No script overwrites an
+existing `--output` file; `--append` adds BibTeX entries to one:
 
 ```bash
 # Convert single DOI
 python scripts/doi_to_bibtex.py 10.1038/s41586-021-03819-2
 
 # Convert multiple DOIs from a file
-python scripts/doi_to_bibtex.py --input dois.txt --output references.bib
+python scripts/doi_to_bibtex.py --input dois.txt --output new_references.bib
 
 # Different output formats
 python scripts/doi_to_bibtex.py 10.1038/nature12345 --format json
@@ -331,7 +332,7 @@ python scripts/format_bibtex.py references.bib \
 python scripts/format_bibtex.py references.bib \
   --sort year \
   --descending \
-  --output sorted_references.bib
+  --output newest_first_references.bib
 
 # Remove duplicates
 python scripts/format_bibtex.py references.bib \
@@ -488,25 +489,25 @@ python scripts/extract_metadata.py \
   --output crispr_refs.bib
 
 # 3. Add specific papers by DOI
-python scripts/doi_to_bibtex.py 10.1038/nature12345 >> crispr_refs.bib
-python scripts/doi_to_bibtex.py 10.1126/science.abcd1234 >> crispr_refs.bib
+python scripts/doi_to_bibtex.py 10.1038/nature12345 --output crispr_refs.bib --append
+python scripts/doi_to_bibtex.py 10.1126/science.abcd1234 --output crispr_refs.bib --append
 
 # 4. Format and clean the BibTeX file
 python scripts/format_bibtex.py crispr_refs.bib \
   --deduplicate \
   --sort year \
   --descending \
-  --output references.bib
+  --output crispr_references.bib
 
 # 5. Validate all citations
-python scripts/validate_citations.py references.bib \
+python scripts/validate_citations.py crispr_references.bib \
   --report validation.json
 
 # 6. Review validation report and fix any remaining issues
 cat validation.json
 
 # 7. Use in your LaTeX document
-# \bibliography{final_references}
+# \bibliography{crispr_references}
 ```
 
 #### Integration with Literature Review Skill
@@ -529,7 +530,7 @@ python scripts/validate_citations.py my_review_references.bib --report review_va
 
 # Normalise formatting (venue style is chosen by the .bst at build time)
 python scripts/format_bibtex.py my_review_references.bib \
-  --output formatted_refs.bib
+  --output formatted_review_refs.bib
 ```
 
 #### Integration with Zotero (pyzotero Skill)
@@ -556,7 +557,7 @@ python scripts/validate_citations.py zotero_export.bib --report zotero_validatio
 
 # 4. Normalise the export (venue style comes from the .bst at build time)
 python scripts/format_bibtex.py zotero_export.bib \
-  --output formatted_refs.bib
+  --output formatted_zotero_refs.bib
 ```
 
 Zotero exports are only as good as what was captured — browser-connector entries in particular often carry missing DOIs, truncated author lists, or preprint metadata for papers since published. Run the validation step before submission rather than trusting the export, and prefer writing corrections back to Zotero so the same errors do not resurface in the next manuscript.

@@ -558,7 +558,8 @@ python scripts/format_bibtex.py references.bib \
 - Strip URL prefixes from DOIs
 - Normalize field order
 - Rewrite citation keys to one scheme (`--rekey`)
-- Drop duplicates by DOI or key (`--deduplicate`)
+- Drop duplicates with the same DOI or key and the same title (`--deduplicate`);
+  it prints `dropped -> kept` when a cited key must be changed
 
 **It cannot**:
 - Add missing information
@@ -633,14 +634,14 @@ Use this checklist before final submission:
 
 ```bash
 # After extraction
-python scripts/extract_metadata.py --doi ... --output refs.bib
-python scripts/validate_citations.py refs.bib
+python scripts/extract_metadata.py --doi ... --output new_refs.bib
+python scripts/validate_citations.py new_refs.bib
 
 # After manual edits
-python scripts/validate_citations.py refs.bib
+python scripts/validate_citations.py references.bib
 
 # Before submission
-python scripts/validate_citations.py refs.bib --check-dois
+python scripts/validate_citations.py references.bib --check-dois
 ```
 
 ### 2. Use Automated Tools
@@ -654,7 +655,8 @@ Don't validate manually - use scripts:
 ### 3. Write to a new file and diff before replacing
 
 `format_bibtex.py` writes only where you tell it to: with neither `--output`
-nor `--in-place` it prints to stdout and leaves the input alone.
+nor `--in-place` it prints to stdout and leaves the input alone. `--output`
+never overwrites a file; `--in-place` is the only way to replace one.
 
 ```bash
 # Reformat into a separate file
@@ -664,8 +666,8 @@ python scripts/format_bibtex.py references.bib \
 # Review changes
 diff references.bib references_fixed.bib
 
-# If satisfied, replace
-mv references_fixed.bib references.bib
+# If satisfied, replace (run it with the same options)
+python scripts/format_bibtex.py references.bib --in-place
 ```
 
 ### 4. Fix High-Priority First

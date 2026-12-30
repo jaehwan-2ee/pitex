@@ -532,7 +532,7 @@ python -c "import json;d=json.load(open('papers.json'));print(json.dumps([r for 
 OpenAlex exposes this directly as a field:
 
 ```bash
-python scripts/search_openalex.py "topic" --output papers.json   # each result has is_open_access
+python scripts/search_openalex.py "topic" --output openalex_papers.json   # each result has is_open_access
 ```
 
 ### Tracking Research Impact
@@ -683,7 +683,7 @@ python scripts/search_google_scholar.py "topic" \
 # Later: extract full metadata
 python scripts/extract_metadata.py \
   --input results.json \
-  --output references.bib
+  --output extracted_refs.bib
 ```
 
 ### Batch Searching
