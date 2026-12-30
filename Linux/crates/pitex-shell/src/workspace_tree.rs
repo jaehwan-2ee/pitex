@@ -1312,10 +1312,13 @@ impl AppState {
         }
         if moves {
             self.watchers.clear();
+            // A save under way would write the old name again, and the moved
+            // tab would take the saved text for an outside change.
+            self.model.wait_for_pending_writes();
         }
         if !background {
             let result = work().and_then(|value| finish(self, value));
-            self.install_watchers();
+            self.file_op_ended(moves);
             return result;
         }
         FILE_OP_ROOTS.with_borrow_mut(|roots| roots.insert(root.clone()));
@@ -1328,20 +1331,22 @@ impl AppState {
                 if st.model.project_url != root {
                     return;
                 }
-                let Some(root) = root else { return };
                 let result = result.and_then(|value| finish(st, value));
-                st.install_watchers();
-                if moves {
-                    // What changed meanwhile was not watched.
-                    let open = st.model.registered_sessions.iter().map(|s| join_rel(&root, s.path().raw_value())).collect();
-                    st.apply_disk_changes(&open);
-                }
+                st.file_op_ended(moves);
                 if let Err(msg) = result {
                     st.toast(&msg);
                 }
             });
         });
         Ok(())
+    }
+
+    fn file_op_ended(&mut self, moves: bool) {
+        self.install_watchers();
+        let Some(root) = self.model.project_url.as_ref().filter(|_| moves) else { return };
+        // What changed meanwhile was not watched.
+        let open = self.model.registered_sessions.iter().map(|s| join_rel(root, s.path().raw_value())).collect();
+        self.apply_disk_changes(&open);
     }
 
     /// A file operation of the open project runs on a worker.

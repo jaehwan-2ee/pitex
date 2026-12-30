@@ -22657,6 +22657,8 @@ mod fold_multi_cursor_tests {
         a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
         a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
+        a_rename_shows_what_another_program_wrote_just_before_it();
+        a_rename_does_not_take_the_apps_own_save_for_an_outside_change();
         an_open_document_follows_a_name_a_pull_changed();
         a_jump_from_another_tab_shows_the_line_the_caret_is_on();
         folding_switched_off_shows_the_folds_of_other_tabs();
@@ -22803,6 +22805,101 @@ mod fold_multi_cursor_tests {
         state.borrow_mut().model.rescan_project();
         show("third.tex");
         drive_until("the closed document's buffer is freed", || kept.upgrade().is_none());
+        close(state, root);
+    }
+
+    fn session(state: &Rc<RefCell<AppState>>, name: &str) -> (String, DocumentSaveState) {
+        let state = state.borrow();
+        let session = state.model.registered_sessions.iter().find(|s| s.path().raw_value() == name).unwrap();
+        let snapshot = session.snapshot();
+        (snapshot.text.to_string(), snapshot.save_state)
+    }
+
+    /// R20D-18: the rename dropped the change that waited for the watcher.
+    fn a_rename_shows_what_another_program_wrote_just_before_it() {
+        let (state, root) = open("RenameOutside", "main\n");
+        std::fs::create_dir(root.join("parts")).unwrap();
+        for name in ["a.tex", "b.tex", "c.tex"] {
+            std::fs::write(root.join("parts").join(name), "saved\n").unwrap();
+        }
+        state.borrow_mut().model.rescan_project();
+        let rename = |old: &str, new: &str| state.borrow_mut().workspace_rename_entry(old, new, false);
+        let outside = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+
+        outside("main.tex", "outside\n");
+        rename("main.tex", "paper.tex").unwrap();
+        assert_eq!(text(editor(&state).buffer()), "outside\n");
+        assert_eq!(session(&state, "paper.tex"), ("outside\n".into(), DocumentSaveState::Clean));
+
+        // A failed rename has stopped the watchers too.
+        outside("paper.tex", "outside again\n");
+        assert!(rename("paper.tex", "parts").is_err());
+        assert_eq!(text(editor(&state).buffer()), "outside again\n");
+
+        // A folder with tabs in it: a clean one, one with unsaved text, and
+        // the one beside the editor.
+        activate(&state, &root, "parts/a.tex");
+        activate(&state, &root, "parts/c.tex");
+        state.borrow_mut().toggle_split_editor();
+        activate(&state, &root, "parts/b.tex");
+        editor(&state).buffer().insert_interactive_at_cursor("typed ", true);
+        drain();
+        for name in ["parts/a.tex", "parts/b.tex", "parts/c.tex"] {
+            outside(name, "outside\n");
+        }
+        rename("parts", "chapters").unwrap();
+        for name in ["chapters/a.tex", "chapters/c.tex"] {
+            assert_eq!(session(&state, name), ("outside\n".into(), DocumentSaveState::Clean), "{name}");
+        }
+        let typed = text(editor(&state).buffer());
+        assert!(typed.contains("typed "));
+        assert_eq!(session(&state, "chapters/b.tex"), (typed, DocumentSaveState::Conflicted), "unsaved text is kept");
+        let beside = UI.with(|ui| ui.split_view.borrow().clone().unwrap().buffer());
+        assert_eq!(beside.text(&beside.start_iter(), &beside.end_iter(), true), "outside\n");
+        close(state, root);
+    }
+
+    /// The rename waits for a save under way: it is not an outside change
+    /// under the new name, and the old name stays gone.
+    fn a_rename_does_not_take_the_apps_own_save_for_an_outside_change() {
+        use remote_core::{MirrorWriteGate, MirrorWrites};
+        let (state, root) = open("RenameOwnSave", "saved\n");
+        let buffer = editor(&state).buffer().clone();
+        buffer.insert_interactive_at_cursor("one ", true);
+        drain();
+        // Holds the save back until well after the rename was asked for.
+        MirrorWrites::shared().begin_sync_commit();
+        let release = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            MirrorWrites::shared().end_sync_commit();
+        });
+        state.borrow_mut().save_action();
+        state.borrow_mut().workspace_rename_entry("main.tex", "paper.tex", false).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("paper.tex")).unwrap(), text(&buffer));
+        assert_eq!(session(&state, "paper.tex"), (text(&buffer), DocumentSaveState::Clean));
+
+        // Typed and saved again and again, with more typed before the rename.
+        let mut name = "paper.tex".to_string();
+        for round in 0..6 {
+            buffer.insert_interactive_at_cursor("two ", true);
+            drain();
+            state.borrow_mut().save_action();
+            buffer.insert_interactive_at_cursor("three ", true);
+            std::thread::sleep(Duration::from_millis(round));
+            let next = format!("round{round}.tex");
+            state.borrow_mut().workspace_rename_entry(&name, &next, false).unwrap();
+            drain();
+            let (kept, save_state) = session(&state, &next);
+            assert_eq!(kept, text(&buffer), "round {round}");
+            assert_ne!(save_state, DocumentSaveState::Conflicted, "round {round}");
+            assert!(!root.join(&name).exists(), "round {round}: the save wrote the old name again");
+            name = next;
+        }
+        while buffer.can_undo() {
+            buffer.undo();
+        }
+        assert_eq!(text(&buffer), "saved\n");
         close(state, root);
     }
 
