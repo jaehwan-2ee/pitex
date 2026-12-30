@@ -352,6 +352,20 @@ for second in (jane, 'author={Jane Doe}', 'author={Doe, J.}', 'author={Doe J}'):
     assert works(jane + ', pages={1--11}', second + ', pages={1-11}') == 'a', second
 assert works('author={Doe, J.}', jane, 'author={Doe, John}') == 'ac'
 assert works('author={김, 철}', 'author={김, 철수}') == 'ab'
+for first, second in (('year=2009', 'date={2021}'), ('month=jan', 'month={7}'), ('institution={World Bank}', 'institution={Bank of Korea}'),
+                      ('maintitle={Algebra}', 'maintitle={Topology}'), ('crossref={k1}', 'crossref={k2}'), ('note={x}', 'crossref={k2}'),
+                      ('note={x}', 'ids={old}'), ('journal={Nature}, pages={1--2}', 'journal={Science}, pages={1}')):
+    assert works(jane + ', ' + first, jane + ', ' + second) == 'ab', second
+for first, second in (('year=2020, month=jan', 'date={2020-01}, month={1}'), ('publisher={Pub}', 'publisher={Pub Inc}, volume=3'),
+                      ('journal={J. Phys.}, volume=2, pages={1--2}', 'journaltitle={Journal of Physics}, volume=2, pages={1--2}')):
+    assert works(jane + ', ' + first, jane + ', ' + second) == 'a', second
+# One key alone does not make one work: the talk and the article of one title stay.
+for doi in ('', ', doi={10.1/x}'):
+    talk = 's, author={Doe, Jane}, title={Deep Rain}, year=2020' + doi
+    out, errors = formatted('@inproceedings{' + talk + ', booktitle={ICML}}\\n@article{' + talk + ', journal={JMLR}}\\n', '--deduplicate')
+    assert 'ICML' in out and 'JMLR' in out and 'dropped' not in errors, out
+out, errors = formatted('@misc{K, title={T}, doi={10.1/x}}\\n@misc{k, title={T}, doi={10.1/x}}\\n', '--deduplicate')
+assert out.count('@misc') == 1 and 'k -> K' in errors, errors  # Biber tells k from K
 # A macro is what it stands for where it is used.
 for field, one, two in (('title', '"Programming in C"', '"Programming in C" # "++"'), ('author', '"Doe, Jane"', '"Doe, John"'),
                         ('doi', '"10.1/b"', '"10.1/c"')):
@@ -433,6 +447,24 @@ for text in ('@comment{@string{parentname = "book"}}\\n' + book + paper.replace(
              paper + '@comment{' + book.strip() + '}\\n' + book):
     out, errors = formatted(text, '--rekey', '--deduplicate', '--sort', 'year')
     assert 'read this cross-reference differently' in errors and '{child,' in out and out.count('{book,') == text.count('{book,'), out
+# Keys that a comment, an xdata field or a set uses stay; BibTeX reads entries inside comments.
+old = '@comment{@misc{Doe2020deep, title={Old}, crossref={par}}}\\n'
+par = '@book{par, title={Par}, doi={10.1/p}}\\n'
+out, _ = formatted(old + '@misc{x, author={Doe, Jane}, title={Deep}, year=2020}\\n' + par.replace('{par,', '{first,') + par, '--rekey', '--deduplicate')
+assert '@misc{Doe2020deepb,' in out and '@book{par,' in out, out
+for field in ('xdata={par}', 'related={x, par}', 'entryset = "par,x"'):
+    out, _ = formatted('@misc{x, title={X}, ' + field + '}\\n' + par.replace('{par,', '{first,') + par, '--rekey', '--deduplicate')
+    assert '@book{par,' in out, out
+# Every @string in a comment counts, a decomposed key is a key, Biber reads the last value of a repeated field.
+out, errors = formatted('@string{p = "New"}\\n@misc{b, note=p}\\n@comment{@string{o = "x"}\\n@string{p = "Old"}}\\n@misc{a, note=p}\\n', '--sort', 'key')
+assert 'not sorted' in errors, errors
+for options in (['--sort', 'title'], ['--rekey'], ['--rekey', '--deduplicate', '--sort', 'title']):
+    inherits(paper.replace('{book}', '{E\u0301cole}') + book.replace('{book,', '{E\u0301cole,'), *options)
+out, _ = formatted('@misc{k, crossref={p1}, crossref={p2}, crossref={p1}}\\n')
+assert [part[:2] for part in out.split('{p')[1:]] == ['1}', '2}', '1}'], out
+# Entries that name each other through xref have no order in which the parent is sure to come last.
+cycle = paper.replace('crossref', 'xref={b}, crossref') + '@misc{b, title={S}, xref={child}}\\n' + book
+inherits(cycle.replace('book}', 'zz}').replace('{book,', '{zz,'), '--sort', 'key', '--descending')
 # BibTeX takes p1 and P1 for one key, Biber for two: the parent stays the one BibTeX finds, neither is renamed or merged.
 def years(*items):
     return ''.join(paper.replace('{book}', '{P1}') if item == 'child' else

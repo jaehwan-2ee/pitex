@@ -19,7 +19,7 @@ import sys
 import unicodedata
 from collections import OrderedDict
 from html.entities import html5
-from typing import Dict, List, Optional
+from typing import AbstractSet, Dict, List, Optional
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
@@ -42,12 +42,18 @@ from _common import (  # noqa: E402
 
 _CROSS_REFERENCE_FIELDS = ('crossref', 'xref')
 _RAW_CROSS_REFERENCE = re.compile(r'\b(crossref|xref)\s*=\s*(?=[{"]?([^{}"=]*))', re.IGNORECASE)
-_ENTRY_KEY = re.compile(r'@\s*\w+\s*[{(]\s*([^\s,{}()]+)\s*,')
+_ENTRY_KEY = re.compile(r'@\s*\w+\s*[{(]\s*([^\s,{}]+)\s*,')
+# Fields in which only Biber looks for keys; they are not rewritten.
+_BIBER_KEYS = re.compile(r'\b(?:xdata|related|entryset)\s*=\s*[{"]?([^{}"=]*)', re.IGNORECASE)
 _HTML_ENTITY = re.compile(r'\\?&\\?(#[0-9]+|#x[0-9a-f]+|[a-z][a-z0-9]*);', re.IGNORECASE)
 _AUTHOR_TOKEN = re.compile(r'\\[;&]|&#\w+;|[{};]| & ')
 _TEX = re.compile(r'[\\$^_~{}]')
-# Fields that tell two works with one title, author and DOI apart.
-_IDENTIFYING_FIELDS = ('year', 'volume', 'number', 'part', 'edition', 'version', 'eid', 'eprint')
+# Fields that must agree even when only one entry has them: they tell works apart or name other entries.
+_DECISIVE_FIELDS = ('title', 'author', 'chapter', 'subtitle', 'titleaddon', 'crossref', 'xref', 'xdata', 'ids',
+                    'related', 'entryset')
+# Fields that databases word differently for one work.
+_LOOSE_FIELDS = frozenset('abstract address file isbn issn keywords language location publisher url urldate'.split())
+_TYPE_ALIASES = {'conference': 'inproceedings', 'electronic': 'misc', 'online': 'misc', 'www': 'misc'}
 # Words that a headline-style title may leave in lower case.
 _SMALL_WORDS = frozenset(
     'about across after against among and are before between but during for from into its nor not off onto our out over '
@@ -74,7 +80,7 @@ def _text(entry: Dict, field: str) -> str:
     if field in (entry.get('expr_fields') or ()):
         expanded = expand_value(value, entry.get('macros') or {})
         value = value if expanded is None else expanded
-    return ' '.join(unicodedata.normalize('NFC', value).split())
+    return ' '.join(value.split())
 
 
 def _bare_doi(doi: str) -> str:
@@ -190,32 +196,52 @@ def _same_pages(first: str, second: str) -> bool:
     return first == second or first == second.split('--')[0] or second == first.split('--')[0]
 
 
+def _same_month(first: str, second: str) -> bool:
+    """True when two months agree, written as a number, a name or a macro such as ``jan``."""
+    names = 'janfebmaraprmayjunjulaugsepoctnovdec'
+    first, second = (re.sub(r'[\W_]', '', month).lower() for month in (first, second))
+    first, second = (names[3 * int(m) - 3:3 * int(m)] if re.fullmatch('0?[1-9]|1[0-2]', m) else m[:3]
+                     for m in (first, second))
+    return first == second
+
+
+_AGREES = {
+    'title': _same_title, 'booktitle': _same_title, 'maintitle': _same_title, 'journal': _same_title,
+    'author': _same_people, 'editor': _same_people, 'pages': _same_pages, 'month': _same_month,
+    'doi': lambda first, second: _bare_doi(first).lower() == _bare_doi(second).lower(),
+    'date': lambda first, second: first.startswith(second) or second.startswith(first),
+}
+
+
 def _same_work(first: Dict, second: Dict) -> bool:
     """True when nothing in two entries tells their works apart.
 
-    Title and people must agree, and so must whatever both entries say about
-    the place of the work: pages, volume, year and the like.
+    With one DOI, title and people must agree and so must every other field
+    that both have, except those that databases word differently. Without one,
+    as for two entries with the same key, only a copy is the same work.
     """
-    def agree(field: str, same=str.__eq__) -> bool:
-        a, b = _text(first, field), _text(second, field)
-        return not a or not b or same(a, b)
+    texts = []
+    for entry in (first, second):
+        fields = {field: unicodedata.normalize('NFC', _text(entry, field)) for field in entry['fields']}
+        if 'journaltitle' in fields:
+            fields.setdefault('journal', fields.pop('journaltitle'))
+        if 'date' in fields:
+            fields.setdefault('year', fields['date'][:4])
+        texts.append(fields)
+    a, b = texts
 
-    def equal(field: str, same=str.__eq__) -> bool:
-        return same(_text(first, field), _text(second, field))
+    def agree(field: str) -> bool:
+        return _AGREES.get(field, str.__eq__)(a.get(field, ''), b.get(field, ''))
 
-    if not _text(first, 'title') or not _text(second, 'title'):
-        return (first['type'] == second['type'] and first['fields'].keys() == second['fields'].keys()
-                and all(equal(field) for field in first['fields']))
-    journals = [_text(entry, 'journal') or _text(entry, 'journaltitle') for entry in (first, second)]
-    return (equal('title', _same_title) and equal('author', _same_people)
-            and all(equal(field) for field in ('chapter', 'subtitle', 'titleaddon'))
-            and all(agree(field) for field in _IDENTIFYING_FIELDS)
-            and agree('doi', lambda a, b: _bare_doi(a).lower() == _bare_doi(b).lower())
-            and agree('date', lambda a, b: a.startswith(b) or b.startswith(a))
-            and agree('pages', _same_pages) and agree('editor', _same_people) and agree('booktitle', _same_title)
-            # Databases abbreviate journals: equal pages speak for one journal.
-            and (not all(journals) or _same_title(*journals)
-                 or bool(_text(first, 'pages') and _text(second, 'pages'))))
+    types = {_TYPE_ALIASES.get(entry['type'], entry['type']) for entry in (first, second)}
+    if not _doi(first) or _doi(first) != _doi(second) or not a.get('title') or not b.get('title'):
+        return len(types) == 1 and a.keys() == b.keys() and all(agree(field) for field in a)
+    if len(types) > 1 and 'misc' not in types or not all(agree(field) for field in _DECISIVE_FIELDS):
+        return False
+    both = {field for field in a if a[field] and b.get(field)} - _LOOSE_FIELDS
+    conflicts = {field for field in both if not agree(field)}
+    # Databases abbreviate journals: one volume and page speak for one journal.
+    return not conflicts or conflicts == {'journal'} and {'volume', 'pages'} <= both
 
 
 def _keeps_macros(entry: Dict, place: Dict) -> bool:
@@ -256,6 +282,15 @@ def _unknown_reference(non_entries: List[str], entries: List[Dict]) -> str:
     return next((key for block in non_entries for key in _ENTRY_KEY.findall(block) if key.lower() in named), '')
 
 
+def _keys_in_blocks(non_entries: List[str]) -> set[str]:
+    """Lowercased keys of entries inside comments and unparsed blocks, and those they refer to."""
+    return {
+        key.strip().lower()
+        for block in non_entries
+        for key in [*_ENTRY_KEY.findall(block), *(match.group(2) for match in _RAW_CROSS_REFERENCE.finditer(block))]
+    }
+
+
 def _unsettled_keys(entries: List[Dict]) -> set[str]:
     """Lowercased keys under which BibTeX and Biber may inherit from different entries.
 
@@ -279,6 +314,7 @@ def _pinned_keys(entries: List[Dict]) -> set[str]:
     """Lowercased keys that must stay: unsettled ones and those used in text that is not rewritten."""
     pinned = _unsettled_keys(entries)
     for entry in entries:
+        pinned.update(key.strip().lower() for keys in _BIBER_KEYS.findall(entry.get('raw', '')) for key in keys.split(','))
         if entry.get('verbatim'):
             pinned.update([entry['key'].lower(), *(key.lower() for _, key in _cross_references(entry))])
         elif entry.get('repeated'):
@@ -327,21 +363,30 @@ def _point_references(entry: Dict, targets: Dict[tuple[str, str], int], old_keys
 
 
 def _inherited(entries: List[Dict]) -> Dict[int, Dict]:
-    """What each entry inherits from, to tell whether another order changes it.
+    """What each entry inherits from, and how many entries with that key stand behind it.
 
-    BibTeX reports an error when it reads two entries with the key behind the child.
+    BibTeX reports an error unless that is one.
     """
     places: Dict[str, List[int]] = {}
     for index, entry in enumerate(entries):
         places.setdefault(entry['key'].lower(), []).append(index)
     return {
         id(entry): {
-            (field, key): (entries[target]['type'], entries[target]['fields'],
-                           field == 'crossref' and len(places[key]) - bisect.bisect_right(places[key], index) > 1)
+            (field, key): ((entries[target]['type'], entries[target]['fields']),
+                           len(places[key]) - bisect.bisect_right(places[key], index) if field == 'crossref' else 1)
             for (field, key), target in targets.items()
         }
         for index, (entry, targets) in enumerate(zip(entries, _reference_targets(entries)))
     }
+
+
+def _keeps_inheritance(entries: List[Dict], ordered: List[Dict]) -> bool:
+    """True when every entry inherits the same in the new order, and BibTeX finds its parent as well as before."""
+    before, after = _inherited(entries), _inherited(ordered)
+    return all(
+        parent == after[entry][name][0] and after[entry][name][1] in (1, behind)
+        for entry, parents in before.items() for name, (parent, behind) in parents.items()
+    )
 
 
 def _decode_entity(match: 're.Match[str]') -> str:
@@ -453,7 +498,7 @@ class BibTeXFormatter:
         fixed['expr_fields'] = expr_fields
         return fixed
 
-    def deduplicate_entries(self, entries: List[Dict]) -> List[Dict]:
+    def deduplicate_entries(self, entries: List[Dict], kept_keys: AbstractSet[str] = frozenset()) -> List[Dict]:
         """
         Remove duplicate entries: the same DOI or citation key, and the same work.
         When in doubt both stay, and a shared DOI is reported.
@@ -464,15 +509,16 @@ class BibTeXFormatter:
 
         Args:
             entries: List of entry dictionaries
+            kept_keys: Lowercased keys that text outside the entries uses
 
         Returns:
             List of unique entries
         """
         old_keys = [entry['key'] for entry in entries]
         targets = _reference_targets(entries)
-        pinned = _pinned_keys(entries)
+        pinned = _pinned_keys(entries) | kept_keys
         unsettled = _unsettled_keys(entries)
-        unread = unsettled | {entry['key'].lower() for entry in entries if entry.get('verbatim')}
+        unread = unsettled | kept_keys | {entry['key'].lower() for entry in entries if entry.get('verbatim')}
 
         # The entry that stays for each one.
         stays = list(range(len(entries)))
@@ -551,9 +597,9 @@ class BibTeXFormatter:
         unique_entries: List[tuple] = []
         for index, entry in enumerate(entries):
             key, kept = old_keys[index], new_keys[index]
-            # BibTeX cites the first entry with a key.
-            cited = key.lower() not in seen_keys
-            seen_keys.add(key.lower())
+            # BibTeX and Biber cite the first entry with a key.
+            cited = key not in seen_keys
+            seen_keys.add(key)
             if stays[index] != index:
                 if cited and key != kept:
                     print(f'Duplicate entry dropped: {key} -> {kept} (same DOI {_doi(entry)} and title); '
@@ -586,7 +632,7 @@ class BibTeXFormatter:
             result[-1]['trailing'] = '\n'.join(notes + trailing)
         return result
 
-    def rekey_entries(self, entries: List[Dict]) -> List[Dict]:
+    def rekey_entries(self, entries: List[Dict], kept_keys: AbstractSet[str] = frozenset()) -> List[Dict]:
         """Rewrite citation keys to this skill's shared scheme.
 
         Entries pulled from different sources arrive with different key
@@ -594,12 +640,13 @@ class BibTeXFormatter:
         distinct papers get a letter suffix (b..z, aa..). Cross-references
         in ``crossref`` and ``xref`` are updated to match the new keys. An
         entry that is written back verbatim, one it refers to, and one that
-        BibTeX and Biber find under different entries keeps its key.
+        BibTeX and Biber find under different entries keeps its key. So does
+        one in ``kept_keys``, the lowercased keys that text outside the entries uses.
         """
         used: Dict[str, int] = {}
-        pinned = _pinned_keys(entries)
+        pinned = _pinned_keys(entries) | kept_keys
         # BibTeX takes keys that differ only in case for one.
-        assigned = {entry['key'].lower() for entry in entries if entry['key'].lower() in pinned}
+        assigned = {entry['key'].lower() for entry in entries if entry['key'].lower() in pinned} | kept_keys
         old_keys = [entry['key'] for entry in entries]
         new_keys = list(old_keys)
         renamed: Dict[str, List[int]] = {}
@@ -745,17 +792,18 @@ class BibTeXFormatter:
                   'keys, duplicates and order were left as they are', file=sys.stderr)
             rekey = deduplicate = False
             sort_by = None
+        kept_keys = _keys_in_blocks(non_entries)
 
         # Rekey before deduplicating, so cross-source duplicates collapse.
         if rekey:
             print('Rewriting citation keys...', file=sys.stderr)
-            entries = self.rekey_entries(entries)
+            entries = self.rekey_entries(entries, kept_keys)
 
         # Deduplicate
         if deduplicate:
             print('Removing duplicates...', file=sys.stderr)
             original_count = len(entries)
-            entries = self.deduplicate_entries(entries)
+            entries = self.deduplicate_entries(entries, kept_keys)
             removed = original_count - len(entries)
             if removed > 0:
                 print(f'Removed {removed} duplicate(s)', file=sys.stderr)
@@ -765,10 +813,10 @@ class BibTeXFormatter:
         # Sorting moves every @string to the top, where the last definition of
         # a macro would replace the earlier ones for all entries.
         macros: Dict[str, str] = {}
-        for block in non_entries if sort_by else ():
-            match = STRING_DEFINITION.search(block)
-            if match and macros.setdefault(match.group(1).lower(), block[match.end():]) != block[match.end():]:
-                print(f'Warning: @string {match.group(1)} has two definitions; entries were not sorted', file=sys.stderr)
+        for name, value in [(match.group(1), block[match.end():]) for block in non_entries if sort_by
+                            for match in STRING_DEFINITION.finditer(block)]:
+            if macros.setdefault(name.lower(), value) != value:
+                print(f'Warning: @string {name} has two definitions; entries were not sorted', file=sys.stderr)
                 sort_by = None
                 break
         for entry in entries if sort_by else ():
@@ -785,10 +833,10 @@ class BibTeXFormatter:
         if sort_by:
             print(f'Sorting by {sort_by}...', file=sys.stderr)
             ordered = self.sort_entries(entries, sort_by, descending)
-            if _inherited(ordered) == _inherited(entries):
+            if _keeps_inheritance(entries, ordered):
                 entries = ordered
             else:
-                print('Warning: several entries share the key of a parent; entries were not sorted', file=sys.stderr)
+                print('Warning: an entry would lose its parent; entries were not sorted', file=sys.stderr)
                 sort_by = None
 
         # Format entries, preserving all other blocks verbatim: at their place,

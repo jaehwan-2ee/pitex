@@ -320,6 +320,7 @@ def parse_bibtex_document(
         fields: "OrderedDict[str, str]" = OrderedDict()
         expr_fields: set[str] = set()
         repeated: List[str] = []
+        latest: Dict[str, tuple[str, bool]] = {}
         problem = 'commented out with "%"' if commented else ''
         if '{' in citation_key_text or '}' in citation_key_text:
             problem = problem or 'braces in the citation key'
@@ -335,10 +336,12 @@ def parse_bibtex_document(
                 field_name = field_name.lower()
             unwrapped, is_expr = _unwrap_with_kind(match.group(2))
             if field_name in fields:
-                # BibTeX keeps the first value when a field is repeated.
-                if (unwrapped, is_expr) != (fields[field_name], field_name in expr_fields):
+                # BibTeX keeps the first value when a field is repeated, Biber the last.
+                if (unwrapped, is_expr) != latest[field_name]:
                     repeated.append(chunk.strip())
+                    latest[field_name] = (unwrapped, is_expr)
                 continue
+            latest[field_name] = (unwrapped, is_expr)
             fields[field_name] = unwrapped
             if is_expr:
                 expr_fields.add(field_name)
