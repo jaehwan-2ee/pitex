@@ -80,7 +80,7 @@ python scripts/format_bibtex.py references.bib \
 ```
 
 **What this does**:
-- Removes duplicates
+- Removes duplicates; change the `\cite` commands for every `dropped -> kept` pair it prints
 - Standardizes formatting
 - Fixes common issues (page ranges, DOI format, etc.)
 - Sorts by year (newest first)
@@ -277,7 +277,7 @@ python scripts/extract_metadata.py --arxiv 2103.12345
 # Auto-remove duplicates
 python scripts/format_bibtex.py references.bib \
   --deduplicate \
-  --output fixed_references.bib
+  --output deduplicated_references.bib
 ```
 
 ### Formatting Errors
@@ -327,7 +327,7 @@ python scripts/extract_metadata.py \
   --doi 10.1038/nature12345 \
   --pmid 12345678 \
   --arxiv 2103.12345 \
-  --output references.bib
+  --output new_references.bib
 ```
 
 ### Validate

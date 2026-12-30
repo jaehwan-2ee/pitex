@@ -6,7 +6,16 @@
     "citation-management": {
       "adaptedFiles": [
         "SKILL.md",
+        "assets/citation_checklist.md",
+        "references/citation_validation.md",
+        "references/core_workflow.md",
+        "references/example_workflows.md",
+        "references/google_scholar_search.md",
+        "references/metadata_extraction.md",
+        "references/pubmed_search.md",
+        "references/script_reference.md",
         "scripts/_common.py",
+        "scripts/doi_to_bibtex.py",
         "scripts/extract_metadata.py",
         "scripts/format_bibtex.py",
         "scripts/search_google_scholar.py",

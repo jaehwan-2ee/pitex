@@ -1,0 +1,364 @@
+@testable import GitCore
+import DocumentSessionCore
+import Foundation
+import RemoteCore
+import XCTest
+
+/// R20D-02: Accept Ours/Theirs replaces a file at once only while it is what Git wrote for the conflict.
+final class GitConflictGuardTests: XCTestCase {
+    private final class Repository: @unchecked Sendable {
+        let scratch: URL
+        let root: URL
+        /// Runs git as on a device: through SSHClient and a login shell.
+        var device: SSHClient?
+
+        init(_ name: String = "paper") throws {
+            scratch = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-conflict-\(UUID().uuidString)", isDirectory: true)
+            root = scratch.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            git("init", "-q", "-b", "main")
+            for (key, value) in [("user.name", "Pitex Test"), ("user.email", "test@example.invalid"),
+                                 ("core.autocrlf", "false"), ("merge.conflictStyle", "merge"), ("rerere.enabled", "false")] {
+                git("config", key, value)
+            }
+        }
+
+        deinit { try? FileManager.default.removeItem(at: scratch) }
+
+        func runLocal(_ arguments: [String]) -> GitCommandResult {
+            let process = Process(), out = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            process.arguments = arguments
+            process.currentDirectoryURL = root
+            process.standardOutput = out
+            process.standardError = FileHandle.nullDevice
+            process.standardInput = FileHandle.nullDevice
+            guard (try? process.run()) != nil else { return GitCommandResult(code: -1, stdout: "", stderr: "no git") }
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return GitCommandResult(code: process.terminationStatus, stdout: String(decoding: data, as: UTF8.self), stderr: "")
+        }
+
+        @discardableResult
+        func git(_ arguments: String...) -> String { runLocal(arguments).stdout }
+
+        func run(_ arguments: [String]) async -> GitCommandResult {
+            guard let device else { return runLocal(arguments) }
+            guard let result = try? await device.runGit(arguments, in: root.path, timeout: 60) else {
+                return GitCommandResult(code: -1, stdout: "", stderr: "ssh failed")
+            }
+            return GitCommandResult(code: result.status, stdout: result.stdoutText, stderr: result.stderrText)
+        }
+
+        func write(_ path: String, _ text: String) throws { try write(path, Data(text.utf8)) }
+        func write(_ path: String, _ data: Data) throws {
+            let url = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+        }
+        func data(_ path: String) throws -> Data { try Data(contentsOf: root.appendingPathComponent(path)) }
+        func text(_ path: String) throws -> String { String(decoding: try data(path), as: UTF8.self) }
+        func commit(_ message: String) { git("add", "-A"); git("commit", "-q", "-m", message) }
+
+        /// `base`, then `ours` on main and `theirs` on `other`, brought together by `git <operation> other`.
+        func conflict(_ operation: String = "merge", base: () throws -> Void, ours: () throws -> Void, theirs: () throws -> Void) rethrows {
+            try base(); commit("base text")
+            git("branch", "other")
+            try ours(); commit("ours (first draft)")
+            git("switch", "-q", "other")
+            try theirs(); commit("theirs, longer subject")
+            git("switch", "-q", "main")
+            git(operation, "other")
+        }
+
+        func conflict(_ path: String, _ operation: String = "merge", ending: String = "\n") throws {
+            func side(_ name: String) throws { try write(path, GitConflictGuardTests.paper(name, ending: ending)) }
+            try conflict(operation, base: { try side("base") }, ours: { try side("ours") }, theirs: { try side("theirs") })
+        }
+
+        func row(_ path: String) throws -> GitChange {
+            let status = GitSupport.parseStatus(git("status", "--porcelain=v1", "-z", "--branch"), root: root.path)
+            return try XCTUnwrap(status.unstaged.first { $0.path == path && $0.kind == .conflicted }, "\(path) is not in conflict")
+        }
+
+        /// Every file below `.git` with its bytes.
+        func gitFolder() throws -> [String: Data] {
+            let folder = root.appendingPathComponent(".git")
+            var files: [String: Data] = [:]
+            for name in try FileManager.default.subpathsOfDirectory(atPath: folder.path) {
+                files[name] = (try? Data(contentsOf: folder.appendingPathComponent(name))) ?? Data()
+            }
+            return files
+        }
+
+        func plan(_ path: String, ours: Bool = false, answering: String? = nil,
+                  keepCopy: (Data) throws -> URL = { _ in throw CocoaError(.fileWriteUnknown) }) async throws -> GitConflictPlan {
+            await GitSupport.conflictPlan(try row(path), ours: ours, in: root, isRemote: device != nil,
+                                          answering: answering, keepCopy: keepCopy, run: run)
+        }
+    }
+
+    private static func paper(_ side: String, ending: String = "\n") -> String {
+        let common = (1...30).map { "Common line \($0)." }
+        return (["First \(side)."] + common + ["Last \(side)."]).map { $0 + ending }.joined()
+    }
+
+    private func assertReplacesAtOnce(_ repo: Repository, _ path: String, _ note: String = "",
+                                      file: StaticString = #filePath, line: UInt = #line) async throws {
+        let before = try repo.gitFolder(), text = try? repo.data(path)
+        guard case let .run(steps, copy) = try await repo.plan(path) else {
+            return XCTFail("\(path) is untouched but was asked about \(note)", file: file, line: line)
+        }
+        XCTAssertFalse(steps.isEmpty, file: file, line: line)
+        XCTAssertNil(copy, file: file, line: line)
+        XCTAssertEqual(try repo.gitFolder(), before, "the check wrote into the repository \(note)", file: file, line: line)
+        XCTAssertEqual(try? repo.data(path), text, file: file, line: line)
+    }
+
+    private func assertAsks(_ repo: Repository, _ path: String, _ note: String = "",
+                            file: StaticString = #filePath, line: UInt = #line) async throws {
+        let text = try repo.data(path)
+        guard case .ask = try await repo.plan(path) else {
+            return XCTFail("\(path) holds the user's text and would be replaced without a question \(note)", file: file, line: line)
+        }
+        XCTAssertEqual(try repo.data(path), text, file: file, line: line)
+    }
+
+    /// Resolves the first of the two conflicts by hand.
+    private func mergeFirstByHand(_ repo: Repository, _ path: String) throws {
+        let text = try repo.text(path)
+        let end = try XCTUnwrap(text.range(of: ">>>>>>> ")).lowerBound
+        let next = try XCTUnwrap(text[end...].firstIndex { $0.isNewline })
+        let start = try XCTUnwrap(text.range(of: "<<<<<<< ")).lowerBound
+        try repo.write(path, text[..<start] + "First, merged by hand." + text[next...])
+    }
+
+    func testEveryOperationInEveryConflictStyle() async throws {
+        for style in ["merge", "diff3", "zdiff3"] {
+            for operation in ["merge", "rebase", "cherry-pick"] {
+                let repo = try Repository(), path = "a chapter/it's.tex"
+                repo.git("config", "merge.conflictStyle", style)
+                try repo.conflict(path, operation)
+                // Git before 2.35 does not know zdiff3 and stops before the merge.
+                if style == "zdiff3", repo.git("ls-files", "-u").isEmpty { continue }
+                try await assertReplacesAtOnce(repo, path, "\(operation), \(style)")
+                let written = try repo.text(path)
+                try mergeFirstByHand(repo, path)
+                try await assertAsks(repo, path, "\(operation), \(style)")
+                try repo.write(path, written.replacingOccurrences(of: "line 12.", with: "line 12, edited."))
+                try await assertAsks(repo, path, "\(operation), \(style), outside the conflict")
+                let marker = try XCTUnwrap(written.split(separator: "\n").first { $0.hasPrefix(">>>>>>> ") })
+                try repo.write(path, written.replacingOccurrences(of: marker, with: marker + " a note to myself"))
+                try await assertAsks(repo, path, "\(operation), \(style), on the marker line")
+            }
+        }
+    }
+
+    func testStashAndRevertConflicts() async throws {
+        let stash = try Repository()
+        try stash.write("main.tex", Self.paper("base")); stash.commit("base")
+        try stash.write("main.tex", Self.paper("stashed")); stash.git("stash", "-q")
+        try stash.write("main.tex", Self.paper("ours")); stash.commit("ours")
+        stash.git("stash", "pop")
+        try await assertReplacesAtOnce(stash, "main.tex")
+        try mergeFirstByHand(stash, "main.tex")
+        try await assertAsks(stash, "main.tex")
+
+        let revert = try Repository()
+        for side in ["base", "second", "third"] { try revert.write("main.tex", Self.paper(side)); revert.commit(side) }
+        revert.git("revert", "--no-edit", "HEAD~1")
+        try await assertReplacesAtOnce(revert, "main.tex")
+    }
+
+    func testRenameAddAddAndDeletedSide() async throws {
+        let renamed = try Repository()
+        try renamed.conflict(base: { try renamed.write("old.tex", Self.paper("base")) },
+                             ours: { renamed.git("mv", "old.tex", "new.tex"); try renamed.write("new.tex", Self.paper("ours")) },
+                             theirs: { try renamed.write("old.tex", Self.paper("theirs")) })
+        try await assertReplacesAtOnce(renamed, "new.tex")
+        try mergeFirstByHand(renamed, "new.tex")
+        try await assertAsks(renamed, "new.tex")
+
+        let added = try Repository()
+        try added.conflict(base: { try added.write("main.tex", "x\n") },
+                           ours: { try added.write("new.tex", Self.paper("ours")) },
+                           theirs: { try added.write("new.tex", Self.paper("theirs")) })
+        try await assertReplacesAtOnce(added, "new.tex")
+        try mergeFirstByHand(added, "new.tex")
+        try await assertAsks(added, "new.tex")
+
+        for oursDeletes in [true, false] {
+            let deleted = try Repository()
+            let delete = { _ = deleted.git("rm", "-q", "part.tex") }
+            let edit = { try deleted.write("part.tex", Self.paper("edited")) }
+            try deleted.conflict(base: { try deleted.write("part.tex", Self.paper("base")); try deleted.write("main.tex", "x\n") },
+                                 ours: oursDeletes ? delete : edit, theirs: oursDeletes ? edit : delete)
+            try await assertReplacesAtOnce(deleted, "part.tex")
+            // The side that deleted the file still removes it.
+            guard case let .run(steps, nil) = try await deleted.plan("part.tex", ours: oursDeletes) else {
+                return XCTFail("the deleted side was asked about")
+            }
+            XCTAssertEqual(steps, [["rm", "--", ":(literal)part.tex"]])
+            try deleted.write("part.tex", Self.paper("edited") + "written by hand\n")
+            try await assertAsks(deleted, "part.tex")
+        }
+    }
+
+    func testBinaryLineEndingsAttributesAndDrivers() async throws {
+        let binary = try Repository()
+        func figure(_ byte: UInt8) -> Data { Data([0x25, 0x50, 0x00, 0xFF, byte]) }
+        try binary.conflict(base: { try binary.write("fig.pdf", figure(1)) }, ours: { try binary.write("fig.pdf", figure(2)) },
+                            theirs: { try binary.write("fig.pdf", figure(3)) })
+        try await assertReplacesAtOnce(binary, "fig.pdf")
+        try binary.write("fig.pdf", figure(4))
+        try await assertAsks(binary, "fig.pdf")
+
+        let crlf = try Repository()
+        crlf.git("config", "core.autocrlf", "true")
+        try crlf.conflict("main.tex", ending: "\r\n")
+        XCTAssertTrue(try crlf.text("main.tex").contains("\r\n"))
+        try await assertReplacesAtOnce(crlf, "main.tex", "autocrlf")
+        try mergeFirstByHand(crlf, "main.tex")
+        try await assertAsks(crlf, "main.tex", "autocrlf")
+
+        let attributes = try Repository()
+        try attributes.write("parts/.gitattributes", "*.tex text eol=crlf conflict-marker-size=9\n")
+        try attributes.conflict("parts/a.tex")
+        XCTAssertTrue(try attributes.text("parts/a.tex").contains("<<<<<<<<< "))
+        try await assertReplacesAtOnce(attributes, "parts/a.tex", "attributes")
+
+        // A driver of the user's own is not run a second time.
+        let driver = try Repository(), ran = driver.scratch.appendingPathComponent("ran")
+        driver.git("config", "merge.mine.driver", "echo run >>'\(ran.path)'; echo 'made by the driver' >%A; false")
+        try driver.write(".gitattributes", "*.tex merge=mine\n")
+        try driver.conflict("main.tex")
+        XCTAssertEqual(try driver.text("main.tex"), "made by the driver\n")
+        try await assertAsks(driver, "main.tex", "custom driver")
+        XCTAssertEqual(try String(contentsOf: ran, encoding: .utf8), "run\n")
+    }
+
+    func testRerereCrissCrossWorktreeAndNames() async throws {
+        let rerere = try Repository()
+        rerere.git("config", "rerere.enabled", "true")
+        try rerere.conflict("main.tex")
+        try await assertReplacesAtOnce(rerere, "main.tex", "rerere, nothing recorded")
+        try rerere.write("main.tex", Self.paper("both, by hand")); rerere.commit("merged")
+        rerere.git("reset", "-q", "--hard", "HEAD~1")
+        rerere.git("merge", "other")
+        XCTAssertTrue(try rerere.text("main.tex").contains("both, by hand"))
+        try await assertAsks(rerere, "main.tex", "filled in by rerere")
+
+        // Two merge bases: the base stage holds conflict markers itself.
+        let cross = try Repository()
+        cross.git("config", "merge.conflictStyle", "diff3")
+        func save(_ side: String) throws { try cross.write("main.tex", Self.paper(side)); cross.commit(side) }
+        try save("base"); cross.git("branch", "other"); try save("ours"); cross.git("tag", "o")
+        cross.git("switch", "-q", "other"); try save("theirs"); cross.git("tag", "t")
+        cross.git("merge", "o"); try save("theirs again")
+        cross.git("switch", "-q", "main"); cross.git("merge", "t"); try save("ours again")
+        cross.git("merge", "other")
+        try await assertReplacesAtOnce(cross, "main.tex", "criss-cross")
+
+        let odd = try Repository("a:folder $x"), path = "논문 \"q\" [a]*.tex"
+        odd.git("config", "core.splitIndex", "true")
+        try odd.conflict(path)
+        try await assertReplacesAtOnce(odd, path)
+        try mergeFirstByHand(odd, path)
+        try await assertAsks(odd, path)
+
+        // The conflict in a linked worktree, whose index lies elsewhere.
+        let linked = try Repository(), tree = linked.scratch.appendingPathComponent("tree").path
+        try linked.conflict("main.tex")
+        linked.git("merge", "--abort")
+        linked.git("worktree", "add", "-q", "-b", "third", tree, "main")
+        linked.git("-C", tree, "merge", "other")
+        XCTAssertEqual(linked.runLocal(["-C", tree] + GitSupport.untouchedConflictArgs("main.tex")).stdout, "untouched\n")
+        try Data("by hand\n".utf8).write(to: URL(fileURLWithPath: tree + "/main.tex"))
+        XCTAssertEqual(linked.runLocal(["-C", tree] + GitSupport.untouchedConflictArgs("main.tex")).stdout, "")
+    }
+
+    /// A file removed or turned into a link holds no text of the user's.
+    func testNoRegularFileIsReplacedAtOnce() async throws {
+        let repo = try Repository(), file = repo.root.appendingPathComponent("main.tex")
+        try repo.conflict("main.tex")
+        try FileManager.default.removeItem(at: file)
+        try await assertReplacesAtOnce(repo, "main.tex")
+        try FileManager.default.createSymbolicLink(atPath: file.path, withDestinationPath: "nowhere")
+        guard case .run(_, nil) = try await repo.plan("main.tex") else { return XCTFail("asked about a link") }
+    }
+
+    /// The whole answer: refused when the file changed meanwhile or the copy
+    /// fails, else the exact bytes are kept and that side is checked out.
+    func testTheAnswerKeepsACopyOrChangesNothing() async throws {
+        for onDevice in [false, true] {
+            let repo = try Repository()
+            if onDevice { repo.device = try loginShellClient(in: repo.scratch) }
+            try repo.conflict("part/main.tex")
+            try await assertReplacesAtOnce(repo, "part/main.tex", "device \(onDevice)")
+            try mergeFirstByHand(repo, "part/main.tex")
+            var byHand = try repo.data("part/main.tex")
+            byHand.append(contentsOf: [0xFF, 0x00, 0x0D, 0x0A]) // not UTF-8
+            try repo.write("part/main.tex", byHand)
+
+            guard case let .ask(snapshot) = try await repo.plan("part/main.tex") else { return XCTFail("not asked, device \(onDevice)") }
+            guard case .refused = try await repo.plan("part/main.tex", answering: snapshot) else {
+                return XCTFail("replaced without a copy")
+            }
+            let copies = repo.scratch.appendingPathComponent("copies")
+            let keep = { (data: Data) in try ReplacedFiles.keep(data, path: "part/main.tex", in: copies) }
+            try repo.write("part/main.tex", byHand + Data("one more line".utf8))
+            guard case .refused = try await repo.plan("part/main.tex", answering: snapshot, keepCopy: keep) else {
+                return XCTFail("the file changed after the question")
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path))
+
+            try repo.write("part/main.tex", byHand)
+            guard case let .run(steps, copy?) = try await repo.plan("part/main.tex", answering: snapshot, keepCopy: keep) else {
+                return XCTFail("the answer was not taken, device \(onDevice)")
+            }
+            XCTAssertEqual(copy.lastPathComponent, "main.tex")
+            XCTAssertEqual(try Data(contentsOf: copy), byHand)
+            XCTAssertEqual(try repo.data("part/main.tex"), byHand)
+            for step in steps {
+                let result = await repo.run(step)
+                XCTAssertEqual(result.code, 0, step.joined(separator: " "))
+            }
+            XCTAssertEqual(try repo.text("part/main.tex"), Self.paper("theirs"))
+            XCTAssertEqual(repo.git("ls-files", "-u"), "")
+        }
+    }
+
+    /// A copy of a large figure took about 60 times its size in memory.
+    func testALargeDumpIsDecodedInLittleMemory() throws {
+        func peak() -> Int {
+            var usage = rusage()
+            getrusage(0, &usage) // RUSAGE_SELF, which Glibc imports as another type
+            #if canImport(Darwin)
+            return usage.ru_maxrss
+            #else
+            return usage.ru_maxrss * 1024
+            #endif
+        }
+        let size = 3_000_000
+        let dump = String(repeating: " 00 ff 7a\n", count: size / 3)
+        let before = peak()
+        let bytes = try XCTUnwrap(GitSupport.dumpedBytes(dump))
+        XCTAssertLessThan(peak() - before, 20 * size)
+        XCTAssertEqual(bytes.count, size)
+        XCTAssertEqual(bytes.suffix(4), Data([0x7A, 0x00, 0xFF, 0x7A]))
+        XCTAssertEqual(GitSupport.dumpedBytes(""), Data())
+        for broken in ["0", " 00 f", " 0 0", " 000 ", " 0g", " 0x1f", "+1"] {
+            XCTAssertNil(GitSupport.dumpedBytes(broken), broken)
+        }
+    }
+
+    /// `ssh` that runs the device's command in a login shell here.
+    private func loginShellClient(in scratch: URL) throws -> SSHClient {
+        let home = scratch.appendingPathComponent("home"), ssh = scratch.appendingPathComponent("ssh.sh")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try "#!/bin/sh\nexport HOME='\(home.path)' SHELL=/bin/bash\nfor last; do :; done\neval \"exec $last\"\n"
+            .write(to: ssh, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ssh.path)
+        return SSHClient(connection: SSHConnection(name: "box", destination: "localhost"), sshExecutable: ssh, controlDirectory: nil)
+    }
+}

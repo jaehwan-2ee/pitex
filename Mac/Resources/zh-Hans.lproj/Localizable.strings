@@ -171,6 +171,9 @@
 "recovery.restore" = "恢复";
 "recovery.discard" = "丢弃";
 "recovery.later" = "以后再说";
+"recovery.unplaced_title" = "部分未保存的文本没有可放回的文件";
+"recovery.unplaced_detail" = "以下文件已不在 %1$@ 中：\n%2$@\n\n请现在将未保存的文本另存为其他名称，或以后再决定：Pitex 会保留这些文本，并在下次启动时再次询问。";
+"recovery.unplaced_notice" = "文件已不在项目中，未能恢复未保存的文本：%@。Pitex 会保留这些文本，并在下次启动时再次询问。";
 
 "warning.custom_shell_authority" = "登录 Shell 构建会继承您的 Shell 环境和权限。请仅运行您信任的命令。";
 
@@ -692,6 +695,8 @@
 "git.blame_unsaved" = "\U8BF7\U4FDD\U5B58\U6587\U4EF6\U4EE5\U67E5\U770B Git Blame";
 "git.resolve_ours" = "\U91C7\U7528\U5F53\U524D\U7248\U672C";
 "git.resolve_theirs" = "\U91C7\U7528\U4F20\U5165\U7248\U672C";
+"git.replace_confirm" = "“%1$@”在 Git 写入冲突之后已被更改，可能包含您手动合并的部分。整个文件将被替换。当前文本的副本会保存在 %2$@ 中。";
+"git.replaced_copy" = "“%1$@”之前的文本已复制到 %2$@。";
 "git.conflict.banner" = "\U5408\U5E76\U51B2\U7A81 (%@)";
 "git.conflict.accept_current" = "\U91C7\U7528\U5F53\U524D\U66F4\U6539";
 "git.conflict.accept_incoming" = "\U91C7\U7528\U4F20\U5165\U66F4\U6539";
@@ -955,6 +960,10 @@
 "submission.unreadable_input" = "无法读取 %@。请确认该文件仍然存在，然后重新导出。";
 "submission.recorder_stale" = "上次构建后源文件有改动，因此包中只有源文件里写明的文件。要包含构建读取的所有文件，请构建项目，然后重新导出。";
 "submission.recorder_absent" = "未找到构建生成的文件列表（.fls），因此包中只有源文件里写明的文件。要包含构建读取的所有文件，请构建项目，然后重新导出。";
+"submission.comments_kept" = "包内 .tex 文件中仍保留的注释：%@ 条。删除它们可能会改变论文，因此予以保留。提交前请检查其内容。";
+"submission.text_after_end" = "\\end{document} 之后的文字未放入包中。";
+"submission.text_after_end_kept" = "包内的主 .tex 文件在 \\end{document} 之后仍有文字。由于无法确定论文是否在该处结束，因此予以保留。提交前请检查其内容。";
+"submission.hidden_blocks" = "\\iffalse 与 \\fi 之间的文字未放入包中的位置：%@ 处";
 "submission.unsaved_title" = "导出前保存更改？";
 "submission.unsaved_detail" = "部分打开的文档有未保存的编辑。保存后，投稿打包将包含您的最新更改。";
 "submission.save_and_export" = "保存并导出";

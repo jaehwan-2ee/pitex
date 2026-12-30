@@ -171,6 +171,9 @@
 "recovery.restore" = "Restaurar";
 "recovery.discard" = "Descartar";
 "recovery.later" = "Ahora no";
+"recovery.unplaced_title" = "Hay texto sin guardar que ya no tiene archivo";
+"recovery.unplaced_detail" = "Estos archivos ya no están en %1$@:\n%2$@\n\nGuarde ahora su texto sin guardar con otro nombre o decídalo más tarde: Pitex lo conserva y volverá a preguntar la próxima vez que se inicie.";
+"recovery.unplaced_notice" = "No se restauró texto sin guardar porque su archivo ya no está en el proyecto: %@. Pitex lo conserva y volverá a preguntar la próxima vez que se inicie.";
 
 "warning.custom_shell_authority" = "Las compilaciones con shell de inicio de sesión heredan el entorno y los permisos de tu shell. Ejecuta solo comandos en los que confíes.";
 
@@ -692,6 +695,8 @@
 "git.blame_unsaved" = "Guarda el archivo para ver Git blame";
 "git.resolve_ours" = "Aceptar nuestra versi\U00F3n";
 "git.resolve_theirs" = "Aceptar su versi\U00F3n";
+"git.replace_confirm" = "'%1$@' ha cambiado desde que Git escribió los conflictos y puede contener partes fusionadas a mano. Se reemplazará el archivo completo. Se conserva una copia de su texto actual en %2$@.";
+"git.replaced_copy" = "El texto anterior de '%1$@' se copió en %2$@.";
 "git.conflict.banner" = "Conflicto de fusi\U00F3n (%@)";
 "git.conflict.accept_current" = "Aceptar actual";
 "git.conflict.accept_incoming" = "Aceptar entrante";
@@ -955,6 +960,10 @@
 "submission.unreadable_input" = "No se pudo leer %@. Comprueba que todavía existe y vuelve a exportar.";
 "submission.recorder_stale" = "Una fuente cambió después de la última compilación, así que el paquete solo incluye los archivos que nombran las fuentes. Compila el proyecto y vuelve a exportar para incluir todos los archivos que lee la compilación.";
 "submission.recorder_absent" = "No se encontró la lista de archivos de una compilación (.fls), así que el paquete solo incluye los archivos que nombran las fuentes. Compila el proyecto y vuelve a exportar para incluir todos los archivos que lee la compilación.";
+"submission.comments_kept" = "Comentarios que siguen en los archivos .tex del paquete: %@. Quitarlos podría cambiar el artículo, así que revísalos antes de enviarlo.";
+"submission.text_after_end" = "El texto posterior a \\end{document} no se incluyó en el paquete.";
+"submission.text_after_end_kept" = "El archivo .tex principal del paquete aún contiene texto después de \\end{document}, porque no es seguro que el artículo termine ahí. Revísalo antes de enviarlo.";
+"submission.hidden_blocks" = "Bloques entre \\iffalse y \\fi cuyo texto no se incluyó en el paquete: %@";
 "submission.unsaved_title" = "¿Guardar cambios antes de exportar?";
 "submission.unsaved_detail" = "Algunos documentos abiertos tienen cambios sin guardar. Guárdalos para que el paquete de envío incluya tus últimos cambios.";
 "submission.save_and_export" = "Guardar y exportar";

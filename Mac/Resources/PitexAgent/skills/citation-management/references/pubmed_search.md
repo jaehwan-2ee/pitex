@@ -691,7 +691,7 @@ python scripts/search_pubmed.py "topic" --output results.json
 # Extract full metadata
 python scripts/extract_metadata.py \
   --input results.json \
-  --output references.bib
+  --output topic_refs.bib
 ```
 
 ## Tips and Best Practices

@@ -2265,6 +2265,11 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(collisions.first?.map { Array($0.utf8) }, [Array("Cafe\u{0301}".utf8), Array("Caf\u{00E9}".utf8)])
         XCTAssertEqual(SubmissionBundle.caseCollidingDirectorySpellings(in: ["Caf\u{00E9}/a.pdf", "Caf\u{00E9}/b.pdf"]), [])
 
+        // R20D-03: so do spellings that only full case folding takes for one.
+        for pair in [["Stra\u{00DF}e", "strasse"], ["\u{03BB}\u{03CC}\u{03B3}\u{03BF}\u{03C2}", "\u{03BB}\u{03CC}\u{03B3}\u{03BF}\u{03C3}"]] {
+            XCTAssertEqual(SubmissionBundle.caseCollidingDirectorySpellings(in: pair.map { $0 + "/a.pdf" }), [pair])
+        }
+
         // DEF-2 (R19M-03): remaining join-hazard edges disable flattening.
         func project(_ files: [(String, String)]) throws -> URL {
             let root = try fixture()
@@ -2306,6 +2311,260 @@ final class SubmissionBundleTests: XCTestCase {
                 SubmissionBundle.flatten(root: root, main: urls[0], files: urls, bbl: nil, path: bin),
                 "DEF-2 case \(label) must disable flattening"
             )
+        }
+    }
+
+    // MARK: - Round-20 fixes
+
+    /// The bundle of the `files` as `name: text`, folders as `name/`, and what `changed` told.
+    private func bundle(_ files: [(String, String)], listings: [String] = [], in given: URL? = nil) throws -> (texts: [String: String], changes: SubmissionBundle.TextChanges) {
+        let root = try given ?? project(files)
+        var changes = SubmissionBundle.TextChanges()
+        let list = try SubmissionBundle.bundleEntries(
+            root: root, main: root.appendingPathComponent("main.tex"), files: files.map { root.appendingPathComponent($0.0) },
+            flattened: nil, bbl: nil, listings: listings.map { root.appendingPathComponent($0) }, changed: { changes = $0 }
+        )
+        for case let .file(folder) in list.map(\.content) where folder.hasDirectoryPath {
+            XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [], [])
+            try? FileManager.default.removeItem(at: folder)
+        }
+        return (Dictionary(uniqueKeysWithValues: list.map {
+            if case let .file(folder) = $0.content, folder.hasDirectoryPath { return ($0.path + "/", "") }
+            return ($0.path, String(decoding: bytes($0.content), as: UTF8.self))
+        }), changes)
+    }
+
+    /// R20D-04: what stands behind the `\end{document}` that ends the paper stays out, and nothing else.
+    func testNoTextBehindTheEndOfThePaperShips() throws {
+        let head = "\\documentclass{article}\n\\begin{document}\nText.\n"
+        let end = "\\end{document}"
+        for (source, shipped, told) in [
+            (head + end + "\nReply to the referees\n", head + end + "\n", true),
+            (head + end + " % note\r\n\\section{Old}\r\n", head + end + "\r\n", true),
+            (head + "\\begin{verbatim}\n" + end + "\n\\end{verbatim}\n" + end + "\n\\input{old}\n", head + "\\begin{verbatim}\n" + end + "\n\\end{verbatim}\n" + end + "\n", true),
+            // Nothing but comments behind it: they go as every comment does.
+            (head + end + "\n% Local Variables:\n", head + end + "\n", false),
+            (head + end + "\n", head + end + "\n", false),
+            (head + end, head + end, false),
+            // These do not end the paper.
+            (head + "\\verb|" + end + "|\nMore.\n", nil, false),
+            (head + "\\newcommand{\\stop}{\n" + end + "\n}\nMore.\n", nil, false),
+            (head + "\\ifdraft\n" + end + "\n\\fi\nMore.\n" + end + "\n", nil, false),
+            (head + "\\begin{sample}\n" + end + "\n\\end{sample}\nMore.\n", nil, false),
+        ] as [(String, String?, Bool)] {
+            let result = try bundle([("main.tex", source), ("ch.tex", head + end + "\nA chapter goes on\n")])
+            XCTAssertEqual(result.texts["main.tex"], shipped ?? source, source)
+            XCTAssertEqual(result.changes.cutAfterEnd, told, source)
+            XCTAssertEqual(result.texts["ch.tex"], head + end + "\nA chapter goes on\n")
+        }
+        // A paper that prints its own source, and one whose `%` may print.
+        let own = head + "\\lstinputlisting{main.tex}\n" + end + "\nBehind % note\n"
+        XCTAssertEqual(try bundle([("main.tex", own)], listings: ["main.tex"]).texts["main.tex"], own)
+        let percent = head + "{\\catcode`\\%=12 50% kept\n}\n" + end + "\n"
+        XCTAssertEqual(try bundle([("main.tex", percent + "Behind\n")]).texts["main.tex"], percent)
+    }
+
+    /// R20D-04: where the end of the paper is in doubt the text behind it ships, and the report says so.
+    func testTextThatStaysBehindTheEndIsReported() throws {
+        let head = "\\documentclass{article}\n\\begin{document}\nText.\n"
+        let end = "\\end{document}\n"
+        for (source, kept) in [
+            // TeX accepts a group that the body leaves open.
+            (head + "{\\bf open\n" + end + "Old draft\n", true),
+            (head + "{\\bf open\n" + end + "Old draft\n%" + end, true),
+            (head + "{\\bf open\n" + end + "% Local Variables:\n\n", false),
+            (head + "{\\bf open\n" + end, false),
+            (head + end + "Cut\n", false),
+            // An earlier `\end{document}` that does not end the paper.
+            (head + "\\ifdraft\n" + end + "\\fi\nMore.\n" + end, false),
+            (head + "{\\bf open\n" + end + "\\begin{verbatim}\n" + end + "\\end{verbatim}\nOld\n", true),
+            ("A file without an end\n", false),
+        ] {
+            for flattened in [nil, source.replacingOccurrences(of: "Cut\n", with: "")] {
+                let root = try project([("main.tex", source)])
+                let main = root.appendingPathComponent("main.tex")
+                var changes = SubmissionBundle.TextChanges()
+                let list = try SubmissionBundle.bundleEntries(
+                    root: root, main: main, files: [main], flattened: flattened, bbl: nil, changed: { changes = $0 }
+                )
+                XCTAssertEqual(changes.keptAfterEnd, kept, source)
+                XCTAssertEqual(changes.cutAfterEnd, source.hasSuffix("Cut\n"), source)
+                XCTAssertEqual(entries(list)["main.tex"]?.contains("Old"), kept, source)
+            }
+        }
+        // Bytes that are not UTF-8 ship as they are.
+        let root = try project([("main.tex", "")])
+        let main = root.appendingPathComponent("main.tex")
+        try Data((head + end).utf8 + [0xE9, 0x0A]).write(to: main)
+        var changes = SubmissionBundle.TextChanges()
+        _ = try SubmissionBundle.bundleEntries(root: root, main: main, files: [main], flattened: nil, bbl: nil, changed: { changes = $0 })
+        XCTAssertTrue(changes.keptAfterEnd)
+    }
+
+    /// R20D-04: `\iffalse … \fi` ships without its text, so TeX reads what it read before,
+    /// and stays as written where its end is in doubt.
+    func testNoTextThatIffalseHidesShips() throws {
+        let cases: [(source: String, shipped: String?)] = [
+            ("a \\iffalse old claim \\fi b\n", "a \\iffalse\\fi b\n"),
+            ("a\\iffalse old\\fi{}b\n", "a\\iffalse\\fi{}b\n"),
+            ("a\n\\iffalse\n\nold % \\fi\n\n\\fi\nb\n", "a\n\\iffalse\\fi\nb\n"),
+            ("\\iffalse old \\else live \\fi b\n", "\\iffalse\\else live \\fi b\n"),
+            ("\\footnote{a\\iffalse {\\bf old} $x \\iff y$ \\{ \\fi}\n", "\\footnote{a\\iffalse\\fi}\n"),
+            ("\\iffalse one \\fi \\iffalse two \\fi\n", "\\iffalse\\fi \\iffalse\\fi\n"),
+            ("\\verb|\\iffalse| shown \\verb|\\fi| \\iffalse old \\fi\n", "\\verb|\\iffalse| shown \\verb|\\fi| \\iffalse\\fi\n"),
+            ("\\iffalse \\ifnum1=1 a \\else b \\fi c \\fi\n", nil),
+            ("\\iffalse \\csname fi\\endcsname c \\fi\n", nil),
+            ("{\\iffalse{\\fi a}\n", nil),
+            ("\\expandafter\\iffalse a\\fi b\n", nil),
+            ("\\iffalse\n\\begin{verbatim}\n\\fi\n\\end{verbatim}\n\\fi\n", nil),
+            ("\\begin{verbatim}\n\\iffalse shown \\fi\n\\end{verbatim}\n", nil),
+            ("\\begin{code}\n\\iffalse shown \\fi\n\\end{code}\n", nil),
+            ("\\newcommand{\\hide}{\\iffalse}\\newcommand{\\shown}{\\fi}\n\\hide a \\fi b\n", nil),
+            ("\\newif\\ifdraft\\let\\ifpaper\\iffalse \\ifpaper a \\fi\\ifdraft b \\fi\n", nil),
+            ("\\makeatletter\\iffalse@x a \\fi b\\fi@x\\makeatother\n", nil),
+            ("\\iffalse never closed\n", nil),
+        ]
+        for (source, shipped) in cases {
+            for file in ["main.tex", "ch.tex"] {
+                let other = file == "main.tex" ? "ch.tex" : "main.tex"
+                let result = try bundle([(file, source), (other, "Text\n"), ("defs.sty", "\\lstnewenvironment{code}{}{}\n")])
+                XCTAssertEqual(result.texts[file], SubmissionBundle.stripComments(shipped ?? source, verbatimEnvironments: ["code"]), source)
+                XCTAssertEqual(result.changes.emptiedBlocks > 0, shipped != nil, source)
+            }
+        }
+        XCTAssertEqual(try bundle([("main.tex", cases[5].source), ("ch.tex", cases[0].source)]).changes.emptiedBlocks, 3)
+    }
+
+    /// R20D-04: the flattener gets the same text, so an input that only hidden text
+    /// names is no part of the paper, and the report counts the same.
+    func testAFlattenedPaperHoldsNoUnreadText() throws {
+        let files = [("main.tex", "\\begin{document}\n\\input{ch}\n\\end{document}\nBehind\n"),
+                     ("ch.tex", "A \\iffalse \\input{old} hidden \\fi b\n"), ("old.tex", "Old\n")]
+        let root = try project(files)
+        let main = root.appendingPathComponent("main.tex"), urls = files.map { root.appendingPathComponent($0.0) }
+        let flattened = try XCTUnwrap(SubmissionBundle.flatten(
+            root: root, main: main, files: urls, bbl: nil, path: try fakeLatexpand("/usr/bin/sed 's/\\\\input{ch}/Ch/' main.tex; /bin/cat ch.tex", in: root)
+        ))
+        XCTAssertFalse(flattened.contains("Behind") || flattened.contains("hidden"), flattened)
+        var changes = SubmissionBundle.TextChanges()
+        let result = entries(try SubmissionBundle.bundleEntries(
+            root: root, main: main, files: urls, flattened: flattened, bbl: nil, changed: { changes = $0 }))
+        XCTAssertEqual(result.keys.sorted(), ["main.tex", "old.tex"], "only `ch` is in the flattened text")
+        XCTAssertTrue(changes.cutAfterEnd)
+        XCTAssertEqual(changes.emptiedBlocks, 1)
+        XCTAssertEqual(changes.keptComments, 0)
+    }
+
+    /// R20D-15: comments in front of the place where the main file itself gives `%` a new
+    /// meaning go; behind it, and wherever a macro or another file does it, they stay and count.
+    func testCommentsBeforeAPercentChangeGoAndTheOthersCount() throws {
+        let change = "\\catcode`\\%=12 50% kept\n\\catcode`\\%=14\n"
+        let before = "% private\n\\iffalse old \\fi Text % note\n", stripped = "\\iffalse\\fi Text %\n"
+        let result = try bundle([("main.tex", before + change + "More % last\n%\n"), ("ch.tex", "Ch % one\n% two\n")])
+        XCTAssertEqual(result.texts, ["main.tex": stripped + change + "More % last\n%\n", "ch.tex": "Ch % one\n% two\n"])
+        // Read as a comment, the printed `% kept` counts too.
+        XCTAssertEqual(result.changes.keptComments, 4)
+        XCTAssertEqual(try bundle([("main.tex", before + "\\MakeShortVerb{\\|} |50 % x|\n")]).texts["main.tex"], stripped + "\\MakeShortVerb{\\|} |50 % x|\n")
+
+        let macro = "\\newcommand{\\pc}{\\catcode`\\%=12\\relax}\n"
+        for files in [
+            [("main.tex", before + macro + "More % last\n")],
+            [("main.tex", before + "{\\catcode`\\%=12 50% kept}\n")],
+            [("main.tex", before + "\\NewDocumentCommand{\\x}\n  % a listing\n  {v}{}\n\\x|50 % kept|\n" + change)],
+            [("main.tex", before + "\\input{setup}\n" + change), ("setup.tex", change)],
+            [("main.tex", before + "\\usepackage{setup}\n" + change), ("setup.sty", macro)],
+        ] {
+            let kept = try bundle(files)
+            XCTAssertEqual(kept.texts, Dictionary(uniqueKeysWithValues: files), files[0].1)
+            XCTAssertGreaterThanOrEqual(kept.changes.keptComments, 3, files[0].1)
+        }
+        // Behind the end of the paper nothing changes a meaning.
+        XCTAssertEqual(try bundle([("main.tex", "\\begin{document}\nA % note\n\\end{document}\n" + change)]).texts["main.tex"],
+                       "\\begin{document}\nA %\n\\end{document}\n")
+    }
+
+    /// R20D-17: `dir/../file` opens only where `dir` is, so the bundle holds it, empty.
+    func testFoldersANamePassesThroughShipEmpty() throws {
+        let files = [("main.tex", ""), ("runs/shared.dat", "Data\n"), ("other.dat", "Data\n")]
+        func folders(_ main: String, recorder: String? = nil) throws -> [String] {
+            let root = try project(files + [("main.tex", main), ("runs/a/unused.txt", "x"), ("my runs/b/unused.txt", "x"), ("empty/c.txt", "x")])
+            try recorder?.write(to: root.appendingPathComponent("main.fls"), atomically: true, encoding: .utf8)
+            return try bundle(files, in: root).texts.keys.filter { $0.hasSuffix("/") }.sorted()
+        }
+        XCTAssertEqual(try folders("\\input{runs/a/../shared.dat}\n"), ["runs/a/"])
+        XCTAssertEqual(try folders("\\input runs/a/../shared.dat\n"), ["runs/a/"])
+        XCTAssertEqual(try folders("\\input{\"./my runs//b/../../other.dat\"}\n"), ["my runs/b/"])
+        XCTAssertEqual(try folders("\\graphicspath{{empty/../runs/a/../}}\n"), ["empty/", "runs/a/"])
+        // The name a macro makes is in the recorder.
+        let macro = "\\def\\r{runs/a}\\input{\\r/../shared.dat}\n"
+        XCTAssertEqual(try folders(macro), [])
+        XCTAssertEqual(try folders(macro, recorder: "PWD /x\nINPUT ./runs/a/../shared.dat\nINPUT empty/../gone.dat\nOUTPUT empty/../other.dat\n"), ["runs/a/"])
+        for none in [
+            "\\input{runs/shared.dat}\n",                 // no `..`
+            "\\input{runs/../other.dat}\n",               // the folder is there through `runs/shared.dat`
+            "\\input{runs/gone/../shared.dat}\n",         // nor does it exist here
+            "\\input{/runs/a/../shared.dat}\n", "\\input{../outside/../x.dat}\n",
+            "% \\input{runs/a/../shared.dat}\n", "\\verb|runs/a/../shared.dat|\n",
+        ] {
+            XCTAssertEqual(try folders(none), [], none)
+        }
+        XCTAssertEqual(try folders("\\input{runs/a/../../../x/../y.dat}\n"), ["runs/a/"], "nothing outside the bundle")
+
+        // A folder in another spelling than a file's would refuse the export of a paper that works here.
+        let root = try project(files + [("main.tex", "\\input{Runs/a/../shared.dat}\n"), ("runs/a/unused.txt", "x")])
+        let upper = root.appendingPathComponent("Runs/a")
+        // On case-sensitive file systems (Linux) the paper needs that folder.
+        if !FileManager.default.fileExists(atPath: upper.path) {
+            try FileManager.default.createDirectory(at: upper, withIntermediateDirectories: true)
+        }
+        XCTAssertEqual(try bundle(files, in: root).texts.keys.sorted(), ["main.tex", "other.dat", "runs/shared.dat"])
+    }
+
+    /// R20D-17: the archive holds the empty folder, and the report counts files.
+    func testTheArchiveHoldsAnEmptyFolder() throws {
+        #if os(macOS)
+        let root = try project([("main.tex", "\\begin{document}\n\\input{runs/a/../shared.dat}\n\\end{document}\nBehind\n"),
+                                ("runs/shared.dat", "Data\n"), ("runs/a/unused.txt", "x")])
+        let out = try project([("keep", "")])
+        let zip = out.appendingPathComponent("b.zip"), unzipped = out.appendingPathComponent("unzipped")
+        let report = try SubmissionBundle.export(
+            root: root, main: root.appendingPathComponent("main.tex"), files: ["main.tex", "runs/shared.dat"].map { root.appendingPathComponent($0) },
+            missingFigures: [], destination: zip, path: "/nonexistent"
+        )
+        XCTAssertEqual(report.files, 2)
+        XCTAssertTrue(report.text.cutAfterEnd)
+        let ditto = try Process.run(URL(fileURLWithPath: "/usr/bin/ditto"), arguments: ["-x", "-k", zip.path, unzipped.path])
+        ditto.waitUntilExit()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: unzipped.appendingPathComponent("runs/a").path), [])
+        XCTAssertEqual(try String(contentsOf: unzipped.appendingPathComponent("runs/a/../shared.dat"), encoding: .utf8), "Data\n")
+        #endif
+    }
+
+    /// R20D-23: latexpand gets each `\input{…}` that a blank or a line end follows with
+    /// `\detokenize{}` behind it, which keeps the space TeX makes there.
+    func testTheSpaceAfterAnInputSurvivesFlattening() throws {
+        let mark = "\\detokenize{}"
+        for (line, staged) in [
+            ("\\input{part}\n", "\\input{part}\(mark)\n"),
+            ("  \\input{part}  \r\n", "  \\input{part}\(mark)  \r\n"),
+            ("% whole line\n\\input{part} % note\n", "% whole line\n\\input{part}\(mark) % note\n"),
+            ("Text \\input{part} and more\n", "Text \\input{part}\(mark) and more\n"),
+            ("{\\small \\input{part}\n}\n", "{\\small \\input{part}\(mark)\n}\n"),
+            // No space there, or one that latexpand keeps.
+            ("\\input{part}% note\n", nil), ("\\input{part}.\n", nil), ("\\input part\n", nil), ("\\include{part}\n", nil),
+            ("% \\input{part}\n", nil),
+            // latexpand leaves this one in the text.
+            ("\\input{symbols}\n", nil),
+            // tabularray would make a row of it.
+            ("\\begin{longtblr}{ll}\n\\input{part}\n\\end{longtblr}\n", nil),
+        ] as [(String, String?)] {
+            let root = try project([("main.tex", "\\input{part}\n\\begin{document}\n" + line + "\\end{document}\n"), ("part.tex", "Part\n")])
+            let out = SubmissionBundle.flatten(
+                root: root, main: root.appendingPathComponent("main.tex"), files: ["main.tex", "part.tex"].map { root.appendingPathComponent($0) },
+                bbl: nil, path: try fakeLatexpand("/usr/bin/sed 's/input\\([ {]\\)part/XX\\1part/;s/include{/YY{/' main.tex", in: root)
+            )
+            XCTAssertEqual(out?.replacingOccurrences(of: "\\XX", with: "\\input").replacingOccurrences(of: "\\YY", with: "\\include"),
+                           "\\input{part}\n\\begin{document}\n" + (staged ?? line) + "\\end{document}\n", line)
         }
     }
 }

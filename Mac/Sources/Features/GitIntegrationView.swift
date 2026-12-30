@@ -269,6 +269,20 @@ extension GitRunner {
     }
 }
 
+/// The question Accept Ours/Theirs asks before it replaces a conflicted file
+/// the user changed. `snapshot` is the row it was asked about.
+struct GitReplacePrompt: Sendable {
+    let change: GitChange
+    let ours: Bool
+    let root: String
+    let snapshot: String
+
+    /// Copies of the replaced files, next to the crash-recovery ones.
+    @MainActor static var copiesFolder: URL {
+        BufferRecovery.base.deletingLastPathComponent().appendingPathComponent("Replaced Files")
+    }
+}
+
 /// Request ownership stays with the workspace, while immutable commit
 /// payloads are kept within a bounded budget. Working diffs always run fresh.
 @MainActor
@@ -506,6 +520,7 @@ extension WorkspaceModel {
         gitRuntime.operationTask = nil
         gitRuntime.operationID = UUID()
         gitBusy = false
+        gitReplacePrompt = nil
         gitRuntime.suggestTask?.cancel()
         gitRuntime.suggestTask = nil
         gitRuntime.suggestID = UUID()
@@ -596,20 +611,42 @@ extension WorkspaceModel {
         }
     }
 
-    func resolveGitConflict(_ change: GitChange, ours: Bool) {
+    /// Accept Ours/Theirs. A file the user changed since the merge wrote it is
+    /// not replaced: `gitReplacePrompt` asks, and the answer comes back here
+    /// as `prompt` (R20D-02).
+    func resolveGitConflict(_ change: GitChange, ours: Bool, answering prompt: GitReplacePrompt? = nil) {
         let remoteSync = remote?.sync
-        runGit(pullRemoteChanges: true) { root in
-            let probe = await GitRunner.run(GitSupport.rowProbeArgs(change), in: root, remote: remoteSync)
-            guard probe.code == 0 else { return probe.errorText }
-            if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout, rewritesWorktree: true) {
-                return refusal
-            }
-            let unmerged = await GitRunner.run(GitSupport.unmergedArgs(change.path), in: root, remote: remoteSync)
-            guard unmerged.code == 0 else { return unmerged.errorText }
-            guard let steps = GitSupport.resolveConflictSteps(change.path, ours: ours, unmergedOutput: unmerged.stdout) else {
+        let copies = GitReplacePrompt.copiesFolder
+        runGit(pullRemoteChanges: true) { [weak self] root in
+            if let prompt, !root.path.utf8.elementsEqual(prompt.root.utf8) {
                 return "'\(change.path)' changed since the list was shown. Refresh and try again."
             }
-            return await GitRunner.runSteps(steps, rollback: nil, in: root, remote: remoteSync)
+            let plan = await GitSupport.conflictPlan(
+                change, ours: ours, in: root, isRemote: remoteSync != nil, answering: prompt?.snapshot,
+                keepCopy: { try ReplacedFiles.keep($0, path: change.path, in: copies) },
+                run: { await GitRunner.run($0, in: root, remote: remoteSync) }
+            )
+            switch plan {
+            case let .refused(message):
+                return message
+            case let .ask(snapshot):
+                await self?.askBeforeReplacing(GitReplacePrompt(change: change, ours: ours, root: root.path, snapshot: snapshot))
+                return nil
+            case let .run(steps, copy):
+                let error = await GitRunner.runSteps(steps, rollback: nil, in: root, remote: remoteSync)
+                if error == nil, let copy { await self?.noteReplacedCopy(of: change.path, at: copy) }
+                return error
+            }
+        }
+    }
+
+    private func askBeforeReplacing(_ prompt: GitReplacePrompt) {
+        if !Task.isCancelled { gitReplacePrompt = prompt }
+    }
+
+    private func noteReplacedCopy(of path: String, at copy: URL) {
+        if !Task.isCancelled {
+            workspaceOperationNotice = String(format: String(localized: "git.replaced_copy"), path, copy.path)
         }
     }
 
@@ -706,6 +743,7 @@ extension WorkspaceModel {
         if case .workingTree = gitDiff?.source { closeGitDiff() }
         gitBusy = true
         gitError = nil
+        gitReplacePrompt = nil
         gitRuntime.operationTask = Task {
             // SSH Git operates on the last explicitly saved device state.
             // Device-side rewrites are then pulled into the mirror.
@@ -714,7 +752,8 @@ extension WorkspaceModel {
             gitError = error
             if error == nil { onSuccess?() }
             // A killed ssh leaves the device's git running: its worktree is not settled to pull.
-            if remoteSync != nil, pullRemoteChanges, error != GitRunner.timedOutMessage { await pullRemote() }
+            // An operation that stopped to ask changed nothing.
+            if remoteSync != nil, pullRemoteChanges, gitReplacePrompt == nil, error != GitRunner.timedOutMessage { await pullRemote() }
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
             if pullRemoteChanges { noteWorktreeChanged() }
             gitRuntime.operationTask = nil
@@ -1386,7 +1425,7 @@ struct GitIntegrationView: View {
     var body: some View {
         Group {
             if let status = workspace.gitStatus {
-                repoView(status)
+                askingBeforeReplace(repoView(status))
             } else {
                 noRepoView
             }
@@ -1462,6 +1501,32 @@ struct GitIntegrationView: View {
             }
         }
         .sheet(isPresented: $showNewBranch) { newBranchSheet }
+    }
+
+    private func askingBeforeReplace(_ content: some View) -> some View {
+        let title: LocalizedStringKey = workspace.gitReplacePrompt?.ours == true ? "git.resolve_ours" : "git.resolve_theirs"
+        return content.confirmationDialog(
+            title,
+            isPresented: Binding(
+                get: { workspace.gitReplacePrompt != nil },
+                set: { if !$0 { workspace.gitReplacePrompt = nil } }
+            )
+        ) {
+            Button(title, role: .destructive) {
+                if let prompt = workspace.gitReplacePrompt {
+                    workspace.gitReplacePrompt = nil
+                    workspace.resolveGitConflict(prompt.change, ours: prompt.ours, answering: prompt)
+                }
+            }
+            Button("git.cancel", role: .cancel) { workspace.gitReplacePrompt = nil }
+        } message: {
+            if let prompt = workspace.gitReplacePrompt {
+                Text(String(
+                    format: String(localized: "git.replace_confirm"),
+                    prompt.change.path, GitReplacePrompt.copiesFolder.path
+                ))
+            }
+        }
     }
 
     // MARK: - Repository

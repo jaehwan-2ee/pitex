@@ -669,6 +669,8 @@ final class WorkspaceModel: ObservableObject {
     /// a git op, so pull/push stay enabled while it runs.
     @Published internal(set) var gitSuggestBusy = false
     @Published internal(set) var gitError: String?
+    /// Accept Ours/Theirs waits for this question (R20D-02).
+    @Published var gitReplacePrompt: GitReplacePrompt?
     /// Commit rows expanded in the graph → their `git show --name-status`
     /// file lists, fetched lazily and cached per hash.
     @Published internal(set) var gitExpandedCommits: Set<String> = []
@@ -943,14 +945,33 @@ final class WorkspaceModel: ObservableObject {
         return buffers
     }
 
+    /// The buffers the last `restore` found no file for (R20D-19).
+    private var unplacedDrafts: [RecoveredBuffer] = []
+
+    private var unplacedDraftsNotice: String? {
+        unplacedDrafts.isEmpty ? nil : String(format: String(localized: "recovery.unplaced_notice"),
+                                              unplacedDrafts.map(\.path).joined(separator: ", "))
+    }
+
     /// Opens the buffers' project and puts each recovered text back as an
     /// unsaved edit; returns the ones restored. The baseline is the disk
     /// text each copy was based on, so a file changed since then saves as a
-    /// conflict instead of being overwritten.
+    /// conflict instead of being overwritten. Copies whose file is gone are
+    /// named in the sidebar's notice, never in a dialog: `saveUnplacedDrafts` asks.
     func restore(_ buffers: [RecoveredBuffer]) async -> [RecoveredBuffer] {
+        unplacedDrafts = []
         guard let first = buffers.first else { return [] }
         await open(URL(fileURLWithPath: first.root))
-        guard case .ready = phase, let root = projectURL else { return [] }
+        var isReady = false
+        if case .ready = phase { isReady = true }
+        // A project that did not open (its device is offline) can still hold the file.
+        unplacedDrafts = RecoveredBuffer.unplaced(buffers) {
+            isReady ? matchingProjectFile(for: $0) != nil : FileManager.default.fileExists(atPath: $0.path)
+        }
+        if let note = unplacedDraftsNotice {
+            workspaceOperationNotice = [workspaceOperationNotice, note].compactMap { $0 }.joined(separator: " ")
+        }
+        guard isReady, let root = projectURL else { return [] }
         let generation = projectGeneration
         var restored: [RecoveredBuffer] = []
         var seen: Set<String> = []
@@ -979,6 +1000,49 @@ final class WorkspaceModel: ObservableObject {
             restored.append(buffer)
         }
         return restored
+    }
+
+    /// Asks where to save each text `restore` found no file for. Only a text
+    /// that was saved leaves the recovery folder; the others are offered again.
+    func saveUnplacedDrafts() async {
+        guard let first = unplacedDrafts.first else { return }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "recovery.unplaced_title")
+        alert.informativeText = String(format: String(localized: "recovery.unplaced_detail"),
+                                       first.root, unplacedDrafts.map(\.path).joined(separator: "\n"))
+        alert.addButton(withTitle: String(localized: "command.save_as"))
+        alert.addButton(withTitle: String(localized: "recovery.later"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let shownNotice = unplacedDraftsNotice
+        for draft in unplacedDrafts {
+            let panel = NSSavePanel()
+            panel.message = draft.url.path
+            panel.nameFieldStringValue = draft.url.lastPathComponent
+            if remote == nil, let projectURL { panel.directoryURL = projectURL }
+            guard panel.runModal() == .OK, let url = panel.url else { continue }
+            let current = remote
+            let path = projectURL.flatMap { Self.saveAsRelativePath(for: url, root: $0) }
+            do {
+                // As in `saveAs`: a file in an SSH project must also reach the device.
+                if let current, let path {
+                    try await current.sync.validateSaveAs(path.rawValue, byteCount: draft.text.utf8.count)
+                    guard remote?.instanceID == current.instanceID else { return }
+                }
+                await MirrorWrites.shared.enter()
+                defer { MirrorWrites.shared.leave() }
+                try Self.saveAsDocument(text: draft.text, to: url)
+            } catch {
+                NSAlert(error: error).runModal()
+                continue
+            }
+            try? draft.discard()
+            unplacedDrafts.removeAll { $0 == draft }
+            if let path {
+                await rescanProjectNow()
+                if let current { await uploadSavedAs(path.rawValue, text: draft.text, in: current) }
+            }
+        }
+        if workspaceOperationNotice == shownNotice { workspaceOperationNotice = unplacedDraftsNotice }
     }
 
     /// Resolves `url` against `projectFiles` by exact match first, then by
@@ -6544,7 +6608,17 @@ final class WorkspaceModel: ObservableObject {
                 case .absent: notes.append(String(localized: "submission.recorder_absent"))
                 case .used: break
                 }
+                // R20D-15: the reader may not expect any comment in the archive.
+                if report.text.keptComments > 0 {
+                    notes.append(String(format: String(localized: "submission.comments_kept"), String(report.text.keptComments)))
+                }
+                if report.text.keptAfterEnd { notes.append(String(localized: "submission.text_after_end_kept")) }
                 alert.alertStyle = notes.isEmpty ? .informational : .warning
+                // R20D-04: what the paper does not print stayed out.
+                if report.text.cutAfterEnd { notes.append(String(localized: "submission.text_after_end")) }
+                if report.text.emptiedBlocks > 0 {
+                    notes.append(String(format: String(localized: "submission.hidden_blocks"), String(report.text.emptiedBlocks)))
+                }
                 if !notes.isEmpty { alert.informativeText = notes.joined(separator: "\n\n") }
                 alert.runModal()
             } catch {
@@ -7400,14 +7474,13 @@ enum BufferRecovery {
                     guard workspace.acceptsNewProject else { return keepForNextWindow(found) }
                     let restored = await workspace.restore(buffers)
                     found.removeRoot(root)
-                    if restored.isEmpty {
-                        // Root could not be opened: keep its copies on disk and offer the next root.
-                        continue
-                    }
                     // This process's own copies first, then the crashed ones can go.
-                    if await recordNow() {
+                    if !restored.isEmpty, await recordNow() {
                         for buffer in restored { try? buffer.discard() }
                     }
+                    await workspace.saveUnplacedDrafts()
+                    // Root could not be opened: keep its copies on disk and offer the next root.
+                    if workspace.acceptsNewProject { continue }
                     return keepForNextWindow(found)
                 case .alertSecondButtonReturn:
                     for buffer in buffers { try? buffer.discard() }

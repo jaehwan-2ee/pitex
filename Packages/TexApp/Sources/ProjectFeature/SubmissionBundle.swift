@@ -15,12 +15,28 @@ public enum SubmissionBundle {
         public let files: Int
         public let latexpand: Bool
         public let missingFigures: [String]
+        public let text: TextChanges
 
-        public init(files: Int, latexpand: Bool, missingFigures: [String]) {
+        public init(files: Int, latexpand: Bool, missingFigures: [String], text: TextChanges = TextChanges()) {
             self.files = files
             self.latexpand = latexpand
             self.missingFigures = missingFigures
+            self.text = text
         }
+    }
+
+    /// What the export did with the text of the sources, besides dropping comments.
+    public struct TextChanges: Equatable, Sendable {
+        /// Text behind the `\end{document}` that ends the paper stayed out.
+        public var cutAfterEnd = false
+        /// Text behind the last `\end{document}` ships: the scan is not sure that the paper ends there.
+        public var keptAfterEnd = false
+        /// The `\iffalse … \fi` blocks whose text stayed out.
+        public var emptiedBlocks = 0
+        /// Comments that ship, because taking them out could change the paper.
+        public var keptComments = 0
+
+        public init() {}
     }
 
     /// The `.bbl` is older than the bibliography and could not be rebuilt.
@@ -67,7 +83,7 @@ public enum SubmissionBundle {
             var prefix = ""
             for dir in parts.dropLast() {
                 prefix = prefix.isEmpty ? String(dir) : prefix + "/" + dir
-                let folded = prefix.precomposedStringWithCanonicalMapping.lowercased()
+                let folded = prefix.foldedFileName
                 let rawBytes = Array(prefix.utf8)
                 byFolded[folded, default: [:]][rawBytes] = prefix
             }
@@ -820,6 +836,108 @@ public enum SubmissionBundle {
         return end
     }
 
+    /// `text` without what the build surely never reads (R20D-04): in the main
+    /// file all behind the line of the `\end{document}` that ends it, and in any
+    /// file what `\iffalse … \fi` hides.
+    private static func readText(
+        of text: String, isMain: Bool, verbatimEnvironments: Set<String>, changes: inout TextChanges
+    ) -> String {
+        emptyingFalseBlocks(
+            in: isMain ? cuttingAfterEnd(text, verbatimEnvironments: verbatimEnvironments, changes: &changes) : text,
+            verbatimEnvironments: verbatimEnvironments, changes: &changes
+        )
+    }
+
+    private static func cuttingAfterEnd(
+        _ text: String, verbatimEnvironments: Set<String>, changes: inout TextChanges
+    ) -> String {
+        guard let unread = unreadRanges(
+            in: text, isMain: true, verbatimEnvironments: verbatimEnvironments, tested: { _ in .unknown }
+        ).last else { return text }
+        let bytes = Array(text.utf8)
+        let tail = String(decoding: bytes[unread], as: UTF8.self)
+        guard tail.contains(where: { !$0.isWhitespace }) else { return text }
+        if stripComments(tail).contains(where: { !$0.isWhitespace && $0 != "%" }) { changes.cutAfterEnd = true }
+        let lineEnd = TeXSourceScan.contentEnd(bytes, from: unread.lowerBound)
+        let lineBreak = lineEnd..<lineEnd + TeXSourceScan.lineBreakLength(bytes, at: lineEnd)
+        return String(decoding: bytes[..<unread.lowerBound] + bytes[lineBreak], as: UTF8.self)
+    }
+
+    private static let documentEndRegex = try? NSRegularExpression(pattern: #"\\end\s*\{document\}"#)
+
+    /// Whether the main file `text`, as it ships, holds more than comments behind its last `\end{document}`.
+    private static func holdsTextAfterEnd(_ text: String, verbatimEnvironments: Set<String>) -> Bool {
+        let code = blankingLiteralsAndVerbatim(
+            stripComments(text, verbatimEnvironments: verbatimEnvironments), verbatimEnvironments: verbatimEnvironments
+        ) as NSString
+        guard let end = documentEndRegex?.matches(in: code as String, range: NSRange(location: 0, length: code.length)).last else { return false }
+        return code.substring(from: NSMaxRange(end.range)).contains { !$0.isWhitespace && $0 != "%" }
+    }
+
+    /// `text` with nothing between an `\iffalse` and its `\fi` or `\else`. Both words
+    /// stay: TeX then reads the same tokens, so no space and no paragraph changes.
+    /// A block whose end is in doubt stays as written: another conditional in it, braces
+    /// that do not pair (`\iffalse{\fi`), or an end that lies in printed text.
+    private static func emptyingFalseBlocks(
+        in text: String, verbatimEnvironments: Set<String>, changes: inout TextChanges
+    ) -> String {
+        guard text.contains("\\iffalse"),
+              let hidden = try? LanguageFileSnapshot(sourceID: "submission", revision: 0, source: text, includeTokens: false).inactiveBranches
+        else { return text }
+        var bytes = Array(text.utf8)
+        // The same offsets, without the printed text.
+        let code = Array(blankingLiteralsAndVerbatim(text, verbatimEnvironments: verbatimEnvironments).utf8)
+        for block in hidden.reversed() where hidesSurely(block, bytes, code: code) {
+            bytes.removeSubrange(block)
+            changes.emptiedBlocks += 1
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func hidesSurely(_ block: Range<Int>, _ bytes: [UInt8], code: [UInt8]) -> Bool {
+        func isLetter(_ b: UInt8) -> Bool { (0x41...0x5A).contains(b) || (0x61...0x7A).contains(b) }
+        func wordEnd(_ start: Int) -> Int {
+            var end = start
+            while end < bytes.count, isLetter(bytes[end]) { end += 1 }
+            return end
+        }
+        /// `@`, `_` and `:` are letters of a name in package code: `\fi@done`.
+        func goesOn(_ end: Int) -> Bool { end < bytes.count && [0x40, 0x3A, 0x5F].contains(bytes[end]) }
+        let start = block.lowerBound - "\\iffalse".utf8.count
+        guard start >= 0, code[start..<block.lowerBound].elementsEqual("\\iffalse".utf8), code[block.upperBound] == 0x5C,
+              !goesOn(block.lowerBound), !goesOn(wordEnd(block.upperBound + 1)) else { return false }
+        // `\expandafter\iffalse` acts on the token after it.
+        var before = start
+        while before > 0, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[before - 1]) { before -= 1 }
+        var name = before
+        while name > 0, isLetter(bytes[name - 1]) { name -= 1 }
+        if name > 0, bytes[name - 1] == 0x5C,
+           ["expandafter", "noexpand", "meaning", "show", "aftergroup", "afterassignment"].contains(String(decoding: bytes[name..<before], as: UTF8.self)) {
+            return false
+        }
+        var braces = 0
+        var blank = true
+        var at = block.lowerBound
+        while at < block.upperBound {
+            blank = blank && [0x20, 0x09, 0x0A, 0x0D].contains(bytes[at])
+            switch bytes[at] {
+            case 0x25: at = TeXSourceScan.contentEnd(bytes, from: at) // '%'
+            case 0x5C: // '\'
+                let end = wordEnd(at + 1)
+                let word = String(decoding: bytes[at + 1..<end], as: UTF8.self)
+                if word.hasPrefix("if") && word != "iff" || word == "or" || word == "csname" { return false }
+                at = max(end, at + 2)
+            case 0x7B: braces += 1; at += 1
+            case 0x7D: // '}'
+                braces -= 1
+                if braces < 0 { return false }
+                at += 1
+            default: at += 1
+            }
+        }
+        return braces == 0 && !blank
+    }
+
     /// tcolorbox's own listing environments: they typeset their body too.
     public static let tcolorboxExamples = ["tcblisting": true, "tcblisting*": true]
 
@@ -1394,11 +1512,12 @@ public enum SubmissionBundle {
         pattern: #"\\catcode(?![a-zA-Z@])\s*(?:\+\s*)*(?:([0-9]+)|'([0-7]+)|"([0-9A-F]+)|`\\?([^\r\n]))?"#
     )
 
-    private static func mayChangePercentCatcode(_ text: String) -> Bool {
-        guard text.contains("\\catcode") else { return false }
-        guard let catcodeRegex else { return true }
+    /// The UTF-16 offset of the first `\catcode` in `text` that may give `%` a new meaning.
+    private static func percentCatcodeChange(_ text: String) -> Int? {
+        guard text.contains("\\catcode") else { return nil }
+        guard let catcodeRegex else { return 0 }
         let code = text as NSString
-        return catcodeRegex.matches(in: text, range: NSRange(location: 0, length: code.length)).contains { match in
+        return catcodeRegex.matches(in: text, range: NSRange(location: 0, length: code.length)).first { match in
             for (group, radix) in [(1, 10), (2, 8), (3, 16)] where match.range(at: group).location != NSNotFound {
                 let range = match.range(at: group)
                 let after = NSMaxRange(range)
@@ -1412,7 +1531,7 @@ public enum SubmissionBundle {
             guard match.range(at: 4).location != NSNotFound else { return true }
             let character = code.substring(with: match.range(at: 4))
             return character == "%" || character == "^"
-        }
+        }?.range.location
     }
 
     /// A `%` between two texts on one line.
@@ -1423,30 +1542,81 @@ public enum SubmissionBundle {
     /// Whether some source among `files` may print a `%` this code would take
     /// for a comment, in its own text or in another file's. Then only TeX can
     /// tell which `%` starts a comment, and every source must ship as written.
+    /// The result is the UTF-8 offset in `main`, cut after its end, up to which
+    /// every comment still is one, or nil when nothing prints a `%`. It is 0
+    /// unless only `main` changes the meaning, outside braces: a macro or
+    /// another file may do so anywhere (R20D-15).
     /// A copy of a style TeX's own tree has says nothing about the paper: the
     /// styles of that tree change catcodes for their own use, as the `.bbl` of
     /// a REVTeX paper and each label of a Matplotlib `.pgf` figure do.
-    private static func mayPrintPercent(_ files: [URL], printed: Set<URL> = [], verbatimEnvironments: Set<String>, path: String) -> Bool {
+    private static func mayPrintPercent(
+        _ files: [URL], main: URL, printed: Set<URL> = [], verbatimEnvironments: Set<String>, path: String
+    ) -> Int? {
         let bodies = try? NSRegularExpression(pattern: #"\\begin\s*\{("#
             + verbatimEnvs.union(verbatimEnvironments).map(NSRegularExpression.escapedPattern).joined(separator: "|")
             + #")\}[\s\S]*?\\end\s*\{\1\}"#)
         func matches(_ regex: NSRegularExpression?, _ text: String) -> Bool {
             regex?.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
         }
-        let textless = citationFreeExtensions.union(["bib", "bst"])
-        for url in files where !printed.contains(url) && !textless.contains(url.pathExtension.lowercased()) {
-            guard let data = try? Data(contentsOf: url.resolvingSymlinksInPath()) else { continue }
-            let text = String(decoding: data, as: UTF8.self)
-            // Most sources name none of these at all.
-            guard matches(printedPercentRegex, text) || text.contains("\\catcode") else { continue }
+        func changesPercent(_ text: String) -> Bool {
             let code = NSMutableString(string: stripComments(text, verbatimEnvironments: verbatimEnvironments))
             _ = bodies?.replaceMatches(in: code, range: NSRange(location: 0, length: code.length), withTemplate: "")
             let commands = blankingLiterals(code as String)
-            guard matches(printedPercentRegex, commands) || mayChangePercentCatcode(commands) else { continue }
-            if ["sty", "cls"].contains(url.pathExtension.lowercased()), isInTeXTree(url.lastPathComponent, path: path) { continue }
-            return true
+            return matches(printedPercentRegex, commands) || percentCatcodeChange(commands) != nil
         }
-        return false
+        let textless = citationFreeExtensions.union(["bib", "bst"])
+        var inMain: Int?
+        for url in files where !printed.contains(url) && !textless.contains(url.pathExtension.lowercased()) {
+            guard let data = try? Data(contentsOf: url.resolvingSymlinksInPath()) else { continue }
+            var text = String(decoding: data, as: UTF8.self)
+            // Most sources name none of these at all.
+            guard matches(printedPercentRegex, text) || text.contains("\\catcode"), changesPercent(text) else { continue }
+            if url == main {
+                var changes = TextChanges()
+                text = cuttingAfterEnd(text, verbatimEnvironments: verbatimEnvironments, changes: &changes)
+                guard changesPercent(text) else { continue }
+                inMain = percentChange(in: text, verbatimEnvironments: verbatimEnvironments)
+                    .flatMap { changesPercent(String(decoding: Array(text.utf8)[..<$0], as: UTF8.self)) ? nil : $0 } ?? 0
+                continue
+            }
+            if ["sty", "cls"].contains(url.pathExtension.lowercased()), isInTeXTree(url.lastPathComponent, path: path) { continue }
+            return 0
+        }
+        return inMain
+    }
+
+    /// The UTF-8 offset of the first command in `text` that may change what `%`
+    /// means, or nil when it is not found or stands in braces, as in a macro.
+    private static func percentChange(in text: String, verbatimEnvironments: Set<String>) -> Int? {
+        var bytes = Array(blankingLiteralsAndVerbatim(text, verbatimEnvironments: verbatimEnvironments).utf8)
+        // Same offsets: only the `%` of a comment stays.
+        var at = 0
+        while at < bytes.count {
+            if bytes[at] == 0x25 {
+                let end = TeXSourceScan.contentEnd(bytes, from: at)
+                for i in at + 1..<max(end, at + 1) where bytes[i] < 0x80 { bytes[i] = 0x20 }
+                at = end
+            } else {
+                at += bytes[at] == 0x5C ? 2 : 1
+            }
+        }
+        let code = String(decoding: bytes, as: UTF8.self)
+        let range = NSRange(location: 0, length: code.utf16.count)
+        guard let first = [printedPercentRegex?.firstMatch(in: code, range: range)?.range.location, percentCatcodeChange(code)]
+            .compactMap({ $0 }).min() else { return nil }
+        let offset = (code as NSString).substring(to: first).utf8.count
+        var braces = 0
+        at = 0
+        while at < offset {
+            switch bytes[at] {
+            case 0x5C: at += 1 // '\'
+            case 0x7B: braces += 1
+            case 0x7D: braces -= 1 // '}'
+            default: break
+            }
+            at += 1
+        }
+        return braces == 0 ? offset : nil
     }
 
     /// Whether TeX's own tree has `name`; the search does not start in the project.
@@ -1473,7 +1643,8 @@ public enum SubmissionBundle {
     /// - Leaves verbatim/Verbatim/lstlisting/minted/comment environments and
     ///   `verbatimEnvironments`, `\verb`, `\lstinline`, and the URL argument
     ///   of `\url`/`\href`, also where its braces run on to later lines, untouched.
-    public static func stripComments(_ source: String, verbatimEnvironments: Set<String> = []) -> String {
+    /// - Calls `dropped` for each comment with text in it.
+    public static func stripComments(_ source: String, verbatimEnvironments: Set<String> = [], dropped: (() -> Void)? = nil) -> String {
         let bytes = Array(source.utf8)
         let n = bytes.count
         var out: [UInt8] = []
@@ -1640,6 +1811,7 @@ public enum SubmissionBundle {
                 }
 
                 if b == 0x25 { // '%'
+                    if let dropped, bytes[(p + 1)..<contentEnd].contains(where: { $0 != 0x20 && $0 != 0x09 }) { dropped() }
                     if onlyWhitespaceBeforeComment {
                         dropWholeLine = true
                     } else {
@@ -2821,6 +2993,10 @@ public enum SubmissionBundle {
 
     private struct StaticTeXInclude {
         let target: String
+        /// The UTF-8 offset after the command and its argument.
+        let end: Int
+        /// `\input{…}` in the body, not in a tabularray table, which makes a row of any text after the last.
+        let inRunningText: Bool
         let isInput: Bool
         let inBody: Bool
         let inFrame: Bool
@@ -2838,23 +3014,27 @@ public enum SubmissionBundle {
         isMain: Bool,
         verbatimEnvironments: Set<String>
     ) -> (includes: [StaticTeXInclude], unsafeEndInput: Bool, hasDocumentMarkers: Bool) {
-        let active = blankingLiteralsAndVerbatim(
-            stripComments(text, verbatimEnvironments: verbatimEnvironments),
-            verbatimEnvironments: verbatimEnvironments
-        )
-        let bytes = Array(active.utf8)
+        let bytes = Array(text.utf8)
         let n = bytes.count
 
-        // Mask trailing `%` comments so line-end checks see only active code.
-        var code = bytes
+        // Mask `%` comments so line-end checks see only active code, at the same offsets: one
+        // that has its line to itself goes with the line break, as `stripComments` drops it.
+        var code = Array(blankingLiteralsAndVerbatim(text, verbatimEnvironments: verbatimEnvironments).utf8)
         var k = 0
+        var lineIsBlank = true
         while k < n {
+            let lineBreak = TeXSourceScan.lineBreakLength(bytes, at: k)
             if code[k] == 0x25 {
-                let end = TeXSourceScan.contentEnd(code, from: k)
-                for j in k..<end where code[j] < 0x80 { code[j] = 0x20 }
+                var end = TeXSourceScan.contentEnd(code, from: k)
+                if lineIsBlank { end += TeXSourceScan.lineBreakLength(code, at: end) }
+                for j in k..<end { code[j] = 0x20 }
                 k = end
+            } else if lineBreak > 0 {
+                lineIsBlank = true
+                k += lineBreak
             } else {
-                k += code[k] == 0x5C ? 2 : 1
+                if bytes[k] != 0x20, bytes[k] != 0x09 { lineIsBlank = false }
+                k += code[k] == 0x5C && TeXSourceScan.lineBreakLength(code, at: k + 1) == 0 ? 2 : 1
             }
         }
 
@@ -2955,6 +3135,7 @@ public enum SubmissionBundle {
         var unsafeEndInput = false
         var hasDocumentMarkers = false
         var inBody = !isMain
+        var environments: [String] = []
         var braceDepth = 0
         var frameDepth = 0
         var conditionals = 0
@@ -2987,6 +3168,7 @@ public enum SubmissionBundle {
                 } else if env == "frame" || env == "frame*" {
                     frameDepth += 1
                 }
+                environments.append(env)
                 i = next
                 continue
             }
@@ -2994,6 +3176,7 @@ public enum SubmissionBundle {
                 if env == "frame" || env == "frame*" {
                     frameDepth = max(0, frameDepth - 1)
                 }
+                if let open = environments.lastIndex(of: env) { environments.removeSubrange(open...) }
                 i = next
                 continue
             }
@@ -3080,6 +3263,9 @@ public enum SubmissionBundle {
                 if let target, !target.isEmpty {
                     includes.append(StaticTeXInclude(
                         target: target,
+                        end: after,
+                        inRunningText: isInput && code[after - 1] == 0x7D && inBody
+                            && !environments.contains { $0.hasSuffix("tblr") },
                         isInput: isInput,
                         inBody: inBody,
                         inFrame: frameDepth > 0,
@@ -3126,7 +3312,11 @@ public enum SubmissionBundle {
             cursor += 1
             guard let data = try? Data(contentsOf: current.resolvingSymlinksInPath()),
                   let text = String(data: data, encoding: .utf8) else { continue }
-            let scan = scanStaticTeXIncludes(in: text, isMain: current == mainStd, verbatimEnvironments: verbatimEnvironments)
+            var changes = TextChanges()
+            let scan = scanStaticTeXIncludes(
+                in: readText(of: text, isMain: current == mainStd, verbatimEnvironments: verbatimEnvironments, changes: &changes),
+                isMain: current == mainStd, verbatimEnvironments: verbatimEnvironments
+            )
             for inc in scan.includes {
                 guard let resolved = resolveStagedTeX(inc.target, mainDir: mainDir, known: byPath) else { continue }
                 if resolved != mainStd { inlined.insert(resolved) }
@@ -3336,7 +3526,8 @@ public enum SubmissionBundle {
     /// confinement cannot be guaranteed, `latexpand` is unavailable, a
     /// `.tex` source or the result is not UTF-8, a `%` may be printed text
     /// (`mayPrintPercent`), or the paper would still need one of the other
-    /// `.tex` files, by its text or by its name.
+    /// `.tex` files, by its text or by its name. What the build never reads
+    /// (`readText`) is not in the result.
     public static func flatten(root: URL, main: URL, files: [URL], bbl: URL?, path: String) -> String? {
         let fm = FileManager.default
         guard let exe = executable("latexpand", path: path) else { return nil }
@@ -3354,7 +3545,7 @@ public enum SubmissionBundle {
             inRoot.append(mainStd)
         }
         let environments = declaredVerbatimEnvironments(in: inRoot)
-        guard !mayPrintPercent(inRoot, verbatimEnvironments: environments, path: path) else { return nil }
+        guard mayPrintPercent(inRoot, main: mainStd, verbatimEnvironments: environments, path: path) == nil else { return nil }
 
         let places = inRoot.map { place(of: $0, main: mainStd, root: rootStd) }
         var baseDir = mainStd.deletingLastPathComponent()
@@ -3382,7 +3573,10 @@ public enum SubmissionBundle {
             let rel = String(url.path.dropFirst(basePrefix.count))
             guard !rel.isEmpty, !rel.split(separator: "/").contains("..") else { return nil }
             // A source in another encoding ships byte for byte, unflattened.
-            guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else { return nil }
+            guard var data = try? Data(contentsOf: url), var text = String(data: data, encoding: .utf8) else { return nil }
+            var changes = TextChanges()
+            text = readText(of: text, isMain: url == mainStd, verbatimEnvironments: environments, changes: &changes)
+            if text.utf8.count < data.count { data = Data(text.utf8) }
             let relDir = (rel as NSString).deletingLastPathComponent
             guard includesStayWithinBase(text, mainRelativeDir: mainRelDir, fileRelativeDir: relDir) else { return nil }
             guard !hasDirectiveInLiteralSpan(text, verbatimEnvironments: environments) else { return nil }
@@ -3502,8 +3696,19 @@ public enum SubmissionBundle {
             }
         }
 
-        for (_, rel, text, rawData) in stagedTex {
+        for (url, rel, original, originalData) in stagedTex {
             let target = stage.appendingPathComponent(rel)
+            // R20D-23: TeX makes a space of the end of the file and another of the blank or line end after
+            // `\input{…}`, which latexpand writes where TeX skips it: at the start of a line. Behind
+            // `\detokenize{}`, which expands to nothing, it stays.
+            var marked = Array(original.utf8)
+            for inc in (scanCache[url.standardizedFileURL.path]?.includes ?? []).reversed()
+            where inc.inRunningText && resolveStagedTeX(inc.target, mainDir: mainDir, known: knownTexURLs) != nil
+                && (inc.end == marked.count || [0x20, 0x09, 0x0A, 0x0D].contains(marked[inc.end])) {
+                marked.insert(contentsOf: "\\detokenize{}".utf8, at: inc.end)
+            }
+            let text = String(decoding: marked, as: UTF8.self)
+            let rawData = marked.count == original.utf8.count ? originalData : Data(marked)
             var stagedData = (stagedBBL != nil && hasCommentedBibliography(text))
                 ? Data(stripComments(text, verbatimEnvironments: environments).utf8)
                 : rawData
@@ -3560,10 +3765,51 @@ public enum SubmissionBundle {
     }
 
     /// What an archive path holds: transformed text, or a source file the
-    /// stage copies straight from disk so figures never sit in memory.
+    /// stage copies straight from disk so figures never sit in memory. A
+    /// folder that names only pass through (`passedFolders`) is a copy of an
+    /// empty one, whose URL has a directory path.
     public enum BundleContent {
         case data(Data)
         case file(URL)
+
+        var emptyFolder: URL? {
+            guard case let .file(url) = self, url.hasDirectoryPath else { return nil }
+            return url
+        }
+    }
+
+    /// The folders that `name` enters and leaves again by `..`, relative to
+    /// where it starts: `runs/a` for `runs/a/../data.dat`. The system opens
+    /// such a file only when that folder exists (R20D-17).
+    private static func passedFolders(_ name: String) -> [String] {
+        guard !name.hasPrefix("/") else { return [] }
+        var folders: [String] = []
+        var at: [Substring] = []
+        for part in name.split(separator: "/") where part != "." {
+            if part == "..", let last = at.last, last != ".." {
+                folders.append(at.joined(separator: "/"))
+                at.removeLast()
+            } else {
+                at.append(part)
+            }
+        }
+        return folders
+    }
+
+    /// The names with a `/../` that `source` writes out, whatever command reads
+    /// them. A name may hold blanks in braces, and follows one in `\input a/../b`.
+    private static func namesWithParent(in source: String, verbatimEnvironments: Set<String>) -> [String] {
+        guard source.contains("/../") else { return [] }
+        let code = blankingLiteralsAndVerbatim(
+            stripComments(source, verbatimEnvironments: verbatimEnvironments), verbatimEnvironments: verbatimEnvironments
+        )
+        let marks = Set("{}[]\"\\%#,=\r\n".utf8)
+        return code.utf8.split(whereSeparator: marks.contains).flatMap { part -> [String] in
+            let name = String(decoding: part, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            guard name.contains("/../"), let slash = name.firstIndex(of: "/") else { return [] }
+            let blank = name[..<slash].lastIndex(where: \.isWhitespace)
+            return [name] + (blank.map { [String(name[name.index(after: $0)...])] } ?? [])
+        }
     }
 
     /// Assembles relative archive paths and contents for the bundle.
@@ -3577,7 +3823,10 @@ public enum SubmissionBundle {
     /// `.tex` (stripped). A file of `listings`, which the build prints, ships
     /// as written, whatever its suffix, and so does every source when a `%`
     /// may be printed text (`mayPrintPercent`, which asks the `kpsewhich` on
-    /// `path`). Throws `UnreadableInputError` when `main`, a file or `bbl`
+    /// `path`), but for `main` up to where that begins. Text the build never
+    /// reads stays out as comments do, which `changed` tells. A folder that
+    /// names only pass through (`dir/../file`) is an entry of its own. Throws
+    /// `UnreadableInputError` when `main`, a file or `bbl`
     /// cannot be read, so no bundle lacks one.
     public static func bundleEntries(
         root: URL,
@@ -3586,7 +3835,8 @@ public enum SubmissionBundle {
         flattened: String?,
         bbl: URL?,
         listings: [URL] = [],
-        path: String = ""
+        path: String = "",
+        changed: ((TextChanges) -> Void)? = nil
     ) throws -> [(path: String, content: BundleContent)] {
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
@@ -3621,10 +3871,12 @@ public enum SubmissionBundle {
 
         let environments = declaredVerbatimEnvironments(in: inRoot)
         let printed = Set(listings.map(\.standardizedFileURL))
-        let asWritten = flattened == nil && mayPrintPercent(inRoot, printed: printed, verbatimEnvironments: environments, path: path)
+        let percentPrints = flattened == nil
+            ? mayPrintPercent(inRoot, main: mainStd, printed: printed, verbatimEnvironments: environments, path: path) : nil
         // R19M-06: only `.tex` files actually inlined by `\input`/`\include` are omitted when flattened;
         // recorder-only `.tex` files read by other commands (`\includestandalone`, `\CatchFileDef`, etc.) ship beside `main`.
         let inlinedTeX = flattened != nil ? inlinedTeXURLs(mainStd: mainStd, inRoot: inRoot, verbatimEnvironments: environments) : []
+        var changes = TextChanges()
         var map: [String: BundleContent] = [:]
         if let flattened, let rel = relativePath(for: mainStd) {
             map[rel] = .data(Data(stripComments(flattened, verbatimEnvironments: environments).utf8))
@@ -3637,6 +3889,10 @@ public enum SubmissionBundle {
             let isTeX = std.pathExtension.lowercased() == "tex"
                 && (!printed.contains(std) || (flattened != nil && std == mainStd))
             if flattened != nil && isTeX && (std == mainStd || inlinedTeX.contains(std)) {
+                // `flatten` left the same text out.
+                if let text = try? String(contentsOf: std.resolvingSymlinksInPath(), encoding: .utf8) {
+                    _ = readText(of: text, isMain: std == mainStd, verbatimEnvironments: environments, changes: &changes)
+                }
                 continue
             }
             // A link ships under its own name with its target's bytes.
@@ -3646,16 +3902,26 @@ public enum SubmissionBundle {
             if isTeX {
                 guard let raw = try? Data(contentsOf: source) else { throw UnreadableInputError(path: rel) }
                 // Text that is not UTF-8 (a Latin-1 chapter), or whose `%` may print, ships unchanged.
-                if !asWritten, let text = String(data: raw, encoding: .utf8) {
-                    var stripped = stripComments(text, verbatimEnvironments: environments)
-                    // R19M-42: a comment-only included `.tex` file must not become 0 bytes (TeX reads 0 bytes as `\par`).
-                    if std != mainStd, stripped.isEmpty, !text.isEmpty {
-                        stripped = "%\n"
+                map[rel] = .data(raw)
+                var asWritten = String(decoding: raw, as: UTF8.self)
+                if let text = String(data: raw, encoding: .utf8) {
+                    let isMain = std == mainStd
+                    let bytes = Array((isMain ? cuttingAfterEnd(text, verbatimEnvironments: environments, changes: &changes) : text).utf8)
+                    let split = percentPrints.map { isMain ? $0 : 0 } ?? bytes.count
+                    asWritten = String(decoding: bytes[split...], as: UTF8.self)
+                    if split > 0 || bytes.count < text.utf8.count {
+                        var stripped = stripComments(
+                            emptyingFalseBlocks(
+                                in: String(decoding: bytes[..<split], as: UTF8.self), verbatimEnvironments: environments, changes: &changes
+                            ),
+                            verbatimEnvironments: environments
+                        )
+                        // R19M-42: a comment-only included `.tex` file must not become 0 bytes (TeX reads 0 bytes as `\par`).
+                        if !isMain, stripped.isEmpty { stripped = "%\n" }
+                        map[rel] = .data(Data((stripped + asWritten).utf8))
                     }
-                    map[rel] = .data(Data(stripped.utf8))
-                } else {
-                    map[rel] = .data(raw)
                 }
+                _ = stripComments(asWritten, verbatimEnvironments: environments, dropped: { changes.keptComments += 1 })
             } else {
                 map[rel] = .file(source)
             }
@@ -3676,6 +3942,52 @@ public enum SubmissionBundle {
             }
         }
 
+        // The names as written: in the texts that ship, and, for those a macro makes, in the last build's
+        // recorders when the file ships under its own name.
+        // shortcut: a name another folder is searched for (`\graphicspath`, `\import`) needs a recorder.
+        var passing: [String] = []
+        for (rel, content) in map {
+            switch content {
+            case let .data(data) where rel.lowercased().hasSuffix(".tex"):
+                passing += namesWithParent(in: String(decoding: data, as: UTF8.self), verbatimEnvironments: environments)
+            case let .file(url) where recorderSourceExtensions.contains(url.pathExtension.lowercased()) && !printed.contains(url):
+                guard let data = try? Data(contentsOf: url) else { continue }
+                passing += namesWithParent(in: String(decoding: data, as: UTF8.self), verbatimEnvironments: environments)
+            default: continue
+            }
+        }
+        let mainDir = mainStd.deletingLastPathComponent()
+        let stem = mainStd.deletingPathExtension().lastPathComponent
+        for folder in [mainDir, liveDirectory(main: mainStd, root: rootStd)] {
+            let recorder = folder.appendingPathComponent(stem + ".fls")
+            guard let data = try? RegularFile.read(recorder, maxBytes: BibliographyProvenance.maxProvenanceBytes) else { continue }
+            passing += String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+                .filter { $0.hasPrefix("INPUT ") && !$0.hasPrefix("INPUT /") && $0.contains("/../") }
+                .map { $0.dropFirst(6).split(separator: "/").joined(separator: "/") }
+                .filter { relativePath(for: mainDir.appendingPathComponent($0).standardizedFileURL).map { map[$0] != nil } ?? false }
+        }
+        var emptyFolder: URL?
+        for name in Set(passing.flatMap(passedFolders)).sorted(by: >) {
+            let folder = mainDir.appendingPathComponent(name).standardizedFileURL
+            var isDirectory: ObjCBool = false
+            guard let rel = relativePath(for: folder),
+                  FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue,
+                  !leavesRoot(folder, root) else { continue }
+            // Another entry holds it, or has its name in another spelling.
+            let names = map.keys.map { $0 + "/." }
+            guard !names.contains(where: { $0.hasPrefix(rel + "/") }),
+                  caseCollidingDirectorySpellings(in: names + [rel + "/."]) == caseCollidingDirectorySpellings(in: names) else { continue }
+            let empty = emptyFolder ?? FileManager.default.temporaryDirectory
+                .appendingPathComponent("pitex-empty-\(UUID().uuidString)", isDirectory: true)
+            if emptyFolder == nil { try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true) }
+            emptyFolder = empty
+            map[rel] = .file(empty)
+        }
+
+        if let rel = relativePath(for: mainStd), case let .data(data)? = map[rel] {
+            changes.keptAfterEnd = holdsTextAfterEnd(String(decoding: data, as: UTF8.self), verbatimEnvironments: environments)
+        }
+        changed?(changes)
         return map.keys.sorted().map { ($0, map[$0]!) }
     }
 
@@ -3714,8 +4026,15 @@ public enum SubmissionBundle {
                 try? FileManager.default.removeItem(at: bbl.deletingLastPathComponent())
             }
         }
-        let flattened = flatten(root: root, main: main, files: files, bbl: bbl, path: path)
-        let entries = try bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl, listings: listings, path: path)
+        // A paper that prints its own source needs that file as written.
+        let printsItself = listings.contains { $0.resolvingSymlinksInPath().standardizedFileURL == main.resolvingSymlinksInPath().standardizedFileURL }
+        let flattened = printsItself ? nil : flatten(root: root, main: main, files: files, bbl: bbl, path: path)
+        var text = TextChanges()
+        let entries = try bundleEntries(
+            root: root, main: main, files: files, flattened: flattened, bbl: bbl, listings: listings, path: path, changed: { text = $0 }
+        )
+        let emptyFolders = entries.compactMap(\.content.emptyFolder)
+        defer { if let folder = emptyFolders.first { try? FileManager.default.removeItem(at: folder) } }
         // MS-01: refuse case-colliding directory spellings before staging on APFS.
         let collisions = caseCollidingDirectorySpellings(in: entries.map(\.path))
         if !collisions.isEmpty {
@@ -3773,9 +4092,10 @@ public enum SubmissionBundle {
             )
         }
         return Report(
-            files: entries.count,
+            files: entries.count - emptyFolders.count,
             latexpand: flattened != nil,
-            missingFigures: missingFigures + leaving.map { String($0.path.dropFirst(rootPrefix.count)) }
+            missingFigures: missingFigures + leaving.map { String($0.path.dropFirst(rootPrefix.count)) },
+            text: text
         )
     }
 }

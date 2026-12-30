@@ -250,7 +250,7 @@ private func resolvedExecutable(_ executable: String, environment: [String: Stri
     if executable.contains("/") { return executable }
     var errorCode = ENOENT
     for entry in (environment["PATH"] ?? "/usr/bin:/bin").split(separator: ":", omittingEmptySubsequences: false) {
-        let folder = entry.isEmpty ? directory : URL(fileURLWithPath: String(entry), isDirectory: true, relativeTo: directory)
+        let folder = entry.isEmpty ? directory : URL(fileNamed: String(entry), from: directory)
         let candidate = folder.appendingPathComponent(executable).absoluteURL.path
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory) {

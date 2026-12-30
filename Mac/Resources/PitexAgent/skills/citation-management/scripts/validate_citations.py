@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
-from _common import parse_bibtex_file as _parse_bibtex_file  # noqa: E402
+from _common import check_output, parse_bibtex_file as _parse_bibtex_file, write_output  # noqa: E402
 
 # Typical reference-list lengths, as (minimum, typical maximum, display name).
 #
@@ -613,7 +613,7 @@ def main():
     
     parser.add_argument(
         '--report',
-        help='Output file for the JSON validation report'
+        help='New output file for the JSON validation report'
     )
     
     parser.add_argument(
@@ -639,6 +639,8 @@ def main():
     )
     
     args = parser.parse_args()
+    if args.report:
+        check_output(args.report)
     
     # Validate file
     validator = CitationValidator()
@@ -702,8 +704,7 @@ def main():
     
     # Save report
     if args.report:
-        with open(args.report, 'w', encoding='utf-8') as f:
-            json.dump(report, f, indent=2)
+        write_output(args.report, json.dumps(report, indent=2))
         print(f'\nDetailed report saved to: {args.report}')
     
     # Exit with error code if there are high-severity errors

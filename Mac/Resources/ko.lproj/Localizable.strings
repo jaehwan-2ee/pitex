@@ -152,6 +152,9 @@
 "recovery.restore" = "복원";
 "recovery.discard" = "버리기";
 "recovery.later" = "나중에";
+"recovery.unplaced_title" = "저장하지 않은 내용을 되돌려 놓을 파일이 없습니다";
+"recovery.unplaced_detail" = "다음 파일이 더 이상 %1$@에 없습니다:\n%2$@\n\n저장하지 않은 내용을 지금 다른 이름으로 저장하거나 나중에 결정할 수 있습니다. Pitex가 내용을 보관하고 다음에 시작할 때 다시 묻습니다.";
+"recovery.unplaced_notice" = "파일이 더 이상 프로젝트에 없어 저장하지 않은 내용을 복원하지 못했습니다: %@. Pitex가 내용을 보관하고 다음에 시작할 때 다시 묻습니다.";
 
 "warning.custom_shell_authority" = "로그인 셸 빌드는 셸 환경과 권한을 상속합니다. 신뢰하는 명령만 실행하십시오.";
 
@@ -693,6 +696,8 @@
 "git.blame_unsaved" = "Git Blame\UC744 \UBCF4\UB824\UBA74 \UD30C\UC77C\UC744 \UC800\UC7A5\UD558\UC138\UC694";
 "git.resolve_ours" = "\UB0B4 \UBC84\UC804 \UC218\UB77D";
 "git.resolve_theirs" = "\UC0C1\UB300 \UBC84\UC804 \UC218\UB77D";
+"git.replace_confirm" = "Git이 충돌을 표시한 뒤로 '%1$@' 파일이 변경되어 직접 병합한 부분이 있을 수 있습니다. 파일 전체가 바뀝니다. 현재 내용의 사본은 %2$@에 보관됩니다.";
+"git.replaced_copy" = "'%1$@'의 이전 내용을 %2$@에 복사했습니다.";
 "git.conflict.banner" = "\UBCD1\UD569 \UCDA9\UB3CC (%@)";
 "git.conflict.accept_current" = "\UD604\UC7AC \UBCC0\UACBD \UC0AC\UD56D \UC218\UB77D";
 "git.conflict.accept_incoming" = "\UC218\UC2E0 \UBCC0\UACBD \UC0AC\UD56D \UC218\UB77D";
@@ -956,6 +961,10 @@
 "submission.unreadable_input" = "%@ 파일을 읽을 수 없습니다. 파일이 아직 있는지 확인한 다음 다시 내보내세요.";
 "submission.recorder_stale" = "마지막 빌드 뒤에 소스가 바뀌어 묶음에는 소스에 적힌 파일만 들어 있습니다. 빌드가 읽는 파일을 모두 넣으려면 프로젝트를 빌드한 다음 다시 내보내세요.";
 "submission.recorder_absent" = "빌드가 남긴 파일 목록(.fls)이 없어 묶음에는 소스에 적힌 파일만 들어 있습니다. 빌드가 읽는 파일을 모두 넣으려면 프로젝트를 빌드한 다음 다시 내보내세요.";
+"submission.comments_kept" = "묶음의 .tex 파일에 남은 주석: %@개. 지우면 논문이 달라질 수 있어 그대로 두었습니다. 제출하기 전에 내용을 확인하세요.";
+"submission.text_after_end" = "\\end{document} 뒤의 글은 묶음에 넣지 않았습니다.";
+"submission.text_after_end_kept" = "묶음의 메인 .tex 파일에 \\end{document} 뒤의 글이 남아 있습니다. 논문이 거기에서 끝나는지 확실하지 않아 그대로 두었습니다. 제출하기 전에 내용을 확인하세요.";
+"submission.hidden_blocks" = "\\iffalse와 \\fi 사이의 글을 묶음에서 뺀 곳: %@군데";
 "submission.unsaved_title" = "내보내기 전에 변경 사항을 저장할까요?";
 "submission.unsaved_detail" = "저장되지 않은 편집 내용이 있는 열린 문서가 있습니다. 최신 변경 사항이 제출 번들에 포함되도록 저장하세요.";
 "submission.save_and_export" = "저장 후 내보내기";
