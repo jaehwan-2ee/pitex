@@ -1596,6 +1596,8 @@ fn redefines_bibliography(layout: &Layout, decl_lines: &[String], path_env: &str
 struct StaticTexInclude {
     target: String,
     is_input: bool,
+    /// The offset after a braced argument; TeX eats the space after a plain one.
+    braced_end: Option<usize>,
     in_body: bool,
     in_frame: bool,
     brace_depth: usize,
@@ -1904,9 +1906,11 @@ fn scan_static_tex_includes(
                 let is_input = cmd == "input";
                 let mut target = None;
                 let mut after = end;
+                let mut braced_end = None;
                 if let Some((arg, next)) = read_braced(p) {
                     target = Some(arg);
                     after = next;
+                    braced_end = Some(next);
                 } else if is_input {
                     while p < n && matches!(bytes[p], b' ' | b'\t') {
                         p += 1;
@@ -1924,6 +1928,7 @@ fn scan_static_tex_includes(
                     includes.push(StaticTexInclude {
                         target,
                         is_input,
+                        braced_end,
                         in_body,
                         in_frame: frame_depth > 0,
                         brace_depth,
@@ -3184,6 +3189,21 @@ pub fn flatten(layout: &Layout, bbl: Option<&[u8]>, path_env: &str) -> Option<St
         // TeX ends every file it inputs with an end of line, an empty file too.
         if *name != layout.main_name && !matches!(bytes.last(), Some(b'\n' | b'\r')) {
             bytes.push(b'\n');
+        }
+        // latexpand writes the space TeX reads after `\input{x}` at the start of
+        // a line, where TeX skips it: `\detokenize{}` prints nothing and keeps it.
+        let text = std::str::from_utf8(bytes).ok()?;
+        let (includes, ..) = scan_static_tex_includes(text, *name == layout.main_name, &decl_lines);
+        let spaced: Vec<usize> = includes
+            .iter()
+            // One in a preamble's definition runs in the body.
+            .filter(|inc| inc.is_input && (inc.in_body || inc.brace_depth > 0))
+            .filter(|inc| resolve_staged_tex_name(&inc.target, main_rel_dir, &known_tex_names).is_some())
+            .filter_map(|inc| inc.braced_end)
+            .filter(|&end| matches!(bytes.get(end), None | Some(b' ' | b'\t' | b'\r' | b'\n')))
+            .collect();
+        for end in spaced.into_iter().rev() {
+            bytes.splice(end..end, *b"\\detokenize{}");
         }
     }
 

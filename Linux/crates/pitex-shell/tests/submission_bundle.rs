@@ -3761,3 +3761,47 @@ fn export_keeps_the_folders_a_name_passes_through() {
         assert_eq!(placed_words(&copy).unwrap(), words);
     }
 }
+
+/// R20D-23: TeX reads one space at the end of an input and one after
+/// `\input{x}`. The flattened paper keeps both, so no word moves.
+#[test]
+fn export_keeps_the_space_after_an_input_when_it_flattens() {
+    let line = "The last line of this file is just as wide as the column.";
+    let part = format!("{line}\n");
+    let full = format!("\\setbox0=\\hbox{{{line}}}\\hsize=\\wd0 \\parindent=0pt\n");
+    for (body, kept) in [
+        ("\\input{part}\n\nBelow", true),
+        ("\\input{part}  \n\nBelow", true),
+        ("\\input{part} % note\n\nBelow", true),
+        ("\\input{part} text\n\nBelow", true),
+        ("\\input{part}\r\n\r\nBelow", true),
+        ("\\input{mid}\n\nBelow", true),
+        // No space is read after these.
+        ("\\input{part}% note\n\nBelow", false),
+        ("\\input part\n\nBelow", false),
+        ("\\include{part}\n\nBelow", false),
+        // Printed, and a space that prints nothing.
+        ("\\begin{verbatim}\n\\input {part} \n\\end{verbatim}\n\\input{part}\n\nBelow", false),
+        ("\\begin{tabular}{l}\na\\\\\n\\input{rows} \n\\end{tabular}", true),
+        ("\\macro", true),
+        ("$a\n\\input{math}\n^2$ \\textbf{\\input{math}\n}", true),
+    ] {
+        let define = if body == "\\macro" { "\\newcommand{\\macro}{\\input{part} \\par}\n" } else { "" };
+        let (dir, _) = project("input-space", &[
+            ("paper/main.tex", &paper(&format!("\\input{{macros}}\n{define}"), &format!("{full}{body}"))),
+            ("paper/macros.tex", "\\def\\other{x}\n"),
+            ("paper/part.tex", &part),
+            ("paper/mid.tex", "\\input{part}\n"),
+            ("paper/rows.tex", "\\relax x\\\\\n"),
+            ("paper/math.tex", "x\n"),
+        ]);
+        let root = dir.0.join("paper");
+        let words = placed_words(&root);
+        let Some((report, out)) = unpacked_export(&root) else { return };
+        let text = std::fs::read_to_string(out.join("main.tex")).unwrap();
+        assert_eq!(text.contains("\\detokenize{}"), kept && report.latexpand, "{body:?}: {text}");
+        if let Some(words) = words {
+            assert_eq!(placed_words(&out).unwrap(), words, "{body:?}: {text}");
+        }
+    }
+}
