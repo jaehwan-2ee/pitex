@@ -313,4 +313,14 @@ extension BufferRecoveryTests {
         XCTAssertEqual(RecoveryOrphans(base: base).buffers.count, 2)
         _ = store
     }
+
+    func testReplacedFilesNeverOverwriteEachOther() throws {
+        let base = try temporaryDirectory("replaced")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let first = try ReplacedFiles.keep(Data("one".utf8), path: "a/main.tex", in: base)
+        let second = try ReplacedFiles.keep(Data("two".utf8), path: "a/main.tex", in: base)
+        XCTAssertEqual(try Data(contentsOf: first), Data("one".utf8))
+        XCTAssertEqual(try Data(contentsOf: second), Data("two".utf8))
+        XCTAssertEqual(first.lastPathComponent, "main.tex")
+    }
 }

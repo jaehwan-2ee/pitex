@@ -692,6 +692,8 @@
 "git.blame_unsaved" = "\U8BF7\U4FDD\U5B58\U6587\U4EF6\U4EE5\U67E5\U770B Git Blame";
 "git.resolve_ours" = "\U91C7\U7528\U5F53\U524D\U7248\U672C";
 "git.resolve_theirs" = "\U91C7\U7528\U4F20\U5165\U7248\U672C";
+"git.replace_confirm" = "“%1$@”在 Git 写入冲突之后已被更改，可能包含您手动合并的部分。整个文件将被替换。当前文本的副本会保存在 %2$@ 中。";
+"git.replaced_copy" = "“%1$@”之前的文本已复制到 %2$@。";
 "git.conflict.banner" = "\U5408\U5E76\U51B2\U7A81 (%@)";
 "git.conflict.accept_current" = "\U91C7\U7528\U5F53\U524D\U66F4\U6539";
 "git.conflict.accept_incoming" = "\U91C7\U7528\U4F20\U5165\U66F4\U6539";

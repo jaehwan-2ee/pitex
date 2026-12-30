@@ -693,6 +693,8 @@
 "git.blame_unsaved" = "Git Blame\UC744 \UBCF4\UB824\UBA74 \UD30C\UC77C\UC744 \UC800\UC7A5\UD558\UC138\UC694";
 "git.resolve_ours" = "\UB0B4 \UBC84\UC804 \UC218\UB77D";
 "git.resolve_theirs" = "\UC0C1\UB300 \UBC84\UC804 \UC218\UB77D";
+"git.replace_confirm" = "Git이 충돌을 표시한 뒤로 '%1$@' 파일이 변경되어 직접 병합한 부분이 있을 수 있습니다. 파일 전체가 바뀝니다. 현재 내용의 사본은 %2$@에 보관됩니다.";
+"git.replaced_copy" = "'%1$@'의 이전 내용을 %2$@에 복사했습니다.";
 "git.conflict.banner" = "\UBCD1\UD569 \UCDA9\UB3CC (%@)";
 "git.conflict.accept_current" = "\UD604\UC7AC \UBCC0\UACBD \UC0AC\UD56D \UC218\UB77D";
 "git.conflict.accept_incoming" = "\UC218\UC2E0 \UBCC0\UACBD \UC0AC\UD56D \UC218\UB77D";

@@ -669,6 +669,8 @@ final class WorkspaceModel: ObservableObject {
     /// a git op, so pull/push stay enabled while it runs.
     @Published internal(set) var gitSuggestBusy = false
     @Published internal(set) var gitError: String?
+    /// Accept Ours/Theirs waits for this question (R20D-02).
+    @Published var gitReplacePrompt: GitReplacePrompt?
     /// Commit rows expanded in the graph → their `git show --name-status`
     /// file lists, fetched lazily and cached per hash.
     @Published internal(set) var gitExpandedCommits: Set<String> = []

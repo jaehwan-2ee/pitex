@@ -237,3 +237,19 @@ private func recoveryLock(_ url: URL, create: Bool) -> Int32? {
 private func closeDescriptor(_ fd: Int32) {
     _ = close(fd)
 }
+
+/// Copies of files a Git action replaced although the user had changed them
+/// (R20D-02). Each lies under its own name in a dated folder.
+/// shortcut: they are never deleted; add a limit when their size matters.
+public enum ReplacedFiles {
+    public static func keep(_ data: Data, path: String, in base: URL) throws -> URL {
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let folder = base.appendingPathComponent("\(date.string(from: Date())) \(UUID().uuidString.prefix(8))")
+        try RecoveryStore.createPrivateDirectory(folder)
+        let copy = folder.appendingPathComponent((path as NSString).lastPathComponent)
+        try data.write(to: copy, options: .atomic)
+        return copy
+    }
+}

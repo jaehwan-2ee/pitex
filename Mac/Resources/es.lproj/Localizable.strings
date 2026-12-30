@@ -692,6 +692,8 @@
 "git.blame_unsaved" = "Guarda el archivo para ver Git blame";
 "git.resolve_ours" = "Aceptar nuestra versi\U00F3n";
 "git.resolve_theirs" = "Aceptar su versi\U00F3n";
+"git.replace_confirm" = "'%1$@' ha cambiado desde que Git escribió los conflictos y puede contener partes fusionadas a mano. Se reemplazará el archivo completo. Se conserva una copia de su texto actual en %2$@.";
+"git.replaced_copy" = "El texto anterior de '%1$@' se copió en %2$@.";
 "git.conflict.banner" = "Conflicto de fusi\U00F3n (%@)";
 "git.conflict.accept_current" = "Aceptar actual";
 "git.conflict.accept_incoming" = "Aceptar entrante";
