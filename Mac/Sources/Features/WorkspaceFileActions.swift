@@ -1508,10 +1508,10 @@ extension WorkspaceModel {
         var failed: [String] = []
         // A buffer with unsaved edits takes the update in memory only and stays unsaved, as on Linux.
         await environment?.editor.flushPendingChanges()
-        var dirtyBefore: Set<String> = []
+        var dirtyBefore: [String: String] = [:]
         for session in registeredSessions {
             let snapshot = await session.snapshot()
-            if snapshot.saveState != .clean { dirtyBefore.insert(snapshot.path.rawValue) }
+            if snapshot.saveState != .clean { dirtyBefore[snapshot.path.rawValue] = snapshot.text }
         }
 
         func currentPath(for originalRel: String) -> String {
@@ -1539,9 +1539,10 @@ extension WorkspaceModel {
             } else {
                 current = try? Self.readExactUTF8(url)
             }
-            // A draft opened under another spelling of this name (`sec/a.tex`, now `Sec/a.tex`) is not in the plan's text.
+            // A draft opened under another spelling of this name (`sec/a.tex`, now `Sec/a.tex`) is in the
+            // plan's text only when the editor shows it.
             guard let original = planned.originals[update.fileRelativePath], current?.sameUTF8(original) == true,
-                  !dirtyBefore.contains(where: { $0 != currentRel && Self.isURL(url, coveredBy: [$0], root: root) }) else {
+                  !dirtyBefore.contains(where: { $0.key != currentRel && !$0.value.sameUTF8(original) && Self.isURL(url, coveredBy: [$0.key], root: root) }) else {
                 skippedChanged.append(currentRel)
                 continue
             }
@@ -1610,7 +1611,7 @@ extension WorkspaceModel {
 
         if !modifiedPaths.isEmpty {
             await flushEditors()
-            let saved = modifiedPaths.subtracting(dirtyBefore)
+            let saved = modifiedPaths.subtracting(dirtyBefore.keys)
             if let problem = await persistDirtySessions(onlyPaths: saved, insideFileOperation: true) {
                 problems.append(problem)
             }
@@ -1684,10 +1685,10 @@ extension WorkspaceModel {
         }
         var modifiedPaths: Set<String> = []
         await environment?.editor.flushPendingChanges()
-        var dirtyBefore: Set<String> = []
+        var dirtyBefore: [String: String] = [:]
         for session in registeredSessions {
             let snapshot = await session.snapshot()
-            if snapshot.saveState != .clean { dirtyBefore.insert(snapshot.path.rawValue) }
+            if snapshot.saveState != .clean { dirtyBefore[snapshot.path.rawValue] = snapshot.text }
         }
         for (preUndoRel, pair) in recorded.sorted(by: { $0.key < $1.key }) {
             let currentRel = mappedPath(preUndoRel)
@@ -1701,7 +1702,7 @@ extension WorkspaceModel {
                 current = try? Self.readExactUTF8(url)
             }
             guard current?.sameUTF8(pair.updated) == true,
-                  !dirtyBefore.contains(where: { $0 != currentRel && Self.isURL(url, coveredBy: [$0], root: root) }) else { continue }
+                  !dirtyBefore.contains(where: { $0.key != currentRel && !$0.value.sameUTF8(pair.updated) && Self.isURL(url, coveredBy: [$0.key], root: root) }) else { continue }
             guard ProjectContainment.resolvedRelativePath(of: url, in: root) != nil else { continue }
             if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
                 let editable = textView.isEditable
@@ -1733,7 +1734,7 @@ extension WorkspaceModel {
         }
         if !modifiedPaths.isEmpty {
             await flushEditors()
-            let saved = modifiedPaths.subtracting(dirtyBefore)
+            let saved = modifiedPaths.subtracting(dirtyBefore.keys)
             _ = await persistDirtySessions(onlyPaths: saved, insideFileOperation: true)
             await waitForPendingWrites()
             scheduleStructureRefresh()
