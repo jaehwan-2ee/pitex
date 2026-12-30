@@ -778,6 +778,8 @@ pub struct AppState {
     /// A crashed window's copies being restored, locked until done.
     pub(crate) recovered: Option<document_session_core::Orphans>,
     pub(crate) restoring: Vec<document_session_core::RecoveredBuffer>,
+    /// Drafts the restore found no file for, shown once it ends.
+    pub(crate) unplaced: Vec<document_session_core::RecoveredBuffer>,
     /// The file activated for the first of `restoring`.
     pub(crate) restore_requested: Option<String>,
     pub workspace_selection: crate::workspace_ops::WorkspaceSelection,
@@ -974,6 +976,7 @@ impl AppState {
             recovery_signature: None,
             recovered: None,
             restoring: Vec::new(),
+            unplaced: Vec::new(),
             restore_requested: None,
             workspace_selection: crate::workspace_ops::WorkspaceSelection::default(),
             workspace_visible_order: Vec::new(),
@@ -3368,28 +3371,32 @@ impl AppState {
                     if let Some(error) = st.model.save_as(path.clone(), tx) {
                         st.toast(&error);
                     } else {
-                        st.install_watchers();
-                        // The new file only: the original keeps its unsaved
-                        // edits here and its text on the device. Check via the
-                        // model's pending upload queue / standardized relative
-                        // path so symlinked or differently-cased roots never
-                        // skip the upload (R14L-16).
-                        let save_remote = st.model.remote.is_some()
-                            && (st.model.has_pending_disk_upload(&path)
-                                || st
-                                    .model
-                                    .project_url
-                                    .as_deref()
-                                    .is_some_and(|root| WorkspaceModel::relative_path(&path, root).is_ok()));
-                        if save_remote {
-                            st.model.push_remote();
-                            st.refresh_remote_status();
-                        }
+                        st.after_save_as(&path);
                     }
                 }
                 st.refresh_after_document_change();
             });
         });
+    }
+
+    pub(crate) fn after_save_as(&mut self, path: &Path) {
+        self.install_watchers();
+        // The new file only: the original keeps its unsaved
+        // edits here and its text on the device. Check via the
+        // model's pending upload queue / standardized relative
+        // path so symlinked or differently-cased roots never
+        // skip the upload (R14L-16).
+        let save_remote = self.model.remote.is_some()
+            && (self.model.has_pending_disk_upload(path)
+                || self
+                    .model
+                    .project_url
+                    .as_deref()
+                    .is_some_and(|root| WorkspaceModel::relative_path(path, root).is_ok()));
+        if save_remote {
+            self.model.push_remote();
+            self.refresh_remote_status();
+        }
     }
 
     /// File → New Document: creates `untitled.<ext>` at the project root
@@ -9218,7 +9225,7 @@ impl AppState {
                     }
                     self.refresh_git();
                     self.arm_embedded_timer();
-                    self.continue_restore();
+                    self.continue_restore(false);
                     let pending = std::mem::take(&mut self.pending_routed_opens);
                     if !pending.is_empty() {
                         self.open_routed_batch(pending);
@@ -9240,6 +9247,7 @@ impl AppState {
                     };
                     self.model.open_failed(message);
                     self.refresh_phase();
+                    self.continue_restore(true);
                     let pending = std::mem::take(&mut self.pending_routed_opens);
                     if !pending.is_empty() {
                         self.open_routed_batch(pending);
@@ -9267,7 +9275,7 @@ impl AppState {
                         self.model.request_embedded_refresh(&self.store);
                         self.model.request_embedded_restart(&self.store);
                         self.arm_embedded_timer();
-                        self.continue_restore();
+                        self.continue_restore(false);
                     }
                     // `activateDocument`'s catch publishes `.failed` — the
                     // workspace never went through a loading phase first.
@@ -9279,7 +9287,7 @@ impl AppState {
                             self.model.phase = crate::model::WorkspacePhase::Failed(e);
                             self.refresh_phase();
                         }
-                        self.continue_restore();
+                        self.continue_restore(true);
                     }
                 }
             }
@@ -20952,7 +20960,161 @@ mod recovery_tests {
         assert_eq!(left, [format!("draft of {first}\n")], "{second} was discarded");
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        for draft in &Orphans::find(&base, None).buffers {
+            draft.discard().unwrap();
+        }
+        drafts_without_a_file_are_saved_where_the_user_says(&root.canonicalize().unwrap());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R20D-19: Restore names the drafts whose file is gone or does not open.
+    /// Each is written only where the user says, and only then loses its copy.
+    #[allow(deprecated)]
+    fn drafts_without_a_file_are_saved_where_the_user_says(root: &Path) {
+        use document_session_core::{Orphans, RecoveredBuffer, RecoveryStore};
+        let base = crate::buffer_recovery::recovery_base();
+        let paper = root.join("paper");
+        std::fs::create_dir_all(paper.join("sub")).unwrap();
+        std::fs::write(paper.join("main.tex"), MAIN).unwrap();
+        std::fs::write(paper.join("latin.tex"), b"caf\xe9\n").unwrap();
+        let crash = |name: &str, text: &str| {
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new("draft").unwrap(),
+                path: tex_domain::NormalizedRelativePath::new(name).unwrap(),
+            };
+            let session = DocumentSession::new(&file, "saved\n".into(), None);
+            let revision = session.snapshot().revision;
+            session.apply(DocumentMutation::ReplaceText(text.into()), revision).unwrap();
+            RecoveryStore::open(&base).unwrap().record(&[RecoveredBuffer::of(&paper, &session.snapshot()).unwrap()]).unwrap();
+            std::thread::sleep(Duration::from_millis(20)); // the next copy is newer
+        };
+        crash("part.tex", "part, older\n");
+        for name in ["main.tex", "part.tex", "sub/notes.tex", "latin.tex"] {
+            crash(name, &format!("draft of {name}\n"));
+        }
+        let copies = || {
+            let mut left: Vec<String> = walk(&base).into_iter()
+                .filter(|path| path.extension().is_some_and(|e| e == "json"))
+                .filter_map(|path| serde_json::from_slice::<RecoveredBuffer>(&std::fs::read(path).ok()?).ok())
+                .map(|draft| draft.text).collect();
+            left.sort();
+            left
+        };
+        let drive = |label: &str, condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !condition() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+                while glib::MainContext::default().pending() {
+                    glib::MainContext::default().iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let detail = |dialog: &gtk4::MessageDialog| dialog.property::<Option<String>>("secondary-text").unwrap_or_default();
+        let app = adw::Application::builder().application_id("app.pitex.RecoveryUnplaced").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        // A new window; Restore is pressed, and the next dialog names the rest.
+        let restore = |title: &str| {
+            build_window(&app, "recovery-unplaced-test");
+            let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+            drive("restore offered", &|| !dialogs().is_empty());
+            dialogs()[0].response(gtk4::ResponseType::Accept);
+            drive("the drafts left over", &|| dialogs().iter().any(|dialog| dialog.text().as_deref() == Some(title)));
+            assert_eq!(dialogs().len(), 1);
+            (state, dialogs().remove(0))
+        };
+        let quit = |state: Rc<RefCell<AppState>>| {
+            state.borrow_mut().close_recovery();
+            state.borrow_mut().allow_window_close = true;
+            state.borrow_mut().shutdown_agent();
+            UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        };
+        let choosers = || -> Vec<gtk4::FileChooserDialog> {
+            gtk4::Window::list_toplevels().into_iter()
+                .filter_map(|window| window.downcast::<gtk4::FileChooserDialog>().ok())
+                .filter(|chooser| chooser.is_visible()).collect()
+        };
+        // Answers the Save As dialog that proposes `name`.
+        let choose = |name: &str, target: Option<&Path>| {
+            drive("Save As", &|| choosers().first().is_some_and(|c| c.current_name().as_deref() == Some(name)));
+            let chooser = choosers().remove(0);
+            let Some(target) = target else { return chooser.response(gtk4::ResponseType::Cancel) };
+            chooser.set_current_folder(target.parent().map(gio::File::for_path).as_ref()).unwrap();
+            chooser.set_current_name(&target.file_name().unwrap().to_string_lossy());
+            drive("the chosen file", &|| chooser.file().and_then(|f| f.path()).as_deref() == Some(target));
+            chooser.response(gtk4::ResponseType::Accept);
+        };
+        let title = tr(resolve_language(crate::settings::AppLanguage::System), "recovery.unplaced_title");
+        let files = || {
+            let mut files = walk(&paper);
+            files.sort();
+            files
+        };
+        let before = files();
+
+        // Not Now: nothing is written and every copy stays.
+        let (state, dialog) = restore(&title);
+        let text = detail(&dialog);
+        assert!(text.contains(&*paper.to_string_lossy()) && text.contains("latin.tex\npart.tex\nsub/notes.tex"), "{text}");
+        assert!(!text.contains("main.tex"), "{text}");
+        assert_eq!(session_text(&state, "main.tex").unwrap().0, "draft of main.tex\n");
+        let own = state.borrow().recovery.as_ref().unwrap().dir().to_path_buf();
+        assert!(Orphans::find(&base, Some(&own)).buffers.is_empty(), "another window is not offered them too");
+        dialog.response(gtk4::ResponseType::Cancel);
+        drive("Not Now", &|| dialogs().is_empty());
+        assert_eq!(Orphans::find(&base, Some(&own)).buffers.len(), 4, "offered again at the next start");
+        assert_eq!(files(), before);
+        // Another project was opened while this one loaded: its files are not missing.
+        {
+            let mut st = state.borrow_mut();
+            st.restoring = std::mem::take(&mut Orphans::find(&base, Some(&own)).buffers);
+            let paper = st.model.project_url.replace(root.join("other"));
+            st.continue_restore(false);
+            st.model.project_url = paper;
+            assert!(st.restoring.is_empty() && dialogs().is_empty());
+        }
+        assert_eq!(Orphans::find(&base, Some(&own)).buffers.len(), 4);
+        quit(state);
+
+        // Save As: one is skipped, one cannot be written, one is saved.
+        let (state, dialog) = restore(&title);
+        dialog.response(gtk4::ResponseType::Accept);
+        choose("latin.tex", None);
+        choose("part.tex", Some(&paper.join("part-2.tex")));
+        drive("the next Save As", &|| choosers().first().is_some_and(|c| c.current_name().as_deref() == Some("notes.tex")));
+        assert_eq!(std::fs::read_to_string(paper.join("part-2.tex")).unwrap(), "draft of part.tex\n");
+        assert!(state.borrow().model.project_files.contains(&paper.join("part-2.tex")));
+        let locked = paper.join("sub");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        LAST_TOAST.take();
+        choose("notes.tex", Some(&locked.join("notes.tex")));
+        drive("the last answer", &|| choosers().is_empty());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root writes into a read-only folder as well.
+        let refused = !locked.join("notes.tex").exists();
+        assert_eq!(!LAST_TOAST.take().is_empty(), refused);
+        let mut left = vec!["draft of latin.tex\n", "part, older\n"];
+        if refused {
+            left.insert(1, "draft of sub/notes.tex\n");
+        }
+        assert_eq!(copies(), left);
+        assert_eq!(std::fs::read(paper.join("latin.tex")).unwrap(), b"caf\xe9\n");
+        quit(state);
+
+        // The whole project is gone: its drafts can still be saved.
+        std::fs::remove_dir_all(&paper).unwrap();
+        let (state, dialog) = restore(&title);
+        dialog.response(gtk4::ResponseType::Accept);
+        choose("latin.tex", Some(&root.join("rescued.tex")));
+        choose("part.tex", None);
+        if refused {
+            choose("notes.tex", None);
+        }
+        drive("the last answer", &|| choosers().is_empty() && root.join("rescued.tex").exists());
+        assert_eq!(std::fs::read_to_string(root.join("rescued.tex")).unwrap(), "draft of latin.tex\n");
+        assert_eq!(copies(), left[1..]);
+        assert!(!paper.exists());
+        quit(state);
     }
 
     /// A window killed with unsaved edits in two files; the next launch

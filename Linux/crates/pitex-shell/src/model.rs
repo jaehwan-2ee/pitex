@@ -5559,36 +5559,8 @@ impl WorkspaceModel {
     /// File → Save As…
     pub fn save_as(&mut self, url: PathBuf, sink: Sender<WorkspaceMessage>) -> Option<String> {
         let Some(snapshot) = self.document_snapshot.clone() else { return None };
-        let byte_count = snapshot.text.len() as u64;
-        if byte_count > MAX_TEXT_BYTES {
-            return Some(WorkspaceOpenError::SaveTooLarge(url.display().to_string()).to_string());
-        }
-        // Validate remote mirror destinations BEFORE writing anything so
-        // excluded folders, symlinks, oversized files, and Windows case clashes
-        // are rejected cleanly (R14L-16).
-        let remote_rel = self
-            .project_url
-            .as_ref()
-            .and_then(|root| Self::raw_relative_under(&url, root));
-        let in_project = remote_rel.is_some()
-            || self
-                .project_url
-                .as_ref()
-                .is_some_and(|root| Self::relative_path(&url, root).is_ok());
-        if !self.read_write && in_project {
-            return Some(READ_ONLY_PROJECT.into());
-        }
-        // A hard link outside the project is a project file too: the store
-        // writes through it (R17L-04).
-        if !self.read_write
-            && self.project_files.iter().any(|file| crate::workspace_ops::is_same_filesystem_entry(file, &url))
-        {
-            return Some(READ_ONLY_PROJECT.into());
-        }
-        if let (Some(remote), Some(rel)) = (&self.remote, remote_rel.as_deref()) {
-            if let Err(err) = remote.sync.validate_save_as(rel, byte_count) {
-                return Some(err.to_string());
-            }
+        if let Some(problem) = self.refuse_save_as(&url, snapshot.text.len() as u64) {
+            return Some(problem);
         }
         // Its own name: an ordinary save, so the session takes the new
         // baseline and a change made on disk meanwhile is a conflict (LX-20).
@@ -5604,37 +5576,84 @@ impl WorkspaceModel {
                 return problem;
             }
         }
+        if let Some(problem) = self.write_save_as(&url, snapshot.text.as_bytes()) {
+            return Some(problem);
+        }
+        if self.project_url.as_ref().is_some_and(|root| Self::relative_path(&url, root).is_ok()) {
+            self.activate_document(url, sink);
+        }
+        None
+    }
+
+    /// Saves a recovered draft that has no file here under the name the user
+    /// chose; the error to show when it could not be written.
+    pub fn save_draft_as(&mut self, url: &Path, text: &str) -> Option<String> {
+        self.refuse_save_as(url, text.len() as u64).or_else(|| self.write_save_as(url, text.as_bytes()))
+    }
+
+    fn refuse_save_as(&self, url: &Path, byte_count: u64) -> Option<String> {
+        if byte_count > MAX_TEXT_BYTES {
+            return Some(WorkspaceOpenError::SaveTooLarge(url.display().to_string()).to_string());
+        }
+        // Validate remote mirror destinations BEFORE writing anything so
+        // excluded folders, symlinks, oversized files, and Windows case clashes
+        // are rejected cleanly (R14L-16).
+        let remote_rel = self
+            .project_url
+            .as_ref()
+            .and_then(|root| Self::raw_relative_under(url, root));
+        let in_project = remote_rel.is_some()
+            || self
+                .project_url
+                .as_ref()
+                .is_some_and(|root| Self::relative_path(url, root).is_ok());
+        if !self.read_write && in_project {
+            return Some(READ_ONLY_PROJECT.into());
+        }
+        // A hard link outside the project is a project file too: the store
+        // writes through it (R17L-04).
+        if !self.read_write
+            && self.project_files.iter().any(|file| crate::workspace_ops::is_same_filesystem_entry(file, url))
+        {
+            return Some(READ_ONLY_PROJECT.into());
+        }
+        if let (Some(remote), Some(rel)) = (&self.remote, remote_rel.as_deref()) {
+            if let Err(err) = remote.sync.validate_save_as(rel, byte_count) {
+                return Some(err.to_string());
+            }
+        }
+        None
+    }
+
+    fn write_save_as(&mut self, url: &Path, bytes: &[u8]) -> Option<String> {
+        let root = self.project_url.clone();
         {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            let write_result = if self.remote.is_some() && remote_rel.is_some() {
-                AtomicDocumentStore::replace_bytes(snapshot.text.as_bytes(), &url)
+            let in_mirror =
+                self.remote.is_some() && root.as_ref().is_some_and(|root| Self::raw_relative_under(url, root).is_some());
+            let write_result = if in_mirror {
+                AtomicDocumentStore::replace_bytes(bytes, url)
             } else {
-                AtomicDocumentStore::replace_bytes_following_symlink(snapshot.text.as_bytes(), &url)
+                AtomicDocumentStore::replace_bytes_following_symlink(bytes, url)
             };
             if let Err(error) = write_result {
                 return Some(error);
             }
         }
-        if let Some(root) = self.project_url.clone() {
-            if Self::relative_path(&url, &root).is_ok() {
-                if self.remote.is_some() {
-                    self.pending_disk_uploads.insert(url.clone());
-                    self.pending_save_as_verifications
-                        .insert(url.clone(), snapshot.text.as_bytes().to_vec());
-                }
-                if !self.project_files.contains(&url) {
-                    self.project_files.push(url.clone());
-                    sort_files(&mut self.project_files);
-                    self.files_revision += 1;
-                }
-                // An open tab of the destination still holds what the file
-                // held before: a clean one takes the saved text, one with
-                // unsaved edits gets a conflict to resolve.
-                if Self::relative_path(&url, &root).is_ok_and(|rel| rel != snapshot.path) {
-                    self.process_disk_change(&url);
-                }
-                self.activate_document(url, sink);
+        if root.is_some_and(|root| Self::relative_path(url, &root).is_ok()) {
+            if self.remote.is_some() {
+                self.pending_disk_uploads.insert(url.to_path_buf());
+                self.pending_save_as_verifications.insert(url.to_path_buf(), bytes.to_vec());
             }
+            if !self.project_files.iter().any(|file| file == url) {
+                self.project_files.push(url.to_path_buf());
+                sort_files(&mut self.project_files);
+                self.files_revision += 1;
+            }
+            // An open tab of the destination still holds what the file
+            // held before: a clean one takes the saved text, one with
+            // unsaved edits gets a conflict to resolve.
+            self.process_disk_change(url);
         }
         None
     }
