@@ -2501,7 +2501,7 @@ fn rewrite_target_for_move(
                 }
                 if files.len() > 1 {
                     stopped.set(true);
-                    let moved = newcomer || files.iter().any(|(before, now)| before != now);
+                    let moved = newcomer || base.0 != base.1 || files.iter().any(|(before, now)| before != now);
                     seen.set(Seen { several: seen.get().several || moved, ..seen.get() });
                     return None;
                 }
@@ -2738,6 +2738,8 @@ fn takes_a_word(command: &str) -> bool {
         || command.contains("Package")
         || command.starts_with("text")
         || command.starts_with("math")
+        || command.starts_with("gls")
+        || command.starts_with("Gls")
         || command.ends_with("frac")
         || command.contains("tabular")
         || command.contains("array")
@@ -2746,7 +2748,9 @@ fn takes_a_word(command: &str) -> bool {
             command,
             "" | "newtheorem" | "newenvironment" | "title" | "caption" | "emph" | "sqrt" | "multicolumn" | "multirow"
                 | "setcounter" | "cline" | "cmidrule" | "hat" | "widehat" | "tilde" | "widetilde" | "bar" | "vec" | "dot"
-                | "ddot" | "overline" | "underline" | "bm" | "boldsymbol" | "mbox" | "hbox"
+                | "ddot" | "overline" | "underline" | "bm" | "boldsymbol" | "mbox" | "hbox" | "operatorname" | "underset"
+                | "overset" | "xrightarrow" | "tag" | "ac" | "acs" | "acl" | "acf" | "acp" | "index" | "footnote" | "todo"
+                | "part" | "chapter" | "paragraph" | "newcounter" | "restylefloat" | "definecolor" | "color"
         )
         || DEFINITIONS.contains(&command)
 }
@@ -2807,6 +2811,9 @@ pub fn plan_reference_updates(
         .iter()
         .map(|(_, text)| language_core::blank_inert(text))
         .collect();
+    let re_macro = Regex::new(r"\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand|[gex]?def)\*?\s*\{?\s*\\([A-Za-z@]+)").unwrap();
+    let own_macros: HashSet<&str> =
+        blanked_per_file.iter().flat_map(|text| re_macro.captures_iter(text)).filter_map(|found| Some(found.get(1)?.as_str())).collect();
     let names_per_file: Vec<Vec<FileName>> = tex_files.iter().map(|(_, text)| file_names(text)).collect();
     let path_to_idx: std::collections::HashMap<PathBuf, usize> = norm_file_paths
         .iter()
@@ -3530,7 +3537,9 @@ pub fn plan_reference_updates(
             let ext = Path::new(path.text).extension().and_then(|ext| ext.to_str()).unwrap_or_default();
             let has_folder = path.text.contains('/');
             let is_path = path.in_argument && (has_folder || named_exts.iter().any(|known| ext.eq_ignore_ascii_case(known)));
+            // `//` starts what is left of a web address, on Windows a network path.
             if takes_a_key(path.command)
+                || (path.text.starts_with("//") && !path.after_macro)
                 || !(old_names.has_part_of(path.text) || (folders_moved && is_path))
                 || settled.iter().any(|(start, end)| path.at < *end && *start < path.at + path.text.len())
             {
@@ -3573,21 +3582,26 @@ pub fn plan_reference_updates(
             if folders_moved && is_path && was_lost(&named_exts) {
                 return true;
             }
-            let file = old_names.files.get(&name.to_ascii_lowercase()).into_iter().flatten().any(|old| {
+            let old_files = old_names.files.get(&name.to_ascii_lowercase()).filter(|_| !path.text.ends_with('/'));
+            let file = old_files.into_iter().flatten().any(|old| {
                 let ext = old.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
                 let full = old.file_name().is_some_and(|old| old.eq_ignore_ascii_case(name.as_str()));
                 let named = match full {
                     true => has_folder || path.in_argument,
                     // `algorithm` is a counter, not the package that made it.
                     false if !has_folder && needs_extension(&[ext]) => false,
-                    false => has_folder || (path.whole && old.file_stem().is_some_and(|stem| stem == name.as_str())),
+                    false => has_folder || (path.whole && old.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case(name.as_str()))),
                 };
                 let image = [ext];
                 let exts = if IMG_EXTS.iter().any(|known| ext.eq_ignore_ascii_case(known)) { IMG_EXTS } else { &image };
+                // A bare word is a file where it named one, or where a macro of
+                // the project or `\tikzsetnextfilename` may add the folder.
+                let word = !full && !has_folder;
+                let adds_folder = path.after_macro || own_macros.contains(path.command) || path.command.contains("file");
                 named
-                    && (full || has_folder || !takes_a_word(path.command))
+                    && !(word && takes_a_word(path.command))
                     && ends(old.parent(), &written[..written.len() - 1])
-                    && (was_lost(exts) || !is_found(exts))
+                    && (was_lost(exts) || ((!word || adds_folder) && !is_found(exts)))
             });
             file || (0..written.len()).any(|at| {
                 let rest = written[at + 1..].join("/");
@@ -6145,6 +6159,35 @@ mod tests {
         let (moves, texts) = moved_project(&root, &[("main.tex", &main), ("a.png", "x")], &[("a.png", "50%.png")]);
         let plan = plan_reference_updates(&moves, &root, &texts);
         assert_eq!((plan.unwritable, plan.lost_names), (vec![root.join("main.tex")], vec![]));
+    }
+
+    /// A folder of the same name, a word that never named the file and a web
+    /// address are no lost names; a word that did name it is one, in any case.
+    #[test]
+    fn r20d14_only_a_name_that_could_read_the_old_file_is_listed() {
+        for (body, step, lost) in [
+            ("\\graphicspath{{figures/}}\n\\input{figures}", ("figures.tex", "figs.tex"), 0),
+            ("The \\gls{plot} is \\unknown{plot}.", ("figures/plot.png", "figs/plot.png"), 0),
+            ("The \\gls{plot} and \\footnote{plot}.", ("plot.png", "figs/plot.png"), 0),
+            ("\\tikzsetnextfilename{plot}", ("figures/plot.png", "figs/plot.png"), 1),
+            ("\\plotone{Plot}", ("plot.png", "figs/plot.png"), usize::from(!cfg!(windows))),
+            ("\\url{x} https://example.org/a/b.pdf {https://example.org/a/b.pdf}", ("main.tex", "sub/main.tex"), 0),
+        ] {
+            let main = paper("graphicx", body);
+            let files: Vec<(&str, &[u8])> =
+                [("main.tex", main.as_bytes()), ("figures/a.png", b"x"), (step.0, b"x")].into_iter().take(if step.0 == "main.tex" { 2 } else { 3 }).collect();
+            assert_eq!(planned(&files, &[step]).1.len(), lost, "{body}");
+        }
+    }
+
+    /// Two files that differ in case only: TeX reads one of them, and the move
+    /// of the main file takes both out of its reach.
+    #[cfg(unix)]
+    #[test]
+    fn r20d12_an_undecided_name_is_listed_when_the_main_file_moves() {
+        let main = paper("graphicx", "\\includegraphics{img/a.png}");
+        let files: [(&str, &[u8]); 3] = [("main.tex", main.as_bytes()), ("img/A.png", b"x"), ("img/a.PNG", b"x")];
+        assert_eq!(planned(&files, &[("main.tex", "paper/main.tex")]), (vec![], vec!["paper/main.tex:4".to_string()]));
     }
 
     /// A name that has a file again is no news: another file took it.

@@ -2,7 +2,7 @@
 //! comment stripping, optional `latexpand` flattening, bundle entry assembly,
 //! and deflate+CRC32 zip writer (Linux + Windows).
 
-use crate::model::{latin1_text, standardize, SubmissionInputs, TeXProjectResolver};
+use crate::model::{source_text, standardize, SubmissionInputs, TeXProjectResolver};
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -239,7 +239,8 @@ fn comment_count(text: &str, decl_lines: &[String]) -> usize {
     for decl in decl_lines {
         let _ = scan.comment_start(decl);
     }
-    text.lines()
+    tex_domain::line_end::lines_with_breaks(text)
+        .map(|(start, content_end, _)| &text[start..content_end])
         .filter(|line| {
             scan.comment_start(line)
                 .is_some_and(|at| !line[at..].trim_matches(['%', ' ', '\t']).is_empty() && !is_magic_comment(line))
@@ -348,11 +349,6 @@ fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut data = Vec::new();
     crate::model::open_regular_file(path)?.read_to_end(&mut data)?;
     Ok(data)
-}
-
-/// The text of a source, as `TeXProjectResolver::submission_inputs` reads it.
-fn source_text(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes).unwrap_or_else(|e| latin1_text(e.as_bytes()))
 }
 
 /// The folder the live preview's build of `main` writes to:
@@ -2468,13 +2464,60 @@ fn is_conditional(word: &str, before: &[(usize, &str)]) -> bool {
         || word.starts_with("if") && before.windows(2).any(|pair| pair[0].1 == "newif" && pair[1].1 == word)
 }
 
+/// The parts of `text`, `cleaned` by `blank_inert_with_declarations`, that may print their text as
+/// written in a way no scan here knows: in an environment that is not surely an
+/// ordinary one, or by the paper's own name for `\verb`.
+fn may_print_as_written(text: &str, cleaned: &str) -> Vec<std::ops::Range<usize>> {
+    const ORDINARY: &[&str] = &[
+        "document", "abstract", "titlepage", "appendix", "keywords", "IEEEkeywords", "acknowledgments", "acknowledgements",
+        "widetext", "figure", "figure*", "wrapfigure", "subfigure", "sidewaysfigure", "table", "table*", "sidewaystable",
+        "threeparttable", "tablenotes", "center", "flushleft", "flushright", "quote", "quotation", "minipage",
+        "adjustwidth", "itemize", "enumerate", "description", "tabular", "tabular*", "tabularx", "longtable", "array",
+        "equation", "equation*", "align", "align*", "gather", "gather*", "multline", "multline*", "eqnarray", "eqnarray*",
+        "subequations", "split", "aligned", "cases", "matrix", "pmatrix", "bmatrix", "theorem", "lemma", "proof",
+        "corollary", "proposition", "definition", "remark", "example", "thebibliography", "frame", "block", "column",
+        "columns", "tikzpicture", "scope", "axis",
+    ];
+    let own_verb = regex::Regex::new(
+        r"\\(?:[A-Za-z]*[vV]erb|lstinline|mintinline)\*?\s*(?:\[[^\]]*\]\s*)?\}|\\let\s*\\[A-Za-z@]+\s*=?\s*\\(?:[A-Za-z]*[vV]erb|lstinline)\b",
+    )
+    .unwrap();
+    if let Some(found) = own_verb.find(text) {
+        return vec![found.start()..cleaned.len()];
+    }
+    let theorem = regex::Regex::new(r"\\newtheorem\*?\s*\{([^{}]*)\}").unwrap();
+    let theorems: HashSet<&str> = theorem.captures_iter(cleaned).filter_map(|found| Some(found.get(1)?.as_str())).collect();
+    let environment = regex::Regex::new(r"\\(begin|end)\s*\{([^{}]*)\}").unwrap();
+    let mut ranges = Vec::new();
+    let mut open: Option<(&str, usize)> = None;
+    for found in environment.captures_iter(cleaned) {
+        let (at, name) = (found.get(0).map_or(0, |all| all.start()), found.get(2).map_or("", |name| name.as_str()));
+        match open {
+            Some((unknown, start)) if unknown == name && &found[1] == "end" => {
+                ranges.push(start..at);
+                open = None;
+            }
+            None if &found[1] == "begin"
+                && !ORDINARY.contains(&name)
+                && !theorems.contains(name)
+                && !language_core::VERBATIM_ENVIRONMENTS.contains(&name) =>
+            {
+                open = Some((name, at));
+            }
+            _ => {}
+        }
+    }
+    ranges.extend(open.map(|(_, start)| start..cleaned.len()));
+    ranges
+}
+
 /// Whether TeX, skipping from the end of an `\iffalse` at `start` of `text`,
 /// surely stops at `end`, and a macro argument around it holds the same braces
 /// without that part. While it skips, TeX counts each of the control `words`
 /// that is a conditional.
-fn surely_skipped(text: &str, words: &[(usize, &str)], start: usize, end: usize) -> bool {
+fn surely_skipped(text: &str, words: &[(usize, &str)], braces: &regex::Regex, start: usize, end: usize) -> bool {
     let (before, rest) = words.split_at(words.partition_point(|&(at, _)| at < start));
-    if before.len() > 1 && before[before.len() - 2].1 == "expandafter"
+    if before.len() > 1 && matches!(before[before.len() - 2].1, "expandafter" | "unless")
         || before.windows(2).any(|pair| matches!(pair[0].1, "let" | "def" | "newif") && pair[1].1 == "iffalse")
     {
         return false;
@@ -2490,7 +2533,6 @@ fn surely_skipped(text: &str, words: &[(usize, &str)], start: usize, end: usize)
             return false;
         }
     }
-    let braces = regex::Regex::new(r"%[^\r\n]*|\\(?s:.)|([{}])").unwrap();
     let mut depth = 0i32;
     for found in braces.captures_iter(&text[start..end]) {
         depth += found.get(1).map_or(0, |brace| if brace.as_str() == "{" { 1 } else { -1 });
@@ -2552,13 +2594,18 @@ fn without_unread_text(text: &str, is_main: bool, decl_lines: &[String]) -> (Str
             && words[i..].iter().any(|(_, word)| *word == "fi")
     });
     let all_words = control_words(text);
+    let printed = may_print_as_written(text, &cleaned);
+    let braces = regex::Regex::new(r"%[^\r\n]*|\\(?s:.)|([{}])").unwrap();
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
     for (start, end) in skipped {
         if text[start..end].trim().is_empty() {
             continue;
         }
-        if text[..start].ends_with(IFFALSE) && surely_skipped(text, &all_words, start, end) {
+        if text[..start].ends_with(IFFALSE)
+            && !printed.iter().any(|part| part.contains(&start))
+            && surely_skipped(text, &all_words, &braces, start, end)
+        {
             out.push_str(&text[from..start]);
             from = end;
         } else {
@@ -3350,12 +3397,15 @@ pub fn bundle_entries(
                 Err(_) => Member::File(target.clone()),
             }
         } else if is_main && layout.main_changes_percent {
-            // The lines before the one that changes `%` lose their comments as usual.
+            // The lines before the one that changes `%` lose their comments, up
+            // to text that may print one in a way no scan knows.
             let text = read_file(target)
                 .map_err(|e| ExportError::Failed(format!("{name}: {e}")))
                 .map(String::from_utf8)?;
             match text.ok().and_then(|text| Some((unclassifiable_comment_syntax(&text)?, text))) {
                 Some((at, text)) => {
+                    let printed = may_print_as_written(&text, &blank_inert_with_declarations(&text, &decl_lines));
+                    let at = printed.first().map_or(at, |part| at.min(part.start));
                     let line = text[..at].rfind(['\n', '\r']).map_or(0, |at| at + 1);
                     let stripped = strip_comments_with_declarations(&text[..line], &decl_lines);
                     Member::Bytes((stripped + &text[line..]).into_bytes())
@@ -4170,11 +4220,10 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     let flattened = flatten(&layout, bbl.as_deref(), &path_env);
     let entries = bundle_entries(&layout, flattened.as_deref(), bbl.as_deref())?;
     let decl_lines = collect_verbatim_declarations(&layout);
-    let is_tex = |name: &str| has_extension(Path::new(name), &["tex"]);
+    let is_tex = |name: &String| has_extension(Path::new(name), &["tex"]) && !layout.listings.contains(name);
     let removed_text = !layout.as_written
         && layout.members.iter().any(|(name, target)| {
             is_tex(name)
-                && !layout.listings.contains(name)
                 && read_file(target).ok().and_then(|bytes| String::from_utf8(bytes).ok()).is_some_and(|text| {
                     without_unread_text(&text, *name == layout.main_name, &decl_lines).0 != text
                 })
@@ -4187,7 +4236,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
             kept_text.push(name.clone());
         }
         let comments = comment_count(&text, &decl_lines);
-        if comments > 0 && !layout.listings.contains(name) {
+        if comments > 0 {
             kept_comments += comments;
             commented_files.push(name.clone());
         }

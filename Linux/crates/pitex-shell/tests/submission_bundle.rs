@@ -3591,6 +3591,10 @@ fn export_keeps_and_names_text_that_tex_may_read() {
         // TeX does not count the undefined `\ifnope`, so it reads the WORD.
         ("", "A \\iftrue\\iffalse \\ifnope a\\fi WORD \\fi B", "", true),
         ("", "A \\if0 WORD\\fi B", "", true),
+        ("", "A \\unless\\iffalse WORD\\fi B", "", true),
+        // An environment, or a name for `\\verb`, that may print its text.
+        ("\\usepackage{moreverb}\n", "\\begin{listing}{1}\n\\iffalse WORD \\fi\n\\end{listing}", "", true),
+        ("\\usepackage{fancyvrb}\n\\newcommand{\\code}{\\Verb}\n", "\\code|\\iffalse WORD \\fi|", "", true),
         ("", "A \\iftrue c\\else WORD\\fi B", "", true),
     ] {
         let Some((read, report)) = exported_paper("read-text", preamble, body, tail, &[("defs.sty", listing)]) else { return };
@@ -3623,6 +3627,18 @@ fn export_strips_comments_up_to_the_first_change_of_percent_and_counts_the_rest(
     assert_eq!(read["main.tex"], paper("", &body).replace("% SECRET\n\\input", "\\input").replace("% SECRET", "%") + "% left\n");
     assert_eq!(read["ch.tex"], "Ch % left\n%%%%\n");
     assert_eq!((report.kept_comments, report.commented_files), (4, vec!["ch.tex".to_string(), "main.tex".to_string()]));
+
+    // An environment that may print its text ends the part that is safe.
+    let listing = "% SECRET\n\\begin{listing}{1}\nx = 5 % 3\n\\end{listing}\n% left\n";
+    let body = format!("{listing}\\catcode`\\%=12 {change}");
+    let kept = exported_paper("percent-in-listing", "\\usepackage{moreverb}\n", &body, "", &[]);
+    let Some((read, report)) = kept else { return };
+    assert_eq!(read["main.tex"], paper("\\usepackage{moreverb}\n", &body.replace("% SECRET\n", "")));
+    assert_eq!(report.commented_files, ["main.tex"]);
+
+    // Old Mac line ends hide no comment, and none is left to report.
+    let Some((_, report)) = exported_paper("cr-line-ends", "", "A % SECRET\rB", "", &[]) else { return };
+    assert_eq!((report.kept_comments, report.commented_files), (0, vec![]));
 
     let chapter = format!("\\catcode`\\%=12 {change}");
     let kept = exported_paper("percent-in-chapter", "% left\n", "\\input{ch}\n\\iffalse old\\fi", "", &[("ch.tex", &chapter)]);
@@ -3804,4 +3820,15 @@ fn export_keeps_the_space_after_an_input_when_it_flattens() {
             assert_eq!(placed_words(&out).unwrap(), words, "{body:?}: {text}");
         }
     }
+}
+
+/// A `.tex` file the paper prints as a listing is read as text: nothing in it
+/// is unread or a comment.
+#[test]
+fn export_does_not_report_a_printed_listing() {
+    let sample = ("sample.tex", "\\iffalse shown \\fi\n% shown\n");
+    let kept = exported_paper("printed-listing", "\\usepackage{listings}\n", "\\lstinputlisting{sample.tex}", "", &[sample]);
+    let Some((read, report)) = kept else { return };
+    assert_eq!(read["sample.tex"], sample.1);
+    assert!(!report.removed_text && report.kept_text.is_empty() && report.kept_comments == 0, "{report:?}");
 }

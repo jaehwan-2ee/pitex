@@ -2031,7 +2031,7 @@ impl TeXProjectResolver {
                 .or_else(|| {
                     // A source in another encoding still names its files in ASCII.
                     let bytes = read_bytes_capped(&file, MAX_TEXT_BYTES).filter(|bytes| !bytes.contains(&0))?;
-                    let text = latin1_text(&bytes);
+                    let text = source_text(bytes);
                     let parsed =
                         LanguageFileSnapshot::parse_structure(&index_source_id(&file), 0, &text, TeXDialect::Latex).ok()?;
                     let scan = Self::build_snapshot_scan(&parsed.source);
@@ -8763,9 +8763,7 @@ impl WorkspaceModel {
                 .filter_map(|(url, open)| {
                     let text = match open {
                         Some(text) => text,
-                        None => String::from_utf8(read_bytes_capped(&url, MAX_TEXT_BYTES)?)
-                            .unwrap_or_else(|error| latin1_text(error.as_bytes()))
-                            .replace('\0', ""),
+                        None => source_text(read_bytes_capped(&url, MAX_TEXT_BYTES)?).replace('\0', ""),
                     };
                     Some((url, text))
                 })
@@ -10936,10 +10934,10 @@ fn decode_text(data: Vec<u8>) -> Result<String, WorkspaceOpenError> {
     String::from_utf8(data).map_err(|_| WorkspaceOpenError::InvalidUtf8)
 }
 
-/// `bytes` with each one as a character: what a scan for commands reads of a
-/// source that is not UTF-8.
-pub(crate) fn latin1_text(bytes: &[u8]) -> String {
-    bytes.iter().map(|&byte| byte as char).collect()
+/// The text of a source for a scan for commands: one that is not UTF-8 comes
+/// with each byte as a character.
+pub(crate) fn source_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|error| error.as_bytes().iter().map(|&byte| byte as char).collect())
 }
 
 /// Whether the file on disk holds something `decode_text` refuses.
