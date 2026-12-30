@@ -107,6 +107,15 @@ extern "C" {
     ) -> c_int;
     fn FT_Get_Glyph(slot: *mut c_void, glyph: *mut *mut OutlineGlyph) -> c_int;
     fn FT_Done_Glyph(glyph: *mut OutlineGlyph);
+    fn FT_Get_SubGlyph_Info(
+        slot: *mut c_void,
+        part: c_uint,
+        glyph: *mut c_int,
+        flags: *mut c_uint,
+        arg1: *mut c_int,
+        arg2: *mut c_int,
+        matrix: *mut [c_long; 4],
+    ) -> c_int;
     fn FT_Outline_Decompose(
         outline: *const Outline,
         funcs: *const OutlineFuncs,
@@ -301,6 +310,26 @@ impl Font {
         };
         self.outline(index)
     }
+    /// Is a TrueType glyph made of few enough others? FreeType loads them by
+    /// recursion without a limit; `left` counts all there may be.
+    fn is_shallow(&self, index: u32, depth: usize, left: &mut usize) -> bool {
+        if depth == 32 || *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        const NO_RECURSE: i32 = 1 << 10;
+        let mut parts = Vec::new();
+        unsafe {
+            if FT_Load_Glyph(self.face, index, NO_RECURSE) != 0 {
+                return true;
+            }
+            let (mut glyph, mut flags, mut arg1, mut arg2, mut matrix) = (0, 0, 0, 0, [0; 4]);
+            while FT_Get_SubGlyph_Info((*self.face).glyph, parts.len() as c_uint, &mut glyph, &mut flags, &mut arg1, &mut arg2, &mut matrix) == 0 {
+                parts.push(glyph as u32);
+            }
+        }
+        parts.into_iter().all(|part| self.is_shallow(part, depth + 1, left))
+    }
     fn outline(&self, index: u32) -> Result<(f64, Vec<Command>), String> {
         unsafe {
             let mut advance = 0;
@@ -421,6 +450,9 @@ impl Embedded {
         self.font.as_ref().map_or(0, |font| font.size())
     }
 }
+/// Largest font a program may define. Its strings can stand there many times,
+/// so little of the program's own memory may give any size.
+const MAX_FONT: usize = 64 * 1024 * 1024;
 /// Font data from the dictionaries of a Type 1 (CharStrings, Private) or Type 42 (sfnts) font.
 fn font_data(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
     match dict.get("FontType")? {
@@ -441,6 +473,9 @@ fn sfnt(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
         // A string of odd length has one more byte as padding.
         let string = string.borrow();
         data.extend_from_slice(&string[..string.len() & !1]);
+        if data.len() > MAX_FONT {
+            return None;
+        }
     }
     Some(data)
 }
@@ -467,6 +502,9 @@ fn type1(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
         out.extend_from_slice(format!("/Subrs {} array ", subrs.len()).as_bytes());
         for (i, value) in subrs.iter().enumerate() {
             charstring(&mut out, format!("dup {i}"), value, b" NP ");
+            if out.len() > MAX_FONT {
+                return None;
+            }
         }
         out.extend_from_slice(b"ND ");
     }
@@ -474,6 +512,9 @@ fn type1(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
     for (name, value) in glyphs.iter() {
         if !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && !b"()<>[]{}/%".contains(&b)) {
             charstring(&mut out, format!("/{name}"), value, b" ND ");
+            if out.len() > MAX_FONT {
+                return None;
+            }
         }
     }
     out.extend_from_slice(b"end end readonly put noaccess put dup /FontName get exch definefont pop mark currentfile closefile ");
@@ -555,6 +596,8 @@ impl Interpreter {
     /// procedure draw it. The result is its width in user space.
     fn glyph(&mut self, face: &Face, glyph: &Glyph, at: (f64, f64), path_only: bool) -> Result<(f64, f64), String> {
         self.tick()?;
+        // One glyph of a made-up font may take a third of a second.
+        self.check_time()?;
         let name = match glyph {
             Glyph::Name(name) => Some(name.clone()),
             Glyph::Code(code) => face.encoding.as_ref().and_then(|e| e.borrow().get(*code as usize)?.name().ok()),
@@ -566,7 +609,11 @@ impl Interpreter {
             Shapes::Indexed(font, glyphs) => {
                 let glyphs = glyphs.borrow();
                 let index = name.and_then(|n| glyphs.get(&n)).or(glyphs.get(".notdef"));
-                font.outline(index.map(Value::number).transpose()?.unwrap_or(0.) as u32)?
+                let index = index.map(Value::number).transpose()?.unwrap_or(0.) as u32;
+                if !font.is_shallow(index, 0, &mut 10_000) {
+                    return Err("limitcheck: composite glyph".into());
+                }
+                font.outline(index)?
             }
             Shapes::Procedure(procedure, by_name) => {
                 let glyph = if *by_name {
@@ -619,7 +666,7 @@ impl Interpreter {
         let outer = path_only.then(|| self.glyph_path.replace(Vec::new()));
         let outer_width = std::mem::take(&mut self.glyph_width);
         self.stack.extend([Value::Dict(face.dict.clone()), glyph]);
-        let result = self.execute(procedure.clone());
+        let result = self.holding(prior.weight(), |s| s.execute(procedure.clone()));
         self.graphics = prior;
         self.saved.truncate(saved);
         self.dicts.truncate(dicts);
@@ -637,20 +684,14 @@ impl Interpreter {
         let face = self.face()?;
         let (mut x, mut y) = self.current()?;
         let old_path = (!path_only).then(|| std::mem::take(&mut self.graphics.path));
-        let mut result = Ok(());
-        for (i, glyph) in glyphs.iter().enumerate() {
-            match self.glyph(&face, glyph, (x, y), path_only) {
-                Ok(width) => {
-                    let step = advance(i, width);
-                    x += step.0;
-                    y += step.1;
-                }
-                Err(error) => {
-                    result = Err(error);
-                    break;
-                }
+        let result = self.holding(std::mem::size_of_val(glyphs), |s| {
+            for (i, glyph) in glyphs.iter().enumerate() {
+                let step = advance(i, s.glyph(&face, glyph, (x, y), path_only)?);
+                x += step.0;
+                y += step.1;
             }
-        }
+            Ok(())
+        });
         let point = transform(self.graphics.matrix, x, y);
         if let Some(path) = old_path {
             let start = self.graphics.start;
@@ -697,7 +738,7 @@ impl Interpreter {
         self.dicts.push(self.system.clone());
         let previous = self.current_file.replace(file.clone());
         self.closed_at = None;
-        let result = self.run_file(&file);
+        let result = self.nested(|s| s.run_file(&file));
         self.current_file = previous;
         self.dicts.truncate(dicts);
         let used = self.closed_at.take().unwrap_or(length);
@@ -805,28 +846,36 @@ mod tests {
         assert_eq!(error, None);
         assert!(out.contains("45.000000 5.000000 l") && !out.contains(SQUARE), "{out}");
     }
-    /// TrueType data with an empty glyph and a square of 1000 of its 1000 units.
-    fn truetype() -> Vec<u8> {
+    /// TrueType data with an empty glyph and a square of 1000 of its 1000 units. `parts`
+    /// glyphs stand between the two, each made of the next one.
+    fn truetype(parts: usize) -> Vec<u8> {
         let shorts = |values: &[i32]| values.iter().flat_map(|v| (*v as i16).to_be_bytes()).collect::<Vec<_>>();
         let mut glyph = shorts(&[1, 0, 0, 1000, 1000, 3, 0]);
         glyph.extend([1; 4]);
         glyph.extend(shorts(&[0, 1000, 0, -1000, 0, 0, 1000, 0]));
         glyph.resize(glyph.len().next_multiple_of(4), 0);
-        let length = glyph.len() as u32;
+        let mut glyphs = Vec::new();
+        for next in 2..parts as i32 + 2 {
+            glyphs.extend(shorts(&[-1, 0, 0, 1000, 1000, 2, next, 0]));
+        }
+        glyphs.extend(glyph);
+        let count = parts as i32 + 2;
+        let starts = [0].into_iter().chain((0..=parts).map(|i| i * 16)).chain([glyphs.len()]);
+        let loca = starts.flat_map(|v| (v as u32).to_be_bytes()).collect();
         let mut head = [0x10000u32, 0x10000, 0, 0x5f0f3cf5].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>();
         head.extend(shorts(&[0, 1000]));
         head.extend([0; 16]);
         head.extend(shorts(&[0, 0, 1000, 1000, 0, 8, 2, 1, 0]));
         let mut hhea = 0x10000u32.to_be_bytes().to_vec();
-        hhea.extend(shorts(&[1000, 0, 0, 1000, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, 2]));
+        hhea.extend(shorts(&[1000, 0, 0, 1000, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, count]));
         let mut maxp = 0x10000u32.to_be_bytes().to_vec();
-        maxp.extend(shorts(&[2, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        maxp.extend(shorts(&[count, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
         let tables = [
-            (b"glyf", glyph),
+            (b"glyf", glyphs),
             (b"head", head),
             (b"hhea", hhea),
-            (b"hmtx", shorts(&[1000, 0, 1000, 0])),
-            (b"loca", [0, 0, length].iter().flat_map(|v| v.to_be_bytes()).collect()),
+            (b"hmtx", shorts(&vec![1000; parts * 2 + 4])),
+            (b"loca", loca),
             (b"maxp", maxp),
         ];
         let mut data = 0x10000u32.to_be_bytes().to_vec();
@@ -843,16 +892,35 @@ mod tests {
         data.extend(body);
         data
     }
-    #[test]
-    fn type_42_glyphs_are_found_through_charstrings() {
-        let data = truetype().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    fn type42(parts: usize) -> String {
+        let data = truetype(parts).iter().map(|b| format!("{b:02x}")).collect::<String>();
         // Two strings, both with the padding byte of the format.
         let (one, two) = data.split_at(200);
-        let program = format!("8 dict begin /FontType 42 def /FontName /TT def /FontMatrix [1 0 0 1 0 0] def /Encoding 256 array 0 1 255 {{1 index exch /.notdef put}} for dup 65 /box put def /CharStrings << /.notdef 0 /box 1 >> def /sfnts [<{one}00> <{two}00>] def FontName currentdict end definefont pop\n/TT findfont 5 scalefont setfont 0 0 moveto (A) show currentpoint pop round cvi 0 1 1 rectfill 0 0 moveto (z) show 0 0 2 2 rectfill");
+        format!("8 dict begin /FontType 42 def /FontName /TT def /FontMatrix [1 0 0 1 0 0] def /Encoding 256 array 0 1 255 {{1 index exch /.notdef put}} for dup 65 /box put def /CharStrings << /.notdef 0 /box 1 >> def /sfnts [<{one}00> <{two}00>] def FontName currentdict end definefont pop\n/TT findfont 5 scalefont setfont 0 0 moveto (A) show currentpoint pop round cvi 0 1 1 rectfill 0 0 moveto (z) show 0 0 2 2 rectfill")
+    }
+    #[test]
+    fn type_42_glyphs_are_found_through_charstrings() {
+        let program = type42(0);
         let (out, error) = figure(program.as_bytes());
         assert_eq!(error, None);
         assert_eq!(out.matches("5.000000 5.000000 l").count(), 1, "{out}");
         assert!(out.contains("5.000000 0.000000 m\n6.000000 0.000000 l"), "{out}");
+    }
+    #[test]
+    fn glyphs_made_of_glyphs_have_a_limit() {
+        let (out, error) = figure(type42(8).as_bytes());
+        assert_eq!(error, None);
+        assert!(out.contains("5.000000 5.000000 l"), "{out}");
+        // FreeType follows such a chain by recursion.
+        let (_, error) = figure(type42(30_000).as_bytes());
+        assert!(error.unwrap().contains("limitcheck: composite glyph"));
+    }
+    #[test]
+    fn a_small_program_cannot_make_a_huge_font() {
+        for font in ["/FontType 42 def /sfnts [20000 {s} repeat]", "/FontType 1 def /Private << /Subrs [20000 {s} repeat] >>"] {
+            let program = format!("/s 1000000 string def 9 dict begin /FontMatrix [1 0 0 1 0 0] def /CharStrings << /.notdef 0 >> def {font} def /F currentdict end definefont setfont 0 0 moveto (A) show");
+            assert!(figure(program.as_bytes()).1.unwrap().contains("invalidfont"), "{font}");
+        }
     }
     const TYPE3: &str = "8 dict begin /FontType 3 def /FontMatrix [.01 0 0 .01 0 0] def /FontBBox [0 0 0 0] def /Encoding 256 array 0 1 255 {1 index exch /.notdef put} for dup 65 /box put def /BuildGlyph {100 0 0 0 50 50 setcachedevice exch pop /box eq {0 0 50 50 rectfill} if} def /BuildChar {1 index /Encoding get exch get 1 index /BuildGlyph get exec} def currentdict end /T3 exch definefont pop /T3 findfont 10 scalefont setfont\n";
     #[test]

@@ -427,8 +427,10 @@ pub fn eps_page_size(bytes: &[u8]) -> Option<(f64, f64)> {
     }
     let bbox = bounding_box(&String::from_utf8_lossy(bytes), true);
     let mut probe = Interpreter::new();
-    // Steps only: with a time limit TeX and the drawing could find different sizes.
+    // These steps take a fraction of a second, so TeX and the drawing find the same
+    // size. The time is for steps that take long, such as copies of huge strings.
     probe.budget = 2_000_000;
+    probe.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
     probe.probing = true;
     probe.new_page = Some((Graphics::default(), (bbox[2] - bbox[0], bbox[3] - bbox[1])));
     // An error ends the probe like a mark does; the drawing reports it.
@@ -620,6 +622,8 @@ pub struct Interpreter {
     /// Collects the shapes of Type 3 glyphs for charpath.
     glyph_path: Option<Vec<Segment>>,
     depth: usize,
+    /// Bytes that running operators keep outside the PostScript objects.
+    held: usize,
     exit: bool,
     x: f64,
     y: f64,
@@ -666,6 +670,7 @@ impl Interpreter {
             glyph_width: (0., 0.),
             glyph_path: None,
             depth: 0,
+            held: 0,
             exit: false,
             x: 0.,
             y: 0.,
@@ -1173,7 +1178,8 @@ impl Interpreter {
         if self.output.len() > MAX_OUTPUT {
             return self.fatal("size of the drawing");
         }
-        if self.graphics.path.len() > MAX_MEMORY / std::mem::size_of::<Segment>() {
+        let path = self.graphics.path.len() + self.glyph_path.as_ref().map_or(0, Vec::len);
+        if path > MAX_MEMORY / std::mem::size_of::<Segment>() {
             return self.fatal("path length");
         }
         if self.vm.full() {
@@ -1194,7 +1200,8 @@ impl Interpreter {
     fn collect(&mut self) -> Result<(), String> {
         self.pending_filters.retain(|_, filter| filter.target.strong_count() > 0);
         self.embedded.retain(|_, font| font.alive());
-        let other = self.graphics.weight()
+        let other = self.held
+            + self.graphics.weight()
             + self.embedded.values().map(fonts::Embedded::weight).sum::<usize>()
             + self.saved.iter().map(Graphics::weight).sum::<usize>()
             + self.shadings[self.prior_shadings.min(self.shadings.len())..]
@@ -1209,22 +1216,30 @@ impl Interpreter {
     /// Execute an object as `exec` does: a procedure runs.
     fn execute(&mut self, v: Value) -> Result<(), String> {
         self.tick()?;
-        self.depth += 1;
-        let result = if self.depth > 256 {
-            Err("limitcheck: recursion".into())
-        } else {
-            match v {
-                Value::Word(name) => self.resolve(&name).and_then(|found| self.execute(found)),
-                Value::Op(op) => self.operator(op),
-                Value::Proc(p) => self.exec_procedure(&p),
-                _ => {
-                    self.vm.track(&v);
-                    self.stack.push(v);
-                    Ok(())
-                }
+        self.nested(|s| match v {
+            Value::Word(name) => s.resolve(&name).and_then(|found| s.execute(found)),
+            Value::Op(op) => s.operator(op),
+            Value::Proc(p) => s.exec_procedure(&p),
+            _ => {
+                s.vm.track(&v);
+                s.stack.push(v);
+                Ok(())
             }
-        };
+        })
+    }
+    /// All that can run itself again goes through here: the native stack is not endless.
+    fn nested(&mut self, run: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        self.depth += 1;
+        let result = if self.depth > 256 { Err("limitcheck: recursion".into()) } else { run(self) };
         self.depth -= 1;
+        result
+    }
+    /// Run code while so many bytes are in use that no PostScript object holds.
+    fn holding<T>(&mut self, bytes: usize, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.held += bytes;
+        self.vm.allocated += bytes;
+        let result = run(self);
+        self.held -= bytes;
         result
     }
     fn exec_procedure(&mut self, procedure: &Array) -> Result<(), String> {
@@ -1286,19 +1301,13 @@ impl Interpreter {
         match v {
             Value::String(s) => {
                 let program = s.borrow().to_vec();
-                self.execute_bytes(&program)
+                self.nested(|s| s.execute_bytes(&program))
             }
             Value::File(file) => {
                 self.materialize_file(&file)?;
-                self.depth += 1;
-                if self.depth > 256 {
-                    self.depth -= 1;
-                    return Err("limitcheck: recursion".into());
-                }
                 let previous = self.current_file.replace(file.clone());
-                let result = self.run_file(&file);
+                let result = self.nested(|s| s.run_file(&file));
                 self.current_file = previous;
-                self.depth -= 1;
                 result
             }
             _ => self.execute(v),
@@ -2248,14 +2257,18 @@ impl Interpreter {
                         .collect(),
                     _ => return Err("typecheck: forall".into()),
                 };
-                for v in items {
-                    self.stack.extend(v);
-                    self.execute(p.clone())?;
-                    if self.exit {
-                        self.exit = false;
-                        break;
+                // Each has a list of its own for one or two values.
+                self.holding(items.len() * 3 * std::mem::size_of::<Value>(), |s| {
+                    for v in items {
+                        s.stack.extend(v);
+                        s.execute(p.clone())?;
+                        if s.exit {
+                            s.exit = false;
+                            break;
+                        }
                     }
-                }
+                    Ok::<_, String>(())
+                })?;
             }
             "stopped" => {
                 let p = self.pop()?;
@@ -2489,6 +2502,7 @@ impl Interpreter {
                     self.graphics.path.push(Segment::Close);
                 }
                 if op == "rectclip" {
+                    self.vm.allocated += self.graphics.path.len() * std::mem::size_of::<Segment>();
                     self.graphics
                         .clips
                         .push((self.graphics.path.clone(), false))
@@ -2533,20 +2547,24 @@ impl Interpreter {
                 let line = self.pop()?;
                 let mv = self.pop()?;
                 let inv = inverse(self.graphics.matrix)?;
-                for s in self.graphics.path.clone() {
-                    let (a, p) = match s {
-                        Segment::Move(x, y) => (vec![x, y], mv.clone()),
-                        Segment::Line(x, y) => (vec![x, y], line.clone()),
-                        Segment::Curve(a) => (a.to_vec(), curve.clone()),
-                        Segment::Close => (vec![], close.clone()),
-                    };
-                    for a in a.chunks(2) {
-                        let p = transform(inv, a[0], a[1]);
-                        self.pushnum(p.0)?;
-                        self.pushnum(p.1)?
+                let path = self.graphics.path.clone();
+                self.holding(path.len() * std::mem::size_of::<Segment>(), |s| {
+                    for segment in path {
+                        let (a, p) = match segment {
+                            Segment::Move(x, y) => (vec![x, y], mv.clone()),
+                            Segment::Line(x, y) => (vec![x, y], line.clone()),
+                            Segment::Curve(a) => (a.to_vec(), curve.clone()),
+                            Segment::Close => (vec![], close.clone()),
+                        };
+                        for a in a.chunks(2) {
+                            let p = transform(inv, a[0], a[1]);
+                            s.pushnum(p.0)?;
+                            s.pushnum(p.1)?
+                        }
+                        s.execute(p)?;
                     }
-                    self.execute(p)?;
-                }
+                    Ok::<_, String>(())
+                })?;
             }
             "flattenpath" => {
                 let mut path = Vec::new();
@@ -2857,6 +2875,48 @@ mod tests {
         assert!(i.output.is_empty());
         // The page after it is as if the special had not been there.
         assert!(i.stack.is_empty() && i.saved.is_empty() && i.dicts.len() == 3);
+    }
+    /// How a program ends that has all the steps and time of a special.
+    fn error(program: &str) -> String {
+        Interpreter::new().special(&format!("pst: {program}"), 0., 0., |_| None).err().unwrap_or_default()
+    }
+    #[test]
+    fn programs_that_run_themselves_reach_the_recursion_limit() {
+        for program in [
+            "/s (s //exec) def s exec",
+            "/f {{f} //ufill} def f",
+            // The encrypted program is `s //eexec`.
+            "/s <D9D66F632CF8B8292A6A885B5145> def s eexec",
+        ] {
+            // With the stack of a main thread; that of a test is smaller.
+            let thread = std::thread::Builder::new().stack_size(8 << 20);
+            let error = thread.spawn(|| error(program)).unwrap().join().unwrap();
+            assert!(error.contains("limitcheck: recursion"), "{program}: {error}");
+        }
+    }
+    #[test]
+    fn long_chains_are_dropped_without_recursion() {
+        let chain = "/t [0] def /cur t def 100000 {/n [0] def cur 0 n put /cur n def} repeat";
+        assert_eq!(error(&format!("{chain} /t 0 def /cur 0 def /n 0 def 9 {{1000000 array pop}} repeat")), "");
+        assert!(error(&format!("{chain} /x t def")).contains("limitcheck: container nesting"));
+    }
+    #[test]
+    fn memory_counts_wherever_it_is() {
+        for program in [
+            "/r 1000000 array 0 1 999999 {1 index exch 1 put} for def {r rectclip} loop",
+            "/f {1000000 array {pop f} forall} def f",
+            "/s 1000000 string def {<< /ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 1 0 1 0 1] /DataSource s >> shfill} loop",
+        ] {
+            let error = error(program);
+            assert!(error.contains("limitcheck: memory"), "{program}: {error}");
+        }
+    }
+    #[test]
+    fn slow_steps_do_not_hold_up_the_search_for_the_page_size() {
+        let start = std::time::Instant::now();
+        let slow = b"%!\n/s 1000000 string def 1000000 {s 1000000 string copy pop} repeat << /PageSize [50 50] >> setpagedevice showpage";
+        assert_eq!(eps_page_size(slow), None);
+        assert!(start.elapsed() < MAX_TIME);
     }
     #[test]
     fn eps_box_is_relative_to_bounding_box_origin() {

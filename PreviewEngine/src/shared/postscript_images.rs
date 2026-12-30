@@ -39,6 +39,8 @@ fn bytes(value: &Value) -> Result<Vec<u8>, String> {
         _ => Err("typecheck: image source".into()),
     }
 }
+/// Bytes a program may search for at every place of long data; more would take minutes.
+pub(super) const MAX_PATTERN: usize = 1024;
 pub(super) fn is_supported_filter(name: &str) -> bool {
     matches!(
         name,
@@ -272,6 +274,9 @@ fn decode_parameters(
                 // Without a string the count is in bytes, and 0 means all of them.
                 let length = if count == 0 { input.len() } else { count.min(input.len()) };
                 return Ok((input[..length].to_vec(), length));
+            }
+            if end.len() > MAX_PATTERN {
+                return Err("limitcheck: SubFileDecode".into());
             }
             // The string that ends the data is passed on when a count is given.
             let pass = count > 0;
@@ -841,7 +846,7 @@ impl Interpreter {
         let root = objects.len();
         objects.push(shading::Object{dictionary:format!("/Type /XObject /Subtype /Image /Width {} /Height {} /BitsPerComponent {bits} /ColorSpace {color} /Decode [{}] /Interpolate {} {mask_entry}",image.width,image.height,decode.iter().map(ToString::to_string).collect::<Vec<_>>().join(" "),image.interpolate),data:Some(data)});
         let name = format!("PSTimage{}", self.shadings.len());
-        self.shadings.push(shading::Shading {
+        self.add_shading(shading::Shading {
             name: name.clone(),
             objects,
             root,
@@ -1496,6 +1501,12 @@ mod regression_tests {
             let out = run(&program.replace("MARK", mark));
             assert!(out.contains("16.000000 18.000000 l"), "{program}: {out}");
         }
+    }
+    #[test]
+    fn a_long_end_mark_is_refused() {
+        let mut i = Interpreter::new();
+        let error = i.special("pst: (abc) 1 2000 string /SubFileDecode filter", 0., 0., |_| None).unwrap_err();
+        assert!(error.contains("limitcheck"), "{error}");
     }
     #[test]
     fn an_encoded_program_runs_and_the_file_goes_on() {

@@ -675,7 +675,7 @@ impl Interpreter {
             data: None,
         });
         let name = format!("PSTcolor{}", self.shadings.len());
-        self.shadings.push(shading::Shading {
+        self.add_shading(shading::Shading {
             name: name.clone(),
             objects,
             root,

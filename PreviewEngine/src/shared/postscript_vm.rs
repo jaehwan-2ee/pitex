@@ -139,8 +139,10 @@ impl File {
 type Key = (u8, usize);
 #[derive(Clone)]
 enum Storage {
-    Array(Weak<RefCell<Vec<Value>>>),
-    Dict(Weak<RefCell<BTreeMap<String, Value>>>),
+    /// These two may contain others. The VM is always the last to let them go, one
+    /// by one: dropping a long chain as a whole would overflow the native stack.
+    Array(Rc<RefCell<Vec<Value>>>),
+    Dict(Dict),
     String(Weak<RefCell<Vec<u8>>>),
     File(Weak<RefCell<(Vec<u8>, usize)>>),
     State(Weak<RefCell<Graphics>>),
@@ -150,12 +152,28 @@ impl Storage {
     fn weight(&self) -> Option<usize> {
         const VALUE: usize = std::mem::size_of::<Value>();
         Some(OVERHEAD + match self {
-            Self::Array(a) => a.upgrade()?.borrow().len() * VALUE,
-            Self::Dict(d) => d.upgrade()?.borrow().len() * OVERHEAD,
+            Self::Array(a) => a.borrow().len() * VALUE,
+            Self::Dict(d) => d.borrow().len() * OVERHEAD,
             Self::String(s) => s.upgrade()?.borrow().len(),
             Self::File(f) => f.upgrade()?.borrow().0.len(),
             Self::State(s) => s.upgrade()?.borrow().weight(),
         })
+    }
+    /// Does nothing but the VM refer to it?
+    fn dead(&self) -> bool {
+        match self {
+            Self::Array(a) => Rc::strong_count(a) == 1,
+            Self::Dict(d) => Rc::strong_count(d) == 1,
+            _ => self.weight().is_none(),
+        }
+    }
+    /// Empty an array or a dictionary.
+    fn take(&self) -> Vec<Value> {
+        match self {
+            Self::Array(a) => a.take(),
+            Self::Dict(d) => d.take().into_values().collect(),
+            _ => vec![],
+        }
     }
 }
 /// About what an object, or an entry of a dictionary, costs besides its data.
@@ -212,11 +230,7 @@ pub(super) struct Vm {
 impl Drop for Vm {
     fn drop(&mut self) {
         for object in self.objects.values() {
-            match &object.storage {
-                Storage::Array(a) => drop(a.upgrade().map(|a| a.take())),
-                Storage::Dict(d) => drop(d.upgrade().map(|d| d.take())),
-                _ => {}
-            }
+            object.storage.take();
         }
     }
 }
@@ -226,12 +240,22 @@ impl Vm {
     }
     /// Drop dead objects; the bytes of the living ones and of `other`.
     pub fn collect(&mut self, other: usize) -> usize {
-        let mut alive = other + self.saves.iter().map(|save| save.weight).sum::<usize>();
-        self.objects.retain(|_, object| {
-            let weight = object.storage.weight();
-            alive += weight.unwrap_or(0);
-            weight.is_some()
-        });
+        let dead = self.objects.iter().filter(|(_, object)| object.storage.dead());
+        let mut dead = dead.map(|(key, _)| *key).collect::<Vec<_>>();
+        while let Some(key) = dead.pop() {
+            let Some(object) = self.objects.remove(&key) else { continue };
+            for value in object.storage.take() {
+                // What only this object held is next.
+                let Some(key) = Self::key(&value) else { continue };
+                drop(value);
+                if self.objects.get(&key).is_some_and(|object| object.storage.dead()) {
+                    dead.push(key);
+                }
+            }
+        }
+        let alive = other
+            + self.saves.iter().map(|save| save.weight).sum::<usize>()
+            + self.objects.values().filter_map(|object| object.storage.weight()).sum::<usize>();
         self.allocated = 0;
         self.recent = [0; 32];
         alive
@@ -278,8 +302,8 @@ impl Vm {
             }
             self.epoch += 1;
             let storage = match &current {
-                Value::Array(a) | Value::Proc(a) => Storage::Array(Rc::downgrade(&a.data)),
-                Value::Dict(d) => Storage::Dict(Rc::downgrade(d)),
+                Value::Array(a) | Value::Proc(a) => Storage::Array(a.data.clone()),
+                Value::Dict(d) => Storage::Dict(d.clone()),
                 Value::String(s) => Storage::String(Rc::downgrade(&s.data)),
                 Value::File(f) => Storage::File(Rc::downgrade(&f.data)),
                 Value::State(s) => Storage::State(Rc::downgrade(s)),
@@ -401,6 +425,9 @@ impl Vm {
         }
         if !active.insert(key) {
             return Ok(0);
+        }
+        if active.len() > limit {
+            return Err(());
         }
         let mut max_child = 0usize;
         match value {

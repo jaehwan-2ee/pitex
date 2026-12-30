@@ -169,6 +169,11 @@ impl Interpreter {
     pub fn shading_resources(&self) -> Vec<Shading> {
         self.shadings.clone()
     }
+    /// Keep an object for the resources of the page.
+    pub(super) fn add_shading(&mut self, shading: Shading) {
+        self.vm.allocated += shading.weight();
+        self.shadings.push(shading);
+    }
     pub(super) fn shade(&mut self) -> Result<(), String> {
         let Value::Dict(dict) = self.pop()? else {
             return Err("typecheck: shfill".into());
@@ -250,7 +255,7 @@ impl Interpreter {
             data,
         });
         let name = format!("PSTshade{}", self.shadings.len());
-        self.shadings.push(Shading {
+        self.add_shading(Shading {
             name: name.clone(),
             objects,
             root,

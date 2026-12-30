@@ -607,7 +607,9 @@ impl Interpreter {
                     return self.operator("undefinefont");
                 }
                 let key = self.pop()?.key()?;
-                if let Some(Value::Dict(entries)) = self.system_dict(RESOURCES)?.borrow().get(&category) {
+                // A program can make the categories contain themselves: no borrow lasts.
+                let entries = self.system_dict(RESOURCES)?.borrow().get(&category).cloned();
+                if let Some(Value::Dict(entries)) = entries {
                     self.vm.touch(&Value::Dict(entries.clone()));
                     entries.borrow_mut().remove(&*key);
                 }
@@ -626,6 +628,9 @@ impl Interpreter {
                 let scratch = self.pop()?;
                 let procedure = self.pop()?;
                 let template = self.code_string()?;
+                if template.len() > images::MAX_PATTERN {
+                    return Err("limitcheck: resource template".into());
+                }
                 let entries = if category == "Font" {
                     Some(self.system_dict("FontDirectory")?)
                 } else {
@@ -635,7 +640,9 @@ impl Interpreter {
                     }
                 };
                 let keys = entries.map_or(vec![], |e| e.borrow().keys().cloned().collect::<Vec<_>>());
-                for key in keys.iter().filter(|key| matches_template(&template, key.as_bytes())) {
+                for key in &keys {
+                    self.check_time()?;
+                    if !matches_template(&template, key.as_bytes()) { continue; }
                     self.fill_string(scratch.clone(), key.as_bytes())?;
                     self.execute(procedure.clone())?;
                     if std::mem::take(&mut self.exit) { break; }
@@ -710,6 +717,9 @@ mod tests {
         holds("/FlateDecode /Filter resourcestatus 3 1 roll pop pop");
         holds("/StandardEncoding findencoding 65 get /A eq");
         holds("/N /Generic /Category findresource /Category defineresource pop true");
+        // The categories may contain themselves.
+        holds(".resources /Cat .resources put /k /Cat undefineresource true");
+        holds("{2000 string {} 9 string /Cat resourceforall} stopped $error /errorname get /limitcheck eq and {clear true} if");
     }
     #[test]
     fn templates_match_whole_names() {
