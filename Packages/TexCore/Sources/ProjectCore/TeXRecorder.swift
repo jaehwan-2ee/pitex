@@ -1,5 +1,14 @@
 import Foundation
 
+extension URL {
+    /// The file `name` means to a program running in `directory`. A URL takes the empty
+    /// part in `runs//../data` for a folder that `..` leaves, so a run of slashes becomes one.
+    public init(fileNamed name: String, from directory: URL) {
+        let name = name.contains("//") ? name.replacingOccurrences(of: "/{2,}", with: "/", options: .regularExpression) : name
+        self.init(fileURLWithPath: name, relativeTo: directory)
+    }
+}
+
 /// The files TeX read and wrote, resolved against each recorder PWD.
 /// An SSH build can have the same PWD on both machines. Map its paths
 /// onto the local working directory even when that name exists here.
@@ -63,7 +72,7 @@ public struct TeXRecorder: Sendable {
                 if let mapping, path.hasPrefix(mapping.device + "/") {
                     return mapping.mirror.appendingPathComponent(String(path.dropFirst(mapping.device.count + 1))).standardizedFileURL.path
                 }
-                return URL(fileURLWithPath: path, relativeTo: directory).standardizedFileURL.path
+                return URL(fileNamed: path, from: directory).standardizedFileURL.path
             }
             for entry in section.entries {
                 let resolved = resolve(entry.path)

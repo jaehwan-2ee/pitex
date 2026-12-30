@@ -911,7 +911,7 @@ struct TeXProjectResolver {
     static func kpsewhich(_ name: String, from directory: URL) -> TeXLibrary {
         // A name from the document is never read as an option.
         guard let hit = kpsewhichLine(name.hasPrefix("-") ? "./" + name : name, from: directory) else { return .missing }
-        let found = URL(fileURLWithPath: hit, relativeTo: directory).standardizedFileURL
+        let found = URL(fileNamed: hit, from: directory).standardizedFileURL
         let resolved = found.resolvingSymlinksInPath()
         guard FileManager.default.isReadableFile(atPath: resolved.path) else { return .missing }
         var roots = [kpsewhichLine("-var-value=TEXMFHOME", from: directory)].compactMap { $0 }
@@ -926,7 +926,7 @@ struct TeXProjectResolver {
                 roots.append(entry)
             }
         }
-        let own = roots.map { URL(fileURLWithPath: $0, relativeTo: directory).standardizedFileURL }.contains { root in
+        let own = roots.map { URL(fileNamed: $0, from: directory).standardizedFileURL }.contains { root in
             found.path.hasPrefix(root.path + "/") || resolved.path.hasPrefix(root.resolvingSymlinksInPath().path + "/")
         }
         return own ? .own(resolved) : .shipped
@@ -968,7 +968,7 @@ struct TeXProjectResolver {
                 // `\jobname` and other macros name no file the app can create.
                 guard !link.name.contains("\\"), !link.name.contains("#") else { return nil }
                 let name = (link.name as NSString).pathExtension.lowercased() == "bib" ? link.name : link.name + ".bib"
-                return URL(fileURLWithPath: name, relativeTo: base).standardizedFileURL
+                return URL(fileNamed: name, from: base).standardizedFileURL
             }
             pending.append(contentsOf: directLinks(of: file, base: base).reversed())
         }

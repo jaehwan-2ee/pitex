@@ -99,6 +99,26 @@ final class BuildLangRound15RegressionTests: XCTestCase {
         }
     }
 
+    /// R20D-24: `\\input{\\runs/../shared.dat}` with `\\runs` ending in a slash is recorded as `runs//../shared.dat`.
+    func testTeXRecorderResolvesParentsAfterADoubledSlash() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("r20d24 \(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("runs"), withIntermediateDirectories: true)
+        let base = root.resolvingSymlinksInPath().standardizedFileURL.path
+        for (recorded, expected) in [
+            ("runs//../shared.dat", "/shared.dat"), ("./runs///..//.//shared.dat", "/shared.dat"), ("runs//..//../x", "/../x"),
+            ("runs//shared.dat", "/runs/shared.dat"), ("runs/../shared.dat", "/shared.dat"), ("./a/./b c%20.tex", "/a/b c%20.tex"),
+            ("그림//../논문.tex", "/논문.tex"), ("e\u{301}.tex", "/e\u{301}.tex"), ("runs/", "/runs"), ("", ""),
+        ] {
+            let recorder = TeXRecorder("INPUT \(recorded)\nOUTPUT \(recorded)\n", workingDirectory: root)
+            let path = expected.hasPrefix("/../") ? (base as NSString).deletingLastPathComponent + expected.dropFirst(3) : base + expected
+            XCTAssertEqual(recorder.inputs, [path], recorded)
+            XCTAssertEqual(recorder.outputs, [path], recorded)
+        }
+        let absolute = TeXRecorder("INPUT /srv/tex//../shared.dat\nINPUT //srv/x.tex\n", workingDirectory: root)
+        XCTAssertEqual(absolute.inputs, ["/srv/shared.dat", "/srv/x.tex"])
+    }
+
     // MARK: - R15M-65
 
     func testProjectSearchFreeSpacingClassesAndExpandingFoldScalars() throws {
