@@ -324,13 +324,44 @@ def pair(first, second, author='Doe, Jane'):
     return formatted('@incollection{a, title={' + first + '}, author={Doe, Jane}, doi={10.1/b}}\\n'
                      '@incollection{b, title={' + second + '}, author={' + author + '}, doi={10.1/b}}\\n', '--deduplicate')
 for first, second in (('Programming in C', 'Programming in C++'), ('Fe', 'Fe+'), ('Resume', 'Résumé'), ('Uptake of Co', 'Uptake of CO'),
+                      ('Energy in {meV}', 'Energy in {MeV}'), ('Output in {mW}', 'Output in {MW}'), ('Energy in meV', 'Energy in MeV'),
+                      ('Dose of 5 mg', 'Dose of 5 Mg'), ('{Effects of Polish on Growth}', '{Effects of polish on growth}'),
+                      ('Effects of Polish on enamel', 'Effects of polish on enamel'), ('The {Python} Diet', 'the {python} diet'),
                       ('Spin $K$', 'Spin $k$'), ('A_2 phase', 'A2 phase'), ('Na \\\\textsuperscript{+}', 'Na +'), ('α decay', 'β decay')):
     out, errors = pair(first, second)
     assert '{a,' in out and '{b,' in out and 'Shared DOI 10.1/b' in errors and '->' not in errors, out
 assert '{b,' in pair('Introduction', 'Introduction', 'Roe, Ray')[0]
-for first, second in (('Programming in C++', 'Programming in C++'), ('Deep Learning for DNA', '{Deep learning for {DNA}}.'), ('Caf\u00e9', 'Cafe\u0301')):
+for first, second in (('Programming in C++', 'Programming in C++'), ('Caf\u00e9', 'Cafe\u0301'), ('Energy in {meV}', '{Energy in meV}'),
+                      ('Deep Learning for DNA Design with Graphs', '{Deep learning for {DNA} design with graphs}.')):
     out, errors = pair(first, second)
     assert '{b,' not in out and 'b -> a' in errors and 'Shared DOI' not in errors, out
+# Another given name or another place in the volume makes another work; a shorter form of one name does not.
+def works(*fields):
+    out, errors = formatted(''.join('@misc{' + key + ', title={Introduction}, doi={10.1/b}, ' + text + '}\\n'
+                                    for key, text in zip('abc', fields)), '--deduplicate')
+    assert out.count('@misc') == len(fields) or 'Duplicate entry dropped' in errors, errors
+    return ''.join(key for key in 'abc' if '{' + key + ',' in out)
+jane = 'author={Doe, Jane}'
+for second in ('author={Doe, John}', 'author={John Doe}', 'author={Doe, Jr, Jane}', 'author={Doe, Jane and Roe, Ray}', 'year=2020'):
+    assert works(jane, second) == 'ab', second
+for first, second in (('pages={1--11}', 'pages={13--24}'), ('volume=1', 'volume=2'), ('year=2019', 'year=2020'), ('chapter=1', 'chapter=2'), ('version=1', 'version=2'),
+                      ('subtitle={One}', 'subtitle={Two}'), ('editor={Roe, Ray}', 'editor={Poe, Pam}'), ('journal={Nature}', 'journal={Science}'),
+                      ('booktitle={Volume {I}}', 'booktitle={Volume {II}}')):
+    assert works(jane + ', ' + first, jane + ', ' + second) == 'ab', second
+for second in (jane, 'author={Jane Doe}', 'author={Doe, J.}', 'author={Doe J}'):
+    assert works(jane + ', pages={1--11}', second + ', pages={1-11}') == 'a', second
+assert works('author={Doe, J.}', jane, 'author={Doe, John}') == 'ac'
+assert works('author={김, 철}', 'author={김, 철수}') == 'ab'
+# A macro is what it stands for where it is used.
+for field, one, two in (('title', '"Programming in C"', '"Programming in C" # "++"'), ('author', '"Doe, Jane"', '"Doe, John"'),
+                        ('doi', '"10.1/b"', '"10.1/c"')):
+    rest = ''.join(', ' + name + '={' + value + '}' for name, value in
+                   (('title', 'Programming'), ('author', 'Doe, Jane'), ('doi', '10.1/b')) if name != field)
+    text = '@string{topic=' + one + '}\\n@misc{a, ' + field + '=topic' + rest + '}\\n'
+    out, errors = formatted(text + '@string{Topic=' + two + '}\\n@misc{b, ' + field + '=topic' + rest + '}\\n', '--deduplicate')
+    assert '{a,' in out and '{b,' in out and 'dropped' not in errors, out
+    out, errors = formatted(text + '@misc{b, ' + field + '={' + one.strip('"') + '}' + rest + '}\\n', '--deduplicate')
+    assert '{b,' not in out and 'b -> a' in errors, out
 
 # R20D-25: a child finds its parent behind it, whichever copy stays. BibTeX itself judges where it is installed.
 def printed(text, key):
@@ -343,7 +374,8 @@ def printed(text, key):
 def inherits(text, *options, parents=1):
     out, errors = formatted(text, *options)
     key = out.split('@inproceedings{')[1].split(',')[0]
-    parent = out.split('crossref = {')[1].split('}')[0]
+    paper = next(entry for entry in _common.parse_bibtex(out) if entry['type'] == 'inproceedings')
+    parent = format_bibtex._cross_references(paper)[0][1]
     assert out.count('@proceedings{') == parents and out.rindex('@proceedings{' + parent + ',') > out.index('@inproceedings{'), out
     if shutil.which('bibtex'):
         code, reference = printed(text, 'child')
@@ -366,6 +398,59 @@ for options in (['--deduplicate'], ['--rekey', '--deduplicate'], ['--rekey', '--
     inherits(paper + other.replace('Pub', 'Press') + book, *options, parents=2)
     inherits(named + paper + named.replace('"Pub"', '"Publisher"'), *options, parents=2)
 inherits(book + paper + book, '--rekey', parents=2)
+assert 'not sorted' in inherits(book + paper + book, '--sort', 'year', parents=2)[1]  # both behind the child is a BibTeX error
+
+# R20D-25: a parent named through a macro or a joined value is followed too; other uses of the macro stay.
+def cited(text, key):
+    folder = r20 / 'biber'
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+    (folder / 'refs.bib').write_text(text, encoding='utf-8')
+    (folder / 'test.tex').write_text('\\\\documentclass{article}\\\\usepackage[backend=biber,minxrefs=1]{biblatex}\\\\addbibresource{refs.bib}'
+                                     '\\\\begin{document}\\\\cite{' + key + '}\\\\printbibliography\\\\end{document}', encoding='utf-8')
+    subprocess.run(['pdflatex', '-interaction=nonstopmode', 'test.tex'], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    if (folder / 'test.bcf').is_file():
+        assert subprocess.run(['biber', 'test'], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE).returncode == 0
+        return [part.split('}')[0] for part in (folder / 'test.bbl').read_text(encoding='utf-8').split('\\\\entry{')[1:]]
+macro = '@string{parentname = "book"}\\n@misc{note, title=parentname}\\n'
+for value in ('parentname', '"bo" # "ok"', 'undefined # {book}'):
+    joined = paper.replace('{book}', value)
+    for options in (['--deduplicate'], ['--rekey', '--deduplicate'], ['--rekey', '--deduplicate', '--sort', 'year'], ['--rekey']):
+        out, errors = inherits(macro + joined + book, *options)
+        assert '= parentname\\n' in out and '@string{parentname = "book"}' in out, out
+        out, errors = inherits(macro + book + joined + book, *options, parents=1 if '--deduplicate' in options else 2)
+    xref = macro + joined.replace('crossref', 'xref') + book
+    out, errors = formatted(xref, '--rekey', '--deduplicate')
+    _, child, parent = _common.parse_bibtex(out)
+    keys = [child['key'], parent['key']]
+    assert child['fields']['xref'] == keys[1] != 'book', out
+    if value == 'parentname' and shutil.which('biber') and shutil.which('pdflatex'):
+        before = cited(xref, 'child')
+        assert before is None or (sorted(before), sorted(cited(out, keys[0]))) == (['book', 'child'], sorted(keys)), out
+# BibTeX and Biber read these differently: keys, copies and order stay.
+for text in ('@comment{@string{parentname = "book"}}\\n' + book + paper.replace('{book}', 'parentname') + book,
+             '% @string{parentname = "book"}\\n' + paper.replace('{book}', 'parentname') + book,
+             paper + '@comment{' + book.strip() + '}\\n' + book):
+    out, errors = formatted(text, '--rekey', '--deduplicate', '--sort', 'year')
+    assert 'read this cross-reference differently' in errors and '{child,' in out and out.count('{book,') == text.count('{book,'), out
+# BibTeX takes p1 and P1 for one key, Biber for two: the parent stays the one BibTeX finds, neither is renamed or merged.
+def years(*items):
+    return ''.join(paper.replace('{book}', '{P1}') if item == 'child' else
+                   book.replace('{book,', '{' + item[0] + ',').replace('2020', item[1]) for item in items)
+for text, kept in ((years('child', ('P1', '2020'), ('p1', '2019')), False), (years(('p1', '2019'), 'child', ('P1', '2020')), True),
+                   (years('child', ('P1', '2020'), ('p1', '2020')), False)):
+    for options in (['--sort', 'year'], ['--rekey', '--deduplicate', '--sort', 'year'], ['--deduplicate']):
+        out, errors = formatted(text, *options)
+        assert out.index('{P1,') > out.index('@inproceedings{') and '{p1,' in out and 'crossref = {P1}' in out, out
+        assert (out.index('{p1,') < out.index('@inproceedings{')) == kept and (not kept or 'not sorted' in errors or '--sort' not in options), out
+        if shutil.which('bibtex'):
+            assert '2020' in printed(text, 'child')[1] and '2020' in printed(out, out.split('@inproceedings{')[1].split(',')[0])[1], out
+# --rekey makes no two keys that differ only in case.
+out, errors = formatted('@misc{a, title={Deep}, author={LeBlanc, A}}\\n@misc{b, title={Deep}, author={Leblanc, B}}\\n', '--rekey')
+assert len({entry['key'].lower() for entry in _common.parse_bibtex(out)}) == 2, out
+# A macro that is defined behind its use, like a month of the style, keeps its place.
+out, errors = formatted('@misc{b, title={B}, month=jan}\\n@string{jan = "January"}\\n@misc{a, title={A}, month=jan}\\n', '--sort', 'key')
+assert 'not sorted' in errors and out.index('{b,') < out.index('@string') < out.index('{a,'), out
 out, errors = formatted(B1 + B1, '--deduplicate')
 assert out.count('@incollection') == 1 and '->' not in errors, out
 

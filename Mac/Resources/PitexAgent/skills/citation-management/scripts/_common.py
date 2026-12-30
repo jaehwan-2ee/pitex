@@ -51,6 +51,7 @@ _NAME = r'(?![0-9])[^\s"#%\'(),={}]+'
 _FIELD = re.compile(rf'\s*({_NAME})\s*=\s*(.*)$', re.DOTALL)
 _PLAIN_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_+:.-]*$')
 _BARE_VALUE = re.compile(rf'[0-9]+(?=[\s#]|$)|{_NAME}')
+STRING_DEFINITION = re.compile(rf'@\s*string\s*[{{(]\s*({_NAME})\s*=', re.IGNORECASE)
 
 
 class BibTeXParseError(ValueError):
@@ -110,12 +111,14 @@ def _unwrap(value: str) -> str:
     return _unwrap_with_kind(value)[0]
 
 
-def _value_end(text: str) -> int:
-    """Index behind the leading ``piece # piece ...`` value, or -1 without one."""
+def _read_value(text: str) -> tuple[List[str], int]:
+    """The pieces of the leading ``piece # piece ...`` value and the index behind it, or -1 without one."""
+    pieces: List[str] = []
     position = 0
     while True:
         while position < len(text) and text[position].isspace():
             position += 1
+        start = position
         if text[position:position + 1] in ('{', '"'):
             closer = '}' if text[position] == '{' else '"'
             depth = 0
@@ -125,19 +128,52 @@ def _value_end(text: str) -> int:
                     break
                 depth += (char == '{') - (char == '}')
                 if depth < 0:
-                    return -1
+                    return pieces, -1
             else:
-                return -1
+                return pieces, -1
             position = index + 1
         else:
             match = _BARE_VALUE.match(text, position)
             if not match:
-                return -1
+                return pieces, -1
             position = match.end()
+        pieces.append(text[start:position])
         rest = text[position:].lstrip()
         if not rest.startswith('#'):
-            return len(text) - len(rest)
+            return pieces, len(text) - len(rest)
         position = len(text) - len(rest) + 1
+
+
+def expand_value(text: str, macros: Dict[str, str]) -> Optional[str]:
+    """What the leading ``piece # piece ...`` value of ``text`` stands for, or None without one.
+
+    A macro that ``macros`` does not define, such as ``jan``, stays as ``\\0name\\0``.
+    """
+    pieces, end = _read_value(text)
+    if end < 0:
+        return None
+    return ''.join(
+        piece[1:-1] if piece[0] in '{"'
+        else piece if piece.isdigit()
+        else macros.get(piece.lower(), f'\0{piece.lower()}\0')
+        for piece in pieces
+    )
+
+
+def _defined_macros(block: str, plain: bool, macros: Dict[str, str], number: int) -> Dict[str, str]:
+    """``macros`` with what ``block`` defines.
+
+    BibTeX reads an ``@string`` inside a comment and Biber does not: the value of
+    one that is not ``plain`` is unknown and starts with ``\\0?``.
+    """
+    defined = {}
+    for match in STRING_DEFINITION.finditer(block):
+        rest = block[match.end():]
+        value = expand_value(rest, macros) if plain else None
+        if value is None or rest[_read_value(rest)[1]:] not in ('}', ')'):
+            value = f'\0?{number}\0'
+        defined[match.group(1).lower()] = value
+    return {**macros, **defined} if defined else macros
 
 
 def _field_problem(chunk: str) -> str:
@@ -146,7 +182,7 @@ def _field_problem(chunk: str) -> str:
     if not match:
         return f'no field name in "{chunk.strip()[:40]}"'
     value = match.group(2)
-    end = _value_end(value)
+    end = _read_value(value)[1]
     if end == len(value):
         return ''
     following = _FIELD.match(value[end:]) if end >= 0 else None
@@ -190,14 +226,16 @@ def parse_bibtex_document(
     text is attached to the following block as ``leading`` (or ``trailing``
     after the final entry) so formatting and sorting do not drop user notes.
     Each entry is ``{'type', 'key', 'fields', 'expr_fields', 'raw',
-    'non_entries_before'}`` plus, when needed, ``leading``, ``repeated`` (later
+    'non_entries_before', 'macros'}`` plus, when needed, ``leading``, ``repeated`` (later
     values of a field BibTeX reads once) and ``verbatim`` (True when the entry
     must be written back from ``raw``: BibTeX would skip a part of it).
+    ``macros`` maps the ``@string`` names defined before the entry to their text.
     What is kept unchanged is described in ``warnings`` when a list is given.
     When ``strict`` is True, an unterminated entry raises ``BibTeXParseError``.
     """
     non_entries: List[str] = []
     entries: List[Dict] = []
+    macros: Dict[str, str] = {}
     length = len(content)
     position = 0
     chunk_start = 0
@@ -273,6 +311,7 @@ def parse_bibtex_document(
         has_key = bool(citation_key_text) and '=' not in citation_key_text
 
         if entry_type in _NON_ENTRY_TYPES or not has_key:
+            macros = _defined_macros(raw, entry_type == 'string' and not commented, macros, len(non_entries))
             non_entries.append(f'{leading}\n{raw}' if leading else raw)
             if entry_type not in _NON_ENTRY_TYPES and warnings is not None:
                 warnings.append(f'line {line_no}: @{entry_type} has no citation key; kept unchanged')
@@ -311,6 +350,7 @@ def parse_bibtex_document(
             'expr_fields': expr_fields,
             'raw': raw,
             'non_entries_before': len(non_entries),
+            'macros': macros,
         }
         if leading:
             entry['leading'] = leading

@@ -558,8 +558,9 @@ python scripts/format_bibtex.py references.bib \
 - Strip URL prefixes from DOIs
 - Normalize field order
 - Rewrite citation keys to one scheme (`--rekey`)
-- Drop duplicates with the same DOI or key, title and first author (`--deduplicate`);
-  it prints `dropped -> kept` when a cited key must be changed
+- Drop duplicates with the same DOI or key, title and authors, and no conflicting pages, volume
+  or year (`--deduplicate`); when in doubt both stay and the shared DOI is printed.
+  It prints `dropped -> kept` when a cited key must be changed
 
 **It cannot**:
 - Add missing information

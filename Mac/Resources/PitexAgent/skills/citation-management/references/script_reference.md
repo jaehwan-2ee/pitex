@@ -206,8 +206,11 @@ Format and clean BibTeX files.
 **Features**:
 - Standardize formatting
 - Sort entries (by key, year, author)
-- Remove duplicates: same DOI or key, and same title and first author. When a dropped entry had
-  another key, the pair `dropped -> kept` is printed: change its `\cite` commands
+- Remove duplicates: same DOI or key, same title and authors, and no conflict in pages, volume,
+  year and the like. When in doubt both stay and the shared DOI is printed. When a dropped entry
+  had another key, the pair `dropped -> kept` is printed: change its `\cite` commands
+- Follow `crossref` and `xref`, also through `@string` and `#`. Keys, copies or order that BibTeX and
+  Biber read differently stay as they are, with a warning
 - Keep what BibTeX cannot read (missing comma, no key) unchanged and warn about it
 - Validate syntax
 - Fix common errors
