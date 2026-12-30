@@ -760,8 +760,8 @@ pub(crate) fn install_editor_drop_target(view: &sourceview5::View) {
     view.add_controller(drop);
 }
 
-/// The staging folder of a pasted image, removed however the paste ends.
-struct RemoveDirOnDrop(PathBuf);
+/// A temporary folder, removed however its use ends.
+pub(crate) struct RemoveDirOnDrop(pub(crate) PathBuf);
 
 impl Drop for RemoveDirOnDrop {
     fn drop(&mut self) {

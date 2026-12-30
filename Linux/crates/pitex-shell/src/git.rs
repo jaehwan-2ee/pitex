@@ -14,6 +14,7 @@
 use crate::app_ui::AppState;
 use crate::model::{GitDiff, GitDiffSource, GitRefresh, WorkspaceMessage, WorkspaceModel};
 use crate::settings::SettingsStore;
+use crate::workspace_tree::RemoveDirOnDrop;
 use build_core::equation_exact::ExactEquationEngine;
 use git_core::{self, GitChange, GitChangeKind, GitCommitFile};
 use std::path::{Path, PathBuf};
@@ -901,6 +902,135 @@ fn conflict_steps(
         return Err(output.error_text());
     }
     git_core::resolve_conflict_steps(path, ours, &output.stdout).ok_or_else(|| guard.changed_message())
+}
+
+/// The conflict's stages 1 to 3 as git holds them, then what lies at `path`
+/// in the working tree (a file's bytes, a link's target, or `None`), then what
+/// `git merge-file` makes of the stages.
+fn conflict_contents(runner: &GitRunner, root: &str, path: &str) -> Result<Vec<Option<Vec<u8>>>, String> {
+    if runner.is_remote() {
+        // One round trip, in the frames of `read_small_files`.
+        let alias = concat!(
+            "alias.pitex-conflict=!f() { shift; p=$1; t=$(mktemp -d) || exit 4; trap 'rm -rf \"$t\"' EXIT; ",
+            "frame() { printf 'F %s\n' $(wc -c <\"$t/$1\"); cat -- \"$t/$1\"; }; ",
+            "for s in 1 2 3; do if git cat-file blob \":$s:$p\" >\"$t/$s\" 2>/dev/null; then frame $s; else printf 'O\n'; fi; done; ",
+            "if [ -L \"$p\" ]; then readlink -n -- \"$p\" >\"$t/w\" || exit 5; frame w; ",
+            "elif [ -f \"$p\" ]; then cat -- \"$p\" >\"$t/w\" || exit 5; frame w; ",
+            "else printf 'O\n'; fi; ",
+            "git merge-file -p -L ours -L base -L theirs \"$t/2\" \"$t/1\" \"$t/3\" >\"$t/m\" 2>/dev/null; ",
+            "if [ $? -lt 128 ]; then frame m; else printf 'O\n'; fi; }; f"
+        );
+        let output = runner.output(root, &["-c", alias, "pitex-conflict", "--", path].map(String::from))?;
+        return if output.code == 0 { parse_file_frames(&output.stdout, 5) } else { Err(output.error_text()) };
+    }
+    let mut contents = Vec::with_capacity(5);
+    for stage in 1..=3 {
+        let output = runner.output(root, &["cat-file".into(), "blob".into(), format!(":{stage}:{path}")])?;
+        contents.push((output.code == 0).then_some(output.stdout));
+    }
+    let merged = in_merge_folder(|dir| {
+        for (name, stage) in ["base", "ours", "theirs"].into_iter().zip(&contents) {
+            std::fs::write(dir.join(name), stage.as_deref().unwrap_or_default()).ok()?;
+        }
+        let output = local_git_output(dir, &["merge-file", "-p", "ours", "base", "theirs"].map(String::from)).ok()?;
+        // The exit code counts the conflicts, up to 127.
+        (0..=127).contains(&output.code).then_some(output.stdout)
+    });
+    // Read last: a save that lands meanwhile counts.
+    contents.push(local_working_file(root, path)?);
+    contents.push(merged);
+    Ok(contents)
+}
+
+fn local_working_file(root: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let file = remote_core::join_relative(Path::new(root), path);
+    Ok(match std::fs::symlink_metadata(&file) {
+        Ok(meta) if meta.is_symlink() => {
+            Some(std::fs::read_link(&file).map_err(|e| e.to_string())?.as_os_str().as_encoded_bytes().to_vec())
+        }
+        Ok(meta) if meta.is_file() => Some(std::fs::read(&file).map_err(|e| e.to_string())?),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+        _ => None,
+    })
+}
+
+fn working_file(runner: &GitRunner, root: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+    if runner.is_remote() { Ok(conflict_contents(runner, root, path)?.swap_remove(3)) } else { local_working_file(root, path) }
+}
+
+/// Runs `merge` in a private folder of its own.
+fn in_merge_folder(merge: impl FnOnce(&Path) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let dir = RemoveDirOnDrop(std::env::temp_dir().join(format!("pitex-merge-{}", crate::model::uuid_v4())));
+    document_session_core::create_private_dir(&dir.0).ok()?;
+    merge(&dir.0)
+}
+
+/// Whether Accept Ours/Theirs would replace text that only the working file
+/// holds: neither a version git keeps nor the conflict git wrote. True as well
+/// when that cannot be told.
+fn conflict_was_edited(runner: &GitRunner, root: &str, path: &str) -> bool {
+    let Ok(contents) = conflict_contents(runner, root, path) else { return true };
+    let [base, ours, theirs, working, merged] = &contents[..] else { return true };
+    let edited = 'edited: {
+        let Some(working) = working else { break 'edited false };
+        // One char per byte, so no encoding hides an edit. Git may have changed
+        // the line endings on the way to the working tree.
+        let text = |bytes: &[u8]| bytes.iter().filter(|&&b| b != b'\r').map(|&b| char::from(b)).collect::<String>();
+        let shown = text(working);
+        if [base, ours, theirs].into_iter().flatten().any(|stage| text(stage) == shown) {
+            break 'edited false;
+        }
+        let (Some(ours), Some(theirs)) = (ours, theirs) else { break 'edited true };
+        // A last line without a line break got one in the conflict.
+        let base_text = text(base.as_deref().unwrap_or_default()) + "\n";
+        if git_core::conflict_bases(&shown).iter().any(|section| !base_text.contains(section)) {
+            break 'edited true;
+        }
+        // Not byte for byte: the labels, a base section and how neighbouring
+        // conflicts are grouped depend on the command and the settings.
+        let shown = git_core::conflict_sides(&shown);
+        let same = |merged: &[u8]| git_core::conflict_sides(&text(merged)) == shown;
+        !merged.as_deref().is_some_and(same) && !merge_as_git(base.as_deref(), ours, theirs).as_deref().is_some_and(same)
+    };
+    // A save may have landed while git merged.
+    edited || working_file(runner, root, path).map_or(true, |now| now != *working)
+}
+
+/// The conflict text of a real `git merge` of these versions: it compares lines
+/// in another way than `git merge-file`, so it may group the changes otherwise.
+fn merge_as_git(base: Option<&[u8]>, ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    in_merge_folder(|dir| {
+        let mut import = Vec::new();
+        for (name, from, version) in [("base", "", base), ("ours", "from refs/heads/base\n", Some(ours)), ("theirs", "from refs/heads/base\n", Some(theirs))] {
+            import.extend(format!("commit refs/heads/{name}\ncommitter p <p> 0 +0000\ndata 0\n{from}").bytes());
+            if let Some(bytes) = version {
+                import.extend(format!("M 100644 inline file\ndata {}\n", bytes.len()).bytes());
+                import.extend(bytes);
+                import.push(b'\n');
+            }
+            import.push(b'\n');
+        }
+        std::fs::write(dir.join("import"), import).ok()?;
+        let git = |args: &[&str]| {
+            let settings = ["core.autocrlf=false", "core.hooksPath=none", "user.name=p", "user.email=p"];
+            let args: Vec<String> = settings.iter().flat_map(|setting| ["-c", setting]).chain(args.iter().copied()).map(String::from).collect();
+            local_git_command(dir, &args)
+        };
+        git_output(git(&["init", "-q"])).ok()?;
+        let mut import = git(&["fast-import", "--quiet"]);
+        import.stdin(std::fs::File::open(dir.join("import")).ok()?);
+        git_output(import).ok()?;
+        git_output(git(&["checkout", "-q", "ours"])).ok()?;
+        git_output(git(&["merge", "-q", "--no-commit", "theirs"])).ok()?;
+        std::fs::read(dir.join("file")).ok()
+    })
+}
+
+/// Keeps a copy of the file at `path`; `None` when there is none.
+fn keep_working_file(runner: &GitRunner, root: &str, path: &str) -> Result<Option<PathBuf>, String> {
+    let Some(bytes) = working_file(runner, root, path)? else { return Ok(None) };
+    let name = path.rsplit('/').next().unwrap_or(path);
+    crate::buffer_recovery::keep_replaced(name, &bytes).map(Some).map_err(|error| error.to_string())
 }
 
 /// The row's content captured before its confirmation prompt can be answered (`git_row_snapshot`).
@@ -1952,7 +2082,10 @@ impl WorkspaceModel {
         });
     }
 
-    pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
+    /// Accept Ours/Theirs. A file edited since the conflict is only replaced
+    /// with `confirmed`, the row as it was when the user was asked, and a copy
+    /// of its text is kept.
+    pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool, confirmed: Option<GitRowSnapshot>) {
         if self.git_busy { return; }
         let Some(shown) = self.git_status.as_deref() else { return };
         let Some(tx) = self.sink() else { return };
@@ -1962,11 +2095,32 @@ impl WorkspaceModel {
         self.invalidate_git_refresh();
         let context = self.git_context();
         let runner = GitRunner::for_workspace(self.remote.as_ref());
-        let path = change.path.clone();
+        let change = change.clone();
+        let language = self.language;
         std::thread::spawn(move || {
+            let path = &change.path;
+            let mut kept = None;
             let steps = match guard_refusal(&runner, &root, Some(&guard)) {
                 Some(error) => Err(error),
-                None => conflict_steps(&runner, &root, &guard, &path, ours),
+                None => conflict_steps(&runner, &root, &guard, path, ours),
+            };
+            let steps = match (steps, confirmed) {
+                (Ok(_), None) if conflict_was_edited(&runner, &root, path) => {
+                    let baseline = row_snapshot(&runner, &root, &guard);
+                    let snapshot = GitRowSnapshot { root, baseline };
+                    let _ = tx.send(WorkspaceMessage::GitResolveConfirm { context, change, ours, snapshot });
+                    return;
+                }
+                (Ok(steps), Some(confirmed)) => match confirmed.refusal(&runner, &root, &guard) {
+                    Some(error) => Err(error),
+                    None => keep_working_file(&runner, &root, path)
+                        .map(|copy| {
+                            kept = copy;
+                            steps
+                        })
+                        .map_err(|error| crate::l10n::tr1(language, "git.resolve_copy_failed", &error)),
+                },
+                (steps, _) => steps,
             };
             let error = match steps {
                 Ok(steps) => {
@@ -1976,6 +2130,9 @@ impl WorkspaceModel {
                 }
                 Err(error) => Some(error),
             };
+            if let Some(copy) = kept {
+                let _ = tx.send(WorkspaceMessage::GitReplacedKept(copy));
+            }
             let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error, clear_commit: false });
         });
     }
@@ -2662,8 +2819,8 @@ impl AppState {
         self.model.git_stash_drop(entry);
         self.refresh_git_panel();
     }
-    pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
-        self.model.git_resolve_conflict(change, ours);
+    pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool, confirmed: Option<GitRowSnapshot>) {
+        self.model.git_resolve_conflict(change, ours, confirmed);
         self.refresh_git_panel();
     }
     pub fn blame_current_line(&mut self) {
@@ -4395,7 +4552,7 @@ mod tests {
         run_git(root, ["add", "main.tex"]).unwrap();
         std::fs::write(root.join("main.tex"), "resolved and edited\n").unwrap();
         assert!(act_on_row(&project, listed, |model, change| model
-            .git_resolve_conflict(change, true))
+            .git_resolve_conflict(change, true, None))
         .is_some());
         assert_eq!(read("main.tex"), "resolved and edited\n");
         run_git(root, ["commit", "-qam", "merged"]).unwrap();
@@ -6947,6 +7104,212 @@ mod tests {
         project
     }
 
+    /// Two paragraphs in conflict in `name`, by `how` git got there.
+    fn two_conflicts(how: &str, name: &str, settings: &[(&str, &str)]) -> TestProject {
+        let project = TestProject::new();
+        project.init();
+        let git = |args: &[&str]| run_git(&project.0, args.iter().copied());
+        for (key, value) in settings {
+            git(&["config", key, value]).unwrap();
+        }
+        let crlf = settings.contains(&("core.autocrlf", "true"));
+        let write = |side: &str| {
+            // Common text between the conflicts, and no line break at the end.
+            let text = format!("Intro {side}.\n\nCommon.\nCommon.\nCommon.\nCommon.\n\nEnd {side}.");
+            let file = project.0.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, if crlf { text.replace('\n', "\r\n") } else { text }).unwrap();
+        };
+        if how != "add/add" {
+            write("base");
+        }
+        std::fs::write(project.0.join("other.tex"), "other\n").unwrap();
+        project.commit("base");
+        if how == "stash pop" {
+            write("theirs");
+            git(&["stash"]).unwrap();
+        } else {
+            git(&["switch", "-qc", "incoming"]).unwrap();
+            write("theirs");
+            project.commit("theirs");
+            git(&["switch", "-q", "main"]).unwrap();
+        }
+        write("ours");
+        project.commit("ours");
+        match how {
+            "merge" | "add/add" => git(&["merge", "incoming"]),
+            how => git(&how.split(' ').chain((how != "stash pop").then_some("incoming")).collect::<Vec<_>>()),
+        }
+        .unwrap_err();
+        project
+    }
+
+    /// R20D-02: Accept Ours/Theirs asks once the file holds something git does
+    /// not, and only then.
+    #[test]
+    fn only_an_edited_conflict_is_asked_about() {
+        let cases = ["merge", "rebase", "add/add", "cherry-pick", "stash pop"].into_iter().enumerate().map(|(n, how)| {
+            let name = ["main.tex", "my paper.tex", "sub/\u{b17c}\u{bb38} [1].tex"][n % 3];
+            (how, name, [("merge.conflictStyle", ["merge", "diff3"][n % 2]), ("core.autocrlf", ["true", "false"][usize::from(n % 3 != 0)])])
+        });
+        for (how, name, settings) in cases {
+            let case = format!("{how} {name} {settings:?}");
+            let project = two_conflicts(how, name, &settings);
+            let (root, file) = (project.0.to_str().unwrap(), project.0.join(name));
+            let edited = || conflict_was_edited(&GitRunner::Local, root, name);
+            let git_wrote = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(git_core::find_conflict_blocks(&git_wrote).len(), 2, "{case}: {git_wrote}");
+            assert!(!edited(), "{case}: as git wrote it");
+            // Another Git client regrouped or relabelled it: no text of the user.
+            run_git(&project.0, ["checkout", "--conflict=diff3", "--", name]).unwrap();
+            assert!(!edited(), "{case}: written again with other labels");
+
+            let first = git_core::resolve_conflict_at_line(&git_wrote, 0, git_core::GitConflictChoice::Current).unwrap();
+            let last = git_wrote.rfind("<<<<<<<").unwrap();
+            for (what, text) in [
+                ("the first conflict resolved", first),
+                ("a word changed outside", git_wrote.replacen("Common.", "Shared.", 1)),
+                ("the last conflict emptied", git_wrote[..last].to_string()),
+                ("a word added inside", git_wrote.replacen("Intro theirs", "Intro, not theirs", 1)),
+            ] {
+                std::fs::write(&file, text).unwrap();
+                assert!(edited(), "{case}: {what}");
+            }
+            std::fs::write(&file, [git_wrote.as_bytes(), b"caf\xe9"].concat()).unwrap();
+            assert!(edited(), "{case}: Latin-1 bytes");
+            // A version git keeps, and no file at all, lose nothing.
+            std::fs::write(&file, run_git(&project.0, ["show", &format!(":2:{name}")]).unwrap()).unwrap();
+            assert!(!edited(), "{case}: our version");
+            std::fs::remove_file(&file).unwrap();
+            assert!(!edited(), "{case}: no file");
+        }
+        let project = two_conflicts("merge", "main.tex", &[("merge.conflictStyle", "diff3")]);
+        let file = project.0.join("main.tex");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replacen("Intro base", "Intro base, my note", 1)).unwrap();
+        assert!(conflict_was_edited(&GitRunner::Local, project.0.to_str().unwrap(), "main.tex"), "typed into the base section");
+    }
+
+    /// `git merge` and `git merge-file` split these changes in two ways.
+    #[test]
+    fn a_conflict_git_merge_groups_in_its_own_way_is_not_asked_about() {
+        let project = TestProject::new();
+        project.init();
+        let write = |lines: &str| std::fs::write(project.0.join("main.tex"), lines.replace(' ', "\n").replace('~', "") + "\n").unwrap();
+        write("P0 ~ P1 ~ P2 ~ P3 ~ P4 ~ P5 ~ P6 ~ P7 ~ P8 ~");
+        project.commit("base");
+        run_git(&project.0, ["switch", "-qc", "incoming"]).unwrap();
+        write("P0 ~ P1 e3 P2 n6 ~ n3 ~ ~ P3 e0 P4 P5 ~ e2 ~ P7 ~ P8 ~");
+        project.commit("theirs");
+        run_git(&project.0, ["switch", "-q", "main"]).unwrap();
+        write("P0 ~ P1 P2 P3 ~ P4 ~ P5 ~ P6 ~ P7 ~ P8 ~");
+        project.commit("ours");
+        run_git(&project.0, ["merge", "incoming"]).unwrap_err();
+        let edited = || conflict_was_edited(&GitRunner::Local, project.0.to_str().unwrap(), "main.tex");
+        assert!(!edited());
+        let shown = std::fs::read_to_string(project.0.join("main.tex")).unwrap();
+        std::fs::write(project.0.join("main.tex"), shown.replace("P8", "P8, by hand")).unwrap();
+        assert!(edited());
+    }
+
+    #[test]
+    fn an_untouched_conflict_without_markers_is_not_asked_about() {
+        let edited = |project: &TestProject, name: &str| conflict_was_edited(&GitRunner::Local, project.0.to_str().unwrap(), name);
+        // The other side deleted the file: git left our version.
+        let project = conflicted_project(true);
+        assert!(!edited(&project, "main.tex"));
+        std::fs::write(project.0.join("main.tex"), "ours, then more\n").unwrap();
+        assert!(edited(&project, "main.tex"));
+
+        // Binary, and text the other side renamed.
+        let project = TestProject::new();
+        project.init();
+        let lines = |first: &str| format!("{first}\nCommon two.\nCommon three.\nCommon four.\n");
+        std::fs::write(project.0.join("figure.bin"), b"\0base\n").unwrap();
+        std::fs::write(project.0.join("old.tex"), lines("base")).unwrap();
+        project.commit("base");
+        run_git(&project.0, ["switch", "-qc", "incoming"]).unwrap();
+        run_git(&project.0, ["mv", "old.tex", "new.tex"]).unwrap();
+        std::fs::write(project.0.join("figure.bin"), b"\0theirs\n").unwrap();
+        std::fs::write(project.0.join("new.tex"), lines("theirs")).unwrap();
+        project.commit("theirs");
+        run_git(&project.0, ["switch", "-q", "main"]).unwrap();
+        std::fs::write(project.0.join("figure.bin"), b"\0ours\n").unwrap();
+        std::fs::write(project.0.join("old.tex"), lines("ours")).unwrap();
+        project.commit("ours");
+        run_git(&project.0, ["merge", "incoming"]).unwrap_err();
+        for name in ["figure.bin", "new.tex"] {
+            assert!(!edited(&project, name), "{name}");
+            let bytes = std::fs::read(project.0.join(name)).unwrap();
+            std::fs::write(project.0.join(name), [&bytes[..], b"edit"].concat()).unwrap();
+            assert!(edited(&project, name), "{name} edited");
+        }
+    }
+
+    /// The worker asks and changes nothing; an answer given for a file that
+    /// changed since is refused.
+    #[test]
+    fn an_edited_conflict_waits_for_an_answer_about_this_very_text() {
+        let project = conflicted_project(false);
+        let file = project.0.join("main.tex");
+        std::fs::write(&file, "merged by hand\n").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        let (status, change) = listed_row(&project, "main.tex", false);
+        model.git_status = Some(status);
+        let before = run_git(&project.0, ["status", "--porcelain"]).unwrap();
+        model.git_resolve_conflict(&change, false, None);
+        assert!(model.git_busy);
+        let snapshot = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitResolveConfirm { change: asked, ours, snapshot, .. } => {
+                assert_eq!((asked, ours), (change.clone(), false));
+                snapshot
+            }
+            other => panic!("expected a question, got {other:?}"),
+        };
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "merged by hand\n");
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), before);
+
+        model.git_busy = false;
+        std::fs::write(&file, "merged by hand, then more\n").unwrap();
+        model.git_resolve_conflict(&change, false, Some(snapshot));
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => assert!(error.unwrap().contains("changed after")),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "merged by hand, then more\n");
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), before);
+    }
+
+    /// On an SSH project the device's file counts, whatever the mirror holds.
+    #[cfg(unix)]
+    #[test]
+    fn an_ssh_conflict_is_read_from_the_device() {
+        for name in ["-x.tex", "sub/\u{b17c}\u{bb38} it's [1].tex"] {
+            let project = two_conflicts("merge", name, &[]);
+            let (root, file) = (project.0.to_str().unwrap(), project.0.join(name));
+            let (remote, _mirror, calls) = local_shell_remote(&project.0, "");
+            let read = |runner: &GitRunner| conflict_contents(runner, root, name).unwrap();
+            assert_eq!(read(&remote), read(&GitRunner::Local), "{name}");
+            assert!(read(&remote).iter().all(Option::is_some));
+            assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 2, "one round trip each");
+            assert!(!conflict_was_edited(&remote, root, name));
+            std::fs::write(&file, format!("merged by hand\n{}", "long\n".repeat(100_000))).unwrap();
+            assert!(conflict_was_edited(&remote, root, name));
+            assert_eq!(read(&remote), read(&GitRunner::Local), "{name}: a large file");
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(read(&remote)[3], None);
+            std::os::unix::fs::symlink("else\nwhere.tex", &file).unwrap();
+            assert_eq!(read(&remote)[3].as_deref(), Some(&b"else\nwhere.tex"[..]));
+            assert_eq!(read(&remote), read(&GitRunner::Local), "{name}: a link");
+            run_git(&project.0, ["merge", "--abort"]).unwrap();
+            assert_eq!(read(&remote)[..3], [None, None, None], "{name}: no conflict");
+            let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+        }
+    }
+
     fn commit_listed(project: &TestProject, status: Arc<git_core::GitStatus>) -> Option<String> {
         let row = GitChange { path: String::new(), original_path: None, kind: GitChangeKind::Modified, staged: false };
         act_on_row(project, (status, row), |model, _| {
@@ -6960,7 +7323,7 @@ mod tests {
         let project = conflicted_project(false);
         let root = &project.0;
         assert!(!listed_status(&project).has_committable_changes(), "a conflict is left");
-        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true)), None);
+        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true, None)), None);
         let shown = listed_status(&project);
         assert!(shown.staged.is_empty() && shown.unstaged.is_empty());
         assert!(shown.concludes_merge() && shown.has_committable_changes());
@@ -6989,7 +7352,7 @@ mod tests {
     #[test]
     fn commit_of_a_merge_refuses_a_merge_that_changed_since() {
         let project = conflicted_project(false);
-        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true)), None);
+        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true, None)), None);
         let shown = listed_status(&project);
         std::fs::write(project.0.join("extra.tex"), "x\n").unwrap();
         run_git(&project.0, ["add", "extra.tex"]).unwrap();
@@ -7006,7 +7369,7 @@ mod tests {
         let project = conflicted_project(false);
         run_git(&project.0, ["merge", "--abort"]).unwrap();
         run_git(&project.0, ["cherry-pick", "incoming"]).unwrap_err();
-        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true)), None);
+        assert_eq!(changes_row(&project, "main.tex", false, |model, change| model.git_resolve_conflict(change, true, None)), None);
         assert!(project.0.join(".git/CHERRY_PICK_HEAD").exists());
         assert!(!listed_status(&project).has_committable_changes());
     }
@@ -7016,7 +7379,7 @@ mod tests {
         for (ours, left) in [(false, "D  main.tex\n"), (true, "")] {
             let project = conflicted_project(true);
             let accept: fn(&mut WorkspaceModel, &GitChange) =
-                if ours { |model, change| model.git_resolve_conflict(change, true) } else { |model, change| model.git_resolve_conflict(change, false) };
+                if ours { |model, change| model.git_resolve_conflict(change, true, None) } else { |model, change| model.git_resolve_conflict(change, false, None) };
             assert_eq!(changes_row(&project, "main.tex", false, accept), None);
             assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), left);
             assert_eq!(project.0.join("main.tex").exists(), ours);
@@ -7034,7 +7397,7 @@ mod tests {
         assert!(steps(&elsewhere.0).is_err(), "a failed read is an error");
         run_git(&project.0, ["add", "main.tex"]).unwrap();
         assert_eq!(steps(&project.0).unwrap_err(), guard.changed_message());
-        assert!(act_on_row(&project, (status, change), |model, change| model.git_resolve_conflict(change, false)).is_some());
+        assert!(act_on_row(&project, (status, change), |model, change| model.git_resolve_conflict(change, false, None)).is_some());
         assert_eq!(std::fs::read_to_string(project.0.join("main.tex")).unwrap(), "ours\n");
     }
 
@@ -7056,7 +7419,7 @@ mod tests {
         assert_eq!(changes_row(&project, "build/kept.tex", false, |model, change| model.git_stage(change)), None);
         run_git(&project.0, ["commit", "-qm", "ours"]).unwrap();
         run_git(&project.0, ["merge", "incoming"]).unwrap_err();
-        assert_eq!(changes_row(&project, "build/kept.tex", false, |model, change| model.git_resolve_conflict(change, false)), None);
+        assert_eq!(changes_row(&project, "build/kept.tex", false, |model, change| model.git_resolve_conflict(change, false, None)), None);
         assert_eq!(run_git(&project.0, ["show", ":build/kept.tex"]).unwrap(), "theirs\n");
         // A new file still takes the plain add.
         std::fs::write(project.0.join("new.tex"), "new\n").unwrap();

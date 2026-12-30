@@ -2423,6 +2423,36 @@ pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
     blocks
 }
 
+/// `text` with each conflict block replaced by its current side, and `text`
+/// with each replaced by its incoming side. Marker labels, a base section and
+/// how git grouped neighbouring conflicts show in neither.
+pub fn conflict_sides(text: &str) -> [String; 2] {
+    let lines = lines_keeping_breaks(text);
+    let blocks = find_conflict_blocks(text);
+    [false, true].map(|incoming| {
+        let mut out = String::with_capacity(text.len());
+        let mut next = 0;
+        for block in &blocks {
+            let side = if incoming {
+                block.sep_line + 1..block.end_line
+            } else {
+                block.start_line + 1..block.current_end
+            };
+            out.extend(lines[next..block.start_line].iter().chain(&lines[side]).copied());
+            next = block.end_line + 1;
+        }
+        out.extend(lines[next..].iter().copied());
+        out
+    })
+}
+
+/// The base section of each conflict block that has one (diff3, zdiff3).
+pub fn conflict_bases(text: &str) -> Vec<String> {
+    let lines = lines_keeping_breaks(text);
+    let blocks = find_conflict_blocks(text).into_iter().filter(|block| block.current_end < block.sep_line);
+    blocks.map(|block| lines[block.current_end + 1..block.sep_line].concat()).collect()
+}
+
 /// Resolve the conflict block containing `caret_line`, else the next one below
 /// it, else the first. Returns the updated document text.
 pub fn resolve_conflict_at_line(text: &str, caret_line: usize, choice: GitConflictChoice) -> Option<String> {
@@ -2477,6 +2507,21 @@ mod tests {
         let s = parse_status(&b"MM b\xFF.tex\0M  ok.tex\0"[..], "/r");
         assert_eq!(s.hidden_in_commit(), 1);
         assert_eq!(commit_steps(&s, "msg"), None);
+    }
+
+    /// The same conflicts, written in one block and in two, with and without
+    /// a base section, have the same sides; an edit shows in one of them.
+    #[test]
+    fn conflict_sides_do_not_depend_on_labels_base_or_grouping() {
+        let two = "a\n<<<<<<< HEAD\nb1\n=======\nb2\n>>>>>>> x\nc\n<<<<<<< HEAD\nd1\n=======\n>>>>>>> x\ne";
+        let one = "a\n<<<<<<< ours\nb1\nc\nd1\n||||||| base\nb0\nc\n=======\nb2\nc\n>>>>>>> theirs\ne";
+        assert_eq!(conflict_sides(two), ["a\nb1\nc\nd1\ne", "a\nb2\nc\ne"]);
+        assert_eq!(conflict_sides(one), conflict_sides(two));
+        assert_eq!((conflict_bases(one), conflict_bases(two)), (vec!["b0\nc\n".to_string()], vec![]));
+        for edit in [two.replace("b2", "b2x"), two.replace("\nc\n", "\nc!\n"), two.replace("=======\nb2\n", ""), format!("{two}!")] {
+            assert_ne!(conflict_sides(&edit), conflict_sides(two), "{edit}");
+        }
+        assert_eq!(conflict_sides("no conflict"), ["no conflict", "no conflict"]);
     }
 
     #[test]

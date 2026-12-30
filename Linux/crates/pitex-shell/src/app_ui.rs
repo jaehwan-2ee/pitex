@@ -8186,6 +8186,41 @@ impl AppState {
         dialog.present();
     }
 
+    /// Accept Ours/Theirs confirmation for a file edited after the conflict —
+    /// consistent with `git_discard_dialog`.
+    #[allow(deprecated)]
+    fn git_resolve_dialog(&self, change: GitChange, ours: bool, snapshot: crate::git::GitRowSnapshot) {
+        let lang = self.language;
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Warning,
+            gtk4::ButtonsType::None,
+            &tr1(lang, "git.resolve_confirm", &change.path),
+        );
+        dialog.add_button(&tr(lang, "git.cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button(&tr(lang, if ours { "git.resolve_ours" } else { "git.resolve_theirs" }), gtk4::ResponseType::Accept)
+            .add_css_class("destructive-action");
+        let context = self.model.git_context();
+        let pending = RefCell::new(Some((change, snapshot, context)));
+        dialog.connect_response(move |d, response| {
+            // `close` re-enters with a delete-event response: take first.
+            let taken = pending.borrow_mut().take();
+            d.close();
+            let Some((change, snapshot, context)) = taken else { return };
+            if response == gtk4::ResponseType::Accept {
+                with_app_state_mut(move |st| {
+                    if st.model.git_context() == context {
+                        st.git_resolve_conflict(&change, ours, Some(snapshot));
+                    }
+                });
+            }
+        });
+        dialog.present();
+    }
+
     /// Drop Stash confirmation — consistent with `git_discard_dialog`.
     #[allow(deprecated)]
     pub fn git_stash_drop_dialog(&mut self) {
@@ -9717,6 +9752,16 @@ impl AppState {
                 // lands; update the busy spinner immediately.
                 self.refresh_git();
                 self.refresh_git_panel();
+            }
+            WorkspaceMessage::GitResolveConfirm { context, change, ours, snapshot } => {
+                if context != self.model.git_context() { return; }
+                self.model.git_busy = false;
+                self.refresh_git();
+                self.refresh_git_panel();
+                self.git_resolve_dialog(change, ours, snapshot);
+            }
+            WorkspaceMessage::GitReplacedKept(path) => {
+                self.toast(&tr1(self.language, "git.resolve_copy_kept", &path.display().to_string()));
             }
             WorkspaceMessage::GitSuggestFinished { context, result } => {
                 if context != self.model.git_context() { return; }
@@ -22070,6 +22115,7 @@ mod git_panel_tests {
         a_repository_git_refuses_shows_its_reason_and_no_initialize(&state, &root.join("owned"));
         a_failed_pull_still_lists_the_files_it_brought(&state, &root);
         the_stash_list_is_rebuilt_only_when_it_changed(&state, &root.join("stashes"));
+        accept_theirs_asks_before_it_replaces_a_hand_merge(&state, &root);
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
@@ -22181,6 +22227,161 @@ mod git_panel_tests {
         drive_until("the new stash is listed", &|| state.borrow().model.git_stashes.len() == 2);
         assert_eq!(rows().len(), 4);
         assert!(rows().iter().all(|row| !before.contains(row)));
+    }
+
+    fn button(widget: &gtk4::Widget, label: &str) -> Option<gtk4::Button> {
+        if let Some(found) = widget.downcast_ref::<gtk4::Button>().filter(|b| b.label().as_deref() == Some(label)) {
+            return Some(found.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if let Some(found) = button(&c, label) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    #[allow(deprecated)]
+    fn dialogs() -> Vec<gtk4::MessageDialog> {
+        gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|window| window.downcast::<gtk4::MessageDialog>().ok())
+            .filter(|dialog| dialog.is_visible())
+            .collect()
+    }
+
+    /// R20D-02: an untouched conflict takes one click. A file merged by hand
+    /// is replaced only after a question, and its text is kept.
+    #[allow(deprecated)]
+    fn accept_theirs_asks_before_it_replaces_a_hand_merge(state: &Rc<RefCell<AppState>>, root: &Path) {
+        let project = root.join("merge");
+        let main = project.join("main.tex");
+        let text = |side: &str| format!("Intro {side}.\n\nCommon.\n\nCommon.\n\nCommon.\n\nEnd {side}.\n");
+        repository(&project);
+        for (branch, side) in [("theirs", "theirs"), ("main", "ours")] {
+            git(&project, &["switch", "-q", "-C", branch, "main"]);
+            std::fs::write(&main, text(side)).unwrap();
+            git(&project, &["commit", "-qam", side]);
+        }
+        let window: gtk4::Widget = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone().upcast());
+        let lang = state.borrow().language;
+        let (theirs, ours) = (tr(lang, "git.resolve_theirs"), tr(lang, "git.resolve_ours"));
+        let disk = || std::fs::read_to_string(&main).unwrap();
+        let shown = || {
+            let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        };
+        let status = || git(&project, &["status", "--porcelain", "main.tex"]);
+        let idle = || !state.borrow().model.git_busy && dialogs().is_empty();
+        let listed = |state: &Rc<RefCell<AppState>>| {
+            let unstaged = state.borrow().model.git_status.as_ref().map(|s| s.unstaged.clone()).unwrap_or_default();
+            unstaged.into_iter().find(|change| change.path == "main.tex" && change.kind == git_core::GitChangeKind::Conflicted)
+        };
+        // A new conflict in main.tex, with `edit` saved over it.
+        let conflict = |edit: Option<&str>| {
+            let _ = std::process::Command::new("git").args(["merge", "--abort"]).current_dir(&project).output();
+            git(&project, &["reset", "-q", "--hard", "main"]);
+            assert!(!std::process::Command::new("git").args(["merge", "theirs"]).current_dir(&project).output().unwrap().status.success());
+            if let Some(edit) = edit {
+                std::fs::write(&main, edit).unwrap();
+            }
+            open_git_panel(state, &project);
+            drive_until("the conflicted row", &|| listed(state).is_some() && button(&window, &theirs).is_some());
+            drive_until("the editor", &|| shown() == disk());
+        };
+        let ask = || {
+            button(&window, &theirs).unwrap().emit_clicked();
+            assert!(state.borrow().model.git_busy);
+            drive_until("the question", &|| !dialogs().is_empty());
+            assert!(!state.borrow().model.git_busy, "the pane stays usable");
+            dialogs().remove(0)
+        };
+        let kept_folder = crate::buffer_recovery::recovery_base().with_file_name("Replaced");
+
+        conflict(None);
+        button(&window, &theirs).unwrap().emit_clicked();
+        drive_until("theirs in one click", &|| {
+            assert!(dialogs().is_empty(), "an untouched conflict is not asked about");
+            !state.borrow().model.git_busy
+        });
+        assert_eq!((disk(), status()), (text("theirs"), "M  main.tex\n".into()));
+        assert!(!kept_folder.exists());
+
+        let hand = text("merged by hand");
+        conflict(Some(&hand));
+        let dialog = ask();
+        assert_eq!(dialog.text().as_deref(), Some(tr1(lang, "git.resolve_confirm", "main.tex").as_str()));
+        assert!(button(dialog.upcast_ref(), &theirs).unwrap().has_css_class("destructive-action"));
+        assert!(button(dialog.upcast_ref(), &ours).is_none());
+        dialog.response(gtk4::ResponseType::Cancel);
+        drive_until("Cancel", &idle);
+        ask().close();
+        drive_until("the closed question", &idle);
+        assert_eq!((disk(), shown(), status()), (hand.clone(), hand.clone(), "UU main.tex\n".into()));
+        assert!(!kept_folder.exists());
+
+        // The file changes while the question is up.
+        let dialog = ask();
+        let newer = text("merged by hand twice");
+        std::fs::write(&main, &newer).unwrap();
+        dialog.response(gtk4::ResponseType::Accept);
+        drive_until("the refusal", &|| idle() && state.borrow().model.git_error.is_some());
+        assert_eq!((disk(), status()), (newer.clone(), "UU main.tex\n".into()));
+
+        // No copy, no change.
+        std::fs::write(&kept_folder, "").unwrap();
+        conflict(Some(&newer));
+        ask().response(gtk4::ResponseType::Accept);
+        drive_until("the failed copy", &|| idle() && state.borrow().model.git_error.is_some());
+        assert!(state.borrow().model.git_error.as_ref().unwrap().starts_with(tr1(lang, "git.resolve_copy_failed", "").as_str()));
+        assert_eq!((disk(), status()), (newer.clone(), "UU main.tex\n".into()));
+        std::fs::remove_file(&kept_folder).unwrap();
+
+        let copies = || -> Vec<PathBuf> {
+            let Ok(folders) = std::fs::read_dir(&kept_folder) else { return Vec::new() };
+            folders.map(|folder| folder.unwrap().path().join("main.tex")).collect()
+        };
+        LAST_TOAST.take();
+        ask().response(gtk4::ResponseType::Accept);
+        drive_until("theirs", &|| idle() && disk() == text("theirs"));
+        assert_eq!(state.borrow().model.git_error, None);
+        assert_eq!((shown(), status()), (text("theirs"), "M  main.tex\n".into()));
+        let copy = copies().remove(0);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), newer);
+        assert_eq!(LAST_TOAST.take(), tr1(lang, "git.resolve_copy_kept", &copy.display().to_string()));
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept_folder).unwrap().permissions()) & 0o777, 0o700);
+        let left = document_session_core::Orphans::find(&crate::buffer_recovery::recovery_base(), None);
+        assert!(left.buffers.is_empty(), "the copy is not a crash draft");
+
+        // The other side deleted the file; a second copy gets its own place.
+        git(&project, &["reset", "-q", "--hard"]);
+        git(&project, &["switch", "-q", "-c", "deletes"]);
+        git(&project, &["rm", "-q", "main.tex"]);
+        git(&project, &["commit", "-qm", "deletes"]);
+        git(&project, &["switch", "-q", "main"]);
+        std::fs::write(&main, text("later")).unwrap();
+        git(&project, &["commit", "-qam", "later"]);
+        assert!(!std::process::Command::new("git").args(["merge", "deletes"]).current_dir(&project).output().unwrap().status.success());
+        std::fs::write(&main, "rescued\n").unwrap();
+        open_git_panel(state, &project);
+        drive_until("the conflicted row", &|| listed(state).is_some() && button(&window, &theirs).is_some());
+        ask().response(gtk4::ResponseType::Accept);
+        drive_until("the deletion", &|| idle() && !main.exists());
+        assert_eq!(copies().len(), 2);
+        assert!(copies().iter().any(|copy| std::fs::read_to_string(copy).unwrap() == "rescued\n"));
+
+        // Another project opens while the question is up.
+        conflict(Some(&hand));
+        let dialog = ask();
+        open_git_panel(state, &root.join("stashes"));
+        drive_until("the other project", &|| state.borrow().model.git_status.as_ref().is_some_and(|s| s.root.ends_with("stashes")));
+        dialog.response(gtk4::ResponseType::Accept);
+        drive_until("the late answer", &idle);
+        assert_eq!((disk(), status()), (hand, "UU main.tex\n".into()));
+        assert_eq!(state.borrow().model.git_error, None);
     }
 }
 

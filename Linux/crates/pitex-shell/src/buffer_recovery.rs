@@ -6,7 +6,8 @@ use crate::app_ui::{with_app_state_mut, AppState, STATE, UI};
 use crate::l10n::{tr, trn};
 use crate::model::WorkspacePhase;
 use document_session_core::{
-    DocumentMutation, DocumentSnapshot, Orphans, RecoveredBuffer, RecoveryStore,
+    create_private_dir, AtomicDocumentStore, DocumentMutation, DocumentSnapshot, Orphans, RecoveredBuffer,
+    RecoveryStore,
 };
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -24,6 +25,27 @@ pub fn recovery_base() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join(crate::identity::current().xdg_dir_name)
         .join("Recovery")
+}
+
+/// Keeps `bytes`, which Accept Ours/Theirs is about to replace in the file
+/// `name`, in a folder of its own beside the recovery folder: no launch
+/// offers it as a draft. Returns the copy's path.
+pub(crate) fn keep_replaced(name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let base = recovery_base().with_file_name("Replaced");
+    create_private_dir(&base)?;
+    let now = glib::DateTime::now_local().and_then(|now| now.format("%Y-%m-%d %H.%M.%S")).map_err(std::io::Error::other)?;
+    let mut folder = base.join(now.as_str());
+    let mut count = 1;
+    while let Err(error) = std::fs::create_dir(&folder) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+        count += 1;
+        folder = base.join(format!("{now} ({count})"));
+    }
+    let copy = folder.join(name);
+    AtomicDocumentStore::replace_bytes(bytes, &copy).map_err(std::io::Error::other)?;
+    Ok(copy)
 }
 
 const RECORD_INTERVAL: Duration = Duration::from_secs(5);

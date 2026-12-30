@@ -611,6 +611,15 @@ pub enum WorkspaceMessage {
         error: Option<String>,
         clear_commit: bool,
     },
+    /// Accept Ours/Theirs would replace text the user wrote: ask first.
+    GitResolveConfirm {
+        context: crate::git::GitWorkspaceContext,
+        change: git_core::GitChange,
+        ours: bool,
+        snapshot: crate::git::GitRowSnapshot,
+    },
+    /// Where a confirmed Accept Ours/Theirs kept the text it replaced.
+    GitReplacedKept(PathBuf),
     /// `suggestCommitMessage()` — the one-shot `pi --print` run returned a
     /// drafted message (Ok) or an error string for the panel's error line.
     GitSuggestFinished {
@@ -958,6 +967,8 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::AgentFilesScanned { .. } => write!(f, "AgentFilesScanned"),
             Self::GitRefreshed { .. } => write!(f, "GitRefreshed"),
             Self::GitOpFinished { .. } => write!(f, "GitOpFinished"),
+            Self::GitResolveConfirm { .. } => write!(f, "GitResolveConfirm"),
+            Self::GitReplacedKept(path) => write!(f, "GitReplacedKept({path:?})"),
             Self::GitSuggestFinished { .. } => write!(f, "GitSuggestFinished"),
             Self::GitLatexdiffFinished { .. } => write!(f, "GitLatexdiffFinished"),
             Self::GitDiffLoaded { .. } => write!(f, "GitDiffLoaded"),
