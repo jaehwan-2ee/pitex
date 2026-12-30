@@ -963,6 +963,7 @@
 "submission.recorder_absent" = "빌드가 남긴 파일 목록(.fls)이 없어 묶음에는 소스에 적힌 파일만 들어 있습니다. 빌드가 읽는 파일을 모두 넣으려면 프로젝트를 빌드한 다음 다시 내보내세요.";
 "submission.comments_kept" = "묶음의 .tex 파일에 남은 주석: %@개. 지우면 논문이 달라질 수 있어 그대로 두었습니다. 제출하기 전에 내용을 확인하세요.";
 "submission.text_after_end" = "\\end{document} 뒤의 글은 묶음에 넣지 않았습니다.";
+"submission.text_after_end_kept" = "묶음의 메인 .tex 파일에 \\end{document} 뒤의 글이 남아 있습니다. 논문이 거기에서 끝나는지 확실하지 않아 그대로 두었습니다. 제출하기 전에 내용을 확인하세요.";
 "submission.hidden_blocks" = "\\iffalse와 \\fi 사이의 글을 묶음에서 뺀 곳: %@군데";
 "submission.unsaved_title" = "내보내기 전에 변경 사항을 저장할까요?";
 "submission.unsaved_detail" = "저장되지 않은 편집 내용이 있는 열린 문서가 있습니다. 최신 변경 사항이 제출 번들에 포함되도록 저장하세요.";

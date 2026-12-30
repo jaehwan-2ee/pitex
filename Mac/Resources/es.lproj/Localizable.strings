@@ -962,6 +962,7 @@
 "submission.recorder_absent" = "No se encontró la lista de archivos de una compilación (.fls), así que el paquete solo incluye los archivos que nombran las fuentes. Compila el proyecto y vuelve a exportar para incluir todos los archivos que lee la compilación.";
 "submission.comments_kept" = "Comentarios que siguen en los archivos .tex del paquete: %@. Quitarlos podría cambiar el artículo, así que revísalos antes de enviarlo.";
 "submission.text_after_end" = "El texto posterior a \\end{document} no se incluyó en el paquete.";
+"submission.text_after_end_kept" = "El archivo .tex principal del paquete aún contiene texto después de \\end{document}, porque no es seguro que el artículo termine ahí. Revísalo antes de enviarlo.";
 "submission.hidden_blocks" = "Bloques entre \\iffalse y \\fi cuyo texto no se incluyó en el paquete: %@";
 "submission.unsaved_title" = "¿Guardar cambios antes de exportar?";
 "submission.unsaved_detail" = "Algunos documentos abiertos tienen cambios sin guardar. Guárdalos para que el paquete de envío incluya tus últimos cambios.";

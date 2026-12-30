@@ -962,6 +962,7 @@
 "submission.recorder_absent" = "Không tìm thấy danh sách tệp của bản biên dịch (.fls), nên gói chỉ chứa các tệp được nêu trong mã nguồn. Hãy biên dịch dự án rồi xuất lại để có mọi tệp mà bản biên dịch đọc.";
 "submission.comments_kept" = "Số chú thích còn lại trong các tệp .tex của gói: %@. Xóa chúng có thể làm thay đổi bài báo, vì vậy hãy xem lại trước khi nộp.";
 "submission.text_after_end" = "Phần văn bản sau \\end{document} không được đưa vào gói.";
+"submission.text_after_end_kept" = "Tệp .tex chính của gói vẫn còn văn bản sau \\end{document}, vì không chắc bài báo kết thúc ở đó. Hãy xem lại trước khi nộp.";
 "submission.hidden_blocks" = "Số khối giữa \\iffalse và \\fi có văn bản không được đưa vào gói: %@";
 "submission.unsaved_title" = "Lưu thay đổi trước khi xuất?";
 "submission.unsaved_detail" = "Một số tài liệu đang mở có chỉnh sửa chưa lưu. Hãy lưu chúng để gói nộp bài bao gồm các thay đổi mới nhất.";

@@ -962,6 +962,7 @@
 "submission.recorder_absent" = "未找到构建生成的文件列表（.fls），因此包中只有源文件里写明的文件。要包含构建读取的所有文件，请构建项目，然后重新导出。";
 "submission.comments_kept" = "包内 .tex 文件中仍保留的注释：%@ 条。删除它们可能会改变论文，因此予以保留。提交前请检查其内容。";
 "submission.text_after_end" = "\\end{document} 之后的文字未放入包中。";
+"submission.text_after_end_kept" = "包内的主 .tex 文件在 \\end{document} 之后仍有文字。由于无法确定论文是否在该处结束，因此予以保留。提交前请检查其内容。";
 "submission.hidden_blocks" = "\\iffalse 与 \\fi 之间的文字未放入包中的位置：%@ 处";
 "submission.unsaved_title" = "导出前保存更改？";
 "submission.unsaved_detail" = "部分打开的文档有未保存的编辑。保存后，投稿打包将包含您的最新更改。";

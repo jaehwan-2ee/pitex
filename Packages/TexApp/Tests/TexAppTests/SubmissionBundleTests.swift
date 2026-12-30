@@ -2361,6 +2361,43 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(try bundle([("main.tex", percent + "Behind\n")]).texts["main.tex"], percent)
     }
 
+    /// R20D-04: where the end of the paper is in doubt the text behind it ships, and the report says so.
+    func testTextThatStaysBehindTheEndIsReported() throws {
+        let head = "\\documentclass{article}\n\\begin{document}\nText.\n"
+        let end = "\\end{document}\n"
+        for (source, kept) in [
+            // TeX accepts a group that the body leaves open.
+            (head + "{\\bf open\n" + end + "Old draft\n", true),
+            (head + "{\\bf open\n" + end + "Old draft\n%" + end, true),
+            (head + "{\\bf open\n" + end + "% Local Variables:\n\n", false),
+            (head + "{\\bf open\n" + end, false),
+            (head + end + "Cut\n", false),
+            // An earlier `\end{document}` that does not end the paper.
+            (head + "\\ifdraft\n" + end + "\\fi\nMore.\n" + end, false),
+            (head + "{\\bf open\n" + end + "\\begin{verbatim}\n" + end + "\\end{verbatim}\nOld\n", true),
+            ("A file without an end\n", false),
+        ] {
+            for flattened in [nil, source.replacingOccurrences(of: "Cut\n", with: "")] {
+                let root = try project([("main.tex", source)])
+                let main = root.appendingPathComponent("main.tex")
+                var changes = SubmissionBundle.TextChanges()
+                let list = try SubmissionBundle.bundleEntries(
+                    root: root, main: main, files: [main], flattened: flattened, bbl: nil, changed: { changes = $0 }
+                )
+                XCTAssertEqual(changes.keptAfterEnd, kept, source)
+                XCTAssertEqual(changes.cutAfterEnd, source.hasSuffix("Cut\n"), source)
+                XCTAssertEqual(entries(list)["main.tex"]?.contains("Old"), kept, source)
+            }
+        }
+        // Bytes that are not UTF-8 ship as they are.
+        let root = try project([("main.tex", "")])
+        let main = root.appendingPathComponent("main.tex")
+        try Data((head + end).utf8 + [0xE9, 0x0A]).write(to: main)
+        var changes = SubmissionBundle.TextChanges()
+        _ = try SubmissionBundle.bundleEntries(root: root, main: main, files: [main], flattened: nil, bbl: nil, changed: { changes = $0 })
+        XCTAssertTrue(changes.keptAfterEnd)
+    }
+
     /// R20D-04: `\iffalse … \fi` ships without its text, so TeX reads what it read before,
     /// and stays as written where its end is in doubt.
     func testNoTextThatIffalseHidesShips() throws {

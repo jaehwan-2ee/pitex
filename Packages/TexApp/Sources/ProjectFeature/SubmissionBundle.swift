@@ -29,6 +29,8 @@ public enum SubmissionBundle {
     public struct TextChanges: Equatable, Sendable {
         /// Text behind the `\end{document}` that ends the paper stayed out.
         public var cutAfterEnd = false
+        /// Text behind the last `\end{document}` ships: the scan is not sure that the paper ends there.
+        public var keptAfterEnd = false
         /// The `\iffalse … \fi` blocks whose text stayed out.
         public var emptiedBlocks = 0
         /// Comments that ship, because taking them out could change the paper.
@@ -859,6 +861,17 @@ public enum SubmissionBundle {
         let lineEnd = TeXSourceScan.contentEnd(bytes, from: unread.lowerBound)
         let lineBreak = lineEnd..<lineEnd + TeXSourceScan.lineBreakLength(bytes, at: lineEnd)
         return String(decoding: bytes[..<unread.lowerBound] + bytes[lineBreak], as: UTF8.self)
+    }
+
+    private static let documentEndRegex = try? NSRegularExpression(pattern: #"\\end\s*\{document\}"#)
+
+    /// Whether the main file `text`, as it ships, holds more than comments behind its last `\end{document}`.
+    private static func holdsTextAfterEnd(_ text: String, verbatimEnvironments: Set<String>) -> Bool {
+        let code = blankingLiteralsAndVerbatim(
+            stripComments(text, verbatimEnvironments: verbatimEnvironments), verbatimEnvironments: verbatimEnvironments
+        ) as NSString
+        guard let end = documentEndRegex?.matches(in: code as String, range: NSRange(location: 0, length: code.length)).last else { return false }
+        return code.substring(from: NSMaxRange(end.range)).contains { !$0.isWhitespace && $0 != "%" }
     }
 
     /// `text` with nothing between an `\iffalse` and its `\fi` or `\else`. Both words
@@ -3961,6 +3974,9 @@ public enum SubmissionBundle {
             map[rel] = .directory
         }
 
+        if let rel = relativePath(for: mainStd), case let .data(data)? = map[rel] {
+            changes.keptAfterEnd = holdsTextAfterEnd(String(decoding: data, as: UTF8.self), verbatimEnvironments: environments)
+        }
         changed?(changes)
         return map.keys.sorted().map { ($0, map[$0]!) }
     }

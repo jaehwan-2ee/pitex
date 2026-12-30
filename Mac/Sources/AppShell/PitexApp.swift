@@ -6612,6 +6612,7 @@ final class WorkspaceModel: ObservableObject {
                 if report.text.keptComments > 0 {
                     notes.append(String(format: String(localized: "submission.comments_kept"), String(report.text.keptComments)))
                 }
+                if report.text.keptAfterEnd { notes.append(String(localized: "submission.text_after_end_kept")) }
                 alert.alertStyle = notes.isEmpty ? .informational : .warning
                 // R20D-04: what the paper does not print stayed out.
                 if report.text.cutAfterEnd { notes.append(String(localized: "submission.text_after_end")) }
