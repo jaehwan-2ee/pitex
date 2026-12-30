@@ -1224,7 +1224,9 @@ public enum TeXReferenceUpdater {
                 // `\mathbf{a}` is no `a.png`.
                 guard hasExtension || parts.count > 1 || readsFile else { return false }
                 var isFound = false
-                for bases in readers {
+                for (index, bases) in readers.enumerated() {
+                    // The folders around a text whose papers are not known: only for what no paper finds.
+                    if !isEdited, isFound, index == readers.count - 1 { break }
                     guard let read = fileNamed(name.text, in: bases.map(\.before), before: 0) else { continue }
                     isFound = true
                     let after = fileNamed(name.text, in: bases.map(\.after), before: moves.count)
@@ -1250,6 +1252,15 @@ public enum TeXReferenceUpdater {
                 lines.append(name.line)
             }
             return lines
+        }
+
+        /// The folders that the `\graphicspath` lists of the paper at `root` name.
+        func listedFolders(_ root: String?, mainDirs: [String]) -> [Base] {
+            (lists[root] ?? []).joined().compactMap { entry in
+                guard let before = resolve(entry, relativeTo: mainDirs[0]),
+                      let after = resolve(rewriteDirectory(entry, baseDirs: mainDirs) ?? entry, relativeTo: mainDirs[moves.count]) else { return nil }
+                return (before, after)
+            }
         }
 
         var stillNaming: [(file: String, lines: [Int])] = []
@@ -1438,13 +1449,8 @@ public enum TeXReferenceUpdater {
             var searched: [[Base]] = []
             if scans[filePath]?.names.isEmpty == false {
                 for reader in readers {
-                    var bases: [Base] = (reader.importFolders + [reader.mainDirs]).map { (before: $0[0], after: $0[moves.count]) }
-                    for entry in (lists[reader.root] ?? []).joined() {
-                        guard let before = resolve(entry, relativeTo: reader.mainDirs[0]) else { continue }
-                        let written = rewriteDirectory(entry, baseDirs: reader.mainDirs) ?? entry
-                        if let after = resolve(written, relativeTo: reader.mainDirs[moves.count]) { bases.append((before, after)) }
-                    }
-                    searched.append(bases)
+                    let bases: [Base] = (reader.importFolders + [reader.mainDirs]).map { (before: $0[0], after: $0[moves.count]) }
+                    searched.append(bases + listedFolders(reader.root, mainDirs: reader.mainDirs))
                 }
             }
             let named = linesStillNaming(filePath, edits: edits, readers: searched, isEdited: true)
@@ -1469,17 +1475,20 @@ public enum TeXReferenceUpdater {
                 unresolved.insert(moves.reduce(unread.source) { moved($0, by: $1, folding: caseInsensitive) ?? $0 })
             }
         }
+        // Any paper may read these: each looks in its own folder and its `\graphicspath`.
+        let papers = Set(lists.keys).union([buildSourcePath]).map { root -> [Base] in
+            let mainDirs = baseDirsThroughMoves(rootFile: root, rootDir: buildRootDirectory)
+            return [(mainDirs[0], mainDirs[moves.count])] + listedFolders(root, mainDirs: mainDirs)
+        }
         for filePath in otherTexts.keys.sorted() where files[filePath] == nil && !isDisplaced(filePath, by: moves, caseInsensitive: caseInsensitive) {
-            // Its paper is not known: the file's own folder and those above it, then the build root.
+            // What no paper finds there may come from `\import`: the file's own folder and those above it.
             let now = moves.reduce(filePath) { moved($0, by: $1, folding: false) ?? $0 }
             var bases: [Base] = [(WorkspacePathRules.parentDirectory(of: filePath), WorkspacePathRules.parentDirectory(of: now))]
             while let folder = bases.last?.before, !folder.isEmpty {
                 let above = WorkspacePathRules.parentDirectory(of: folder)
                 bases.append((above, afterMoves(above)))
             }
-            let mainDirs = baseDirsThroughMoves(rootFile: buildSourcePath, rootDir: buildRootDirectory)
-            bases.append((mainDirs[0], mainDirs[moves.count]))
-            let named = linesStillNaming(filePath, readers: [bases], isEdited: false)
+            let named = linesStillNaming(filePath, readers: papers + [bases], isEdited: false)
             if !named.isEmpty { stillNaming.append((now, named)) }
         }
         return (updates, unwritable, ambiguous, unresolved.sorted(), outsideIncludes, stillNaming)

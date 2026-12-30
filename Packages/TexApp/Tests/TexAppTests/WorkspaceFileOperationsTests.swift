@@ -1793,6 +1793,13 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(stillNaming("\\input{img/a.pdf_tex}", [("img/a.pdf", "img/b.pdf", false)], existing: ["img/a.pdf"],
                                    other: ["img/a.pdf_tex": "%% a.pdf\n\\put(0,0){\\includegraphics[page=1]{a.pdf}}\n"]), ["img/a.pdf_tex:2"])
         XCTAssertEqual(stillNaming("", rename, other: ["own.clo": "\\def\\logo{\\includegraphics{img/a}}\n"]), ["own.clo:1"])
+        // The paper finds the figure through `\graphicspath`, not beside the .pdf_tex that moves with it.
+        let both = [("img/p.pdf", "figs/p.pdf", false), ("img/p.pdf_tex", "figs/p.pdf_tex", false)]
+        let drawing = ["img/p.pdf_tex": "{\\includegraphics[page=1]{p.pdf}}\n"]
+        XCTAssertEqual(stillNaming("\\input{img/p.pdf_tex}", preamble: "\\graphicspath{{img/}}", both, existing: ["img/p.pdf"], other: drawing), ["figs/p.pdf_tex:1"])
+        XCTAssertEqual(stillNaming("\\input{img/p.pdf_tex}", preamble: "\\graphicspath{{img/}{figs/}}", both, existing: ["img/p.pdf"], other: drawing), [])
+        XCTAssertEqual(stillNaming("\\input{img/p.pdf_tex}", preamble: "\\graphicspath{{img/}}", [("img", "figs", true)], existing: ["img/p.pdf"], other: drawing), [])
+        XCTAssertEqual(stillNaming("\\import{img/}{p.pdf_tex}", both, existing: ["img/p.pdf"], other: drawing), [])
         // Several files at once, each by its own name.
         XCTAssertEqual(stillNaming("\\plotone{img/a}\n\\plotone{img/b}\n\\plotone{img/c}",
                                    [("img/a.png", "x.png", false), ("img/b.png", "img/y.png", false)], existing: ["img/a.png", "img/b.png", "img/c.png"]),
