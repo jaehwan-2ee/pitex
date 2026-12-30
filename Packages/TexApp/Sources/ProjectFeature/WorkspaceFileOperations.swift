@@ -1389,6 +1389,7 @@ public enum TeXReferenceUpdater {
         func spelled(_ path: String) -> String { spellings[path.lowercased()] ?? path }
         var standaloneRoots: Set<String> = []
         var documentFiles: Set<String> = []
+        var packages: Set<String> = []
         var explicitRoot: [String: String] = [:]
         var strippedByFile: [String: String] = [:]
         for (path, text) in files {
@@ -1403,6 +1404,13 @@ public enum TeXReferenceUpdater {
             let stripped = graphics[path]?.source ?? blankingNonCode(text)
             strippedByFile[path] = stripped
             let cls = firstDocumentClass(in: stripped)
+            // A class or package is never a document, whatever its message texts say. `\NeedsTeXFormat` alone does
+            // not make one: a paper may start with it. A class a paper writes with `filecontents` is blank here.
+            if ["cls", "sty"].contains((path as NSString).pathExtension.lowercased())
+                || (cls == nil && ["Class", "Package", "ExplClass", "ExplPackage"].contains { stripped.contains("\\Provides\($0)") }) {
+                packages.insert(path)
+                continue
+            }
             if let cls, cls != "subfiles" {
                 standaloneRoots.insert(path)
             }
@@ -1542,7 +1550,11 @@ public enum TeXReferenceUpdater {
             } else if !defaultBuildRoot.isEmpty,
                       path != defaultBuildRoot,
                       !path.hasPrefix(defaultBuildRoot + "/") {
-                result[path] = [Paper(root: path, inherited: [])]
+                // Another paper's class reads its files from that paper's folder.
+                let folder = WorkspacePathRules.parentDirectory(of: path)
+                let beside = packages.contains(path)
+                    ? standaloneRoots.union(documentFiles).sorted().filter { WorkspacePathRules.parentDirectory(of: $0) == folder } : []
+                result[path] = beside.isEmpty ? [Paper(root: path, inherited: [])] : beside.map { Paper(root: $0, inherited: nil) }
             } else {
                 result[path] = [Paper(root: buildSourcePath, inherited: nil)]
             }

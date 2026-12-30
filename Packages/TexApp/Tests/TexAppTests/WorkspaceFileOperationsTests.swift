@@ -1707,6 +1707,37 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertTrue(p38.unwritableNotice?.contains("latin1.tex") == true)
     }
 
+    /// R20D-13: TeX reads what a class names from the paper's folder, wherever the class is.
+    func testReferenceUpdaterNeverTakesAClassForAPaper() {
+        func edits(_ files: [String: String], _ from: String, _ to: String, main: String = "main.tex") -> [String: [String]] {
+            let plan = TeXReferencePlan(
+                files: files, moves: [(from, to, false)], existingPaths: Set(files.keys).union(["logo.png", "b/logo.png"]),
+                buildRootDirectory: WorkspacePathRules.parentDirectory(of: main), buildSourcePath: main
+            )
+            return Dictionary(uniqueKeysWithValues: plan.updates.map { ($0.fileRelativePath, $0.edits.map(\.newTarget)) })
+        }
+        let paper = "\\documentclass{local}\n\\begin{document}\nText.\n\\end{document}\n"
+        let logo = "\\RequirePackage{graphicx}\\AtBeginDocument{\\includegraphics{logo}}\n"
+        for text in ["\\ProvidesClass{local}\\def\\x{Put \\begin{document} after the title}\n",
+                     "\\NeedsTeXFormat{LaTeX2e}\\def\\x{Write \\documentclass{name} and \\begin{document}}\n"] {
+            XCTAssertEqual(edits(["main.tex": paper, "local.cls": text + logo], "local.cls", "sty/local.cls"), ["main.tex": ["sty/local"]], text)
+            // Its figure is found from the paper, so moving the figure still updates the class.
+            XCTAssertEqual(edits(["main.tex": paper, "local.cls": text + logo], "logo.png", "img/logo.png"), ["local.cls": ["img/logo"]], text)
+            // The class of a paper that is not the build target.
+            XCTAssertEqual(edits(["a/main.tex": "", "b/main.tex": paper, "b/local.cls": text + logo], "b/local.cls", "b/sty/local.cls", main: "a/main.tex"), ["b/main.tex": ["sty/local"]], text)
+        }
+        XCTAssertEqual(edits(["main.tex": "\\input{style}" + paper, "style.tex": "\\ProvidesPackage{style}\\def\\x{\\begin{document}}\n" + logo],
+                             "style.tex", "sty/style.tex"), ["main.tex": ["sty/style"]])
+
+        // These are papers of their own: their figures are looked for from their own folder.
+        for text in ["\\NeedsTeXFormat{LaTeX2e}\n\\documentclass{article}\n\\begin{document}\n",
+                     "\\NeedsTeXFormat{LaTeX2e}\n\\input{preamble}\n\\begin{document}\n",
+                     "\\begin{filecontents}{own.cls}\n\\ProvidesClass{own}\n\\end{filecontents}\n\\input{preamble}\n\\begin{document}\n"] {
+            XCTAssertEqual(edits(["main.tex": paper, "talk.tex": text + "\\includegraphics{logo}\n\\end{document}\n"], "talk.tex", "talks/talk.tex"),
+                           ["talk.tex": ["../logo"]], text)
+        }
+    }
+
     private var repositoryRoot: URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }
