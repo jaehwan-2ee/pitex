@@ -91,6 +91,7 @@ final class SubmissionBundleTests: XCTestCase {
         switch content {
         case let .data(data): data
         case let .file(url): (try? Data(contentsOf: url)) ?? Data()
+        case .directory: Data()
         }
     }
 
@@ -2316,7 +2317,7 @@ final class SubmissionBundleTests: XCTestCase {
 
     // MARK: - Round-20 fixes
 
-    /// The bundle of the `files` as `name: text`, and what `changed` told.
+    /// The bundle of the `files` as `name: text`, folders as `name/`, and what `changed` told.
     private func bundle(_ files: [(String, String)], listings: [String] = [], in given: URL? = nil) throws -> (texts: [String: String], changes: SubmissionBundle.TextChanges) {
         let root = try given ?? project(files)
         var changes = SubmissionBundle.TextChanges()
@@ -2325,7 +2326,8 @@ final class SubmissionBundleTests: XCTestCase {
             flattened: nil, bbl: nil, listings: listings.map { root.appendingPathComponent($0) }, changed: { changes = $0 }
         )
         return (Dictionary(uniqueKeysWithValues: list.map {
-            ($0.path, String(decoding: bytes($0.content), as: UTF8.self))
+            if case .directory = $0.content { return ($0.path + "/", "") }
+            return ($0.path, String(decoding: bytes($0.content), as: UTF8.self))
         }), changes)
     }
 
@@ -2439,5 +2441,62 @@ final class SubmissionBundleTests: XCTestCase {
         // Behind the end of the paper nothing changes a meaning.
         XCTAssertEqual(try bundle([("main.tex", "\\begin{document}\nA % note\n\\end{document}\n" + change)]).texts["main.tex"],
                        "\\begin{document}\nA %\n\\end{document}\n")
+    }
+
+    /// R20D-17: `dir/../file` opens only where `dir` is, so the bundle holds it, empty.
+    func testFoldersANamePassesThroughShipEmpty() throws {
+        let files = [("main.tex", ""), ("runs/shared.dat", "Data\n"), ("other.dat", "Data\n")]
+        func folders(_ main: String, recorder: String? = nil) throws -> [String] {
+            let root = try project(files + [("main.tex", main), ("runs/a/unused.txt", "x"), ("my runs/b/unused.txt", "x"), ("empty/c.txt", "x")])
+            try recorder?.write(to: root.appendingPathComponent("main.fls"), atomically: true, encoding: .utf8)
+            return try bundle(files, in: root).texts.keys.filter { $0.hasSuffix("/") }.sorted()
+        }
+        XCTAssertEqual(try folders("\\input{runs/a/../shared.dat}\n"), ["runs/a/"])
+        XCTAssertEqual(try folders("\\input runs/a/../shared.dat\n"), ["runs/a/"])
+        XCTAssertEqual(try folders("\\input{\"./my runs//b/../../other.dat\"}\n"), ["my runs/b/"])
+        XCTAssertEqual(try folders("\\graphicspath{{empty/../runs/a/../}}\n"), ["empty/", "runs/a/"])
+        // The name a macro makes is in the recorder.
+        let macro = "\\def\\r{runs/a}\\input{\\r/../shared.dat}\n"
+        XCTAssertEqual(try folders(macro), [])
+        XCTAssertEqual(try folders(macro, recorder: "PWD /x\nINPUT ./runs/a/../shared.dat\nINPUT empty/../gone.dat\nOUTPUT empty/../other.dat\n"), ["runs/a/"])
+        for none in [
+            "\\input{runs/shared.dat}\n",                 // no `..`
+            "\\input{runs/../other.dat}\n",               // the folder is there through `runs/shared.dat`
+            "\\input{runs/gone/../shared.dat}\n",         // nor does it exist here
+            "\\input{/runs/a/../shared.dat}\n", "\\input{../outside/../x.dat}\n",
+            "% \\input{runs/a/../shared.dat}\n", "\\verb|runs/a/../shared.dat|\n",
+        ] {
+            XCTAssertEqual(try folders(none), [], none)
+        }
+        XCTAssertEqual(try folders("\\input{runs/a/../../../x/../y.dat}\n"), ["runs/a/"], "nothing outside the bundle")
+
+        // A folder in another spelling than a file's would refuse the export of a paper that works here.
+        let root = try project(files + [("main.tex", "\\input{Runs/a/../shared.dat}\n"), ("runs/a/unused.txt", "x")])
+        let upper = root.appendingPathComponent("Runs/a")
+        // On case-sensitive file systems (Linux) the paper needs that folder.
+        if !FileManager.default.fileExists(atPath: upper.path) {
+            try FileManager.default.createDirectory(at: upper, withIntermediateDirectories: true)
+        }
+        XCTAssertEqual(try bundle(files, in: root).texts.keys.sorted(), ["main.tex", "other.dat", "runs/shared.dat"])
+    }
+
+    /// R20D-17: the archive holds the empty folder, and the report counts files.
+    func testTheArchiveHoldsAnEmptyFolder() throws {
+        #if os(macOS)
+        let root = try project([("main.tex", "\\begin{document}\n\\input{runs/a/../shared.dat}\n\\end{document}\nBehind\n"),
+                                ("runs/shared.dat", "Data\n"), ("runs/a/unused.txt", "x")])
+        let out = try project([("keep", "")])
+        let zip = out.appendingPathComponent("b.zip"), unzipped = out.appendingPathComponent("unzipped")
+        let report = try SubmissionBundle.export(
+            root: root, main: root.appendingPathComponent("main.tex"), files: ["main.tex", "runs/shared.dat"].map { root.appendingPathComponent($0) },
+            missingFigures: [], destination: zip, path: "/nonexistent"
+        )
+        XCTAssertEqual(report.files, 2)
+        XCTAssertTrue(report.text.cutAfterEnd)
+        let ditto = try Process.run(URL(fileURLWithPath: "/usr/bin/ditto"), arguments: ["-x", "-k", zip.path, unzipped.path])
+        ditto.waitUntilExit()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: unzipped.appendingPathComponent("runs/a").path), [])
+        XCTAssertEqual(try String(contentsOf: unzipped.appendingPathComponent("runs/a/../shared.dat"), encoding: .utf8), "Data\n")
+        #endif
     }
 }

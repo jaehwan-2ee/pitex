@@ -3727,10 +3727,46 @@ public enum SubmissionBundle {
     }
 
     /// What an archive path holds: transformed text, or a source file the
-    /// stage copies straight from disk so figures never sit in memory.
+    /// stage copies straight from disk so figures never sit in memory, or
+    /// nothing: a folder that names only pass through (`passedFolders`).
     public enum BundleContent {
         case data(Data)
         case file(URL)
+        case directory
+    }
+
+    /// The folders that `name` enters and leaves again by `..`, relative to
+    /// where it starts: `runs/a` for `runs/a/../data.dat`. The system opens
+    /// such a file only when that folder exists (R20D-17).
+    private static func passedFolders(_ name: String) -> [String] {
+        guard !name.hasPrefix("/") else { return [] }
+        var folders: [String] = []
+        var at: [Substring] = []
+        for part in name.split(separator: "/") where part != "." {
+            if part == "..", let last = at.last, last != ".." {
+                folders.append(at.joined(separator: "/"))
+                at.removeLast()
+            } else {
+                at.append(part)
+            }
+        }
+        return folders
+    }
+
+    /// The names with a `/../` that `source` writes out, whatever command reads
+    /// them. A name may hold blanks in braces, and follows one in `\input a/../b`.
+    private static func namesWithParent(in source: String, verbatimEnvironments: Set<String>) -> [String] {
+        guard source.contains("/../") else { return [] }
+        let code = blankingLiteralsAndVerbatim(
+            stripComments(source, verbatimEnvironments: verbatimEnvironments), verbatimEnvironments: verbatimEnvironments
+        )
+        let marks = Set("{}[]\"\\%#,=\r\n".utf8)
+        return code.utf8.split(whereSeparator: marks.contains).flatMap { part -> [String] in
+            let name = String(decoding: part, as: UTF8.self).trimmingCharacters(in: .whitespaces)
+            guard name.contains("/../"), let slash = name.firstIndex(of: "/") else { return [] }
+            let blank = name[..<slash].lastIndex(where: \.isWhitespace)
+            return [name] + (blank.map { [String(name[name.index(after: $0)...])] } ?? [])
+        }
     }
 
     /// Assembles relative archive paths and contents for the bundle.
@@ -3745,7 +3781,8 @@ public enum SubmissionBundle {
     /// as written, whatever its suffix, and so does every source when a `%`
     /// may be printed text (`mayPrintPercent`, which asks the `kpsewhich` on
     /// `path`), but for `main` up to where that begins. Text the build never
-    /// reads stays out as comments do, which `changed` tells. Throws
+    /// reads stays out as comments do, which `changed` tells. A folder that
+    /// names only pass through (`dir/../file`) is an entry of its own. Throws
     /// `UnreadableInputError` when `main`, a file or `bbl`
     /// cannot be read, so no bundle lacks one.
     public static func bundleEntries(
@@ -3862,6 +3899,43 @@ public enum SubmissionBundle {
             }
         }
 
+        // The names as written: in the texts that ship, and, for those a macro makes, in the last build's
+        // recorders when the file ships under its own name.
+        // shortcut: a name another folder is searched for (`\graphicspath`, `\import`) needs a recorder.
+        var passing: [String] = []
+        for (rel, content) in map {
+            switch content {
+            case let .data(data) where rel.lowercased().hasSuffix(".tex"):
+                passing += namesWithParent(in: String(decoding: data, as: UTF8.self), verbatimEnvironments: environments)
+            case let .file(url) where recorderSourceExtensions.contains(url.pathExtension.lowercased()) && !printed.contains(url):
+                guard let data = try? Data(contentsOf: url) else { continue }
+                passing += namesWithParent(in: String(decoding: data, as: UTF8.self), verbatimEnvironments: environments)
+            default: continue
+            }
+        }
+        let mainDir = mainStd.deletingLastPathComponent()
+        let stem = mainStd.deletingPathExtension().lastPathComponent
+        for folder in [mainDir, liveDirectory(main: mainStd, root: rootStd)] {
+            let recorder = folder.appendingPathComponent(stem + ".fls")
+            guard let data = try? RegularFile.read(recorder, maxBytes: BibliographyProvenance.maxProvenanceBytes) else { continue }
+            passing += String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+                .filter { $0.hasPrefix("INPUT ") && !$0.hasPrefix("INPUT /") && $0.contains("/../") }
+                .map { $0.dropFirst(6).split(separator: "/").joined(separator: "/") }
+                .filter { relativePath(for: mainDir.appendingPathComponent($0).standardizedFileURL).map { map[$0] != nil } ?? false }
+        }
+        for name in Set(passing.flatMap(passedFolders)).sorted(by: >) {
+            let folder = mainDir.appendingPathComponent(name).standardizedFileURL
+            var isDirectory: ObjCBool = false
+            guard let rel = relativePath(for: folder),
+                  FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue,
+                  !leavesRoot(folder, root) else { continue }
+            // Another entry holds it, or has its name in another spelling.
+            let names = map.keys.map { $0 + "/." }
+            guard !names.contains(where: { $0.hasPrefix(rel + "/") }),
+                  caseCollidingDirectorySpellings(in: names + [rel + "/."]) == caseCollidingDirectorySpellings(in: names) else { continue }
+            map[rel] = .directory
+        }
+
         changed?(changes)
         return map.keys.sorted().map { ($0, map[$0]!) }
     }
@@ -3931,6 +4005,7 @@ public enum SubmissionBundle {
                 // case-insensitive stage; the later copy wins, as a write does.
                 if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
                 try fm.copyItem(at: source, to: target)
+            case .directory: try fm.createDirectory(at: target, withIntermediateDirectories: true)
             }
         }
 
@@ -3965,7 +4040,7 @@ public enum SubmissionBundle {
             )
         }
         return Report(
-            files: entries.count,
+            files: entries.filter { if case .directory = $0.content { false } else { true } }.count,
             latexpand: flattened != nil,
             missingFigures: missingFigures + leaving.map { String($0.path.dropFirst(rootPrefix.count)) },
             text: text
