@@ -144,7 +144,8 @@ fn every_required_localization_key_exists_in_every_locale() {
         "accessibility",
         "git", "ssh", "remote",
     ];
-    let baseline = baseline.unwrap_or_default();
+    let mut baseline = baseline.unwrap_or_default();
+    baseline.extend(pitex_shell::l10n::RUST_ONLY.iter().map(|(key, _)| key.to_string()));
     let source = shell_source();
     // Only literals passed to `tr`/`tr1`/`a11y` are UI strings — the same
     // strings the Swift test's regex intended to capture. (A plain literal
