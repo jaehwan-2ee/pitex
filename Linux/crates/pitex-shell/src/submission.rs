@@ -5,7 +5,7 @@
 use crate::model::{latin1_text, standardize, SubmissionInputs, TeXProjectResolver};
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1335,6 +1335,11 @@ pub struct Layout {
     main_changes_percent: bool,
     /// Figures that resolve outside the project, which the bundle leaves out.
     pub external_figures: Vec<String>,
+    /// The folder the member names start from.
+    base: PathBuf,
+    /// Folders of the project that a name passes through and leaves again
+    /// (`runs/a/../x.dat`): the system needs them to follow it.
+    folders: Vec<String>,
 }
 
 /// Lays out `inputs` for `main` in `root`. A file keeps the name the build
@@ -1426,7 +1431,33 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
         as_written: false,
         main_changes_percent: false,
         external_figures,
+        base,
+        folders: Vec::new(),
     })
+}
+
+/// The folders that `name`, read in `directory`, enters and leaves by `..`.
+fn folders_passed(directory: &Path, name: &str) -> Vec<PathBuf> {
+    let mut at = directory.to_path_buf();
+    let mut entered = 0usize;
+    let mut passed = Vec::new();
+    for part in Path::new(name).components() {
+        match part {
+            std::path::Component::ParentDir => {
+                if entered > 0 {
+                    passed.push(at.clone());
+                    entered -= 1;
+                }
+                at.pop();
+            }
+            std::path::Component::CurDir => {}
+            part => {
+                at.push(part);
+                entered += 1;
+            }
+        }
+    }
+    passed
 }
 
 /// Blank comments, inline literals and verbatim environments (including
@@ -3236,12 +3267,15 @@ pub enum Member {
     /// A TeX file, shipped without its comments.
     Tex(PathBuf),
     File(PathBuf),
+    /// An empty folder; its name ends in `/`.
+    Folder,
 }
 
 impl Member {
     pub fn read(&self) -> std::io::Result<Vec<u8>> {
         match self {
             Member::Bytes(bytes) => Ok(bytes.clone()),
+            Member::Folder => Ok(Vec::new()),
             // A lossy decode would ship other bytes than the build reads.
             Member::Tex(path) => String::from_utf8(read_file(path)?)
                 .map(|text| strip_comments(&text).into_bytes())
@@ -3320,6 +3354,12 @@ pub fn bundle_entries(
             .replace('\\', "/");
         map.insert(name, Member::Bytes(bbl.to_vec()));
     }
+    for folder in &layout.folders {
+        let name = format!("{folder}/");
+        if !map.keys().any(|member| member.starts_with(&name)) {
+            map.insert(name, Member::Folder);
+        }
+    }
     if !map.contains_key(&layout.main_name) {
         return Err(ExportError::Failed(format!(
             "{} has no archive entry",
@@ -3393,14 +3433,20 @@ pub fn write_zip(destination: &Path, entries: &[(String, Member)]) -> std::io::R
             crc.update(&data);
             let checksum = crc.sum();
 
-            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(&data)?;
-            drop(data);
-            let compressed = encoder.finish()?;
+            // An empty folder is stored: method 0, with the DOS directory attribute.
+            let is_folder = matches!(member, Member::Folder);
+            let compressed = if is_folder {
+                data
+            } else {
+                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(&data)?;
+                drop(data);
+                encoder.finish()?
+            };
             let comp_len = u32::try_from(compressed.len()).map_err(|_| overflow())?;
             let local_offset = u32::try_from(offset).map_err(|_| overflow())?;
             let flags: u16 = 0x0800; // UTF-8 filename encoding
-            let method: u16 = 8; // DEFLATE
+            let method: u16 = if is_folder { 0 } else { 8 }; // DEFLATE
 
             // Local file header
             let mut header: Vec<u8> = Vec::with_capacity(30 + name_bytes.len());
@@ -3436,7 +3482,7 @@ pub fn write_zip(destination: &Path, entries: &[(String, Member)]) -> std::io::R
             central.extend_from_slice(&0u16.to_le_bytes()); // comment len
             central.extend_from_slice(&0u16.to_le_bytes()); // disk start
             central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-            central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            central.extend_from_slice(&if is_folder { 0x10u32 } else { 0 }.to_le_bytes()); // external attrs
             central.extend_from_slice(&local_offset.to_le_bytes());
             central.extend_from_slice(name_bytes);
         }
@@ -3517,6 +3563,8 @@ struct RecorderInputs {
     /// The log of that build, its line breaks removed, when it is newer than
     /// every source and tells of an output and no error (`clean_log`).
     log: Option<String>,
+    /// The folders its names pass through (`folders_passed`).
+    passed: Vec<PathBuf>,
 }
 
 impl RecorderInputs {
@@ -3568,6 +3616,7 @@ fn fls_extra_inputs(
         absent: Vec::new(),
         read: HashSet::new(),
         log: None,
+        passed: Vec::new(),
     };
     const BUILD_ARTIFACT_EXTS: &[&str] = &[
         "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "bcf", "blg",
@@ -3690,6 +3739,15 @@ fn fls_extra_inputs(
         let tail = recorded(line_pwd, raw).strip_prefix(device_root.as_deref()?)?.to_string();
         resolve_candidate(&remote_core::join_relative(&root_canon, &tail))
     };
+    let passed = raw_inputs
+        .iter()
+        .filter(|(_, raw)| raw.contains("/../"))
+        .flat_map(|(line_pwd, raw)| {
+            // TeX runs in `main_dir`, also where the recorder names a device's folder.
+            let pwd = line_pwd.and_then(|dir| std::fs::canonicalize(dir).ok()).map(standardize);
+            folders_passed(pwd.as_deref().unwrap_or(main_dir), raw)
+        })
+        .collect();
     let outputs: HashSet<PathBuf> = raw_outputs
         .into_iter()
         .filter_map(|(line_pwd, raw)| resolve(line_pwd, raw))
@@ -3785,7 +3843,7 @@ fn fls_extra_inputs(
         .zip(modified(&fls_path))
         .filter(|&(log, fls)| same_run(log, fls))
         .and_then(|_| clean_log(&log_path));
-    RecorderInputs { files: extras, stale: stale || outdated, orphaned, found: true, absent, read, log }
+    RecorderInputs { files: extras, stale: stale || outdated, orphaned, found: true, absent, read, log, passed }
 }
 
 /// Whether BibTeX ran by hand in the folder of `bbl`, where it reads that
@@ -3944,6 +4002,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         }
         inputs.files.push(path.clone());
     }
+    let mut passed = recorded.passed.clone();
     // R19M-05 (fontspec `Path=` referenced fonts) & R19M-09 (`xr` `\externaldocument` `.aux`).
     {
         let root_canon = std::fs::canonicalize(root)
@@ -3987,6 +4046,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
             .filter_map(|p| std::fs::canonicalize(p).map(standardize).ok())
             .collect();
         let sources_snapshot = inputs.sources.clone();
+        let written_path = regex::Regex::new(r#"[^{}\[\]\\"%\#~=,\r\n]*/\.\./"#).unwrap();
         for src in &sources_snapshot {
             let Ok(bytes) = read_file(src) else { continue };
             let src_canon = std::fs::canonicalize(src)
@@ -4021,6 +4081,13 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
                 }
             }
             let src_dir = src.parent().unwrap_or(main_dir);
+            for name in written_path.find_iter(&active) {
+                // A name may hold spaces, or stand behind a word: `\input a/../b`.
+                let name = name.as_str().trim();
+                for name in [name, name.split_whitespace().next_back().unwrap_or(name)] {
+                    passed.extend([main_dir, src_dir].iter().flat_map(|dir| folders_passed(dir, name)));
+                }
+            }
             for aux_name in external_documents(&active, &decl_lines) {
                 let mut found = None;
                 for dir in [main_dir, src_dir] {
@@ -4072,6 +4139,13 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     let mut layout = layout(root, main, &inputs)?;
     let printing = may_print_percent(&layout, &path_env);
     (layout.as_written, layout.main_changes_percent) = (!printing.is_empty(), printing == [layout.main_name.as_str()]);
+    let folders: BTreeSet<String> = passed
+        .iter()
+        .filter(|folder| folder.is_dir())
+        .filter_map(|folder| Some(folder.strip_prefix(&layout.base).ok()?.to_string_lossy().replace('\\', "/")))
+        .filter(|name| !name.is_empty())
+        .collect();
+    layout.folders = folders.into_iter().collect();
     let (bbl, uncited) = bbl_bytes(main, root, &inputs.sources, &inputs.files, &path_env)?.unzip();
     let flattened = flatten(&layout, bbl.as_deref(), &path_env);
     let entries = bundle_entries(&layout, flattened.as_deref(), bbl.as_deref())?;
@@ -4126,7 +4200,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
     }
     missing_figures.extend(uncited.into_iter().flatten().map(|key| format!("\\cite{{{key}}}")));
     Ok(ExportReport {
-        files: entries.len(),
+        files: entries.iter().filter(|(_, member)| *member != Member::Folder).count(),
         latexpand: flattened.is_some(),
         missing_figures,
         build_first,

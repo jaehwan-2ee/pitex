@@ -3701,3 +3701,63 @@ fn export_names_an_input_the_last_build_never_asked_for() {
     run(&dir.0, "pdflatex", &args).unwrap();
     assert!(export(&dir.0, &main, &zip).is_err(), "the paper asks for gone.tex");
 }
+
+/// Each word of the PDF that pdfLaTeX makes of `main.tex` in `dir`, with its
+/// place on the page; `None` when the TeX tools are not installed.
+fn placed_words(dir: &Path) -> Option<Vec<String>> {
+    run(dir, "pdflatex", &["-interaction=nonstopmode", "-halt-on-error", "-recorder", "main.tex"])?;
+    let output = Command::new("pdftotext").args(["-bbox", "main.pdf", "-"]).current_dir(dir).output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    Some(text.lines().filter(|line| line.contains("<word")).map(str::to_string).collect())
+}
+
+/// Exports `main.tex` in `root` and unpacks the bundle beside it.
+fn unpacked_export(root: &Path) -> Option<(pitex_shell::submission::ExportReport, PathBuf)> {
+    let (zip, out) = (root.with_extension("zip"), root.with_extension("bundle"));
+    let report = export(root, &root.join("main.tex"), &zip).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+    let output = Command::new("python3").args(["-m", "zipfile", "-e"]).arg(&zip).arg(&out).output().ok()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    if let Ok(status) = Command::new("unzip").arg("-tq").arg(&zip).status() {
+        assert!(status.success(), "unzip rejects the archive");
+    }
+    Some((report, out))
+}
+
+/// R20D-17: a folder that a name only passes through (`runs/a/../x`) is in the
+/// bundle too, empty: the system needs it to follow the name.
+#[test]
+fn export_keeps_the_folders_a_name_passes_through() {
+    let body = "\\input{runs/a/../shared.dat}\\input{\\runs/../shared.dat} \\input runs/c/d/../../shared.dat\n\
+                \\input{sec/one}\\input{sec/../runs/shared.dat}\\input{../paper/runs/shared.dat}\n% runs/e/../x";
+    let (dir, _) = project("passed-folders", &[
+        ("paper/main.tex", &paper("\\def\\runs{runs/b}\n", body)),
+        ("paper/runs/shared.dat", "Data.\n"),
+        ("paper/runs/a/unused.txt", "x"),
+        ("paper/runs/b/unused.txt", "x"),
+        ("paper/runs/c/d/unused.txt", "x"),
+        ("paper/runs/e/unused.txt", "x"),
+        ("paper/sec/one.tex", "One.\n"),
+        ("other/unused.txt", "x"),
+    ]);
+    let root = dir.0.join("paper");
+    let recorder = format!(
+        "PWD {0}\nINPUT ./main.tex\nINPUT runs/b/../shared.dat\nINPUT ../other/../paper/runs/shared.dat\nINPUT {0}/../other/../x\n",
+        root.display()
+    );
+    std::fs::write(root.join("main.fls"), recorder).unwrap();
+    let Some((report, out)) = unpacked_export(&root) else { return };
+    let folders: Vec<&str> =
+        ["runs/a", "runs/b", "runs/c/d", "runs/e", "sec", "other"].into_iter().filter(|name| out.join(name).is_dir()).collect();
+    assert_eq!(folders, ["runs/a", "runs/b", "runs/c/d", "sec"]);
+    let names = read_zip(&root.with_extension("zip")).unwrap();
+    assert!(names.keys().all(|name| !name.starts_with('/') && !name.contains("..")), "{:?}", names.keys());
+    assert_eq!(report.files, names.keys().filter(|name| !name.ends_with('/')).count());
+    // Unpacked under the paper's own name, as `../paper` asks for it.
+    let copy = dir.0.join("copy/paper");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::rename(&out, &copy).unwrap();
+    if let Some(words) = placed_words(&root) {
+        assert_eq!(placed_words(&copy).unwrap(), words);
+    }
+}
