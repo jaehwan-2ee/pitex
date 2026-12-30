@@ -316,6 +316,10 @@ assert '{ch1,' in out and '{ch2,' in out and 'Shared DOI 10.1/b' in errors, out
 child = '@misc{child, crossref={CH2}}\\n'
 out, errors = formatted(child + B1 + '% my note\\n' + B1.replace('ch1', 'ch2'), '--deduplicate')
 assert '{ch2,' not in out and 'ch2 -> ch1' in errors and 'crossref = {ch1}' in out and '% my note' in out, out
+# BibTeX finds a target only behind its child, and Biber skips a commented entry: dropping ch2 would lose either.
+for middle in ('@misc{child, crossref={ch2}}\\n', '%@misc{ch2, title={Old}}\\n'):
+    out, errors = formatted(B1 + middle + B1.replace('ch1', 'ch2'), '--deduplicate')
+    assert '\\n@incollection{ch2,' in out and middle.strip()[:-1].split('{')[0] in out and '->' not in errors, out
 out, errors = formatted(B1 + B1, '--deduplicate')
 assert out.count('@incollection') == 1 and '->' not in errors, out
 

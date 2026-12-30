@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import itertools
 import os
 import re
 import sys
@@ -244,7 +245,12 @@ class BibTeXFormatter:
             kept = next((other for other in same_doi if _same_work(entry, other)), None)
             if kept is None and key in by_key and _same_work(entry, by_key[key]):
                 kept = by_key[key]
-            if entry.get('verbatim') or (cited and key.lower() in pinned):
+            if kept is not None and key != kept['key']:
+                # BibTeX finds a cross-reference only behind the entry that names it.
+                behind = itertools.dropwhile(lambda other: other is not kept, unique_entries)
+                if key.lower() in pinned or any(key.lower() in _cross_references(other) for other in behind):
+                    kept = None
+            if entry.get('verbatim'):
                 kept = None
 
             if kept is not None:
