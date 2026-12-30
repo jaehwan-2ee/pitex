@@ -44,6 +44,7 @@ extern "C" {
         level: ::core::ffi::c_int,
     ) -> ::core::ffi::c_int;
     fn pr_load(doc: *mut pr_doc, num: ::core::ffi::c_int) -> *mut pr_obj;
+    fn pr_get(doc: *mut pr_doc, dict: *mut pr_obj, key: *const ::core::ffi::c_char) -> *mut pr_obj;
     fn pr_stream_raw(
         doc: *mut pr_doc,
         stream: *mut pr_obj,
@@ -137,6 +138,8 @@ pub struct pdfw {
 #[repr(C)]
 pub struct pdfw_import {
     pub redirects: *mut std::collections::BTreeSet<i32>,
+    /// Source objects that are name maps (`holds_names`).
+    pub names: *mut std::collections::BTreeSet<i32>,
     pub w: *mut pdfw,
     pub src: *mut pr_doc,
     pub map: *mut ::core::ffi::c_int,
@@ -595,6 +598,7 @@ pub unsafe extern "C" fn pdfw_import_begin(
         abort();
     }
     (*imp).redirects=Box::into_raw(Box::new(std::collections::BTreeSet::new()));
+    (*imp).names=Box::into_raw(Box::new(std::collections::BTreeSet::new()));
     (*imp).w = w;
     (*imp).src = src;
     return imp;
@@ -670,23 +674,55 @@ unsafe extern "C" fn skip_key(mut k: *const ::core::ffi::c_char) -> bool {
         || strcmp(k, b"Annots\0" as *const u8 as *const ::core::ffi::c_char) == 0
         || strcmp(k, b"B\0" as *const u8 as *const ::core::ffi::c_char) == 0;
 }
+/// The value of such a key maps names the producer chose to objects: a glyph or a font
+/// called `B` or `Parent` is not the page's entry of that name, so `skip_key` is not for it.
+unsafe fn holds_names(k: *const ::core::ffi::c_char) -> bool {
+    matches!(
+        std::ffi::CStr::from_ptr(k).to_bytes(),
+        b"CharProcs" | b"Colorants" | b"ColorSpace" | b"ExtGState" | b"Font" | b"Pattern"
+            | b"Properties" | b"Shading" | b"XObject"
+    )
+}
+/// A node of the page tree leads to every page of the source, and no figure needs one.
+unsafe fn in_page_tree(doc: *mut pr_doc, o: *mut pr_obj) -> bool {
+    let kind = pr_get(doc, o, b"Type\0".as_ptr().cast());
+    !kind.is_null() && (*kind).type_0 == PR_NAME && std::ffi::CStr::from_ptr((*kind).u.str_0.s).to_bytes() == b"Pages"
+}
+unsafe fn import_names(imp: *mut pdfw_import, b: *mut pbuf, o: *mut pr_obj) {
+    if !o.is_null() && (*o).type_0 == PR_DICT {
+        pbuf_puts(b, b"<<\0".as_ptr().cast());
+        import_dict_body(imp, b, o, false, true);
+        pbuf_puts(b, b">>\0".as_ptr().cast());
+        return;
+    }
+    if !o.is_null() && (*o).type_0 == PR_REF {
+        (*(*imp).names).insert((*o).u.ref_0.num);
+    }
+    pdfw_import_value(imp, b, o);
+}
 unsafe extern "C" fn import_dict_body(
     mut imp: *mut pdfw_import,
     mut b: *mut pbuf,
     mut d: *mut pr_obj,
     mut stream: bool,
+    names: bool,
 ) {
     let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while i < (*d).u.dict.n {
         let mut k: *const ::core::ffi::c_char = *(*d).u.dict.keys.offset(i as isize);
-        if !skip_key(k) {
+        if names || !skip_key(k) {
             if !(stream as ::core::ffi::c_int != 0
                 && strcmp(k, b"Length\0" as *const u8 as *const ::core::ffi::c_char)
                     == 0)
             {
                 pdfw_name(b, k);
                 pbuf_putc(b, ' ' as i32);
-                pdfw_import_value(imp, b, *(*d).u.dict.vals.offset(i as isize));
+                let value = *(*d).u.dict.vals.offset(i as isize);
+                if !names && holds_names(k) {
+                    import_names(imp, b, value);
+                } else {
+                    pdfw_import_value(imp, b, value);
+                }
             }
         }
         i += 1;
@@ -750,7 +786,7 @@ pub unsafe extern "C" fn pdfw_import_value(
         }
         7 => {
             pbuf_puts(b, b"<<\0" as *const u8 as *const ::core::ffi::c_char);
-            import_dict_body(imp, b, o, false_0 != 0);
+            import_dict_body(imp, b, o, false_0 != 0, false_0 != 0);
             pbuf_puts(b, b">>\0" as *const u8 as *const ::core::ffi::c_char);
         }
         8 => {
@@ -758,6 +794,7 @@ pub unsafe extern "C" fn pdfw_import_value(
             if t.is_null()
                 || (*t).type_0 as ::core::ffi::c_uint
                     == PR_NULL as ::core::ffi::c_int as ::core::ffi::c_uint
+                || in_page_tree((*imp).src, t)
             {
                 pbuf_puts(b, b"null\0" as *const u8 as *const ::core::ffi::c_char);
             } else {
@@ -798,7 +835,7 @@ pub unsafe extern "C" fn pdfw_import_flush(mut imp: *mut pdfw_import) {
                 o,
                 &raw mut len,
             );
-            import_dict_body(imp, &raw mut body, (*o).u.stream.dict, true_0 != 0);
+            import_dict_body(imp, &raw mut body, (*o).u.stream.dict, true_0 != 0, false_0 != 0);
             pbuf_putc(&raw mut body, 0 as ::core::ffi::c_int);
             pdfw_begin((*imp).w, dst);
             pbuf_printf(
@@ -815,7 +852,11 @@ pub unsafe extern "C" fn pdfw_import_flush(mut imp: *mut pdfw_import) {
             );
             pdfw_end((*imp).w);
         } else {
-            pdfw_import_value(imp, &raw mut body, o);
+            if (*(*imp).names).contains(&src) {
+                import_names(imp, &raw mut body, o);
+            } else {
+                pdfw_import_value(imp, &raw mut body, o);
+            }
             pdfw_begin((*imp).w, dst);
             pbuf_append(
                 (*(*imp).w).out,
@@ -834,6 +875,7 @@ pub unsafe extern "C" fn pdfw_import_end(mut imp: *mut pdfw_import) {
     }
     pdfw_import_flush(imp);
     drop(Box::from_raw((*imp).redirects));
+    drop(Box::from_raw((*imp).names));
     free((*imp).map as *mut ::core::ffi::c_void);
     free((*imp).queue as *mut ::core::ffi::c_void);
     free(imp as *mut ::core::ffi::c_void);

@@ -16,6 +16,8 @@ mod pdf_metadata;
 mod preview_diagnostics;
 #[path = "../shared/publish_dedup.rs"]
 mod publish_dedup;
+#[path = "../shared/mktexpk.rs"]
+mod mktexpk;
 
 #[path = "../shared/pdf_definitions.rs"]
 mod pdf_definitions;

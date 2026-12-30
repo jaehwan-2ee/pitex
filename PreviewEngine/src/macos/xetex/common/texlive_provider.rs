@@ -635,6 +635,14 @@ pub unsafe fn texlive_user_file_before_cwd(name: &std::ffi::CStr, extension: Opt
     })?;
     std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(found.into_os_string())).ok()
 }
+/// The project file that kpathsea opens for `name` when only one in another letter case is there.
+pub unsafe fn texlive_other_case(name: &std::ffi::CStr) -> Option<std::ffi::CString> {
+    if !list_texlive_files() {
+        return None;
+    }
+    let found = (*(&raw const user_trees)).as_ref()?.other_case(name.to_bytes())?;
+    std::ffi::CString::new(std::os::unix::ffi::OsStringExt::into_vec(found.into_os_string())).ok()
+}
 /// Whether the search path for `name` includes the working folder.
 pub unsafe fn texlive_searches_cwd(name: &str) -> bool {
     !list_texlive_files()

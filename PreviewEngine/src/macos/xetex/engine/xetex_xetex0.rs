@@ -44,6 +44,7 @@ extern "C" {
     fn ttstub_output_close(handle: rust_output_handle_t) -> ::core::ffi::c_int;
     fn ttstub_input_open(path: *const ::core::ffi::c_char, format: ttbc_file_format, gzip: ::core::ffi::c_int) -> rust_input_handle_t;
     fn ttstub_input_getc(handle: rust_input_handle_t) -> ::core::ffi::c_int;
+    fn ttstub_input_read(handle: rust_input_handle_t, data: *mut ::core::ffi::c_char, len: usize) -> isize;
     fn ttstub_input_close(handle: rust_input_handle_t) -> ::core::ffi::c_int;
     static mut loaded_font_design_size: Fixed;
     fn get_cp_code(
@@ -12711,7 +12712,7 @@ pub unsafe extern "C" fn conv_toks() {
     }
     if (175..=177).contains(&(c as i32)) { pitex_pdf_query(c as i32); return; }
     if c as i32 == 104 { pitex_colorstack_initialize(); return; }
-    if matches!(c as i32, 110 | 111) { pitex_string_conversion(c as i32); return; }
+    if matches!(c as i32, 110 | 111 | 113) { pitex_string_conversion(c as i32); return; }
     if c as i32 == PDF_CREATION_DATE_CODE {pitex_insert_text(crate::pdf_metadata::creation_date());return;}
     if c as i32==112 {pitex_original_primitive();return;}
     if (130..=133).contains(&(c as i32)) {crate::engine_fonts::query(c as i32);return;}
@@ -23505,7 +23506,13 @@ unsafe fn pitex_read_file(name:&str,format:ttbc_file_format)->Option<Vec<u8>> {
     let path=std::ffi::CString::new(pitex_text_bytes(name)).ok()?;
     let handle=ttstub_input_open(path.as_ptr(),format,0);
     if handle.is_null(){return None;}
-    let mut data=Vec::new();loop {let byte=ttstub_input_getc(handle);if byte<0{break;}data.push(byte as u8);}
+    // One request to the driver per block: an EPS file can have many megabytes.
+    let mut data=Vec::new();let mut block=vec![0u8;65536];
+    loop {
+        let count=ttstub_input_read(handle,block.as_mut_ptr().cast(),block.len());
+        if count<=0{break;}
+        data.extend_from_slice(&block[..count as usize]);
+    }
     ttstub_input_close(handle);
     Some(data)
 }
@@ -23817,6 +23824,13 @@ unsafe fn pitex_string_conversion(code:i32) {
         let subcount=if scan_keyword(b"subcount\0".as_ptr().cast()){scan_int();cur_val}else{10};
         let pattern=pitex_scan_pdf_text();let text=pitex_scan_pdf_text();
         crate::engine_strings::pdf_match(&pattern,&text,icase,subcount).to_string()
+    } else if code==113 {
+        // The box of an EPS file that sets its own page size, as TeX reads a
+        // BoundingBox; empty for all other files.
+        let file=pitex_scan_pdf_text();
+        pitex_read_file(&file,TTBC_FILE_FORMAT_PICT)
+            .and_then(|data|crate::shared_postscript::eps_page_size(&data))
+            .map_or(String::new(),|(width,height)|format!("0 0 {width} {height} "))
     } else {
         scan_int();let index=cur_val;
         match crate::engine_strings::pdf_last_match(index) {

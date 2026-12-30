@@ -61,15 +61,21 @@ impl Walk {
     }
 }
 
-/// Copies the project file `source` to `target`. False, and no `target`,
-/// when `source` cannot be read to its end.
+/// Copies the project file `source` to `target`, with its date: `epstopdf`
+/// converts a figure again when it is newer than the PDF beside it. False, and
+/// no `target`, when `source` cannot be read to its end.
 fn copy_readable(source: &Path, target: &Path) -> io::Result<bool> {
     let Ok(mut source) = File::open(source) else { return Ok(false) };
     let mut copy = File::create(target)?;
     let mut buffer = vec![0; 64 * 1024];
     loop {
         match source.read(&mut buffer) {
-            Ok(0) => return Ok(true),
+            Ok(0) => {
+                if let Ok(modified) = source.metadata().and_then(|meta| meta.modified()) {
+                    let _ = copy.set_modified(modified);
+                }
+                return Ok(true);
+            }
             Ok(count) => copy.write_all(&buffer[..count])?,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => {
@@ -310,6 +316,8 @@ struct Running {
     lists: BTreeMap<String, Vec<u8>>,
     /// The `.tex` files the paper wrote before this run.
     inputs: BTreeMap<String, Vec<u8>>,
+    /// How many figures were converted before this run.
+    figures: usize,
     started: Instant,
     total_started: Instant,
 }
@@ -470,8 +478,34 @@ impl Session {
     fn cancel_if_superseded(&mut self) {
         let Some(run) = &self.running else { return };
         if superseded(run.started.elapsed(), self.last_duration) {
-            self.running = None;
+            self.stop_run();
         }
+    }
+
+    /// The figure PDFs `repstopdf` finished stay for the next generation; the one
+    /// it was writing when it was killed looks newer than its figure, so it goes.
+    fn stop_run(&mut self) {
+        self.running = None;
+        for figure in self.converted_figures() {
+            let unfinished = fs::read(&figure)
+                .is_ok_and(|pdf| !pdf[pdf.len().saturating_sub(1024)..].windows(5).any(|bytes| bytes == b"%%EOF"));
+            if unfinished {
+                let _ = remove_file_if_present(&figure);
+            }
+        }
+    }
+
+    fn converted_figures(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.materialized.keys().filter_map(|path| self.converted_figure(path)).flatten().map(|figure| self.work.join(figure))
+    }
+
+    /// Where the PDF made of the EPS figure `path` is in the snapshot: beside it,
+    /// or beside the paper with the `epstopdf` option `outdir=./`.
+    fn converted_figure(&self, path: &Path) -> Option<[PathBuf; 2]> {
+        let extension = path.extension()?.to_str().filter(|e| e.eq_ignore_ascii_case("eps"))?;
+        let mut name = path.file_stem()?.to_os_string();
+        name.push(format!("-{extension}-converted-to.pdf"));
+        Some([path.with_file_name(&name), self.main_parent().unwrap_or(Path::new("")).join(name)])
     }
 
     /// A file or folder that cannot be read (one another program holds open
@@ -506,6 +540,9 @@ impl Session {
                         | "__pycache__"
                 )
             ) || path.starts_with(&self.cfg.out)
+                // TeX for Windows starts `cmd.exe` from the paper's own folder
+                // if there is one; no paper needs a program.
+                || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
             {
                 continue;
             }
@@ -607,6 +644,13 @@ impl Session {
             for (path, entry) in &tree {
                 if matches!(entry, Entry::File(_)) && self.materialized.get(path) != Some(entry) {
                     changed_files.insert(fold_path(path));
+                    // TeX compares dates in whole seconds. Without its old PDF
+                    // a changed figure is converted again in any case; one the
+                    // project has is copied anew below.
+                    for converted in self.converted_figure(path).into_iter().flatten() {
+                        let _ = remove_file_if_present(&self.work.join(&converted));
+                        changed_files.insert(fold_path(&converted));
+                    }
                 }
             }
             if !changed_files.is_empty() {
@@ -731,6 +775,9 @@ impl Session {
     fn spawn(&mut self, mut command: Command, generation: u64, pass: u8, bibliography: bool, total_started: Instant) -> io::Result<()> {
         let lists = self.contents_lists();
         let inputs = self.written_inputs();
+        // `cmd.exe`, which runs the trusted programs, would look for them
+        // (`repstopdf.bat`) in the paper's folder first.
+        command.env("NoDefaultCurrentDirectoryInExePath", "1");
         self.running = Some(Running {
             tree: ProcessTree::spawn(&mut command)?,
             generation,
@@ -738,6 +785,7 @@ impl Session {
             bibliography,
             lists,
             inputs,
+            figures: self.converted_figures().filter(|figure| figure.is_file()).count(),
             started: Instant::now(),
             total_started,
         });
@@ -833,13 +881,28 @@ impl Session {
         self.spawn(command, generation, 2, true, total_started)
     }
 
+    /// Whether a database a tool read is the project's, in the snapshot or by an
+    /// absolute path. `IEEEabrv.bib` of the distribution and a file in `~/texmf`
+    /// are not. BibTeX logs the name in the paper, Biber the path it found.
+    fn project_database(&self, name: &str) -> bool {
+        [&self.build, &self.main_dir(), &self.work]
+            .iter()
+            .flat_map(|folder| [folder.join(name), folder.join(format!("{name}.bib"))])
+            .filter(|path| path.is_file())
+            .filter_map(|path| canonical(&path).ok())
+            .any(|path| path.starts_with(&self.cfg.root) || path.starts_with(&self.cfg.out))
+    }
+
     /// Whether the bibliography tool failed because it could read none of the
     /// paper's databases. Both tools stop at the first one they cannot open.
     fn databases_missing(&self) -> bool {
         let output = fs::read(self.build.join("bibliography-output.log")).unwrap_or_default();
         let output = String::from_utf8_lossy(&output);
         if output.contains("ERROR - Cannot find '") {
-            return !output.contains("Found BibTeX data source '");
+            return !output
+                .lines()
+                .filter_map(|line| line.split_once("Found BibTeX data source '")?.1.strip_suffix('\''))
+                .any(|path| self.project_database(path));
         }
         if !output.contains("I couldn't open database file ") {
             return false;
@@ -852,7 +915,7 @@ impl Session {
         let names = aux.lines().find_map(|line| line.strip_prefix("\\bibdata{")).unwrap_or_default();
         let stem = self.cfg.main.file_stem().unwrap().to_string_lossy();
         let own = [format!("{stem}Notes"), format!("{stem}-blx"), format!("acs-{stem}")];
-        names.split(',').take(read).all(|name| own.iter().any(|own| own == name))
+        names.split(',').take(read).all(|name| own.iter().any(|own| own == name) || !self.project_database(name))
     }
 
     fn collect_bibliography(&self, succeeded: bool) -> io::Result<()> {
@@ -884,7 +947,10 @@ impl Session {
         command
             .current_dir(self.main_dir())
             .arg("-interaction=nonstopmode")
-            .arg("-no-shell-escape")
+            // The default of TeX Live, which MiKTeX knows by this name too: only
+            // the programs the distribution trusts, such as `repstopdf`. They
+            // write into the snapshot. Never `-shell-escape`: papers are untrusted.
+            .arg("-shell-restricted")
             .arg("-synctex=-1")
             .arg(format!(
                 "-output-directory={}",
@@ -1067,13 +1133,14 @@ impl Session {
             return;
         };
         if run.started.elapsed() > PASS_TIMEOUT {
-            let (generation, started, later, bibliography) = (
+            let (generation, started, later, bibliography, figures) = (
                 run.generation,
                 run.total_started,
                 run.pass > 1 && !run.bibliography,
                 run.bibliography,
+                run.figures,
             );
-            self.running = None;
+            self.stop_run();
             // Pass 1 already produced a valid PDF: publish it instead of
             // discarding it when a later pass or bibliography tool times out.
             let recovered = if later {
@@ -1086,6 +1153,15 @@ impl Session {
             if recovered {
                 self.warm = None;
                 self.completed = Some((generation, started));
+                return;
+            }
+            // Not stuck: many EPS figures take longer than one pass may. The
+            // finished ones stay, so the next try gets further.
+            if self.converted_figures().filter(|figure| figure.is_file()).count() > figures {
+                self.warm_start = false;
+                if let Err(e) = self.clear_build().and_then(|()| self.start_pass(generation, 1, started)) {
+                    self.failed(generation, "io", e);
+                }
                 return;
             }
             self.failed(
@@ -1271,18 +1347,15 @@ fn work_relative_from_main(main: &Path) -> String {
 /// main file's folder. `.` comes before the snapshot root so sibling files next
 /// to a nested `main.tex` are not shadowed by other folders. `build` holds what
 /// TeX itself writes (`\input` files, REVTeX, biblatex and filecontents databases).
-/// TeX searches the root's other folders last, after the distribution (the empty
-/// element): the paper's own build does not search them, so an old copy of a
-/// package there must not replace the installed one.
+/// The root is for files a nested paper names from there. Its other folders are
+/// not searched, as in the paper's own build: an old copy of a figure, package or
+/// database in one of them must not replace the right one or hide that it is missing.
 fn format_search_path(main: &Path, bibliography: bool, existing: &str, separator: &str) -> String {
     let root = work_relative_from_main(main);
     let written = format!("{root}/../build");
-    if bibliography {
-        [&written, ".", &format!("{root}//"), existing, ""].join(separator)
-    } else {
-        let user = if existing.is_empty() { String::new() } else { format!("{existing}{separator}") };
-        [".", &written, &root, &format!("{user}{separator}{root}//")].join(separator)
-    }
+    let [first, second] = if bibliography { [written.as_str(), "."] } else { [".", written.as_str()] };
+    // The empty last element stands for the distribution.
+    [first, second, &root, existing, ""].join(separator)
 }
 
 /// The files the errors in `log` say are missing, with the line breaks TeX puts
@@ -1510,39 +1583,39 @@ mod tests {
         use std::path::Path;
         assert_eq!(
             super::format_search_path(Path::new("main.tex"), false, "", ";"),
-            ".;./../build;.;;.//"
+            ".;./../build;.;;"
         );
         assert_eq!(
             super::format_search_path(Path::new("tex/main.tex"), false, "", ";"),
-            ".;../../build;..;;..//"
+            ".;../../build;..;;"
         );
         assert_eq!(
             super::format_search_path(Path::new("논문/2026/main.tex"), false, "/extra", ":"),
-            ".:../../../build:../..:/extra::../..//"
+            ".:../../../build:../..:/extra:"
         );
         assert_eq!(
             super::format_search_path(Path::new("main.tex"), false, "/user;", ";"),
-            ".;./../build;.;/user;;;.//"
+            ".;./../build;.;/user;;"
         );
         assert_eq!(
             super::format_search_path(Path::new("main.tex"), true, "", ";"),
-            "./../build;.;.//;;"
+            "./../build;.;.;;"
         );
         assert_eq!(
             super::format_search_path(Path::new("tex/main.tex"), true, "", ";"),
-            "../../build;.;..//;;"
+            "../../build;.;..;;"
         );
         assert_eq!(
             super::format_search_path(Path::new("tex/sub/main.tex"), true, "/extra", ":"),
-            "../../../build:.:../..//:/extra:"
+            "../../../build:.:../..:/extra:"
         );
         assert_eq!(
             super::format_search_path(Path::new("논문/2026/main.tex"), true, "", ";"),
-            "../../../build;.;../..//;;"
+            "../../../build;.;../..;;"
         );
         assert_eq!(
             super::format_search_path(Path::new("a;b/main.tex"), true, "", ";"),
-            "../../build;.;..//;;"
+            "../../build;.;..;;"
         );
     }
 
@@ -1587,6 +1660,104 @@ mod tests {
             program: None,
         };
         (base, root_c, super::Session::new(cfg))
+    }
+
+    /// Reading only databases of the distribution or the user is like reading none;
+    /// one of the project counts however its path is written.
+    #[test]
+    fn only_a_project_database_counts_as_read() {
+        let (base, root, mut session) = test_session("project-database");
+        session.cfg.main = "tex/main.tex".into();
+        for folder in ["tex", "sub"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join("tex/main.tex"), "").unwrap();
+        for name in ["root.bib", "tex/beside.bib", "sub/deep.bib"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        session.overrides.insert("tex/unsaved.bib".into(), String::new());
+        session.snapshot().unwrap();
+        std::fs::write(session.build.join("written.bib"), "").unwrap();
+        let outside = base.join("texmf");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("my.bib"), "").unwrap();
+        let mut cases = vec![
+            ("IEEEabrv".to_owned(), "/usr/share/texlive/IEEEabrv.bib".to_owned(), true),
+            (outside.join("my").to_string_lossy().into(), outside.join("my.bib").to_string_lossy().into(), true),
+            ("root".into(), "../root.bib".into(), false),
+            ("beside".into(), "beside.bib".into(), false),
+            ("../sub/deep".into(), "../sub/deep.bib".into(), false),
+            ("unsaved".into(), "unsaved.bib".into(), false),
+            ("written".into(), "./../../build/written.bib".into(), false),
+            (root.join("root").to_string_lossy().into(), root.join("root.bib").to_string_lossy().into(), false),
+        ];
+        #[cfg(unix)]
+        {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            cases.push((link.join("root").to_string_lossy().into(), link.join("root.bib").to_string_lossy().into(), false));
+        }
+        #[cfg(windows)]
+        for path in [root.join("ROOT.BIB").to_string_lossy().into_owned(), root.join("root.bib").canonicalize().unwrap().to_string_lossy().into_owned()] {
+            cases.push(("root".into(), path, false));
+        }
+        for (name, path, missing) in cases {
+            for output in [
+                format!("Database file #1: {name}.bib\nI couldn't open database file refs.bib\n"),
+                format!("INFO - Found BibTeX data source '{path}'\nERROR - Cannot find 'refs.bib'!\n"),
+            ] {
+                std::fs::write(session.artifact("aux"), format!("\\bibdata{{{name},refs}}\n")).unwrap();
+                std::fs::write(session.build.join("bibliography-output.log"), &output).unwrap();
+                assert_eq!(session.databases_missing(), missing, "{output}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A figure PDF must not outlive the EPS it was made of, nor be left half
+    /// written by a run that was stopped, since it looks new then.
+    #[test]
+    fn a_converted_figure_goes_with_its_eps_and_with_a_stopped_run() {
+        use std::fs;
+        let (base, root, mut session) = test_session("converted-figure");
+        session.cfg.main = "tex/main.tex".into();
+        for folder in ["tex", "figs"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        fs::write(root.join("tex/main.tex"), "").unwrap();
+        for name in ["figs/a.eps", "figs/b.EPS", "figs/shipped.eps", "figs/shipped-eps-converted-to.pdf"] {
+            fs::write(root.join(name), "one").unwrap();
+        }
+        let dated = std::time::SystemTime::now() - Duration::from_secs(100_000);
+        fs::File::options().write(true).open(root.join("figs/a.eps")).unwrap().set_modified(dated).unwrap();
+        session.snapshot().unwrap();
+        let work = session.work.clone();
+        let modified = |path: &str| fs::metadata(work.join(path)).unwrap().modified().unwrap();
+        let project = |path: &str| fs::metadata(root.join(path)).unwrap().modified().unwrap();
+        for name in ["figs/a.eps", "figs/shipped-eps-converted-to.pdf"] {
+            // A file system may keep the date less exactly.
+            let (a, b) = (modified(name), project(name));
+            assert!(a.max(b).duration_since(a.min(b)).unwrap() < Duration::from_millis(10), "{name}");
+        }
+
+        let made = ["figs/a-eps-converted-to.pdf", "tex/a-eps-converted-to.pdf", "figs/b-EPS-converted-to.pdf"];
+        for name in made.iter().chain(&["figs/shipped-eps-converted-to.pdf"]) {
+            fs::write(work.join(name), "%PDF made here %%EOF\n").unwrap();
+        }
+        let present = || made.map(|name| work.join(name).exists());
+        fs::write(root.join("tex/main.tex"), "another text").unwrap();
+        session.snapshot().unwrap();
+        assert_eq!(present(), [true; 3]);
+        fs::write(root.join("figs/a.eps"), "other").unwrap();
+        fs::write(root.join("figs/shipped.eps"), "other").unwrap();
+        session.snapshot().unwrap();
+        assert_eq!(present(), [false, false, true]);
+        assert_eq!(fs::read_to_string(work.join("figs/shipped-eps-converted-to.pdf")).unwrap(), "one");
+
+        fs::write(work.join(made[0]), "%PDF cut o").unwrap();
+        session.stop_run();
+        assert_eq!(present(), [false, false, true]);
+        let _ = fs::remove_dir_all(&base);
     }
 
     fn simulate_case_rename(from: &std::path::Path, to: &std::path::Path) {
@@ -1869,6 +2040,7 @@ mod tests {
             bibliography: false,
             lists: Default::default(),
             inputs: Default::default(),
+            figures: 0,
             started: Instant::now() - super::PASS_TIMEOUT - Duration::from_secs(1),
             total_started: Instant::now(),
         });
@@ -1891,6 +2063,7 @@ mod tests {
             bibliography: true,
             lists: Default::default(),
             inputs: Default::default(),
+            figures: 0,
             started: Instant::now() - super::PASS_TIMEOUT - Duration::from_secs(1),
             total_started: Instant::now(),
         });
@@ -1898,6 +2071,31 @@ mod tests {
         assert!(session.running.is_none());
         assert!(session.warm.is_none());
         assert_eq!(session.completed.map(|(g, _)| g), Some(9));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Case 3: the first pass was converting figures -> tried again while more of them are done.
+        let (base, root, mut session) = test_session("figures-timeout");
+        session.cfg.engine = Some(std::env::current_exe().unwrap().into());
+        for name in ["main.tex", "a.eps", "b.eps"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        session.snapshot().unwrap();
+        std::fs::write(session.work.join("a-eps-converted-to.pdf"), "%PDF %%EOF").unwrap();
+        for (figures, again) in [(0, true), (2, false)] {
+            session.running = Some(super::Running {
+                tree: spawn_sleeper(),
+                generation: 11,
+                pass: 1,
+                bibliography: false,
+                lists: Default::default(),
+                inputs: Default::default(),
+                figures,
+                started: Instant::now() - super::PASS_TIMEOUT - Duration::from_secs(1),
+                total_started: Instant::now(),
+            });
+            session.tick();
+            assert_eq!(session.running.take().map(|run| (run.generation, run.pass)), again.then_some((11, 1)));
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -649,12 +649,7 @@ unsafe extern "C" fn exec_xelatex_generic(
     ) != 0 as ::core::ffi::c_int
     {
         perror(b"exec_xelatex socketpair\0" as *const u8 as *const ::core::ffi::c_char);
-        fprintf(
-            __stderrp,
-            b"Aborting from driver/engine_tex.c:161\n\0" as *const u8 as *const ::core::ffi::c_char,
-        );
-        print_backtrace();
-        abort();
+        return -1;
     }
     let mut buf: [::core::ffi::c_char; 30] = [0; 30];
     snprintf(
@@ -680,12 +675,9 @@ unsafe extern "C" fn exec_xelatex_generic(
     let mut pid: pid_t = fork();
     if pid == -(1 as pid_t) {
         perror(b"exec_xelatex fork\0" as *const u8 as *const ::core::ffi::c_char);
-        fprintf(
-            __stderrp,
-            b"Aborting from driver/engine_tex.c:182\n\0" as *const u8 as *const ::core::ffi::c_char,
-        );
-        print_backtrace();
-        abort();
+        close(sockets[0]);
+        close(sockets[1]);
+        return -1;
     }
     if pid == 0 as pid_t {
         close(sockets[0 as ::core::ffi::c_int as usize]);
@@ -693,14 +685,7 @@ unsafe extern "C" fn exec_xelatex_generic(
         execv(*args.offset(0 as ::core::ffi::c_int as isize), args);
         _exit(2 as ::core::ffi::c_int);
     }
-    if close(sockets[1 as ::core::ffi::c_int as usize]) != 0 as ::core::ffi::c_int {
-        fprintf(
-            __stderrp,
-            b"Aborting from driver/engine_tex.c:201\n\0" as *const u8 as *const ::core::ffi::c_char,
-        );
-        print_backtrace();
-        abort();
-    }
+    close(sockets[1 as ::core::ffi::c_int as usize]);
     fcntl(
         sockets[0 as ::core::ffi::c_int as usize],
         F_SETFD,
@@ -731,6 +716,9 @@ unsafe extern "C" fn exec_xelatex(
         ::core::ptr::null_mut::<::core::ffi::c_char>(),
     ];
     let mut pid: pid_t = exec_xelatex_generic(&raw mut args as *mut *mut ::core::ffi::c_char, fd);
+    if pid == -1 {
+        return pid;
+    }
     fprintf(
         __stderrp,
         b"[process] launched pid %d (using %s)\n\0" as *const u8 as *const ::core::ffi::c_char,
@@ -772,6 +760,11 @@ unsafe extern "C" fn prepare_process(mut self_0: *mut tex_engine) {
         let mut p: *mut process_t = get_process(self_0);
         (*p).pid = exec_xelatex((*self_0).engine_path, (*self_0).name, &raw mut (*p).fd)
             as ::core::ffi::c_int;
+        if (*p).pid == -1 {
+            // No process to signal: kill(-1) would reach every process of the user.
+            (*self_0).process_count = 0;
+            return;
+        }
         (*p).trace_len = 0 as ::core::ffi::c_int;
         (*p).fork_time = 0 as ::core::ffi::c_int;
         (*p).forked = false_0 != 0;
@@ -980,15 +973,17 @@ unsafe extern "C" fn expand_path(
     *p = '\0' as i32 as ::core::ffi::c_char;
     return buffer as *const ::core::ffi::c_char;
 }
-unsafe extern "C" fn check_fid(mut fid: file_id) {
-    if fid < 0 as ::core::ffi::c_int || fid >= MAX_FILES {
-        fprintf(
-            __stderrp,
-            b"Aborting from driver/engine_tex.c:425\n\0" as *const u8 as *const ::core::ffi::c_char,
-        );
-        print_backtrace();
-        abort();
-    }
+/// The running process sent a query that does not fit its state. Stopping it ends
+/// the pass like a crash: the driver runs the current text once more from scratch
+/// and reports a failure when that run breaks too.
+unsafe fn stop_broken_process(self_0: *mut tex_engine, q: *mut query_t) {
+    let tag = (*q).tag.to_le_bytes();
+    eprintln!("[process] invalid {} query, stopping the engine", String::from_utf8_lossy(&tag));
+    close_process(get_process(self_0));
+    channel_reset((*self_0).c);
+}
+fn valid_fid(fid: file_id) -> bool {
+    (0..MAX_FILES).contains(&fid)
 }
 unsafe extern "C" fn record_seen(
     mut self_0: *mut tex_engine,
@@ -1235,6 +1230,21 @@ unsafe fn user_tree_file(
         texlive_user_file(&std::ffi::CString::new(name).ok()?, Some(extension))
     })
 }
+/// A file the project has only in another letter case, under the names kpathsea tries.
+unsafe fn project_file_in_other_case(
+    path: *const ::core::ffi::c_char,
+    kind: txp_file_kind,
+) -> Option<std::ffi::CString> {
+    use crate::xetex_common_texlive_provider::texlive_other_case;
+    let name = std::ffi::CStr::from_ptr(path);
+    let extended = crate::embedded_aux::default_extension_for_kind(kind as u32)
+        .filter(|extension| !name.to_bytes().ends_with(extension.as_bytes()))
+        .and_then(|extension| std::ffi::CString::new([name.to_bytes(), extension.as_bytes()].concat()).ok());
+    let bare = !name.to_bytes().rsplit(|&c| c == b'/').next().is_some_and(|leaf| leaf.contains(&b'.'));
+    let names = if bare { [extended.as_deref(), Some(name)] } else { [Some(name), extended.as_deref()] };
+    let found = names.into_iter().flatten().find_map(|name| texlive_other_case(name));
+    found
+}
 /// True when a file that TeX asked for and did not find is there now.
 unsafe fn missing_file_appeared(self_0: *mut tex_engine, e: *mut fileentry_t) -> bool {
     if (*e).seen != INT_MAX || (*e).fs_stat.st_ino != 0 || !entry_data(e).is_null() {
@@ -1249,10 +1259,26 @@ unsafe fn missing_file_appeared(self_0: *mut tex_engine, e: *mut fileentry_t) ->
     );
     use std::os::unix::ffi::OsStrExt;
     if path.is_null() {
-        *(*e).path != b'/' as ::core::ffi::c_char
-            && crate::xetex_common_texlive_provider::texlive_user_file(std::ffi::CStr::from_ptr((*e).path), None).is_some()
+        let name = std::ffi::CStr::from_ptr((*e).path);
+        crate::xetex_common_texlive_provider::texlive_other_case(name).is_some()
+            || *(*e).path != b'/' as ::core::ffi::c_char
+                && crate::xetex_common_texlive_provider::texlive_user_file(name, None).is_some()
     } else {
         std::fs::File::open(std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(path).to_bytes())).is_ok()
+    }
+}
+/// Fences only choose where checkpoints go, so one that the engine is already past
+/// is dropped.
+unsafe fn drop_passed_fences(
+    self_0: *mut tex_engine,
+    e: *mut fileentry_t,
+    pos: ::core::ffi::c_int,
+) {
+    while (*self_0).fence_pos >= 0
+        && (*self_0).fences[(*self_0).fence_pos as usize].entry == e
+        && (*self_0).fences[(*self_0).fence_pos as usize].position < pos
+    {
+        (*self_0).fence_pos -= 1;
     }
 }
 unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query_t) {
@@ -1266,18 +1292,14 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
     let mut current_block_280: u64;
     match (*q).tag as ::core::ffi::c_uint {
         1146245199 | 1381453903 => {
-            check_fid((*q).c2rust_unnamed.open.fid);
+            if !valid_fid((*q).c2rust_unnamed.open.fid) {
+                return stop_broken_process(self_0, q);
+            }
             let mut cell: *mut filecell_t = (&raw mut (*self_0).st.table as *mut filecell_t)
                 .offset((*q).c2rust_unnamed.open.fid as isize)
                 as *mut filecell_t;
             if !(*cell).entry.is_null() {
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:543\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
+                return stop_broken_process(self_0, q);
             }
             let mut e: *mut fileentry_t = ::core::ptr::null_mut::<fileentry_t>();
             let mut fs_path_buffer: [::core::ffi::c_char; 1024] = [0; 1024];
@@ -1383,10 +1405,16 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                         if !external_font && fs_path.is_null() && (e.is_null() || entry_data(e).is_null()) {
                             // Read through the driver, a file in TEXINPUTS or ~/texmf is
                             // watched like a project file.
-                            if let Some(found) = user_tree_file(
+                            if let Some(found) = project_file_in_other_case(
                                 (*q).c2rust_unnamed.open.path,
                                 (*q).c2rust_unnamed.open.kind,
-                            ) {
+                            )
+                            .or_else(|| {
+                                user_tree_file(
+                                    (*q).c2rust_unnamed.open.path,
+                                    (*q).c2rust_unnamed.open.kind,
+                                )
+                            }) {
                                 open_path_owned = canonical_c_path(found.as_ptr()).or(Some(found));
                                 open_path = open_path_owned.as_ref().unwrap().as_ptr();
                                 e = filesystem_lookup((*self_0).fs, open_path);
@@ -1508,19 +1536,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                 ) == 0 as ::core::ffi::c_int
                                 {
                                     if !(*self_0).st.__stdoutp.entry.is_null() {
-                                        fprintf(
-                                            __stderrp,
-                                            b"[error] two stdouts!\n\0" as *const u8
-                                                as *const ::core::ffi::c_char,
-                                        );
-                                        fprintf(
-                                            __stderrp,
-                                            b"Aborting from driver/engine_tex.c:631\n\0"
-                                                as *const u8
-                                                as *const ::core::ffi::c_char,
-                                        );
-                                        print_backtrace();
-                                        abort();
+                                        return stop_broken_process(self_0, q);
                                     }
                                     log_filecell((*self_0).log, &raw mut (*self_0).st.__stdoutp);
                                     (*self_0).st.__stdoutp.entry = e;
@@ -1610,44 +1626,25 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             }
         }
         1145128274 => {
-            check_fid((*q).c2rust_unnamed.read.fid);
+            if !valid_fid((*q).c2rust_unnamed.read.fid) {
+                return stop_broken_process(self_0, q);
+            }
             let mut e_0: *mut fileentry_t =
                 (*self_0).st.table[(*q).c2rust_unnamed.read.fid as usize].entry;
-            if e_0.is_null() {
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:688\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
-            }
-            if ((*e_0).saved.level as ::core::ffi::c_uint)
-                < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
+            let mut data_0: *mut tbuf = if e_0.is_null()
+                || ((*e_0).saved.level as ::core::ffi::c_uint)
+                    < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
             {
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:689\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
-            }
-            let mut data_0: *mut tbuf = entry_data(e_0);
-            if (*q).c2rust_unnamed.read.pos > (*data_0).len as ::core::ffi::c_int {
-                fprintf(
-                    __stderrp,
-                    b"read:%d\ndata->len:%d\n\0" as *const u8 as *const ::core::ffi::c_char,
-                    (*q).c2rust_unnamed.read.pos,
-                    (*data_0).len as ::core::ffi::c_int,
-                );
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:694\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
+                ::core::ptr::null_mut::<tbuf>()
+            } else {
+                entry_data(e_0)
+            };
+            if data_0.is_null()
+                || (*q).c2rust_unnamed.read.size < 0
+                || (*q).c2rust_unnamed.read.pos < 0
+                || (*q).c2rust_unnamed.read.pos > (*data_0).len as ::core::ffi::c_int
+            {
+                return stop_broken_process(self_0, q);
             }
             let mut n_0: ssize_t = (*q).c2rust_unnamed.read.size as ssize_t;
             if n_0 > (*data_0).len as ssize_t - (*q).c2rust_unnamed.read.pos as ssize_t {
@@ -1657,36 +1654,16 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                     as ssize_t;
             }
             let avail_n: ssize_t = n_0;
+            drop_passed_fences(self_0, e_0, (*q).c2rust_unnamed.read.pos);
             let mut fork_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
             if (*self_0).fence_pos >= 0 as ::core::ffi::c_int
                 && (*self_0).fences[(*self_0).fence_pos as usize].entry == e_0
                 && ((*self_0).fences[(*self_0).fence_pos as usize].position as ssize_t)
                     < (*q).c2rust_unnamed.read.pos as ssize_t + n_0
             {
-                if n_0 < 0 as ssize_t {
-                    fprintf(
-                        __stderrp,
-                        b"Aborting from driver/engine_tex.c:706\n\0" as *const u8
-                            as *const ::core::ffi::c_char,
-                    );
-                    print_backtrace();
-                    abort();
-                }
                 n_0 = ((*self_0).fences[(*self_0).fence_pos as usize].position
                     - (*q).c2rust_unnamed.read.pos) as ssize_t;
                 fork_0 = (n_0 == 0 as ssize_t) as ::core::ffi::c_int;
-                if n_0 < 0 as ssize_t {
-                    fprintf(
-                        __stderrp,
-                        b"Aborting from driver/engine_tex.c:710\nn:%d fence_pos:%d read_pos:%d\n\0"
-                            as *const u8 as *const ::core::ffi::c_char,
-                        n_0 as ::core::ffi::c_int,
-                        (*self_0).fences[(*self_0).fence_pos as usize].position,
-                        (*q).c2rust_unnamed.read.pos,
-                    );
-                    print_backtrace();
-                    abort();
-                }
             }
             let begin_document = begin_document_line(
                 self_0,
@@ -1744,20 +1721,16 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                     }
                 }
             } else {
-                check_fid((*q).c2rust_unnamed.apnd.fid);
+                if !valid_fid((*q).c2rust_unnamed.apnd.fid) {
+                    return stop_broken_process(self_0, q);
+                }
                 e_1 = (*self_0).st.table[(*q).c2rust_unnamed.apnd.fid as usize].entry;
             }
             if e_1.is_null()
                 || (*e_1).saved.level as ::core::ffi::c_uint
                     != FILE_WRITE as ::core::ffi::c_int as ::core::ffi::c_uint
             {
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:756\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
+                return stop_broken_process(self_0, q);
             }
             log_fileentry((*self_0).log, e_1);
             tbuf_append(
@@ -1781,19 +1754,15 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             channel_write_answer((*self_0).c, (*p).fd, &raw mut a);
         }
         1397705795 => {
-            check_fid((*q).c2rust_unnamed.clos.fid);
+            if !valid_fid((*q).c2rust_unnamed.clos.fid) {
+                return stop_broken_process(self_0, q);
+            }
             let mut cell_0: *mut filecell_t = (&raw mut (*self_0).st.table as *mut filecell_t)
                 .offset((*q).c2rust_unnamed.clos.fid as isize)
                 as *mut filecell_t;
             let mut e_2: *mut fileentry_t = (*cell_0).entry;
             if e_2.is_null() {
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:778\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
+                return stop_broken_process(self_0, q);
             }
             log_filecell((*self_0).log, cell_0);
             (*cell_0).entry = ::core::ptr::null_mut::<fileentry_t>();
@@ -1809,92 +1778,53 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             channel_write_answer((*self_0).c, (*p).fd, &raw mut a);
         }
         1163544915 => {
-            check_fid((*q).c2rust_unnamed.clos.fid);
+            if !valid_fid((*q).c2rust_unnamed.clos.fid) {
+                return stop_broken_process(self_0, q);
+            }
             let mut e_3: *mut fileentry_t =
                 (*self_0).st.table[(*q).c2rust_unnamed.clos.fid as usize].entry;
             if e_3.is_null()
                 || ((*e_3).saved.level as ::core::ffi::c_uint)
                     < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
+                || entry_data(e_3).is_null()
             {
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:802\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
+                return stop_broken_process(self_0, q);
             }
             a.tag = A_SIZE;
             a.c2rust_unnamed.size.size = (*entry_data(e_3)).len as uint32_t;
             channel_write_answer((*self_0).c, (*p).fd, &raw mut a);
         }
         1296651341 => {
-            check_fid((*q).c2rust_unnamed.clos.fid);
+            if !valid_fid((*q).c2rust_unnamed.clos.fid) {
+                return stop_broken_process(self_0, q);
+            }
             let mut e_4: *mut fileentry_t =
                 (*self_0).st.table[(*q).c2rust_unnamed.clos.fid as usize].entry;
             if e_4.is_null()
                 || ((*e_4).saved.level as ::core::ffi::c_uint)
                     < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
             {
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:812\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
+                return stop_broken_process(self_0, q);
             }
             a.tag = A_MTIM;
             a.c2rust_unnamed.mtim.mtime = (*e_4).fs_stat.st_mtimespec.tv_sec as uint32_t;
             channel_write_answer((*self_0).c, (*p).fd, &raw mut a);
         }
         1313162579 => {
-            check_fid((*q).c2rust_unnamed.seen.fid);
+            if !valid_fid((*q).c2rust_unnamed.seen.fid) {
+                return stop_broken_process(self_0, q);
+            }
             let mut e_5: *mut fileentry_t =
                 (*self_0).st.table[(*q).c2rust_unnamed.seen.fid as usize].entry;
             if e_5.is_null() {
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:822\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
+                return stop_broken_process(self_0, q);
             }
             if ((*e_5).saved.level as ::core::ffi::c_uint)
                 < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
             {
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:823\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
+                return stop_broken_process(self_0, q);
             }
-            if (*self_0).fence_pos >= 0 as ::core::ffi::c_int
-                && (*self_0).fences[(*self_0).fence_pos as usize].entry == e_5
-                && (*self_0).fences[(*self_0).fence_pos as usize].position
-                    < (*q).c2rust_unnamed.seen.pos
-            {
-                fprintf(
-                    __stderrp,
-                    b"Seen position invalid wrt fence:\n  file %s, seen: %d -> %d\n  fence #%d position: %d\n\0"
-                        as *const u8 as *const ::core::ffi::c_char,
-                    (*e_5).path,
-                    (*e_5).seen,
-                    (*q).c2rust_unnamed.seen.pos,
-                    (*self_0).fence_pos,
-                    (*self_0).fences[(*self_0).fence_pos as usize].position,
-                );
-                fprintf(
-                    __stderrp,
-                    b"Aborting from driver/engine_tex.c:835\n\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                );
-                print_backtrace();
-                abort();
-            }
+            drop_passed_fences(self_0, e_5, (*q).c2rust_unnamed.seen.pos);
             if (*q).c2rust_unnamed.seen.pos > (*e_5).seen {
                 log_fileentry((*self_0).log, e_5);
                 record_seen(self_0, e_5, (*q).c2rust_unnamed.seen.pos, (*q).time);
@@ -1983,6 +1913,8 @@ unsafe extern "C" fn rollback_processes(
     mut reverted: ::core::ffi::c_int,
     mut trace: ::core::ffi::c_int,
 ) {
+    // A checkpoint wakes up: the time the document lay idle is not a stall of this pass.
+    touch_query_clock(self_0);
     (*self_0).aux_dirty = false_0 != 0;
     (*self_0).finishing = false_0 != 0;
     while (*self_0).process_count > 0 as ::core::ffi::c_int
@@ -2051,12 +1983,8 @@ unsafe extern "C" fn compute_fences(
         return trace;
     }
     if (*get_process(self_0)).trace_len <= trace {
-        fprintf(
-            __stderrp,
-            b"Aborting from driver/engine_tex.c:958\n\0" as *const u8 as *const ::core::ffi::c_char,
-        );
-        print_backtrace();
-        abort();
+        eprintln!("[process] rollback behind the running process, starting over");
+        return -1;
     }
     (*self_0).fence_pos = 0 as ::core::ffi::c_int;
     offset =
@@ -2256,9 +2184,29 @@ unsafe extern "C" fn scan_entry(
     return if measured { 0 as ::core::ffi::c_int } else { i };
 }
 pub const NOT_IN_TRANSACTION: ::core::ffi::c_int = -(2 as ::core::ffi::c_int);
+/// Rollback position before the first trace entry: no process is kept.
+const START_OVER: ::core::ffi::c_int = -1;
+/// Drops the fences that lie behind a change of `e`: they are positions in the old text.
+unsafe fn drop_fences_behind_change(
+    self_0: *mut tex_engine,
+    e: *mut fileentry_t,
+    changed: ::core::ffi::c_int,
+) {
+    let mut kept = 0;
+    for i in 0..((*self_0).fence_pos + 1) as usize {
+        let fence = (*self_0).fences[i];
+        if fence.entry != e || fence.position <= changed {
+            (*self_0).fences[kept as usize] = fence;
+            kept += 1;
+        }
+    }
+    (*self_0).fence_pos = kept - 1;
+}
 unsafe extern "C" fn rollback_begin(mut self_0: *mut tex_engine) {
     if (*self_0).rollback.trace_len != NOT_IN_TRANSACTION {
-        abort();
+        eprintln!("[process] nested change, starting over");
+        (*self_0).rollback.trace_len = START_OVER;
+        return;
     }
     if (*self_0).process_count == 0 as ::core::ffi::c_int {
         return;
@@ -2346,6 +2294,8 @@ unsafe extern "C" fn process_pending_messages(mut self_0: *mut tex_engine) -> bo
                     nothing_seen = 0 as ::core::ffi::c_int;
                 }
             }
+            // The engine is gone.
+            0 => close_process(p),
             _ => {}
         }
     }
@@ -2358,9 +2308,10 @@ unsafe extern "C" fn rollback_add_change(
     mut changed: ::core::ffi::c_int,
 ) {
     let mut trace_len: ::core::ffi::c_int = (*self_0).rollback.trace_len;
-    if trace_len == NOT_IN_TRANSACTION {
+    if trace_len == NOT_IN_TRANSACTION || trace_len == START_OVER {
         return;
     }
+    drop_fences_behind_change(self_0, e, changed);
     if (*e).seen < changed && trace_len == (*get_process(self_0)).trace_len {
         if process_pending_messages(self_0) {
             return;
@@ -2371,37 +2322,13 @@ unsafe extern "C" fn rollback_add_change(
     if (*e).seen < changed {
         return;
     }
-    while (*e).seen >= changed {
-        if trace_len <= 0 as ::core::ffi::c_int {
-            fprintf(
-                __stderrp,
-                b"Aborting from driver/engine_tex.c:1212\nrollback walked past the first trace entry for %s\n\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-                (*e).path,
-            );
-            print_backtrace();
-            abort();
-        }
+    while (*e).seen >= changed && trace_len > 0 as ::core::ffi::c_int {
         trace_len -= 1;
         revert_trace((*self_0).trace.offset(trace_len as isize) as *mut trace_entry_t);
     }
-    if (*(*self_0).trace.offset(trace_len as isize)).entry != e {
-        fprintf(
-            __stderrp,
-            b"Rollback position: %d. Entries: %d. Seen: %d. Changed: %d.\n\0" as *const u8
-                as *const ::core::ffi::c_char,
-            trace_len,
-            (*get_process(self_0)).trace_len,
-            (*e).seen,
-            changed,
-        );
-        fprintf(
-            __stderrp,
-            b"Aborting from driver/engine_tex.c:1221\n\0" as *const u8
-                as *const ::core::ffi::c_char,
-        );
-        print_backtrace();
-        abort();
+    if (*e).seen >= changed || (*(*self_0).trace.offset(trace_len as isize)).entry != e {
+        eprintln!("[process] the trace does not lead to the change, starting over");
+        trace_len = START_OVER;
     }
     (*self_0).rollback.trace_len = trace_len;
     (*self_0).rollback.offset = changed;
@@ -2629,7 +2556,7 @@ pub unsafe extern "C" fn txp_engine_end_changes(mut self_0: *mut tex_engine) -> 
     trace = if reverted >= 0 as ::core::ffi::c_int {
         compute_fences(self_0 as *mut tex_engine, reverted, offset)
     } else {
-        0 as ::core::ffi::c_int
+        START_OVER
     };
     rollback_processes(self_0 as *mut tex_engine, reverted, trace);
     return true_0 != 0;
@@ -3053,6 +2980,192 @@ mod handshake_tests {
             assert_eq!(txp_engine_get_status(eng), DOC_TERMINATED);
             assert_ne!(txp_engine_last_status(eng), 0);
             txp_engine_free(eng);
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_session_tests {
+    use super::*;
+
+    /// An engine whose only process is a socket held by the test and a program to signal.
+    struct Session {
+        eng: *mut tex_engine,
+        peer: libc::c_int,
+        program: std::process::Child,
+    }
+
+    impl Session {
+        unsafe fn new() -> Session {
+            let eng = txp_engine_new(c"/usr/bin/false".as_ptr(), c"".as_ptr(), c"main.tex".as_ptr());
+            let mut fds: [libc::c_int; 2] = [-1; 2];
+            assert_eq!(libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()), 0);
+            let program = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+            touch_query_clock(eng);
+            (*eng).process_count = 1;
+            (*eng).processes[0].fd = fds[0];
+            (*eng).processes[0].pid = program.id() as libc::c_int;
+            Session { eng, peer: fds[1], program }
+        }
+        /// A file with this text that TeX has open as `fid` and has read up to `seen`.
+        unsafe fn open(&self, name: &std::ffi::CStr, fid: usize, text: &str, seen: libc::c_int) -> *mut fileentry_t {
+            let e = txp_engine_find_file(self.eng, name.as_ptr());
+            (*e).edit_data = tbuf_from_copy(text.as_ptr().cast(), text.len());
+            log_fileentry((*self.eng).log, e);
+            log_filecell((*self.eng).log, &raw mut (*self.eng).st.table[fid]);
+            (*e).saved.level = FILE_READ;
+            (*self.eng).st.table[fid].entry = e;
+            record_seen(self.eng, e, 0, 0);
+            record_seen(self.eng, e, seen, 0);
+            e
+        }
+        unsafe fn ask(&self, mut q: query_t) {
+            answer_query(self.eng, &raw mut q);
+            channel_flush((*self.eng).c, (*self.eng).processes[0].fd);
+        }
+        unsafe fn received(&self) -> Vec<u8> {
+            let mut buf = [0u8; 64];
+            let n = libc::recv(self.peer, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT);
+            buf[..n.max(0) as usize].to_vec()
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            unsafe {
+                txp_engine_free(self.eng);
+                libc::close(self.peer);
+            }
+            let _ = self.program.kill();
+            let _ = self.program.wait();
+        }
+    }
+
+    fn query(tag: query, c2rust_unnamed: C2RustUnnamed) -> query_t {
+        query_t { time: 0, tag, c2rust_unnamed }
+    }
+    fn read(fid: libc::c_int, pos: libc::c_int, size: libc::c_int) -> query_t {
+        query(Q_READ, C2RustUnnamed { read: C2RustUnnamed_8 { fid, pos, size } })
+    }
+
+    #[test]
+    fn a_change_drops_the_fences_behind_it_and_keeps_the_others() {
+        unsafe {
+            let s = Session::new();
+            let part = s.open(c"part.tex", 1, "part", 4);
+            let main = s.open(c"main.tex", 0, &"m".repeat(200), 10);
+            for (i, (entry, position)) in [(main, 150), (part, 150), (main, 90), (main, 80)].into_iter().enumerate() {
+                (*s.eng).fences[i] = fence_t { entry, position };
+            }
+            (*s.eng).fence_pos = 3;
+            txp_engine_begin_changes(s.eng);
+            txp_engine_notify_file_changes(s.eng, main, 90);
+            let left: Vec<_> = (*s.eng).fences[..((*s.eng).fence_pos + 1) as usize]
+                .iter().map(|f| (f.entry == main, f.position)).collect();
+            assert_eq!(left, [(false, 150), (true, 90), (true, 80)]);
+        }
+    }
+
+    #[test]
+    fn the_engine_reads_on_past_a_fence_that_lies_behind_it() {
+        unsafe {
+            let s = Session::new();
+            let main = s.open(c"main.tex", 0, "0123456789abcdef", 0);
+            let part = s.open(c"part.tex", 1, "part", 0);
+            let fences = [(part, 2), (main, 14), (main, 3), (main, 2)];
+            for (i, (entry, position)) in fences.into_iter().enumerate() {
+                (*s.eng).fences[i] = fence_t { entry, position };
+            }
+            (*s.eng).fence_pos = 3;
+            s.ask(read(0, 10, 100));
+            // Up to the next fence that is still ahead.
+            assert_eq!(s.received(), b"READ\x04\0\0\0abcd");
+            assert_eq!((*s.eng).fence_pos, 1);
+            s.ask(query(Q_SEEN, C2RustUnnamed { seen: C2RustUnnamed_3 { fid: 0, pos: 16 } }));
+            assert_eq!((*s.eng).fence_pos, 0);
+            assert_eq!((*main).seen, 16);
+            assert_eq!(txp_engine_get_status(s.eng), DOC_RUNNING);
+        }
+    }
+
+    #[test]
+    fn a_query_that_does_not_fit_stops_the_engine_and_not_the_driver() {
+        use std::os::unix::process::ExitStatusExt;
+        let open = |tag, fid| query(tag, C2RustUnnamed {
+            open: C2RustUnnamed_9 { fid, path: c"other.tex".as_ptr() as *mut _, kind: TXP_KIND_TEX },
+        });
+        let fid = |tag, fid| query(tag, C2RustUnnamed { clos: C2RustUnnamed_6 { fid } });
+        let append = |fid| query(Q_APND, C2RustUnnamed {
+            apnd: C2RustUnnamed_7 { fid, size: 0, buf: ::core::ptr::null_mut() },
+        });
+        let seen = |fid| query(Q_SEEN, C2RustUnnamed { seen: C2RustUnnamed_3 { fid, pos: 1 } });
+        let mut queries = vec![
+            open(Q_OPRD, 0), open(Q_OPWR, 0), read(0, 5, 1), read(0, -1, 1), read(0, 0, -1), append(0),
+        ];
+        for bad in [1, -2, MAX_FILES] {
+            queries.extend([read(bad, 0, 1), append(bad), seen(bad)]);
+            queries.extend([Q_CLOS, Q_SIZE, Q_MTIM].map(|tag| fid(tag, bad)));
+        }
+        queries.extend([open(Q_OPRD, -1), open(Q_OPWR, MAX_FILES)]);
+        for q in queries {
+            unsafe {
+                let mut s = Session::new();
+                let main = s.open(c"main.tex", 0, "text", 2);
+                s.ask(q);
+                assert_eq!(txp_engine_get_status(s.eng), DOC_TERMINATED, "{:x} {}", q.tag, q.c2rust_unnamed.clos.fid);
+                assert_eq!(s.received(), b"");
+                assert_eq!(s.program.wait().unwrap().signal(), Some(libc::SIGTERM));
+                // What the driver does next leaves nothing of the broken run.
+                txp_engine_restart(s.eng);
+                assert_eq!((*main).seen, -1);
+                assert_eq!((*main).saved.level, FILE_NONE);
+                assert!((*s.eng).st.table[0].entry.is_null());
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_that_meets_an_engine_that_is_gone_starts_a_new_run() {
+        unsafe {
+            let s = Session::new();
+            let main = s.open(c"main.tex", 0, "text", 2);
+            libc::shutdown(s.peer, libc::SHUT_RDWR);
+            txp_engine_begin_changes(s.eng);
+            txp_engine_notify_file_changes(s.eng, main, 3);
+            assert!(txp_engine_end_changes(s.eng));
+            assert_eq!((*s.eng).process_count, 0);
+            assert_eq!((*main).seen, -1);
+        }
+    }
+
+    #[test]
+    fn a_rollback_after_a_long_pause_starts_the_watchdog_anew() {
+        unsafe {
+            let s = Session::new();
+            let main = s.open(c"main.tex", 0, "text", 2);
+            (*s.eng).last_query.tv_sec -= 3600;
+            assert!(txp_engine_idle_ms(s.eng) > 3_000_000);
+            txp_engine_begin_changes(s.eng);
+            txp_engine_notify_file_changes(s.eng, main, 1);
+            assert!(txp_engine_end_changes(s.eng));
+            assert!(txp_engine_idle_ms(s.eng) < 1_000_000);
+        }
+    }
+
+    #[test]
+    fn a_trace_that_does_not_lead_to_the_change_starts_a_new_run() {
+        unsafe {
+            let s = Session::new();
+            let main = s.open(c"main.tex", 0, "text", 2);
+            let other = s.open(c"other.tex", 1, "text", 2);
+            (*other).seen = 4;
+            (*s.eng).processes[0].trace_len = 1;
+            txp_engine_begin_changes(s.eng);
+            txp_engine_notify_file_changes(s.eng, other, 1);
+            txp_engine_notify_file_changes(s.eng, main, 1);
+            assert!(txp_engine_end_changes(s.eng));
+            assert_eq!((*s.eng).process_count, 0);
+            assert_eq!(((*main).seen, (*other).seen), (-1, -1));
         }
     }
 }

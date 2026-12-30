@@ -8,7 +8,9 @@ watchdog before the real engine handshakes, as a cold format generation
 does. The first update and a second unsaved update must publish without
 a watchdog kill. A document that loops without asking the driver for
 anything must still fail as stuck, no sooner than 20 s after the
-handshake. PATH must contain the TeX distribution (kpsewhich).
+handshake. An engine that breaks off or sends a query that makes no
+sense is started once more and then reported, and the next edit starts
+it again. PATH must contain the TeX distribution (kpsewhich).
 """
 import json
 import os
@@ -26,6 +28,14 @@ DELAY_S = WATCHDOG_S + 1
 TIMEOUT_S = 180
 DOCUMENT = "\\documentclass{article}\n\\begin{document}\nBody %s.\n\\end{document}\n"
 LOOP = "\\documentclass{article}\n\\begin{document}\nBody.\n\\def\\x{\\x}\\x\n\\end{document}\n"
+# Takes the socket, answers the handshake and asks to read a file that it did not open.
+BROKEN_ENGINE = """#!{python}
+import os, socket, struct
+s = socket.socket(fileno=int(os.environ["TEXPRESSO_FD"]))
+s.recv(12)
+s.sendall(b"TEXPRESSOC01" + struct.pack("<4s4i", b"READ", 0, 5, 0, 100))
+s.recv(1)
+"""
 KILLED = "watchdog: no engine progress"
 
 
@@ -120,6 +130,25 @@ def main():
             print(f"PASS a looping engine still fails as stuck ({elapsed:.1f} s after the update)")
         finally:
             session.close()
+
+        main_tex.write_text(DOCUMENT % "saved")
+        for name, broken in [("exits", "#!/bin/sh\nexit 1\n"), ("breaks the protocol", BROKEN_ENGINE.format(python=sys.executable))]:
+            engine.write_text(broken)
+            session = Session(bin_dir, engine, root, temp / ("out-" + name.split()[0]), cache)
+            try:
+                session.send({"op": "update", "generation": 1, "files": [], "closed": []})
+                event = session.outcome(1)
+                starts = session.log().count("[process] launched")
+                if event["event"] != "failed" or event.get("code") != "crashed" or starts != 2:
+                    raise RuntimeError(f"an engine that {name}: {starts} starts, {event}\n{session.log()}")
+                engine.write_text(f'#!/bin/sh\nexec "{bin_dir / "pitex-preview-xetex"}" "$@"\n')
+                session.send({"op": "update", "generation": 2, "files": [{"path": str(main_tex), "text": DOCUMENT % "edited"}], "closed": []})
+                event = session.outcome(2)
+                if event["event"] != "published" or event["errors"] != 0:
+                    raise RuntimeError(f"the edit after an engine that {name}: {event}\n{session.log()}")
+                print(f"PASS an engine that {name} is reported after {starts} starts and started again by the next edit")
+            finally:
+                session.close()
 
 
 if __name__ == "__main__":

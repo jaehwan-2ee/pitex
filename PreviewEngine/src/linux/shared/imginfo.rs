@@ -179,10 +179,15 @@ unsafe extern "C" fn png_info(
         -(1 as ::core::ffi::c_int)
     };
 }
+/// pdfTeX holds a JPEG's density in integers, before and after it converts dots per centimetre.
+fn density(value: f64, pdftex: bool) -> f64 {
+    if pdftex { value.trunc() } else { value }
+}
 unsafe extern "C" fn exif_resolution(
     mut t: *const ::core::ffi::c_uchar,
     mut n: size_t,
     mut out: *mut pitex_img_info,
+    pdftex: bool,
 ) {
     if n < 8 as size_t {
         return;
@@ -261,9 +266,9 @@ unsafe extern "C" fn exif_resolution(
                     0 as ::core::ffi::c_int as ::core::ffi::c_double
                 };
                 if tag == 0x11a as ::core::ffi::c_uint {
-                    xr = v;
+                    xr = density(v, pdftex);
                 } else {
-                    yr = v;
+                    yr = density(v, pdftex);
                 }
             }
         } else if tag == 0x128 as ::core::ffi::c_uint
@@ -286,14 +291,15 @@ unsafe extern "C" fn exif_resolution(
         } else {
             1.0f64
         };
-        (*out).xdpi = xr * k;
-        (*out).ydpi = yr * k;
+        (*out).xdpi = density(xr * k, pdftex);
+        (*out).ydpi = density(yr * k, pdftex);
     }
 }
-unsafe extern "C" fn jpeg_info(
+pub unsafe extern "C" fn jpeg_info(
     mut d: *const ::core::ffi::c_uchar,
     mut n: size_t,
     mut out: *mut pitex_img_info,
+    pdftex: bool,
 ) -> ::core::ffi::c_int {
     let mut pos: size_t = 2 as size_t;
     let mut have_jfif: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
@@ -357,8 +363,8 @@ unsafe extern "C" fn jpeg_info(
                             } else {
                                 1.0f64
                             };
-                            (*out).xdpi = xd as ::core::ffi::c_double * k;
-                            (*out).ydpi = yd as ::core::ffi::c_double * k;
+                            (*out).xdpi = density(xd as ::core::ffi::c_double * k, pdftex);
+                            (*out).ydpi = density(yd as ::core::ffi::c_double * k, pdftex);
                         }
                     }
                 } else if m == 0xe1 as ::core::ffi::c_uint && slen >= 14 as size_t
@@ -373,6 +379,7 @@ unsafe extern "C" fn jpeg_info(
                         seg.offset(6 as ::core::ffi::c_int as isize),
                         slen.wrapping_sub(6 as size_t),
                         out,
+                        pdftex,
                     );
                 } else if m >= 0xc0 as ::core::ffi::c_uint
                     && m <= 0xcf as ::core::ffi::c_uint
@@ -454,7 +461,7 @@ pub unsafe extern "C" fn pitex_img_info_read(
     (*out).kind = pitex_img_sniff(d, n);
     match (*out).kind as ::core::ffi::c_uint {
         1 => return png_info(d, n, out),
-        2 => return jpeg_info(d, n, out),
+        2 => return jpeg_info(d, n, out, pitex_preview_engine::select_program(None) == "pdflatex"),
         3 => return bmp_info(d, n, out),
         _ => return -(1 as ::core::ffi::c_int),
     };

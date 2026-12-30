@@ -48,6 +48,13 @@ fn main() {
         eprintln!("{tool}: unrecognized option '{}'", args.last().unwrap());
         std::process::exit(1);
     }
+    if tool != "bibtex" && tool != "biber" && args[0] != "--descendant" {
+        // `repstopdf` may run; a command of the paper's own may not.
+        assert!(args.iter().any(|a| a == "-shell-restricted") && !args.iter().any(|a| a.contains("shell-escape")));
+        // Nor a program that lies in the paper's folder.
+        assert!(std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some());
+        assert!(!PathBuf::from("CMD.exe").exists());
+    }
     if tool == "bibtex" || tool == "biber" {
         // `./refs` is relative to the working directory; a bare name comes from
         // BIBINPUTS. Biber tries --input-directory, then the working directory first.
@@ -225,6 +232,7 @@ impl Peer {
             .arg(root)
             .args(["--main", main, "--out"])
             .arg(out)
+            .env_remove("NoDefaultCurrentDirectoryInExePath")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -294,6 +302,8 @@ fn sources(temp: &Temp) -> PathBuf {
     fs::create_dir(&root).unwrap();
     fs::write(root.join("main.tex"), "INCLUDE original source").unwrap();
     fs::write(root.join("chapter.tex"), "disk chapter").unwrap();
+    // TeX for Windows would start this one for `repstopdf`.
+    fs::write(root.join("CMD.exe"), "").unwrap();
     root
 }
 
@@ -1238,11 +1248,12 @@ fn real_tex_bibliography_moved_out_of_the_paper_comes_from_the_project() {
     let temp = Temp::new();
     let root = sources(&temp);
     // The project's copy is under another folder, so LaTeX still writes its own.
-    fs::create_dir(root.join("data")).unwrap();
+    fs::create_dir(root.join("tex")).unwrap();
     let paper = "\\documentclass{article}\n\\begin{document}\nSee \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n";
     let embedded = |title: &str| format!("% !TEX program = pdflatex\n\\begin{{filecontents*}}[overwrite]{{refs.bib}}\n{}\\end{{filecontents*}}\n{paper}", cited(title));
-    fs::write(root.join("data/refs.bib"), cited("Project")).unwrap();
-    let made = real_bibliographies(&root, &temp.0.join("preview"), "main.tex",
+    fs::write(root.join("refs.bib"), cited("Project")).unwrap();
+    fs::write(root.join("tex/main.tex"), "").unwrap();
+    let made = real_bibliographies(&root, &temp.0.join("preview"), "tex/main.tex",
         &[&embedded("First"), &embedded("Second"), &format!("% !TEX program = pdflatex\n{paper}")]);
     assert!(made[0].contains("First") && made[1].contains("Second") && made[2].contains("Project"), "{made:?}");
 }
@@ -1256,6 +1267,8 @@ fn real_pass(peer: &mut Peer, generation: u64, main: &Path, text: &str) -> (Valu
         return (event, log);
     }
     assert_eq!(event["generation"], generation, "{event}");
+    // The helper deletes the publication once it is released.
+    assert!(Path::new(event["synctex"].as_str().unwrap()).is_file(), "{event}");
     peer.release(&event);
     let log = fs::read_to_string(peer.out.join("build").join(main.file_name().unwrap()).with_extension("log")).unwrap();
     (event, log)
@@ -1325,10 +1338,11 @@ fn real_tex_bibliography_supplied_with_the_paper_is_used_without_its_database() 
     }
 }
 
-/// R18W-06: an old copy of an installed file in another folder is not the paper's.
+/// R18W-06: an old copy of an installed file in another folder is not the paper's,
+/// and a file the paper's own build does not find is missing here too.
 #[test]
 #[ignore = "requires an installed pdfLaTeX"]
-fn real_tex_installed_packages_win_over_copies_in_other_folders() {
+fn real_tex_other_folders_are_not_searched() {
     let temp = Temp::new();
     let root = sources(&temp);
     fs::create_dir_all(root.join("old/deep")).unwrap();
@@ -1345,7 +1359,7 @@ fn real_tex_installed_packages_win_over_copies_in_other_folders() {
     for main in ["main.tex", "tex/main.tex"] {
         let folder = root.join(main).parent().unwrap().to_owned();
         fs::write(folder.join("alltt.sty"), mark("beside")).unwrap();
-        let text = pdflatex("", "Text.").replace("\\begin{document}", "\\usepackage{ifthen,buriedonly,rootonly,inherited,alltt}\\begin{document}");
+        let text = pdflatex("", "Text.").replace("\\begin{document}", "\\usepackage{ifthen,rootonly,inherited,alltt}\\IfFileExists{buriedonly.sty}{\\usepackage{buriedonly}}{}\\begin{document}");
         fs::write(root.join(main), &text).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
         command.env("TEXINPUTS", &user.0);
@@ -1353,7 +1367,145 @@ fn real_tex_installed_packages_win_over_copies_in_other_folders() {
         let (event, log) = real_pass(&mut peer, 1, &root.join(main), &text);
         assert_eq!(event["errors"], 0, "{event}");
         let read: Vec<_> = log.lines().filter_map(|line| line.strip_prefix("READ ")).collect();
-        assert_eq!(read, ["buried", "root", "inherited", "beside"], "{main}: {log}");
+        assert_eq!(read, ["root", "inherited", "beside"], "{main}: {log}");
+        peer.quit();
+    }
+}
+
+/// The folders of `\\graphicspath` decide which figure is shown, not a file of the
+/// same name in another folder. A nested paper still names files from the root.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_a_figure_comes_from_the_folder_the_paper_names() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0\x3a\x7e\x9b\x55\0\0\0\nIDAT\x78\x9c\x63\x60\0\0\0\x02\0\x01\x48\xaf\xa4\x71\0\0\0\0IEND\xae\x42\x60\x82";
+    let temp = Temp::new();
+    let root = sources(&temp);
+    fs::create_dir(root.join("tex")).unwrap();
+    for folder in ["aaa", "figures", "zzz"] {
+        fs::create_dir(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("plot.png"), PNG).unwrap();
+    }
+    fs::write(root.join("zzz/lost.png"), PNG).unwrap();
+    for main in ["main.tex", "tex/main.tex"] {
+        fs::write(root.join(main), "").unwrap();
+        let mut peer = Peer::spawn_main(&root, main, &temp.0.join(main.replace('/', "-")), Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
+        let text = |name: &str| pdflatex("", &format!("\\includegraphics{{{name}}}")).replace("\\begin{document}", "\\usepackage{graphicx}\\graphicspath{{figures/}}\\begin{document}");
+        for (generation, name) in [(1, "plot"), (2, "plot.png")] {
+            let (event, log) = real_pass(&mut peer, generation, &root.join(main), &text(name));
+            assert_eq!(event["errors"], 0, "{event}");
+            assert!(log.contains("File: figures/plot.png"), "{main} {name}: {log}");
+        }
+        let (event, _) = real_pass(&mut peer, 3, &root.join(main), &text("lost"));
+        assert!(event["first_error"].as_str().unwrap().contains("`lost' not found"), "{event}");
+        peer.quit();
+    }
+}
+
+/// `IEEEabrv.bib` of the distribution is found though the paper came without any
+/// database. A database of the user's own TeX folders is used as before.
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_bibliography_supplied_with_the_paper_survives_an_outside_database() {
+    let user = Temp(std::env::temp_dir().join(format!("pitex-preview-bibinputs-{}", std::process::id())));
+    fs::create_dir_all(&user.0).unwrap();
+    fs::write(user.0.join("outside.bib"), cited("Outside")).unwrap();
+    let text = |databases: &str| pdflatex("", &format!("\\cite{{knuth}} \\bibliographystyle{{plain}}\\bibliography{{{databases}}}"));
+    let temp = Temp::new();
+    let root = sources(&temp);
+    // Not beside the paper: its own build finds neither.
+    fs::create_dir(root.join("old")).unwrap();
+    fs::write(root.join("old/refs.bib"), cited("Old")).unwrap();
+    fs::write(root.join("old/plain.bst"), "").unwrap();
+    let main = root.join("main.tex");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
+    command.env("BIBINPUTS", &user.0);
+    let mut peer = Peer::spawn_main(&root, "main.tex", &temp.0.join("preview"), command);
+    let supplied = "\\begin{thebibliography}{1}\n\\bibitem{knuth} \\typeout{SUPPLIED}Handmade.\n\\end{thebibliography}\n";
+    for (generation, databases, bbl, expected) in [
+        (1, "outside,refs", true, None),
+        (2, "outside,./old/refs", true, Some("Outside")),
+        (3, "outside,refs", true, None),
+        (4, "outside", true, Some("Outside")),
+        (5, "outside", false, Some("Outside")),
+    ] {
+        if bbl {
+            fs::write(root.join("main.bbl"), supplied).unwrap();
+        } else {
+            fs::remove_file(root.join("main.bbl")).unwrap();
+        }
+        let (event, log) = real_pass(&mut peer, generation, &main, &text(databases));
+        assert_eq!(event["errors"], 0, "{event}");
+        assert!(!log.contains("undefined on"), "{databases}: {log}");
+        assert_eq!(log.contains("SUPPLIED"), expected.is_none(), "{databases}: {log}");
+        if let Some(title) = expected {
+            assert!(fs::read_to_string(peer.out.join("build/main.bbl")).unwrap().contains(title));
+        }
+    }
+    peer.quit();
+}
+
+fn eps(width: u32) -> String {
+    format!("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 {width} 20\n%%EndComments\n0 0 {width} 20 rectfill\nshowpage\n%%EOF\n")
+}
+
+/// Whether this TeX converts an EPS figure at all: a small one may lack `epstopdf` or Ghostscript.
+fn converts_eps() -> bool {
+    let temp = Temp::new();
+    fs::write(temp.0.join("fig.eps"), eps(10)).unwrap();
+    fs::write(temp.0.join("main.tex"), "\\documentclass{article}\\usepackage{graphicx}\\begin{document}\\includegraphics{fig}\\end{document}").unwrap();
+    let _ = Command::new("pdflatex").args(["-interaction=nonstopmode", "-shell-restricted", "main.tex"])
+        .current_dir(&temp.0).stdout(Stdio::null()).status();
+    let converts = temp.0.join("fig-eps-converted-to.pdf").is_file();
+    if !converts {
+        eprintln!("skipped: pdflatex converts no EPS figure here");
+    }
+    converts
+}
+
+/// `repstopdf` runs, writes only into the session, and follows every change of
+/// the figure, also two in one second. No other command of the paper runs.
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_eps_figures_are_converted_in_the_session() {
+    if !converts_eps() {
+        return;
+    }
+    for (main, option, figure) in [
+        ("main.tex", "", "fig"),
+        ("main.tex", "", "figs/fig"),
+        ("tex/main.tex", "", "figs/fig.eps"),
+        ("main.tex", "\\usepackage[outdir=./]{epstopdf}", "figs/fig"),
+    ] {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let paper = root.join(main).parent().unwrap().to_owned();
+        fs::create_dir_all(paper.join("figs")).unwrap();
+        let file = paper.join(figure).with_extension("eps");
+        let text = |edit: u32| pdflatex(&format!("% edit {edit}"), &format!("\\immediate\\write18{{pdflatex -version > ran.txt}}\\sbox0{{\\includegraphics{{{figure}}}}}\\typeout{{WIDTH \\the\\wd0}}\\copy0"))
+            .replace("\\begin{document}", &format!("\\usepackage{{graphicx}}{option}\\begin{{document}}"));
+        fs::write(root.join(main), text(0)).unwrap();
+        let names = || {
+            let mut names: Vec<_> = [&root, &paper, &paper.join("figs")].into_iter()
+                .flat_map(|folder| fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path())).collect();
+            names.sort();
+            names
+        };
+        let mut before = Vec::new();
+        let mut peer = Peer::spawn_main(&root, main, &temp.0.join("preview"), Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
+        for (generation, width) in (1..).zip([100, 50, 80, 80, 30]) {
+            fs::write(&file, eps(width)).unwrap();
+            if before.is_empty() {
+                before = names();
+            }
+            let (event, log) = real_pass(&mut peer, generation, &root.join(main), &text(generation as u32));
+            assert_eq!(event["errors"], 0, "{event}: {log}");
+            let shown: f64 = log.split("WIDTH ").nth(1).and_then(|rest| rest.split("pt").next()).unwrap().parse().unwrap();
+            // The bounding box is in big points; Ghostscript may round it up.
+            assert!((shown * 72.0 / 72.27 - f64::from(width)).abs() < 1.5, "{main} {figure} {generation}: {shown}, {width}: {log}");
+        }
+        assert_eq!(names(), before);
+        let work = peer.out.join("sources").join(Path::new(main).parent().unwrap());
+        assert!(!work.join("ran.txt").exists());
         peer.quit();
     }
 }
@@ -1447,7 +1599,6 @@ fn real_tex_a_fatal_later_pass_keeps_the_finished_one() {
         let (event, log) = real_pass(&mut peer, generation, &main, &pdflatex("", &format!("\\tableofcontents\\section{{{heading}}}text {generation}")));
         assert_eq!(event["event"], "published", "{event}");
         assert_eq!(event["errors"] != 0, broken, "{event}: {log}");
-        assert!(Path::new(event["synctex"].as_str().unwrap()).is_file());
     }
     peer.quit();
 }

@@ -675,7 +675,7 @@ impl Interpreter {
             data: None,
         });
         let name = format!("PSTcolor{}", self.shadings.len());
-        self.shadings.push(shading::Shading {
+        self.add_shading(shading::Shading {
             name: name.clone(),
             objects,
             root,
@@ -816,8 +816,20 @@ impl Interpreter {
         })
     }
     pub(super) fn select_space(&mut self, value: Value) -> Result<(), String> {
-        let space = self.color_space(&value)?;
-        let resource = self.color_resource(&space)?;
+        let known = match &value {
+            Value::Array(a) => self.spaces.iter().find(|known| known.0.same(a)).cloned(),
+            _ => None,
+        };
+        let (space, resource) = if let Some((_, space, resource)) = known {
+            (space, resource)
+        } else {
+            let space = self.color_space(&value)?;
+            let resource = self.color_resource(&space)?;
+            if let (Value::Array(a), Space::Cie { .. }) = (&value, &space) {
+                self.spaces.push((a.clone(), space.clone(), resource.clone()));
+            }
+            (space, resource)
+        };
         let initial = space.initial();
         self.graphics.image_components = space.components();
         self.graphics.color_space = space;
