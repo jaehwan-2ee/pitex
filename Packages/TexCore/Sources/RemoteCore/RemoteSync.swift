@@ -190,22 +190,23 @@ public enum RemoteSyncRules {
     /// as bytes and clash without `foldsCase` too.
     public static func caseClashes(_ paths: some Collection<String>, foldsCase: Bool = true) -> Set<String> {
         func folders(_ path: String) -> [String] {
-            path.indices.filter { path[$0] == "/" }.map { String(path[..<$0]) }
+            path.utf8.indices.filter { path.utf8[$0] == UInt8(ascii: "/") }.map { String(path[..<$0]) }
         }
-        func folded(_ path: String) -> String { foldsCase ? path.lowercased() : path }
+        func folded(_ path: String) -> String { foldsCase ? path.foldedFileName : path }
         var folderSpellings: [String: Set<[UInt8]>] = [:]
         for path in paths {
-            for folder in folders(path) { folderSpellings[folded(folder), default: []].insert(Array(folder.utf8)) }
+            for (folder, fold) in zip(folders(path), folders(folded(path))) { folderSpellings[fold, default: []].insert(Array(folder.utf8)) }
         }
         // A file `Data` beside a folder `data/`; the same spelling is a type change.
         var fileFolders: Set<String> = []
         for path in paths {
-            if let spellings = folderSpellings[folded(path)], !spellings.contains(Array(path.utf8)) { fileFolders.insert(folded(path)) }
+            let fold = folded(path)
+            if let spellings = folderSpellings[fold], !spellings.contains(Array(path.utf8)) { fileFolders.insert(fold) }
         }
         var members: [String: Set<[UInt8]>] = [:]
         for path in paths {
             let fold = folded(path)
-            let clash = (folders(path).map(folded) + (fileFolders.contains(fold) ? [fold] : []))
+            let clash = (folders(fold) + (fileFolders.contains(fold) ? [fold] : []))
                 .first { (folderSpellings[$0]?.count ?? 0) > 1 || fileFolders.contains($0) }
             members[clash.map { $0 + "/" } ?? fold, default: []].insert(Array(path.utf8))
         }
@@ -215,11 +216,9 @@ public enum RemoteSyncRules {
     /// `path` (any spelling) is one of `clashes` or lies in a clashing folder.
     public static func isCaseClash(_ path: String, _ clashes: Set<String>, foldsCase: Bool = true) -> Bool {
         guard !clashes.isEmpty else { return false }
-        let fold = foldsCase ? path.lowercased() : path
+        let fold = foldsCase ? path.foldedFileName : path
         return clashes.contains(fold) || clashes.contains(fold + "/")
-            || path.indices.contains {
-                path[$0] == "/" && clashes.contains((foldsCase ? String(path[..<$0]).lowercased() : String(path[..<$0])) + "/")
-            }
+            || fold.utf8.indices.contains { fold.utf8[$0] == UInt8(ascii: "/") && clashes.contains(String(fold[...$0])) }
     }
 
     /// A relative path from the remote is only ever used inside the mirror:
@@ -1232,22 +1231,23 @@ public actor RemoteSync {
                     if Self.entryType(url) == S_IFDIR { removeUntouchedFolder(path, known: previousDirectories, report: &report) }
                 }
                 do { try place(file.url, at: path, hash: file.hash) } catch { failed.append(path); continue }
-                if folds { placedFolded.insert(path.lowercased()) }
+                if folds { placedFolded.insert(path.foldedFileName) }
                 manifest[path] = file.hash
                 conflicts[path] = nil
                 report.downloaded.append(path)
             }
+            lazy var remoteByFold = Dictionary(remote.keys.map { ($0.foldedFileName, $0) }, uniquingKeysWith: { first, _ in first })
             for path in gone {
                 // R15M-26: if `plan.download` just placed a file at the same
                 // folded path on a case-folding volume, skip touching disk and
                 // drop only the stale manifest key.
-                if !(folds && placedFolded.contains(path.lowercased())),
+                if !(folds && placedFolded.contains(path.foldedFileName)),
                    let url = containedURL(path, create: false), itemExists(url) {
                     localCache[path] = nil
                     guard isRegularFile(url), localHash(path) == manifest[path] else { conflicts[path] = .absent; continue }
                     // A case-only rename on the device: on a case-insensitive
                     // mirror the new spelling is this same file, so rename it.
-                    if let kept = remote.keys.first(where: { $0 != path && $0.lowercased() == path.lowercased() }),
+                    if let kept = remoteByFold[path.foldedFileName],
                        let keptURL = containedURL(kept, create: false), isSameFile(url, keptURL) {
                         guard renameFoldersToDeviceCase(from: path, to: kept, renamed: &renamedFolders),
                               Self.renameCase(from: url, to: keptURL) else { failed.append(path); continue }
@@ -1263,7 +1263,7 @@ public actor RemoteSync {
             // Deepest first, before the listed ones are made (a case-only
             // rename); rmdir(2) leaves one that holds anything here.
             for directory in missingDirectories.sorted().reversed()
-                where probed[directory] == .absent && !(folds && renamedFolders.contains(directory.lowercased())) {
+                where probed[directory] == .absent && !(folds && renamedFolders.contains(directory.foldedFileName)) {
                 if let url = containedURL(directory, create: false), rmdir(url.path) == 0 {
                     report.removedDirectories.append(directory)
                 }
@@ -2299,7 +2299,7 @@ public actor RemoteSync {
 
     /// Whether the mirror's volume takes `first` and `second` for one name.
     private func isOneName(_ first: String, _ second: String) -> Bool {
-        foldsCase ? first.lowercased() == second.lowercased() : first == second
+        foldsCase ? first.foldedFileName == second.foldedFileName : first == second
     }
 
     /// What the mirror holds where `path` goes, when a name on the way is spelled otherwise;
@@ -2326,10 +2326,9 @@ public actor RemoteSync {
         var current = remoteRoot
         for (index, component) in components.enumerated() {
             let listing = try await deviceListing(of: current)
-            let folded = foldsCase ? component.lowercased() : component
             let entries = listing.folders + listing.files
             if entries.contains(where: {
-                !$0.utf8.elementsEqual(component.utf8) && (foldsCase ? $0.lowercased() : $0) == folded
+                !$0.utf8.elementsEqual(component.utf8) && isOneName($0, component)
             }) {
                 throw caseClashError(target)
             }
@@ -2360,8 +2359,8 @@ public actor RemoteSync {
             !previousBytes.contains(Array($0.utf8)) && !RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase)
         }
         guard !oldOnly.isEmpty, !newOnly.isEmpty else { return [] }
-        let oldByFold = Dictionary(grouping: oldOnly) { $0.lowercased() }
-        let newByFold = Dictionary(grouping: newOnly) { $0.lowercased() }
+        let oldByFold = Dictionary(grouping: oldOnly) { $0.foldedFileName }
+        let newByFold = Dictionary(grouping: newOnly) { $0.foldedFileName }
         var pairs: [(old: String, new: String)] = []
         for (folded, olds) in oldByFold {
             guard olds.count == 1, let news = newByFold[folded], news.count == 1 else { continue }
@@ -2390,8 +2389,8 @@ public actor RemoteSync {
         let oldOnly = manifest.keys.filter { remote[$0] == nil && !RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase) }
         let newOnly = remote.keys.filter { manifest[$0] == nil && !RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase) }
         guard !oldOnly.isEmpty, !newOnly.isEmpty else { return [] }
-        let oldByFold = Dictionary(grouping: oldOnly) { $0.lowercased() }
-        let newByFold = Dictionary(grouping: newOnly) { $0.lowercased() }
+        let oldByFold = Dictionary(grouping: oldOnly) { $0.foldedFileName }
+        let newByFold = Dictionary(grouping: newOnly) { $0.foldedFileName }
         var pairs: [(old: String, new: String)] = []
         for (folded, olds) in oldByFold {
             guard olds.count == 1, let news = newByFold[folded], news.count == 1 else { continue }
@@ -2432,7 +2431,7 @@ public actor RemoteSync {
         var foldedPrefix = ""
         for (oldName, newName) in zip(old.split(separator: "/"), new.split(separator: "/")).dropLast() {
             let oldComponent = String(oldName), newComponent = String(newName)
-            foldedPrefix = foldedPrefix.isEmpty ? newComponent.lowercased() : foldedPrefix + "/" + newComponent.lowercased()
+            foldedPrefix = foldedPrefix.isEmpty ? newComponent.foldedFileName : foldedPrefix + "/" + newComponent.foldedFileName
             let from = folder.appendingPathComponent(oldComponent, isDirectory: true)
             let to = folder.appendingPathComponent(newComponent, isDirectory: true)
             if oldComponent != newComponent, !renamed.contains(foldedPrefix),

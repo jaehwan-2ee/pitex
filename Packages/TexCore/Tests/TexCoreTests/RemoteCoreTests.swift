@@ -1270,6 +1270,87 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(try text(fixture.remote.appendingPathComponent("Chapters/two.tex")), "MY EDIT")
     }
 
+    /// R20D-03: two device files whose names APFS takes for one are reported and left alone; before,
+    /// either answer to the conflict wrote one text over both. The mirror folds as its volume would.
+    func testDeviceNamesThatFoldAlikeAreReportedByAPull() async throws {
+        let manager = FileManager.default
+        for (first, second) in FoldedFileNameTests.pairs {
+            for foldsCase in [true, false] {
+                let directory = manager.temporaryDirectory.appendingPathComponent("pitex-fold-\(UUID().uuidString)")
+                defer { try? manager.removeItem(at: directory) }
+                let remote = directory.appendingPathComponent("remote")
+                try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+                for (name, text) in [(first, "one"), (second, "two"), ("main.tex", "main")] {
+                    try text.write(to: remote.appendingPathComponent(name), atomically: false, encoding: .utf8)
+                }
+                guard try manager.contentsOfDirectory(atPath: remote.path).count == 3 else {
+                    throw XCTSkip("the temporary volume cannot hold both files")
+                }
+                let client = try localShellClient(in: directory)
+                let mirror = try RemoteMirror.prepare(
+                    for: RemoteProject(connection: client.connection, remoteRoot: remote.path), store: directory.appendingPathComponent("store"))
+                let sync = RemoteSync(mirror: mirror, client: client, foldsCase: foldsCase)
+                let pulled = try await sync.pull()
+                XCTAssertEqual(pulled.conflicts, [])
+                XCTAssertEqual(Set(pulled.caseClashes), foldsCase ? [first, second] : [])
+                XCTAssertEqual(Set(pulled.downloaded), foldsCase ? ["main.tex"] : ["main.tex", first, second])
+                guard foldsCase else { continue }
+                do {
+                    try await sync.validateSaveAs(first, byteCount: 3)
+                    XCTFail("the mirror cannot hold \(first) and \(second)")
+                } catch {
+                    XCTAssertTrue(error.localizedDescription.contains("cannot hold both"), "\(error)")
+                }
+                XCTAssertEqual(try text(remote.appendingPathComponent(first)), "one")
+                XCTAssertEqual(try text(remote.appendingPathComponent(second)), "two")
+            }
+        }
+    }
+
+    /// R20D-03 on a real folding volume: no answer writes one text over both device files,
+    /// and a device rename from one spelling to the other renames the mirror's copy.
+    func testDeviceNamesThatFoldAlikeSurviveEveryAnswer() async throws {
+        let fixture = try caseFoldingMirrorFixture("fold")
+        defer { fixture.cleanup() }
+        let manager = FileManager.default
+        for (index, (first, second)) in FoldedFileNameTests.pairs.enumerated() {
+            let remote = fixture.remote.appendingPathComponent("paper\(index)")
+            try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+            let one = remote.appendingPathComponent(first), two = remote.appendingPathComponent(second)
+            try "one".write(to: one, atomically: false, encoding: .utf8)
+            let mirror = try RemoteMirror.prepare(
+                for: RemoteProject(connection: fixture.client.connection, remoteRoot: remote.path), store: fixture.store)
+            let sync = RemoteSync(mirror: mirror, client: fixture.client)
+            try await sync.pull()
+            try "two".write(to: two, atomically: false, encoding: .utf8)
+            for keepLocal in [true, false] {
+                let pulled = try await sync.pull()
+                XCTAssertEqual(pulled.conflicts, [])
+                XCTAssertEqual(Set(pulled.caseClashes), [first, second])
+                for path in [first, second] {
+                    do {
+                        try await sync.resolve(path, keepLocal: keepLocal)
+                        XCTFail("\(path) cannot be settled here")
+                    } catch {}
+                }
+                _ = try await sync.push()
+                XCTAssertEqual(try text(one), "one")
+                XCTAssertEqual(try text(two), "two")
+            }
+            // Only the second name is left, with the first one's text: a rename.
+            XCTAssertEqual(rename(one.path, two.path), 0)
+            let renamed = try await sync.pull()
+            XCTAssertEqual(renamed.conflicts + renamed.caseClashes, [])
+            let names = try manager.contentsOfDirectory(atPath: mirror.root.path)
+            XCTAssertEqual(names.map { Array($0.utf8) }, [Array(second.utf8)])
+            try "edited".write(to: mirror.root.appendingPathComponent(second), atomically: true, encoding: .utf8)
+            let pushed = try await sync.push()
+            XCTAssertEqual(pushed.uploaded, [second])
+            XCTAssertEqual(try manager.contentsOfDirectory(atPath: remote.path), [second])
+            XCTAssertEqual(try text(two), "edited")
+        }
+    }
+
     /// R11M-08: Export compares the build's recorder with the sources' dates, which this Mac's clock sets;
     /// a device clock that is behind would make every recorder look older than the sources.
     func testAFetchedRecorderIsDatedByThisMac() async throws {

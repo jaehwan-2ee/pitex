@@ -86,8 +86,7 @@ public enum WorkspacePathRules {
         _ destinationPath: String, sourcePaths: [String], caseInsensitive: Bool = true
     ) -> Bool {
         func fold(_ path: String) -> String {
-            let normalized = path.precomposedStringWithCanonicalMapping
-            return caseInsensitive ? normalized.lowercased() : normalized
+            caseInsensitive ? path.foldedFileName : path.precomposedStringWithCanonicalMapping
         }
         let destination = fold(destinationPath)
         return sourcePaths.map(fold).contains { $0 == destination || $0.hasPrefix(destination + "/") }
@@ -103,8 +102,7 @@ public enum WorkspacePathRules {
     ) -> Bool {
         func fold(_ raw: String) -> String {
             let clean = normalizedComponents(raw).joined(separator: "/")
-            let normalized = clean.precomposedStringWithCanonicalMapping
-            return caseInsensitive ? normalized.lowercased() : normalized
+            return caseInsensitive ? clean.foldedFileName : clean.precomposedStringWithCanonicalMapping
         }
         let target = fold(path)
         guard !target.isEmpty else { return false }
@@ -176,11 +174,11 @@ public enum WorkspacePathRules {
     }
 
     private static func normalize(_ value: String, caseInsensitive: Bool) -> String {
-        caseInsensitive ? value.lowercased() : value
+        caseInsensitive ? value.foldedFileName : value
     }
 
     private static func normalizedSet(_ values: Set<String>, caseInsensitive: Bool) -> Set<String> {
-        caseInsensitive ? Set(values.map { $0.lowercased() }) : values
+        caseInsensitive ? Set(values.map(\.foldedFileName)) : values
     }
 }
 
@@ -2289,12 +2287,12 @@ public enum WorkspaceTransferPlanner {
         // destination's terms when `sourcePath` is not (a Finder drop from inside the project).
         let protected = protectedPaths ?? sources.map(\.sourcePath)
         var taken = existingDestinationNames
-        var takenNormalized = Set(caseInsensitive ? taken.map { $0.lowercased() } : Array(taken))
+        var takenNormalized = Set(caseInsensitive ? taken.map(\.foldedFileName) : Array(taken))
         var reservedByTransfer = Set<String>()
         var planned: [WorkspaceTransferPlan.Item] = []
 
         for (index, source) in sources.enumerated() {
-            let key = caseInsensitive ? source.name.lowercased() : source.name
+            let key = caseInsensitive ? source.name.foldedFileName : source.name
             if takenNormalized.contains(key) {
                 switch resolveConflict(source.name) {
                 case .keepBoth:
@@ -2305,7 +2303,7 @@ public enum WorkspaceTransferPlanner {
                         existingNames: taken.union(remainingNames),
                         caseInsensitive: caseInsensitive
                     )
-                    let uniqueKey = caseInsensitive ? unique.lowercased() : unique
+                    let uniqueKey = caseInsensitive ? unique.foldedFileName : unique
                     taken.insert(unique)
                     takenNormalized.insert(uniqueKey)
                     reservedByTransfer.insert(uniqueKey)

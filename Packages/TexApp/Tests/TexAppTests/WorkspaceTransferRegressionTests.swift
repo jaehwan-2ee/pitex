@@ -70,6 +70,19 @@ final class WorkspaceTransferRegressionTests: XCTestCase {
         XCTAssertEqual(plan([source], into: "", existing: ["Docs"], choice: .replace).items, [])
     }
 
+    /// R20D-03: APFS folds `ß` to `ss` too, so the drop asks first and Replace never takes the source's own folder.
+    func testFullCaseFoldingDecidesConflictsAndHolders() {
+        let source = WorkspaceTransferSource(sourcePath: "sub/STRASSE.tex", name: "STRASSE.tex", isDirectory: false)
+        let kept = plan([source], into: "", existing: ["straße.tex"], choice: .keepBoth)
+        XCTAssertEqual(kept.items.map(\.destinationPath), ["STRASSE 2.tex"])
+        let sensitive = plan([source], into: "", existing: ["straße.tex"], caseInsensitive: false, choice: .cancel)
+        XCTAssertEqual(sensitive.items.map(\.destinationPath), ["STRASSE.tex"])
+        let nested = WorkspaceTransferSource(sourcePath: "straße/STRASSE", name: "STRASSE", isDirectory: true)
+        XCTAssertEqual(plan([nested], into: "", existing: ["straße"], choice: .replace).items, [])
+        XCTAssertTrue(WorkspacePathRules.isPath("λόγος/a.tex", coveredBy: ["ΛΌΓΟΣ"], caseInsensitive: true))
+        XCTAssertFalse(WorkspacePathRules.isPath("λόγος/a.tex", coveredBy: ["ΛΌΓΟΣ"]))
+    }
+
     /// A Finder drop names its sources by absolute path: the caller passes them
     /// in project terms, and those are what Replace protects.
     func testProtectedPathsCoverFinderDropsFromInsideTheProject() {

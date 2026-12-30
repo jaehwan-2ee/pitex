@@ -733,9 +733,9 @@ extension WorkspaceModel {
 
         // Two sources may share a name (a/x.tex and b/x.tex): the first one answers for it, and
         // Replace is not offered, since it would replace one dragged item with the other.
-        let existingNamesLower = Set(existingNames.map { $0.lowercased() })
-        let sourceByName = Dictionary(sources.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
-        let repeatedNames = Set(Dictionary(grouping: sources, by: { $0.name.lowercased() }).filter { $0.value.count > 1 }.keys)
+        let existingNamesFolded = Set(existingNames.map(\.foldedFileName))
+        let sourceByName = Dictionary(sources.map { ($0.name.foldedFileName, $0) }, uniquingKeysWith: { first, _ in first })
+        let repeatedNames = Set(Dictionary(grouping: sources, by: { $0.name.foldedFileName }).filter { $0.value.count > 1 }.keys)
         var rememberedChoice: WorkspaceConflictChoice?
         let hasMultiple = sources.count > 1
         let sourcePaths = sources.map(\.sourcePath)
@@ -746,12 +746,12 @@ extension WorkspaceModel {
         ) { name in
             // Replace is not offered for a folder that holds a dragged item (`docs/docs` onto `docs`)
             // or for a name reserved by an earlier item in this transfer.
-            let allowReplace = existingNamesLower.contains(name.lowercased())
-                && !repeatedNames.contains(name.lowercased())
+            let allowReplace = existingNamesFolded.contains(name.foldedFileName)
+                && !repeatedNames.contains(name.foldedFileName)
                 && self.allowsReplaceForConflict(
                     name: name,
                     destDirURL: destDirURL,
-                    sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
+                    sourceIsDirectory: sourceByName[name.foldedFileName]?.isDirectory ?? false
                 ) && !WorkspacePathRules.replacingEndangersSource(
                     WorkspacePathRules.join(directory: targetDirectory, name: name), sourcePaths: sourcePaths
                 )
@@ -916,9 +916,9 @@ extension WorkspaceModel {
 
         // Two sources may share a name (a/x.tex and b/x.tex): the first one answers for it, and
         // Replace is not offered, since it would replace one dragged item with the other.
-        let existingNamesLower = Set(existingNames.map { $0.lowercased() })
-        let sourceByName = Dictionary(sources.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
-        let repeatedNames = Set(Dictionary(grouping: sources, by: { $0.name.lowercased() }).filter { $0.value.count > 1 }.keys)
+        let existingNamesFolded = Set(existingNames.map(\.foldedFileName))
+        let sourceByName = Dictionary(sources.map { ($0.name.foldedFileName, $0) }, uniquingKeysWith: { first, _ in first })
+        let repeatedNames = Set(Dictionary(grouping: sources, by: { $0.name.foldedFileName }).filter { $0.value.count > 1 }.keys)
         var rememberedChoice: WorkspaceConflictChoice?
         let hasMultiple = sources.count > 1
         // A Finder drop of an item inside this project: Replace never trashes the folder holding it.
@@ -933,12 +933,12 @@ extension WorkspaceModel {
             existingDestinationNames: existingNames,
             protectedPaths: projectSourcePaths
         ) { name in
-            let allowReplace = existingNamesLower.contains(name.lowercased())
-                && !repeatedNames.contains(name.lowercased())
+            let allowReplace = existingNamesFolded.contains(name.foldedFileName)
+                && !repeatedNames.contains(name.foldedFileName)
                 && self.allowsReplaceForConflict(
                     name: name,
                     destDirURL: destDirURL,
-                    sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
+                    sourceIsDirectory: sourceByName[name.foldedFileName]?.isDirectory ?? false
                 ) && !WorkspacePathRules.replacingEndangersSource(
                     WorkspacePathRules.join(directory: targetDirectory, name: name), sourcePaths: projectSourcePaths
                 )
