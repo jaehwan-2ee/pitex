@@ -152,6 +152,9 @@
 "recovery.restore" = "復元";
 "recovery.discard" = "破棄";
 "recovery.later" = "後で";
+"recovery.unplaced_title" = "保存されていないテキストの戻し先のファイルがありません";
+"recovery.unplaced_detail" = "次のファイルは %1$@ にもうありません:\n%2$@\n\n保存されていないテキストを今すぐ別名で保存するか、後で決めてください。Pitex はテキストを保管し、次回の起動時にもう一度確認します。";
+"recovery.unplaced_notice" = "ファイルがプロジェクトにもうないため、保存されていないテキストを復元できませんでした: %@。Pitex はテキストを保管し、次回の起動時にもう一度確認します。";
 
 "warning.custom_shell_authority" = "ログインシェルでのビルドはシェル環境と権限を継承します。信頼できるコマンドだけを実行してください。";
 

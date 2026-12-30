@@ -152,6 +152,9 @@
 "recovery.restore" = "Khôi phục";
 "recovery.discard" = "Bỏ";
 "recovery.later" = "Để sau";
+"recovery.unplaced_title" = "Có văn bản chưa lưu không còn tệp để đưa về";
+"recovery.unplaced_detail" = "Các tệp này không còn trong %1$@:\n%2$@\n\nHãy lưu văn bản chưa lưu của chúng bằng tên khác ngay bây giờ hoặc quyết định sau: Pitex giữ lại văn bản và sẽ hỏi lại vào lần khởi động tới.";
+"recovery.unplaced_notice" = "Văn bản chưa lưu không được khôi phục vì tệp không còn trong dự án: %@. Pitex giữ lại văn bản và sẽ hỏi lại vào lần khởi động tới.";
 
 "warning.custom_shell_authority" = "Bản dựng qua shell đăng nhập kế thừa môi trường và quyền của shell. Chỉ chạy các lệnh bạn tin cậy.";
 

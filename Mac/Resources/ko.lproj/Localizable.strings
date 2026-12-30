@@ -152,6 +152,9 @@
 "recovery.restore" = "복원";
 "recovery.discard" = "버리기";
 "recovery.later" = "나중에";
+"recovery.unplaced_title" = "저장하지 않은 내용을 되돌려 놓을 파일이 없습니다";
+"recovery.unplaced_detail" = "다음 파일이 더 이상 %1$@에 없습니다:\n%2$@\n\n저장하지 않은 내용을 지금 다른 이름으로 저장하거나 나중에 결정할 수 있습니다. Pitex가 내용을 보관하고 다음에 시작할 때 다시 묻습니다.";
+"recovery.unplaced_notice" = "파일이 더 이상 프로젝트에 없어 저장하지 않은 내용을 복원하지 못했습니다: %@. Pitex가 내용을 보관하고 다음에 시작할 때 다시 묻습니다.";
 
 "warning.custom_shell_authority" = "로그인 셸 빌드는 셸 환경과 권한을 상속합니다. 신뢰하는 명령만 실행하십시오.";
 

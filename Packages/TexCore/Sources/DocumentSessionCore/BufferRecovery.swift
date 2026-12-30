@@ -51,7 +51,14 @@ public struct RecoveredBuffer: Codable, Equatable, Sendable {
             + "-\(sessionID?.uuidString ?? "").json"
     }
 
-    /// Deletes this copy, after it was restored or the user discarded it.
+    /// The newest copy of every file that `isPlaced` cannot find: its text
+    /// has no document to go back to (R20D-19). `buffers` are newest first.
+    public static func unplaced(_ buffers: [RecoveredBuffer], isPlaced: (URL) -> Bool) -> [RecoveredBuffer] {
+        var seen: Set<String> = []
+        return buffers.filter { seen.insert($0.path).inserted && !isPlaced($0.url) }
+    }
+
+    /// Deletes this copy, after it was restored or saved elsewhere, or the user discarded it.
     public func discard() throws {
         guard let file else { return }
         do {

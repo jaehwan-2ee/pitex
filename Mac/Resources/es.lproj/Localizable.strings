@@ -171,6 +171,9 @@
 "recovery.restore" = "Restaurar";
 "recovery.discard" = "Descartar";
 "recovery.later" = "Ahora no";
+"recovery.unplaced_title" = "Hay texto sin guardar que ya no tiene archivo";
+"recovery.unplaced_detail" = "Estos archivos ya no están en %1$@:\n%2$@\n\nGuarde ahora su texto sin guardar con otro nombre o decídalo más tarde: Pitex lo conserva y volverá a preguntar la próxima vez que se inicie.";
+"recovery.unplaced_notice" = "No se restauró texto sin guardar porque su archivo ya no está en el proyecto: %@. Pitex lo conserva y volverá a preguntar la próxima vez que se inicie.";
 
 "warning.custom_shell_authority" = "Las compilaciones con shell de inicio de sesión heredan el entorno y los permisos de tu shell. Ejecuta solo comandos en los que confíes.";
 
