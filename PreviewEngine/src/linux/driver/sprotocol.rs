@@ -1112,7 +1112,8 @@ pub unsafe extern "C" fn channel_read_query(
         1145983041 => {
             (*r).c2rust_unnamed.apnd.fid = read_u32(t, fd) as file_id;
             (*r).c2rust_unnamed.apnd.size = read_u32(t, fd) as ::core::ffi::c_int;
-            if !read_bytes(
+            // The buffer cannot grow to every size that the field can hold.
+            if !(0..=1 << 28).contains(&(*r).c2rust_unnamed.apnd.size) || !read_bytes(
                 t,
                 fd,
                 0 as ::core::ffi::c_int,
@@ -1402,6 +1403,12 @@ mod sprotocol_tests {
             // A checkpoint message without its descriptor is as broken as an unknown tag.
             for message in [b"WHAT\x01\0\0\0\x02\0\0\0", b"CHLD\x01\0\0\0\x02\0\0\0"] {
                 assert_eq!(libc::write(fds[1], message.as_ptr().cast(), 12), 12);
+                assert!(!channel_read_query(c, fds[0], &raw mut q));
+                channel_reset(c);
+            }
+            for size in [-1, 1 << 29, i32::MAX] {
+                let message = [b"APND\x01\0\0\0\0\0\0\0", &i32::to_le_bytes(size)[..]].concat();
+                assert_eq!(libc::write(fds[1], message.as_ptr().cast(), 16), 16);
                 assert!(!channel_read_query(c, fds[0], &raw mut q));
                 channel_reset(c);
             }
