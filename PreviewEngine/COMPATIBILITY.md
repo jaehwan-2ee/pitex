@@ -99,7 +99,7 @@ The core remains XeTeX; fontspec and other XeTeX-only packages stop with their u
 | Core controls | Font tags, `nd`/`nc` dimensions and diagnostic stream routing | Core control tests |
 | Font typography | Expansion, protrusion, letterspacing, ligature controls, font attributes, font resources and Unicode mappings | Primitive and font typography tests |
 | Native vertical fonts | Identity-V fonts, W2/DW2 metrics and OpenType vertical origins | Font layout and PDF tests |
-| Bitmap fonts | Runtime PK loading and PDF Type 3 glyphs, with configured mode/resolution and font controls | Bitmap font tests |
+| Bitmap fonts | Runtime PK loading and PDF Type 3 glyphs, with configured mode/resolution and font controls; a missing PK font is made with `mktexpk`, as pdfTeX does | Bitmap font tests |
 | OpenType math | MATH constants, glyph kerns, variants and assemblies through the Rust implementation | Three XeLaTeX metric comparisons and unit tests |
 | Font layout and discovery | HarfBuzz/Graphite layout, metric caches, font-name matching, collection indices and Type1 metrics | Layout and discovery tests |
 | PostScript/PSTricks | Stack execution, paths, curves, clipping, transforms, opacity, font outlines, images and shading types 1–7 | PostScript raster comparisons |

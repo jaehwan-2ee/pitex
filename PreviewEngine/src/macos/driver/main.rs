@@ -861,6 +861,27 @@ unsafe extern "C" fn find_on_disk(
         }
         i += 1;
     }
+    // kpathsea then ignores the letter case of the file name.
+    let mut i_1: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+    while !(*exts.offset(i_1 as isize)).is_null() {
+        let ext_bytes = std::ffi::CStr::from_ptr(*exts.offset(i_1 as isize)).to_bytes();
+        let candidate = [std::ffi::CStr::from_ptr(name).to_bytes(), ext_bytes].concat();
+        if let Some(found) = std::ffi::CString::new(candidate)
+            .ok()
+            .and_then(|name| crate::xetex_common_texlive_provider::texlive_other_case(&name))
+        {
+            let written = snprintf(
+                buf as *mut ::core::ffi::c_char,
+                PATH_MAX as size_t,
+                b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                found.as_ptr(),
+            );
+            if pitex_preview_engine::c_printf_fits(written, PATH_MAX as usize) {
+                return buf as *const ::core::ffi::c_char;
+            }
+        }
+        i_1 += 1;
+    }
     if *name.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int == '/' as i32 {
         return ::core::ptr::null::<::core::ffi::c_char>();
     }
@@ -913,15 +934,18 @@ unsafe extern "C" fn resolve(
             || kind as ::core::ffi::c_uint
                 == RES_NATIVE_FONT as ::core::ffi::c_int as ::core::ffi::c_uint)
     {
-        let mut e: *mut fileentry_t = filesystem_lookup(txp_engine_fs(engine), name);
-        if !e.is_null() {
-            let mut d: *mut tbuf = if !(*e).edit_data.is_null() {
-                (*e).edit_data
-            } else {
-                (*e).fs_data
-            };
-            if !d.is_null() {
-                return tbuf_keep(d);
+        let other = crate::xetex_common_texlive_provider::texlive_other_case(std::ffi::CStr::from_ptr(name));
+        for name in [Some(name), other.as_ref().map(|other| other.as_ptr())].into_iter().flatten() {
+            let mut e: *mut fileentry_t = filesystem_lookup(txp_engine_fs(engine), name);
+            if !e.is_null() {
+                let mut d: *mut tbuf = if !(*e).edit_data.is_null() {
+                    (*e).edit_data
+                } else {
+                    (*e).fs_data
+                };
+                if !d.is_null() {
+                    return tbuf_keep(d);
+                }
             }
         }
     }
@@ -1383,6 +1407,16 @@ unsafe extern "C" fn write_synctex(
                 {
                     path = path.offset(2 as ::core::ffi::c_int as isize);
                 }
+                // The file that TeX read, not the name it asked for.
+                let mut length = line_0.offset(n_0 as isize).offset_from(path) as usize;
+                let asked = std::slice::from_raw_parts(path as *const u8, length);
+                let other = std::ffi::CString::new(asked)
+                    .ok()
+                    .and_then(|name| crate::xetex_common_texlive_provider::texlive_other_case(&name));
+                if let Some(ref other) = other {
+                    path = other.as_ptr();
+                    length = other.as_bytes().len();
+                }
                 fwrite(
                     line_0 as *const ::core::ffi::c_void,
                     1 as size_t,
@@ -1395,8 +1429,7 @@ unsafe extern "C" fn write_synctex(
                     f,
                     b"%s/%.*s\n\0" as *const u8 as *const ::core::ffi::c_char,
                     &raw mut cfg.main_dir as *mut ::core::ffi::c_char,
-                    line_0.offset(n_0 as isize).offset_from(path) as ::core::ffi::c_long
-                        as ::core::ffi::c_int,
+                    length as ::core::ffi::c_int,
                     path,
                 );
                 line_0 = line_0.offset(n_0.wrapping_add(1 as size_t) as isize);
@@ -2192,6 +2225,20 @@ unsafe fn aux_load_original(path: &str) -> Option<String> {
         ) {
             return Some(text);
         }
+        if let Some(found) = std::ffi::CString::new(path)
+            .ok()
+            .and_then(|name| crate::xetex_common_texlive_provider::texlive_other_case(&name))
+        {
+            let found = found.to_string_lossy();
+            if let Some(text) = aux_editor_buffer(&found) { return Some(text); }
+            if let Some(text) = crate::embedded_aux::read_regular_file_bounded(
+                std::path::Path::new(found.as_ref()),
+                libc::O_NONBLOCK,
+                crate::embedded_aux::MAX_AUX_READ_BYTES,
+            ) {
+                return Some(text);
+            }
+        }
     }
     // Read package metadata through the same in-process TeX Live provider used
     // by the engine, so BBL version tags match the installed biblatex version.
@@ -2483,6 +2530,22 @@ unsafe extern "C" fn upd_clear() {
     upd.valid = false_0 != 0;
 }
 static mut engine_started: bool = false;
+/// Whether the last finished pass is the one on the screen.
+unsafe fn can_convert_again() -> bool {
+    current_seq != 0 && !last_complete.xdv.is_null()
+}
+/// Writes the PDF of the last finished pass again, with files that TeX itself did not read.
+unsafe fn convert_again() {
+    let mut s: snapshot = snapshot {
+        xdv: tbuf_keep(last_complete.xdv),
+        synctex: tbuf_keep(last_complete.synctex),
+        log: tbuf_keep(last_complete.log),
+        index: xdv_index_new(),
+    };
+    xdv_index_update(s.index, (*s.xdv).data, (*s.xdv).len);
+    publish_or_defer(&raw mut s, true_0 != 0);
+    snapshot_clear(&raw mut s);
+}
 unsafe extern "C" fn apply_update() {
     if engine.is_null() {
         let root_s = std::ffi::CStr::from_ptr(&raw const cfg.root as *const ::core::ffi::c_char)
@@ -2613,16 +2676,8 @@ unsafe extern "C" fn apply_update() {
         == DOC_TERMINATED as ::core::ffi::c_int as ::core::ffi::c_uint
     {
         // TeX need not run again for a picture whose size it did not read here.
-        if current_seq != 0 && !last_complete.xdv.is_null() && pictures_changed() {
-            let mut s: snapshot = snapshot {
-                xdv: tbuf_keep(last_complete.xdv),
-                synctex: tbuf_keep(last_complete.synctex),
-                log: tbuf_keep(last_complete.log),
-                index: xdv_index_new(),
-            };
-            xdv_index_update(s.index, (*s.xdv).data, (*s.xdv).len);
-            publish_or_defer(&raw mut s, true_0 != 0);
-            snapshot_clear(&raw mut s);
+        if can_convert_again() && pictures_changed() {
+            convert_again();
             return;
         }
         let mut b: pbuf = pbuf {
@@ -4291,6 +4346,12 @@ unsafe fn main_0(
         );
         return 2 as ::core::ffi::c_int;
     }
+    let folder = |path: *const ::core::ffi::c_char| {
+        std::path::PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(
+            std::ffi::CStr::from_ptr(path).to_bytes(),
+        ))
+    };
+    crate::mktexpk::set_folders(folder(cfg.main_dir.as_ptr()), folder(cfg.out.as_ptr()));
     writer = xdv2pdf_new(xdv_resolver {
         env: NULL,
         load: Some(
@@ -4336,6 +4397,8 @@ unsafe fn main_0(
         }
         let mut timeout: ::core::ffi::c_int = if efd >= 0 as ::core::ffi::c_int {
             50 as ::core::ffi::c_int
+        } else if crate::mktexpk::working() {
+            200 as ::core::ffi::c_int
         } else {
             -(1 as ::core::ffi::c_int)
         };
@@ -4419,6 +4482,14 @@ unsafe fn main_0(
                 || txp_engine_get_status(engine) as ::core::ffi::c_uint
                     == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint;
             run_engine_slice();
+        }
+        // Fonts made since the last conversion. A running pass converts with them at its end.
+        if crate::mktexpk::take_made()
+            && txp_engine_get_status(engine) as ::core::ffi::c_uint
+                == DOC_TERMINATED as ::core::ffi::c_int as ::core::ffi::c_uint
+            && can_convert_again()
+        {
+            convert_again();
         }
     }
     if !engine.is_null() {

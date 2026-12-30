@@ -1224,6 +1224,21 @@ unsafe fn user_tree_file(
         texlive_user_file(&std::ffi::CString::new(name).ok()?, Some(extension))
     })
 }
+/// A file the project has only in another letter case, under the names kpathsea tries.
+unsafe fn project_file_in_other_case(
+    path: *const ::core::ffi::c_char,
+    kind: txp_file_kind,
+) -> Option<std::ffi::CString> {
+    use crate::xetex_common_texlive_provider::texlive_other_case;
+    let name = std::ffi::CStr::from_ptr(path);
+    let extended = crate::embedded_aux::default_extension_for_kind(kind as u32)
+        .filter(|extension| !name.to_bytes().ends_with(extension.as_bytes()))
+        .and_then(|extension| std::ffi::CString::new([name.to_bytes(), extension.as_bytes()].concat()).ok());
+    let bare = !name.to_bytes().rsplit(|&c| c == b'/').next().is_some_and(|leaf| leaf.contains(&b'.'));
+    let names = if bare { [extended.as_deref(), Some(name)] } else { [Some(name), extended.as_deref()] };
+    let found = names.into_iter().flatten().find_map(|name| texlive_other_case(name));
+    found
+}
 /// True when a file that TeX asked for and did not find is there now.
 unsafe fn missing_file_appeared(self_0: *mut tex_engine, e: *mut fileentry_t) -> bool {
     if (*e).seen != INT_MAX || (*e).fs_stat.st_ino != 0 || !entry_data(e).is_null() {
@@ -1238,8 +1253,10 @@ unsafe fn missing_file_appeared(self_0: *mut tex_engine, e: *mut fileentry_t) ->
     );
     use std::os::unix::ffi::OsStrExt;
     if path.is_null() {
-        *(*e).path != b'/' as ::core::ffi::c_char
-            && crate::xetex_common_texlive_provider::texlive_user_file(std::ffi::CStr::from_ptr((*e).path), None).is_some()
+        let name = std::ffi::CStr::from_ptr((*e).path);
+        crate::xetex_common_texlive_provider::texlive_other_case(name).is_some()
+            || *(*e).path != b'/' as ::core::ffi::c_char
+                && crate::xetex_common_texlive_provider::texlive_user_file(name, None).is_some()
     } else {
         std::fs::File::open(std::ffi::OsStr::from_bytes(std::ffi::CStr::from_ptr(path).to_bytes())).is_ok()
     }
@@ -1382,10 +1399,16 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                         if !external_font && fs_path.is_null() && (e.is_null() || entry_data(e).is_null()) {
                             // Read through the driver, a file in TEXINPUTS or ~/texmf is
                             // watched like a project file.
-                            if let Some(found) = user_tree_file(
+                            if let Some(found) = project_file_in_other_case(
                                 (*q).c2rust_unnamed.open.path,
                                 (*q).c2rust_unnamed.open.kind,
-                            ) {
+                            )
+                            .or_else(|| {
+                                user_tree_file(
+                                    (*q).c2rust_unnamed.open.path,
+                                    (*q).c2rust_unnamed.open.kind,
+                                )
+                            }) {
                                 open_path_owned = canonical_c_path(found.as_ptr()).or(Some(found));
                                 open_path = open_path_owned.as_ref().unwrap().as_ptr();
                                 e = filesystem_lookup((*self_0).fs, open_path);

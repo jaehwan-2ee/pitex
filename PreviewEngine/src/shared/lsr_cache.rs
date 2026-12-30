@@ -6,8 +6,9 @@
 
 #[cfg(unix)]
 mod unix {
+    use std::cell::RefCell;
     use std::collections::{HashMap, HashSet};
-    use std::ffi::{CString, OsStr};
+    use std::ffi::{CString, OsStr, OsString};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -16,15 +17,16 @@ mod unix {
     use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn cache_filename() -> &'static str {
         match crate::select_program(None) {
-            "pdflatex" => "lsr-index-v3-pdflatex.bin",
-            _ => "lsr-index-v3-xelatex.bin",
+            "pdflatex" => "lsr-index-v4-pdflatex.bin",
+            _ => "lsr-index-v4-xelatex.bin",
         }
     }
 
-    const MAGIC: [u8; 8] = *b"PITXLSR3";
+    const MAGIC: [u8; 8] = *b"PITXLSR4";
     const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
     const MAX_POW: u32 = 26;
     /// shortcut: a recursive search path is read up to this many directories;
@@ -99,6 +101,7 @@ mod unix {
             || key.ends_with(b"FONTS")
             || key.ends_with(b"INPUTS")
             || key == b"MAKETEX_MODE"
+            || base == b"texmf"
             || base == b"PSHEADERS"
             || key.starts_with(b"SELFAUTO")
     }
@@ -437,7 +440,7 @@ mod unix {
             return false;
         }
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = cache_dir.join(format!("lsr-index-v3.{}.{}.tmp", std::process::id(), seq));
+        let tmp = cache_dir.join(format!("lsr-index-v4.{}.{}.tmp", std::process::id(), seq));
         let zeros = [0u8; 16];
         let write_ok = (|| -> std::io::Result<()> {
             let mut f = OpenOptions::new()
@@ -462,8 +465,9 @@ mod unix {
             let _ = fs::remove_file(&tmp);
             return false;
         }
-        let _ = fs::remove_file(cache_dir.join("lsr-index-v1.bin"));
-        let _ = fs::remove_file(cache_dir.join("lsr-index-v2.bin"));
+        for old in ["v1", "v2", "v3-pdflatex", "v3-xelatex"] {
+            let _ = fs::remove_file(cache_dir.join(format!("lsr-index-{old}.bin")));
+        }
         true
     }
 
@@ -472,7 +476,7 @@ mod unix {
     struct UserTree {
         root: PathBuf,
         recursive: bool,
-        /// File name to every path with that name, in search order.
+        /// File name in lower case to every path with that name, in search order.
         files: HashMap<Vec<u8>, Vec<PathBuf>>,
         /// Directories read, with their times, to notice a later change.
         directories: Vec<(PathBuf, Option<(i64, i64)>)>,
@@ -506,7 +510,7 @@ mod unix {
                     if meta.is_dir() {
                         children.push(path);
                     } else if meta.is_file() {
-                        tree.files.entry(name.to_vec()).or_default().push(path);
+                        tree.files.entry(name.to_ascii_lowercase()).or_default().push(path);
                     }
                 }
                 pending.extend(children.into_iter().rev());
@@ -521,7 +525,7 @@ mod unix {
             }
             let base = name.rsplit(|&byte| byte == b'/').next()?;
             // Path::ends_with compares whole components, so `sub/a.sty` needs that folder.
-            self.files.get(base)?.iter().find(|path| {
+            self.files.get(&base.to_ascii_lowercase())?.iter().find(|path| {
                 path.strip_prefix(&self.root).is_ok_and(|relative| relative.ends_with(OsStr::from_bytes(name))) && path.is_file()
             }).cloned()
         }
@@ -540,8 +544,7 @@ mod unix {
                 let entries = fs::read_dir(self.root.join(folder)).ok()?;
                 return entries.flatten().map(|entry| entry.path()).filter(|path| matches(path)).min();
             }
-            self.files.iter().filter(|(found, _)| found.eq_ignore_ascii_case(base))
-                .flat_map(|(_, paths)| paths).filter(|path| matches(path)).min().cloned()
+            self.files.get(&base.to_ascii_lowercase())?.iter().find(|path| matches(path)).cloned()
         }
     }
 
@@ -561,7 +564,7 @@ mod unix {
     /// and distinct from kpathsea syntax (`!!`) that can legitimately appear in `TEXINPUTS`.
     const FORMAT_SEP: &str = "\x1fPITEX_FMT\x1f";
 
-    fn kpse_args() -> [&'static str; 2] {
+    pub fn kpse_args() -> [&'static str; 2] {
         match crate::select_program(None) {
             "pdflatex" => ["-engine=pdftex", "-progname=pdflatex"],
             _ => ["-engine=xetex", "-progname=xelatex"],
@@ -569,7 +572,8 @@ mod unix {
     }
 
     pub fn index_command() -> CString {
-        let variables = FORMATS.iter().map(|(_, var)| format!("${var}")).collect::<Vec<_>>();
+        let mut variables = FORMATS.iter().map(|(_, var)| format!("${var}")).collect::<Vec<_>>();
+        variables.push("$texmf_casefold_search".into());
         let joined = variables.join(&format!(":{FORMAT_SEP}:"));
         CString::new(format!("kpsewhich --all {} -expand-braces='{}' ls-R",
             kpse_args().join(" "), joined)).unwrap()
@@ -614,8 +618,10 @@ mod unix {
                 .output()
                 .ok()?;
             if !result.status.success() { return None; }
-            paths.extend_from_slice(&result.stdout);
+            paths.extend_from_slice(result.stdout.strip_suffix(b"\n").unwrap_or(&result.stdout));
         }
+        paths.push(b'\n');
+        paths.extend_from_slice(raw.next().unwrap_or_default());
         Some(paths)
     }
 
@@ -639,9 +645,36 @@ mod unix {
         before_cwd: Option<usize>,
     }
 
+    /// The names in one folder of the project, by their lower case.
+    struct Listing {
+        time: (i64, i64),
+        /// A folder that has just changed can change again within the same tick.
+        settled: bool,
+        names: HashMap<Vec<u8>, Vec<OsString>>,
+    }
+
+    impl Listing {
+        fn read(folder: &Path, time: (i64, i64)) -> Self {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let changed = Duration::new(time.0.max(0) as u64, time.1.clamp(0, 999_999_999) as u32);
+            // A file system without nanoseconds counts whole or even seconds.
+            let tick = Duration::from_millis(if time.1 == 0 { 2000 } else { 50 });
+            let mut names: HashMap<Vec<u8>, Vec<OsString>> = HashMap::new();
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                names.entry(name.as_bytes().to_ascii_lowercase()).or_default().push(name);
+            }
+            Self { time, settled: now > changed + tick, names }
+        }
+    }
+
     pub struct UserTrees {
         paths: HashMap<&'static str, FormatPath>,
         format_dirs: Vec<SearchDir>,
+        /// kpathsea's texmf_casefold_search.
+        casefold: bool,
+        /// LaTeX asks for many files that the project does not have.
+        listings: RefCell<HashMap<PathBuf, Listing>>,
     }
 
     impl UserTrees {
@@ -675,7 +708,10 @@ mod unix {
                 .map(|((format, _), line)| (format.trim_start_matches('.'), directories(line)))
                 .collect();
             let format_dirs = lines.next().map(|line| directories(line).dirs).unwrap_or_default();
-            Self { paths, format_dirs }
+            // kpathsea takes any other value for yes; a variable without a value stays as it is.
+            let casefold = lines.next()
+                .is_none_or(|value| !value.starts_with(b"0") && !value.starts_with(b"f") && !value.starts_with(b"$"));
+            Self { paths, format_dirs, casefold, listings: RefCell::default() }
         }
 
         fn format_entry(&self, name: &[u8], extension: Option<&str>) -> Option<&FormatPath> {
@@ -683,6 +719,8 @@ mod unix {
                 Path::new(OsStr::from_bytes(name)).extension()?.to_str()
             }).unwrap_or_default().to_ascii_lowercase();
             let format = match ext.as_str() {
+                // mktexpk names a font by its resolution: bbm10.600pk.
+                size if size.len() > 2 && size.ends_with("pk") && size[..size.len() - 2].bytes().all(|c| c.is_ascii_digit()) => "pk",
                 "sty" | "cls" | "fd" | "aux" | "bbl" | "def" | "clo" | "ldf" | "ltx"
                 | "bbx" | "cbx" | "lbx" => "tex",
                 "ttc" | "dfont" => "ttf",
@@ -733,6 +771,29 @@ mod unix {
                     .is_none_or(|entry| entry.dirs.is_empty() || entry.before_cwd.is_some())
         }
 
+        /// The file that kpathsea takes in a project folder for a name that is not
+        /// there as written: only the last component may have other letter case.
+        pub fn other_case(&self, name: &[u8]) -> Option<PathBuf> {
+            let path = Path::new(OsStr::from_bytes(name));
+            if !self.casefold || name.ends_with(b"/") || path.is_file() { return None; }
+            let (folder, wanted) = (path.parent()?, path.file_name()?.as_bytes().to_ascii_lowercase());
+            let place = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+            let time = directory_time(place)?;
+            let mut listings = self.listings.borrow_mut();
+            if !listings.get(place).is_some_and(|listing| listing.settled && listing.time == time) {
+                listings.insert(place.to_path_buf(), Listing::read(place, time));
+            }
+            listings.get(place)?.names.get(&wanted)?.iter()
+                .map(|found| folder.join(found)).find(|found| found.is_file())
+        }
+
+        /// kpathsea ignores letter case within one directory of the path before
+        /// it goes on to the next.
+        fn find_in(&self, dir: &SearchDir, name: &[u8]) -> Option<PathBuf> {
+            let tree = dir.tree.get_or_init(|| UserTree::read(dir.root.clone(), dir.recursive));
+            tree.find(name).or_else(|| self.casefold.then(|| tree.find_ignoring_case(name)).flatten())
+        }
+
         /// Searches only directories appearing ahead of `.` (CWD) in kpathsea's path.
         pub fn find_before_cwd(&self, name: &[u8], extension: Option<&str>, system: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
             if name.is_empty() || [b"/" as &[u8], b"./", b"../"].iter().any(|start| name.starts_with(start)) { return None; }
@@ -745,11 +806,10 @@ mod unix {
                     return Some(path.clone());
                 }
                 if !dir.indexed {
-                    let tree = dir.tree.get_or_init(|| UserTree::read(dir.root.clone(), dir.recursive));
-                    if let Some(path) = tree.find(name) { return Some(path); }
+                    if let Some(path) = self.find_in(dir, name) { return Some(path); }
                 }
             }
-            prefix.iter().filter_map(|dir| dir.tree.get()).find_map(|tree| tree.find_ignoring_case(name))
+            None
         }
 
         /// Return None when the ls-R entry comes first. A disk search only
@@ -761,11 +821,10 @@ mod unix {
             for dir in folders {
                 if system.as_ref().is_some_and(|path| dir.contains(path) && (dir.indexed || path.is_file())) { return None; }
                 if !dir.indexed {
-                    let tree = dir.tree.get_or_init(|| UserTree::read(dir.root.clone(), dir.recursive));
-                    if let Some(path) = tree.find(name) { return Some(path); }
+                    if let Some(path) = self.find_in(dir, name) { return Some(path); }
                 }
             }
-            folders.iter().filter_map(|dir| dir.tree.get()).find_map(|tree| tree.find_ignoring_case(name))
+            None
         }
 
         pub fn refresh(&mut self) {
@@ -785,7 +844,6 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::time::{SystemTime, UNIX_EPOCH};
 
         fn temp_dir(tag: &str) -> PathBuf {
             let stamp = SystemTime::now()
@@ -890,6 +948,7 @@ mod unix {
             assert!(is_tex_env_key(b"ENCFONTS_xelatex"));
             assert!(is_tex_env_key(b"PSHEADERS_pdflatex"));
             assert!(is_tex_env_key(b"TEXINPUTS_pdflatex"));
+            assert!(is_tex_env_key(b"texmf_casefold_search"));
             assert!(!is_tex_env_key(b"TEXPRESSO_FD"));
             assert!(!is_tex_env_key(b"PITEX_PREVIEW_LS_R"));
             assert!(!is_tex_env_key(b"PITEX_PREVIEW_SEARCH"));
@@ -907,7 +966,9 @@ mod unix {
                 raw.push_str(&sep);
                 raw.push_str(&format!("/fmt{idx}"));
             }
+            raw.push_str(&format!("{sep}0"));
             let expanded = expand_defaults(raw.as_bytes()).expect("expand_defaults succeeds");
+            assert!(!UserTrees::read(&expanded).casefold, "texmf_casefold_search comes last");
             let lines: Vec<&[u8]> = expanded.split(|&b| b == b'\n').collect();
             assert!(lines.len() >= FORMATS.len());
             assert_eq!(lines[0], b"/dir_a:!!:/dir_b");
@@ -929,4 +990,4 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{expand_defaults, index_command, save, stamp_path, try_load, FileStamp, MappedLsrCache, UserTrees};
+pub use unix::{expand_defaults, index_command, kpse_args, save, stamp_path, try_load, FileStamp, MappedLsrCache, UserTrees};
