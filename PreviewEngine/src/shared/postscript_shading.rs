@@ -57,7 +57,7 @@ fn pdf_depth(value: &Value, vm: &vm::Vm, depth: usize) -> Result<String, String>
                 .iter()
                 .map(|(k, v)| Ok(format!(
                     "{} {}",
-                    pdf_depth(&Value::Name(k.clone()), vm, depth + 1)?,
+                    pdf_depth(&Value::Name(k.as_str().into()), vm, depth + 1)?,
                     pdf_depth(v, vm, depth + 1)?
                 )))
                 .collect::<Result<Vec<_>, String>>()?
@@ -155,6 +155,15 @@ fn function_depth(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm, depth: 
         None
     };
     Ok(add(objects, body, data))
+}
+impl Shading {
+    /// Bytes it holds, for the memory limit.
+    pub(super) fn weight(&self) -> usize {
+        self.objects
+            .iter()
+            .map(|o| 128 + o.dictionary.len() + o.data.as_ref().map_or(0, Vec::len))
+            .sum()
+    }
 }
 impl Interpreter {
     pub fn shading_resources(&self) -> Vec<Shading> {
@@ -267,15 +276,16 @@ impl Interpreter {
             self.output += &format!("/{key} gs\n");
         }
         for (path, even) in &self.graphics.clips {
-            self.output += &format_path(path);
+            self.output += &format_path(path, self.page.unit);
             self.output += if *even { "W* n\n" } else { "W n\n" };
         }
+        let unit = self.page.unit;
         self.output += &format!(
             "{} cm\n/{name} sh\nQ\n",
             self.graphics
                 .matrix
                 .iter()
-                .map(|v| format!("{v:.10}"))
+                .map(|v| format!("{:.10}", v * unit))
                 .collect::<Vec<_>>()
                 .join(" ")
         );

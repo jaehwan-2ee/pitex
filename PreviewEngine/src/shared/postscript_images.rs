@@ -39,7 +39,7 @@ fn bytes(value: &Value) -> Result<Vec<u8>, String> {
         _ => Err("typecheck: image source".into()),
     }
 }
-fn is_supported_filter(name: &str) -> bool {
+pub(super) fn is_supported_filter(name: &str) -> bool {
     matches!(
         name,
         "ASCIIHexDecode"
@@ -48,9 +48,11 @@ fn is_supported_filter(name: &str) -> bool {
             | "FlateDecode"
             | "DCTDecode"
             | "LZWDecode"
+            | "SubFileDecode"
+            | "ReusableStreamDecode"
     )
 }
-fn decode(input: &[u8], name: &str) -> Result<(Vec<u8>, usize), String> {
+pub(super) fn decode(input: &[u8], name: &str) -> Result<(Vec<u8>, usize), String> {
     decode_parameters(input, name, &BTreeMap::new())
 }
 fn decode_parameters(
@@ -260,6 +262,30 @@ fn decode_parameters(
             }
             Ok((out, (bit + 7) / 8))
         }
+        "SubFileDecode" => {
+            let mut count = parameters.get("EODCount").map_or(Ok(0.), Value::number)? as usize;
+            let end = match parameters.get("EODString") {
+                Some(Value::String(s)) => s.borrow().to_vec(),
+                _ => vec![],
+            };
+            if end.is_empty() {
+                // Without a string the count is in bytes, and 0 means all of them.
+                let length = if count == 0 { input.len() } else { count.min(input.len()) };
+                return Ok((input[..length].to_vec(), length));
+            }
+            // The string that ends the data is passed on when a count is given.
+            let pass = count > 0;
+            let mut at = 0;
+            while let Some(found) = input[at..].windows(end.len()).position(|w| w == end) {
+                let (start, behind) = (at + found, at + found + end.len());
+                count = count.saturating_sub(1);
+                if count == 0 {
+                    return Ok((input[..if pass { behind } else { start }].to_vec(), behind));
+                }
+                at = behind;
+            }
+            Ok((input.to_vec(), input.len()))
+        }
         _ => Err(format!("undefined: filter {name}")),
     }
 }
@@ -463,7 +489,9 @@ impl Interpreter {
         }
         Ok(source.pending.drain(..length).collect())
     }
-    fn image_samples(&mut self, image: &Image, components: usize) -> Result<Vec<u8>, String> {
+    /// The samples. When the data ends early, the image keeps the rows that
+    /// are complete, and the error comes with them.
+    fn image_samples(&mut self, image: &mut Image, components: usize) -> Result<(Vec<u8>, Result<(), String>), String> {
         let (row, length) = dimensions(image.width, image.height, image.bits, components)?;
         if image.sources.len() != 1 && image.sources.len() != components {
             return Err("rangecheck: image sources".into());
@@ -480,25 +508,36 @@ impl Interpreter {
             .collect::<Vec<_>>();
         let mut result = vec![0; length];
         for y in 0..image.height {
-            if sources.len() == 1 {
-                let bytes = self.image_row(&mut sources[0], row)?;
-                result[y * row..(y + 1) * row].copy_from_slice(&bytes);
-            } else {
-                let plane_row = (image.width * image.bits + 7) / 8;
-                for (c, source) in sources.iter_mut().enumerate() {
-                    let plane = self.image_row(source, plane_row)?;
-                    for x in 0..image.width {
-                        store_sample(
-                            &mut result,
-                            y * row * 8 + (x * components + c) * image.bits,
-                            image.bits,
-                            sample(&plane, x * image.bits, image.bits),
-                        );
+            let read = (|| {
+                if sources.len() == 1 {
+                    let bytes = self.image_row(&mut sources[0], row)?;
+                    result[y * row..(y + 1) * row].copy_from_slice(&bytes);
+                } else {
+                    let plane_row = (image.width * image.bits + 7) / 8;
+                    for (c, source) in sources.iter_mut().enumerate() {
+                        let plane = self.image_row(source, plane_row)?;
+                        for x in 0..image.width {
+                            store_sample(
+                                &mut result,
+                                y * row * 8 + (x * components + c) * image.bits,
+                                image.bits,
+                                sample(&plane, x * image.bits, image.bits),
+                            );
+                        }
                     }
                 }
+                Ok(())
+            })();
+            if let Err(error) = read {
+                if y == 0 {
+                    return Err(error);
+                }
+                image.height = y;
+                result.truncate(y * row);
+                return Ok((result, Err(error)));
             }
         }
-        Ok(result)
+        Ok((result, Ok(())))
     }
     fn image_dictionary(&self, value: &Value, mask: bool) -> Result<Image, String> {
         let Value::Dict(dict) = value else {
@@ -539,7 +578,7 @@ impl Interpreter {
     fn image_begin(&mut self, placement: [f64; 6]) {
         self.output += "q\n";
         for (path, even) in &self.graphics.clips {
-            self.output += &format_path(path);
+            self.output += &format_path(path, self.page.unit);
             self.output += if *even { "W* n\n" } else { "W n\n" };
         }
         if self.graphics.fill_alpha != 1. || self.graphics.stroke_alpha != 1. {
@@ -561,12 +600,13 @@ impl Interpreter {
                 });
             self.output += &format!("/{key} gs\n");
         }
+        let unit = self.page.unit;
         self.output += &format!(
             "{}\n{} cm\n",
             self.graphics.color,
             placement
                 .iter()
-                .map(|v| format!("{v:.6}"))
+                .map(|v| format!("{:.6}", v * unit))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -612,6 +652,43 @@ impl Interpreter {
             src_file.borrow_mut().1 = start + used;
         }
         *file.borrow_mut() = (data, 0);
+        Ok(())
+    }
+    /// All that a procedure gives as a data source, up to its first empty string.
+    fn procedure_data(&mut self, procedure: Value) -> Result<Value, String> {
+        let mut data = Vec::new();
+        loop {
+            self.execute(procedure.clone())?;
+            let part = bytes(&self.pop()?)?;
+            if part.is_empty() {
+                return Ok(Value::String(data.into()));
+            }
+            data.extend(part);
+            if data.len() > 128 * 1024 * 1024 {
+                return self.fatal("data source");
+            }
+        }
+    }
+    /// Read all of the source now, through the filters of the dictionary, into a file of its own.
+    fn reusable_stream(&mut self, mut source: Value, parameters: &BTreeMap<String, Value>) -> Result<(), String> {
+        let list = |key: &str| match parameters.get(key) {
+            Some(Value::Array(a)) => a.borrow().to_vec(),
+            Some(value) => vec![value.clone()],
+            None => vec![],
+        };
+        let settings = list("DecodeParms");
+        for (i, filter) in list("Filter").into_iter().enumerate() {
+            self.stack.push(source);
+            self.stack.extend(settings.get(i).filter(|v| matches!(v, Value::Dict(_))).cloned());
+            self.stack.push(filter);
+            self.operator("filter")?;
+            source = self.pop()?;
+        }
+        if let Value::File(file) = &source {
+            self.materialize_file(file)?;
+        }
+        let data = bytes(&source)?;
+        self.stack.push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
         Ok(())
     }
     fn image_source(&mut self, value: &Value, length: usize) -> Result<Vec<u8>, String> {
@@ -665,7 +742,7 @@ impl Interpreter {
         interpolate: bool,
         selected_space: bool,
     ) -> Result<(), String> {
-        let image = Image {
+        let mut image = Image {
             width,
             height,
             bits,
@@ -674,13 +751,13 @@ impl Interpreter {
             decode: decode_values.clone(),
             interpolate,
         };
-        let data = self.image_samples(&image, components)?;
+        let (data, end) = self.image_samples(&mut image, components)?;
+        let height = image.height;
         let (data, bits) = normalize_12(data, width, height, components, bits);
         let placement = self.image_placement(&image)?;
-        self.image_begin(placement);
-        self.output += &format!("BI /W {width} /H {height} /BPC {bits} /F /ASCIIHexDecode ");
-        if let Some(polarity) = mask {
-            self.output += &format!("/IM true /D [{}] ", if polarity { "1 0" } else { "0 1" });
+        // All that can fail comes before the first output: an error must not leave half an image.
+        let colors = if let Some(polarity) = mask {
+            format!("/IM true /D [{}] ", if polarity { "1 0" } else { "0 1" })
         } else {
             let space = if selected_space {
                 self.graphics.color_space.clone()
@@ -692,26 +769,30 @@ impl Interpreter {
                 }
             };
             let resource = self.color_resource(&space)?;
-            self.output += &format!("/CS {resource} ");
             let decoded = space.decode(decode_values, image.bits)?;
-            self.output += &format!(
-                "/D [{}] ",
+            format!(
+                "/CS {resource} /D [{}] ",
                 decoded
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(" ")
-            );
-        }
+            )
+        };
+        self.image_begin(placement);
+        self.output += &format!("BI /W {width} /H {height} /BPC {bits} /F /ASCIIHexDecode {colors}");
         if interpolate {
             self.output += "/I true ";
         }
         self.output += "ID\n";
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        self.output.reserve(data.len() * 2 + 8);
         for byte in data {
-            self.output += &format!("{byte:02X}");
+            self.output.push(HEX[byte as usize >> 4] as char);
+            self.output.push(HEX[byte as usize & 15] as char);
         }
         self.output += ">\nEI\nQ\n";
-        Ok(())
+        end
     }
     fn named_image(
         &mut self,
@@ -777,13 +858,14 @@ impl Interpreter {
         };
         let kind = get("ImageType")?.number()? as i32;
         if kind == 4 {
-            let image =
+            let mut image =
                 self.image_dictionary(&Value::Dict(Rc::new(RefCell::new(dict.clone()))), false)?;
-            let data = self.image_samples(&image, self.graphics.image_components)?;
+            let (data, end) = self.image_samples(&mut image, self.graphics.image_components)?;
+            end?;
             let keys = color::numbers(get("MaskColor")?)?;
             return self.named_image(&image, data, None, Some(keys));
         }
-        let image = self.image_dictionary(get("DataDict")?, false)?;
+        let mut image = self.image_dictionary(get("DataDict")?, false)?;
         let mut mask = self.image_dictionary(get("MaskDict")?, false)?;
         let interleave = get("InterleaveType")?.number()? as i32;
         let components = self.graphics.image_components;
@@ -867,8 +949,12 @@ impl Interpreter {
                 if mask.bits != 1 || mask.sources.len() != 1 {
                     return Err("typecheck: separate mask".into());
                 }
-                masked = self.image_samples(&mask, 1)?;
-                color = self.image_samples(&image, components)?;
+                let (data, end) = self.image_samples(&mut mask, 1)?;
+                end?;
+                masked = data;
+                let (data, end) = self.image_samples(&mut image, components)?;
+                end?;
+                color = data;
             }
             _ => return Err("rangecheck: InterleaveType".into()),
         }
@@ -928,7 +1014,7 @@ impl Interpreter {
             }
             "filter" => {
                 let name = self.pop()?.name()?;
-                let parameters = if matches!(self.stack.last(), Some(Value::Dict(_))) {
+                let mut parameters = if matches!(self.stack.last(), Some(Value::Dict(_))) {
                     let Value::Dict(dict) = self.pop()? else {
                         unreachable!()
                     };
@@ -938,10 +1024,22 @@ impl Interpreter {
                 } else {
                     BTreeMap::new()
                 };
-                let source = self.pop()?;
+                if name == "SubFileDecode" && !parameters.contains_key("EODCount") {
+                    let end = self.pop()?;
+                    parameters.insert("EODCount".into(), self.pop()?);
+                    parameters.insert("EODString".into(), end);
+                }
+                let mut source = self.pop()?;
                 self.vm.read(&source)?;
                 if !is_supported_filter(&name) {
                     return Err(format!("undefined: filter {name}"));
+                }
+                self.check_time()?;
+                if matches!(source, Value::Proc(_)) {
+                    source = self.procedure_data(source)?;
+                }
+                if name == "ReusableStreamDecode" {
+                    return self.reusable_stream(source, &parameters);
                 }
                 let defer = match &source {
                     Value::File(src) => {
@@ -1009,38 +1107,39 @@ impl Interpreter {
                 target.write()?;
                 self.vm.read(&Value::File(file.clone()))?;
                 self.materialize_file(&file)?;
-                let length = target.borrow().len();
-                let mut data = Vec::new();
-                let mut file = file.borrow_mut();
-                while data.len() < length && file.1 < file.0.len() {
+                let mut length = 0;
+                {
+                    let mut target = target.borrow_mut();
+                    let mut file = file.borrow_mut();
+                    let (data, at) = &mut *file;
                     if op == "readstring" {
-                        data.push(file.0[file.1]);
-                        file.1 += 1;
+                        length = target.len().min(data.len() - *at);
+                        target[..length].copy_from_slice(&data[*at..*at + length]);
+                        *at += length;
                     } else {
-                        let mut digits = Vec::new();
-                        while digits.len() < 2 && file.1 < file.0.len() {
-                            let b = file.0[file.1];
-                            file.1 += 1;
+                        let mut high = None;
+                        while length < target.len() && *at < data.len() {
+                            let b = data[*at];
+                            *at += 1;
                             if b.is_ascii_whitespace() {
                                 continue;
                             }
-                            digits.push(
-                                (b as char).to_digit(16).ok_or("ioerror: readhexstring")? as u8
-                            );
+                            let digit = (b as char).to_digit(16).ok_or("ioerror: readhexstring")? as u8;
+                            if let Some(high) = high.take() {
+                                target[length] = high * 16 + digit;
+                                length += 1;
+                            } else {
+                                high = Some(digit);
+                            }
                         }
-                        if digits.is_empty() {
-                            break;
+                        if let Some(high) = high {
+                            target[length] = high * 16;
+                            length += 1;
                         }
-                        data.push(digits[0] * 16 + digits.get(1).copied().unwrap_or(0));
                     }
                 }
-                target.borrow_mut()[..data.len()].copy_from_slice(&data);
-                let complete = data.len() == length;
-                self.stack.push(if complete {
-                    Value::String(target)
-                } else {
-                    Value::String(Rc::new(RefCell::new(data)).into())
-                });
+                let complete = length == target.borrow().len();
+                self.stack.push(Value::String(target.interval(0, length)?));
                 self.stack.push(Value::Bool(complete));
             }
             "readline" => {
@@ -1096,9 +1195,15 @@ impl Interpreter {
                 } else {
                     self.materialize_file(&file)?;
                 }
+                let closing = file.clone();
                 let mut file = file.borrow_mut();
                 match op {
-                    "closefile" => file.1 = file.0.len(),
+                    "closefile" => {
+                        if self.current_file.as_ref().is_some_and(|f| Rc::ptr_eq(&f.data, &closing.data)) {
+                            self.closed_at = Some(file.1);
+                        }
+                        file.1 = file.0.len()
+                    }
                     "resetfile" => file.1 = 0,
                     "setfileposition" => file.1 = position.unwrap().min(file.0.len()),
                     "fileposition" => self.stack.push(Value::Number(file.1 as f64)),
@@ -1355,5 +1460,49 @@ mod regression_tests {
         );
         let out = i.special(lazy_ps, 0., 0., |_| None).unwrap().unwrap();
         assert!(out.contains("ID\n004080C8>"), "{out}");
+    }
+    #[test]
+    fn cut_off_image_data_gives_the_rows_there_are() {
+        let mut i = Interpreter::new();
+        let error = i.special("pst: 3 3 scale 2 3 8 [2 0 0 -3 0 3] <00408010> image", 0., 0., |_| None).unwrap_err();
+        assert!(error.contains("ioerror"), "{error}");
+        let out = i.take_partial();
+        assert!(out.contains("/W 2 /H 2 ") && out.contains("ID\n00408010>\nEI\nQ\n"), "{out}");
+        assert!(out.contains("3.000000 0.000000 0.000000 2.000000 0.000000 1.000000 cm"), "{out}");
+        // Nothing of an image whose first row is missing.
+        assert!(i.special("pst: 2 3 8 [2 0 0 -3 0 3] <00> image", 0., 0., |_| None).is_err());
+        assert_eq!(i.take_partial(), "");
+    }
+    #[test]
+    fn sub_file_and_reusable_streams_read_what_they_should() {
+        let run = |program: &str| {
+            let mut i = Interpreter::new();
+            i.special("PSfile=\"f\"", 0., 0., |_| Some(program.as_bytes().to_vec())).unwrap().unwrap()
+        };
+        let mark = "7 8 9 10 rectfill";
+        for program in [
+            // The data stand behind the filter, up to the end mark.
+            "/s 9 string def currentfile 0 (%END) /SubFileDecode filter s readstring\n12 34%END\npop (12 34) eq {MARK} if",
+            "currentfile << /EODCount 2 /EODString (;) >> /SubFileDecode filter 9 string readstring\na;b;\npop (a;b;) eq {MARK} if",
+            "(abcdef) 3 () /SubFileDecode filter 9 string readstring pop (abc) eq {MARK} if",
+            // A reusable stream holds all of its data at once and can be read twice.
+            "/r currentfile /ASCIIHexDecode filter /ReusableStreamDecode filter\n4142> def /s 2 string def r s readstring pop pop r 0 setfileposition r s readstring pop (AB) eq {MARK} if",
+            "/r (4142>) << /Filter [/ASCIIHexDecode] >> /ReusableStreamDecode filter def r 2 string readstring pop (AB) eq {MARK} if",
+            // A procedure can be the source, too.
+            "/n 0 def {/n n 1 add def n 3 lt {(41)} {()} ifelse} /ASCIIHexDecode filter 2 string readstring pop (AA) eq {MARK} if",
+            // flushfile passes over the rest of the data.
+            "/d currentfile /ASCIIHexDecode filter def {d 1 string readstring pop pop d flushfile} exec\n41 42 43>\nMARK",
+        ] {
+            let out = run(&program.replace("MARK", mark));
+            assert!(out.contains("16.000000 18.000000 l"), "{program}: {out}");
+        }
+    }
+    #[test]
+    fn an_encoded_program_runs_and_the_file_goes_on() {
+        let program = "currentfile /ASCIIHexDecode filter cvx exec\n30 20 31 20 31 20 72 65 63 74 66 69 6c 6c>\n0 0 7 7 rectfill";
+        let program = program.replacen("30 20 31", "30 20 30 20 31", 1);
+        let mut i = Interpreter::new();
+        let out = i.special("PSfile=\"f\"", 0., 0., |_| Some(program.as_bytes().to_vec())).unwrap().unwrap();
+        assert!(out.contains("1.000000 1.000000 l") && out.contains("7.000000 7.000000 l"), "{out}");
     }
 }

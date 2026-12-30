@@ -3502,8 +3502,14 @@ unsafe extern "C" fn do_special(
             let bytes=std::slice::from_raw_parts((*b).data,(*b).len).to_vec();
             tbuf_drop(b);Some(bytes)
         });
+        // After an error the page keeps what was drawn before it.
+        let ps_result = ps_result.unwrap_or_else(|error| {
+            let error=std::ffi::CString::new(error.replace('\0'," ")).unwrap();
+            warn_once(c,b"postscript\0".as_ptr().cast(),b"PostScript special: %s\0".as_ptr().cast(),error.as_ptr());
+            Some((*(*c).postscript).take_partial())
+        });
         match ps_result {
-            Ok(Some(ops))=> {
+            Some(ops)=> {
                 if !special_text.starts_with("pst:")
                     && !special_text.starts_with('"')
                     && !special_text.starts_with("PSfile=")
@@ -3539,11 +3545,7 @@ unsafe extern "C" fn do_special(
                 }
                 return;
             },
-            Err(error)=> {
-                let error=std::ffi::CString::new(error.replace('\0'," ")).unwrap();
-                warn_once(c,b"postscript\0".as_ptr().cast(),b"PostScript special: %s\0".as_ptr().cast(),error.as_ptr());return;
-            },
-            Ok(None)=>{},
+            None=>{},
         }
     }
     if end.offset_from(s) as ::core::ffi::c_long as size_t

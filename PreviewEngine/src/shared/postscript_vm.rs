@@ -1,6 +1,6 @@
 // Pitex-authored PostScript VM, following Adobe PLRM §§3.3, 3.7.
 // Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
-use super::{Array, Dict, Graphics, Value};
+use super::{Dict, Graphics, Value};
 use std::{
     cell::{Ref, RefCell, RefMut},
     collections::{BTreeMap, BTreeSet},
@@ -143,28 +143,56 @@ enum Storage {
     Dict(Weak<RefCell<BTreeMap<String, Value>>>),
     String(Weak<RefCell<Vec<u8>>>),
     File(Weak<RefCell<(Vec<u8>, usize)>>),
+    State(Weak<RefCell<Graphics>>),
 }
+impl Storage {
+    /// Bytes the object holds, or None when it is gone.
+    fn weight(&self) -> Option<usize> {
+        const VALUE: usize = std::mem::size_of::<Value>();
+        Some(OVERHEAD + match self {
+            Self::Array(a) => a.upgrade()?.borrow().len() * VALUE,
+            Self::Dict(d) => d.upgrade()?.borrow().len() * OVERHEAD,
+            Self::String(s) => s.upgrade()?.borrow().len(),
+            Self::File(f) => f.upgrade()?.borrow().0.len(),
+            Self::State(s) => s.upgrade()?.borrow().weight(),
+        })
+    }
+}
+/// About what an object, or an entry of a dictionary, costs besides its data.
+const OVERHEAD: usize = 128;
+/// New bytes between two looks at what is still alive.
+const COLLECT_EVERY: usize = 64 * 1024 * 1024;
 #[derive(Clone)]
 struct Object {
     storage: Storage,
     birth: u64,
     global: bool,
     access: Access,
+    /// The last save that kept the contents.
+    kept: u64,
 }
-#[derive(Clone)]
-enum Contents {
+/// What an object was like at the time of a save.
+struct Contents {
+    key: Key,
+    access: Access,
+    values: Values,
+}
+enum Values {
     Array(Rc<RefCell<Vec<Value>>>, Vec<Value>),
     Dict(Dict, BTreeMap<String, Value>),
 }
 struct Save {
     id: u64,
     epoch: u64,
+    /// Of the older objects that have changed since.
     contents: Vec<Contents>,
-    access: Vec<(Key, Access)>,
     graphics: Graphics,
     saved: Vec<Graphics>,
     global: bool,
     packing: bool,
+    weight: usize,
+    /// Encloses a whole figure: restores global objects, too.
+    job: bool,
 }
 #[derive(Default)]
 pub(super) struct Vm {
@@ -174,14 +202,53 @@ pub(super) struct Vm {
     saves: Vec<Save>,
     pub global: bool,
     pub packing: bool,
+    pub unreadable_dicts: bool,
+    /// Bytes allocated since the last `collect`.
+    pub allocated: usize,
+    /// Addresses that were found in `objects` lately; the interpreter asks again and again.
+    recent: [usize; 32],
+}
+/// Objects may contain each other; nothing would free them after the interpreter is gone.
+impl Drop for Vm {
+    fn drop(&mut self) {
+        for object in self.objects.values() {
+            match &object.storage {
+                Storage::Array(a) => drop(a.upgrade().map(|a| a.take())),
+                Storage::Dict(d) => drop(d.upgrade().map(|d| d.take())),
+                _ => {}
+            }
+        }
+    }
 }
 impl Vm {
-    fn key(value: &Value) -> Option<Key> {
+    pub fn full(&self) -> bool {
+        self.allocated > COLLECT_EVERY
+    }
+    /// Drop dead objects; the bytes of the living ones and of `other`.
+    pub fn collect(&mut self, other: usize) -> usize {
+        let mut alive = other + self.saves.iter().map(|save| save.weight).sum::<usize>();
+        self.objects.retain(|_, object| {
+            let weight = object.storage.weight();
+            alive += weight.unwrap_or(0);
+            weight.is_some()
+        });
+        self.allocated = 0;
+        self.recent = [0; 32];
+        alive
+    }
+    pub fn saves(&self) -> usize {
+        self.saves.len()
+    }
+    pub fn forget_saves(&mut self, count: usize) {
+        self.saves.truncate(count);
+    }
+    pub fn key(value: &Value) -> Option<Key> {
         Some(match value {
             Value::Array(a) | Value::Proc(a) => (0, Rc::as_ptr(&a.data) as usize),
             Value::Dict(d) => (1, Rc::as_ptr(d) as usize),
             Value::String(s) => (2, Rc::as_ptr(&s.data) as usize),
             Value::File(f) => (3, Rc::as_ptr(&f.data) as usize),
+            Value::State(s) => (4, Rc::as_ptr(s) as usize),
             _ => return None,
         })
     }
@@ -189,6 +256,17 @@ impl Vm {
         Self::key(value).is_some_and(|key| self.objects.contains_key(&key))
     }
     pub fn track(&mut self, value: &Value) {
+        let Some(key) = Self::key(value) else {
+            return;
+        };
+        let recent = &mut self.recent[key.1 / 32 % 32];
+        if *recent == key.1 {
+            return;
+        }
+        *recent = key.1;
+        if self.objects.contains_key(&key) {
+            return;
+        }
         let mut visited = BTreeSet::new();
         let mut stack = vec![value.clone()];
         while let Some(current) = stack.pop() {
@@ -204,8 +282,10 @@ impl Vm {
                 Value::Dict(d) => Storage::Dict(Rc::downgrade(d)),
                 Value::String(s) => Storage::String(Rc::downgrade(&s.data)),
                 Value::File(f) => Storage::File(Rc::downgrade(&f.data)),
+                Value::State(s) => Storage::State(Rc::downgrade(s)),
                 _ => unreachable!(),
             };
+            self.allocated += storage.weight().unwrap_or(0);
             self.objects.insert(
                 key,
                 Object {
@@ -217,30 +297,9 @@ impl Vm {
                     } else {
                         Access::Unlimited
                     },
+                    kept: 0,
                 },
             );
-            match &current {
-                Value::Array(a) | Value::Proc(a) => {
-                    stack.extend(a.borrow().iter().cloned());
-                }
-                Value::Dict(d) => {
-                    stack.extend(d.borrow().values().cloned());
-                }
-                _ => {}
-            }
-        }
-    }
-    pub fn scan(&mut self, value: &Value) {
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![value.clone()];
-        while let Some(current) = stack.pop() {
-            let Some(key) = Self::key(&current) else {
-                continue;
-            };
-            if !visited.insert(key) {
-                continue;
-            }
-            self.track(&current);
             match &current {
                 Value::Array(a) | Value::Proc(a) => {
                     stack.extend(a.borrow().iter().cloned());
@@ -313,8 +372,13 @@ impl Vm {
                 if access == Access::ExecuteOnly && matches!(value, Value::Dict(_)) {
                     return Err("typecheck: executeonly dictionary".into());
                 }
-                let object = self.objects.get_mut(&Self::key(value).unwrap()).unwrap();
-                object.access = object.access.restrict(access)?;
+                let object = &self.objects[&Self::key(value).unwrap()];
+                let access = object.access.restrict(access)?;
+                self.touch(value);
+                if let Some(object) = Self::key(value).and_then(|key| self.objects.get_mut(&key)) {
+                    object.access = access;
+                }
+                self.unreadable_dicts |= !access.readable();
                 Ok(())
             }
             _ => Err("typecheck: access attribute".into()),
@@ -388,10 +452,56 @@ impl Vm {
         self.track(dest);
         self.track(value);
         self.write(dest)?;
+        self.touch(dest);
+        if matches!(dest, Value::Dict(_)) {
+            self.allocated += OVERHEAD;
+        }
         if self.global(dest) && !self.global(value) {
             return Err("invalidaccess: local object in global VM".into());
         }
         Ok(())
+    }
+    /// Keep the contents of an object for `restore`; call it before every change.
+    pub fn touch(&mut self, value: &Value) {
+        if self.saves.is_empty() {
+            return;
+        }
+        let Some(key) = Self::key(value) else {
+            return;
+        };
+        let Some(object) = self.objects.get_mut(&key) else {
+            return;
+        };
+        let save = if object.global {
+            self.saves.iter_mut().rfind(|save| save.job)
+        } else {
+            self.saves.last_mut()
+        };
+        let Some(save) = save.filter(|save| object.birth <= save.epoch && object.kept != save.id) else {
+            return;
+        };
+        let values = match value {
+            Value::Array(a) | Value::Proc(a) => Values::Array(a.data.clone(), a.data.borrow().clone()),
+            Value::Dict(d) => Values::Dict(d.clone(), d.borrow().clone()),
+            _ => return,
+        };
+        object.kept = save.id;
+        let weight = object.storage.weight().unwrap_or(0);
+        save.weight += weight;
+        self.allocated += weight;
+        save.contents.push(Contents { key, access: object.access, values });
+    }
+    fn undo(objects: &mut BTreeMap<Key, Object>, contents: Vec<Contents>) {
+        for Contents { key, access, values } in contents.into_iter().rev() {
+            match values {
+                Values::Array(data, values) => *data.borrow_mut() = values,
+                Values::Dict(data, values) => *data.borrow_mut() = values,
+            }
+            if let Some(object) = objects.get_mut(&key) {
+                object.access = access;
+                object.kept = 0;
+            }
+        }
     }
     pub fn graphics_floor(&self) -> usize {
         self.saves
@@ -399,40 +509,20 @@ impl Vm {
             .map(|save| save.saved.len() + 1)
             .unwrap_or(0)
     }
-    pub fn save(&mut self, graphics: &Graphics, saved: &[Graphics]) -> u64 {
+    pub fn save(&mut self, graphics: &Graphics, saved: &[Graphics], job: bool) -> u64 {
         self.next_save += 1;
-        let mut contents = Vec::new();
-        let mut access = Vec::new();
-        for (key, object) in &self.objects {
-            if object.global {
-                continue;
-            }
-            access.push((*key, object.access));
-            match &object.storage {
-                Storage::Array(weak) => {
-                    if let Some(array) = weak.upgrade() {
-                        let values = array.borrow().clone();
-                        contents.push(Contents::Array(array, values));
-                    }
-                }
-                Storage::Dict(weak) => {
-                    if let Some(dict) = weak.upgrade() {
-                        let values = dict.borrow().clone();
-                        contents.push(Contents::Dict(dict, values));
-                    }
-                }
-                _ => {}
-            }
-        }
+        let weight = graphics.weight() + saved.iter().map(Graphics::weight).sum::<usize>();
+        self.allocated += weight;
         self.saves.push(Save {
             id: self.next_save,
             epoch: self.epoch,
-            contents,
-            access,
+            contents: Vec::new(),
             graphics: graphics.clone(),
             saved: saved.to_vec(),
             global: self.global,
             packing: self.packing,
+            weight,
+            job,
         });
         self.next_save
     }
@@ -457,21 +547,12 @@ impl Vm {
                 }
             }
         }
-        let save = self.saves.remove(position);
-        self.saves.truncate(position);
-        for contents in save.contents {
-            match contents {
-                Contents::Array(data, values) => *data.borrow_mut() = values,
-                Contents::Dict(data, values) => *data.borrow_mut() = values,
-            }
+        // From the newest save back to this one, so that the oldest contents stay.
+        for save in self.saves.drain(position + 1..).rev() {
+            Self::undo(&mut self.objects, save.contents);
         }
-        for (key, access) in save.access {
-            if let Some(object) = self.objects.get_mut(&key) {
-                object.access = access;
-            }
-        }
-        self.objects
-            .retain(|_, object| object.global || object.birth <= epoch);
+        let save = self.saves.pop().unwrap();
+        Self::undo(&mut self.objects, save.contents);
         self.global = save.global;
         self.packing = save.packing;
         Ok((save.graphics, save.saved))
