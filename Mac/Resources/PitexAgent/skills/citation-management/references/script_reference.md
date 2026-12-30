@@ -206,7 +206,7 @@ Format and clean BibTeX files.
 **Features**:
 - Standardize formatting
 - Sort entries (by key, year, author)
-- Remove duplicates: same DOI or key, and same title. When a dropped entry had
+- Remove duplicates: same DOI or key, and same title and first author. When a dropped entry had
   another key, the pair `dropped -> kept` is printed: change its `\cite` commands
 - Keep what BibTeX cannot read (missing comma, no key) unchanged and warn about it
 - Validate syntax

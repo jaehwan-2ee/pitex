@@ -11,6 +11,7 @@ input untouched. An existing --output file is never overwritten.
 from __future__ import annotations
 
 import argparse
+import bisect
 import html
 import os
 import re
@@ -25,6 +26,7 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
     FIELD_ORDER,
     BibTeXParseError,
+    _is_outer_braced,
     check_output,
     citation_key,
     format_pages,
@@ -52,21 +54,45 @@ def _key_suffix(n: int) -> str:
     return ''.join(reversed(chars))
 
 
-def _normalize_title(title: str) -> str:
-    """Unicode-aware title normalization for duplicate key checks."""
-    decomposed = unicodedata.normalize('NFKD', title or '')
-    stripped = ''.join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
-    tokens = ''.join(ch if ch.isalnum() else ' ' for ch in stripped)
-    return ' '.join(tokens.split())
+def _comparable_title(title: str) -> str:
+    """The title without what only its typesetting needs.
+
+    Dropping an entry on a wrong match deletes a work, so every symbol, accent,
+    capital inside a word and TeX expression counts: `C` is not `C++`.
+    """
+    title = ' '.join(unicodedata.normalize('NFC', title).split())
+    while _is_outer_braced(title):
+        title = title[1:-1].strip()
+    if not re.search(r'[\\$^_~]', title):
+        title = re.sub(r'[{}]', '', title)
+        title = re.sub(r'\b\w(?=[^\W\d_])', lambda match: match.group(0).lower(), title)
+    return title[:-1] if title.endswith('.') else title
 
 
 def _same_work(first: Dict, second: Dict) -> bool:
-    """True when two entries carry the same title (and chapter, if any)."""
+    """True when two entries carry the same title, first author and chapter."""
     a, b = first['fields'], second['fields']
-    title = _normalize_title(a.get('title', ''))
-    if not title:
+    if not a.get('title') or not b.get('title'):
         return a == b
-    return title == _normalize_title(b.get('title', '')) and a.get('chapter') == b.get('chapter')
+
+    def identity(entry: Dict) -> tuple:
+        fields = entry['fields']
+        return (_comparable_title(fields['title']), 'title' in (entry.get('expr_fields') or ()),
+                citation_key(fields.get('author', ''), '', ''), fields.get('chapter'))
+
+    return identity(first) == identity(second)
+
+
+def _keeps_macros(entry: Dict, place: Dict) -> bool:
+    """True when the macros of ``entry`` mean the same at ``place``: no @string is between."""
+    return (not (entry.get('expr_fields') or entry.get('repeated'))
+            or entry['non_entries_before'] == place['non_entries_before'])
+
+
+def _same_data(first: Dict, second: Dict) -> bool:
+    """True when an entry inherits the same from both."""
+    return (all(first.get(part) == second.get(part) for part in ('type', 'fields', 'expr_fields', 'repeated'))
+            and _keeps_macros(first, second))
 
 
 def _cross_references(entry: Dict) -> List[str]:
@@ -87,17 +113,40 @@ def _pinned_keys(entries: List[Dict]) -> set[str]:
     }
 
 
-def _rename_cross_references(entries: List[Dict], key_map: Dict[str, str]) -> None:
-    """Point ``crossref`` and ``xref`` at the new keys (old keys lowercased)."""
-    for entry in entries:
-        if entry.get('verbatim') or not any(key in key_map for key in _cross_references(entry)):
-            continue
-        fields = OrderedDict(entry['fields'])
-        for field in _CROSS_REFERENCE_FIELDS:
-            if field in fields and field not in (entry.get('expr_fields') or ()):
-                parts = [part.strip() for part in fields[field].split(',') if part.strip()]
-                fields[field] = ', '.join(key_map.get(part.lower(), part) for part in parts)
-        entry['fields'] = fields
+def _reference_targets(entries: List[Dict]) -> List[Dict[str, int]]:
+    """For each entry, the index of the entry that every key it names stands for.
+
+    BibTeX inherits from the first entry with that key behind the child; when
+    none is there, the first one in the file is meant.
+    """
+    places: Dict[str, List[int]] = {}
+    for index, entry in enumerate(entries):
+        places.setdefault(entry['key'].lower(), []).append(index)
+    targets: List[Dict[str, int]] = []
+    for index, entry in enumerate(entries):
+        found = {}
+        for key in _cross_references(entry):
+            if key in places:
+                behind = bisect.bisect_right(places[key], index)
+                found[key] = places[key][behind if behind < len(places[key]) else 0]
+        targets.append(found)
+    return targets
+
+
+def _point_references(entry: Dict, targets: Dict[str, int], old_keys: List[str], new_keys: List[str]) -> None:
+    """Write the new keys of an entry's ``crossref`` and ``xref`` targets."""
+    if entry.get('verbatim') or all(old_keys[target] == new_keys[target] for target in targets.values()):
+        return
+    fields = OrderedDict(entry['fields'])
+    for field in _CROSS_REFERENCE_FIELDS:
+        if field in fields and field not in (entry.get('expr_fields') or ()):
+            parts = [part.strip() for part in fields[field].split(',') if part.strip()]
+            for place, part in enumerate(parts):
+                target = targets.get(part.lower())
+                if target is not None and old_keys[target] != new_keys[target]:
+                    parts[place] = new_keys[target]
+            fields[field] = ', '.join(parts)
+    entry['fields'] = fields
 
 
 def _decode_entity(match: 're.Match[str]') -> str:
@@ -217,7 +266,11 @@ class BibTeXFormatter:
 
     def deduplicate_entries(self, entries: List[Dict]) -> List[Dict]:
         """
-        Remove duplicate entries: the same DOI or citation key, and the same title.
+        Remove duplicate entries: the same DOI or citation key, and the same work.
+
+        The first entry of a work stays. When an entry behind it inherits from
+        one of the copies, it moves behind that entry, where BibTeX finds it.
+        Copies stay when merging them would change what an entry inherits.
 
         Args:
             entries: List of entry dictionaries
@@ -225,82 +278,119 @@ class BibTeXFormatter:
         Returns:
             List of unique entries
         """
-        by_doi: Dict[str, List[Dict]] = {}
-        by_key: Dict[str, Dict] = {}
-        all_keys = {entry['key'] for entry in entries}
+        old_keys = [entry['key'] for entry in entries]
+        targets = _reference_targets(entries)
         pinned = _pinned_keys(entries)
-        children: Dict[str, List[int]] = {}
-        for index, entry in enumerate(entries):
-            for target in _cross_references(entry):
-                children.setdefault(target, []).append(index)
-        places: Dict[int, int] = {}
-        seen_keys: set[str] = set()
-        key_map: Dict[str, str] = {}
-        notes: List[str] = []
-        unique_entries: List[Dict] = []
+        unread = {entry['key'].lower() for entry in entries if entry.get('verbatim')}
 
+        # The entry that stays for each one.
+        stays = list(range(len(entries)))
+        copies: Dict[int, List[int]] = {}
+        by_key: Dict[str, List[int]] = {}
+        by_doi: Dict[str, List[int]] = {}
+        shared: Dict[int, List[int]] = {}
         for index, entry in enumerate(entries):
-            doi = entry['fields'].get('doi', '').strip().lower()
-            key = entry['key']
+            if entry.get('verbatim'):
+                continue
+            key, doi = entry['key'], entry['fields'].get('doi', '').strip().lower()
+            same_key = by_key.setdefault(key, [])
+            same_doi = by_doi.setdefault(doi, []) if doi else []
+            first = next((other for other in same_key + same_doi if _same_work(entry, entries[other])), None)
+            if first is not None and key.lower() in pinned and (key != old_keys[first] or key.lower() in unread):
+                first = None
+            if first is not None:
+                stays[index] = first
+                copies.setdefault(first, []).append(index)
+                continue
+            shared[index] = list(same_doi)
+            same_key.append(index)
+            same_doi.append(index)
+
+        # BibTeX finds a target only behind the entry that names it.
+        readers: Dict[int, List[int]] = {}
+        for index, found in enumerate(targets):
+            for target in found.values():
+                readers.setdefault(target, []).append(index)
+        moved: Dict[int, int] = {}
+        unmerged: set[int] = set()
+        # An entry that inherits itself never moves, so those behind which others move are settled first.
+        for first in sorted(copies, key=lambda index: not targets[index]):
+            entry = entries[first]
+            uses = [
+                (reader, target)
+                for target in [first, *copies[first]] for reader in readers.get(target, ())
+                if reader != first and stays[reader] == reader
+            ]
+            differ = {target for _, target in uses if target != first and not _same_data(entry, entries[target])}
+            behind = [(reader, target) for reader, target in uses if reader > first and target not in differ]
+            if behind:
+                last = max(behind)[0]
+                if not targets[first] and _keeps_macros(entry, entries[last]):
+                    moved[first] = last
+                else:
+                    differ.update(target for _, target in behind if target != first)
+            for index in differ:
+                stays[index] = index
+            unmerged |= differ
+
+        # A second work or an unmerged copy with the same key gets a key of its own.
+        new_keys = list(old_keys)
+        taken: set[str] = set()
+        used = set(old_keys)
+        for index, key in enumerate(old_keys):
+            if stays[index] != index or entries[index].get('verbatim'):
+                continue
+            if key in taken and key.lower() not in pinned:
+                suffix_index = 1
+                while f'{key}{_key_suffix(suffix_index)}' in used:
+                    suffix_index += 1
+                new_keys[index] = f'{key}{_key_suffix(suffix_index)}'
+                print(f'Citation key {key} used twice with different content: the later entry is now {new_keys[index]}',
+                      file=sys.stderr)
+            taken.add(new_keys[index])
+            used.add(new_keys[index])
+        for index, first in enumerate(stays):
+            new_keys[index] = new_keys[first]
+
+        seen_keys: set[str] = set()
+        notes: List[str] = []
+        trailing: List[str] = []
+        unique_entries: List[tuple] = []
+        for index, entry in enumerate(entries):
+            key, kept = old_keys[index], new_keys[index]
             # BibTeX cites the first entry with a key.
             cited = key.lower() not in seen_keys
             seen_keys.add(key.lower())
-            same_doi = by_doi.get(doi, []) if doi else []
-            kept = by_key.get(key)
-            if kept is None or not _same_work(entry, kept):
-                kept = next((other for other in same_doi if _same_work(entry, other)), None)
-            if entry.get('verbatim'):
-                kept = None
-            if kept is not None:
-                # BibTeX finds a cross-reference only behind the entry that names it.
-                behind = [child for child in children.get(key.lower(), ()) if child >= places[id(kept)]]
-                if key != kept['key']:
-                    if behind or key.lower() in pinned:
-                        kept = None
-                elif behind and behind[0] < index:
-                    unique_entries = [other for other in unique_entries if other is not kept] + [kept]
-                    kept['non_entries_before'] = entry['non_entries_before']
-                    places[id(kept)] = index
-
-            if kept is not None:
-                if cited and key != kept['key']:
-                    key_map[key.lower()] = kept['key']
-                    print(f'Duplicate entry dropped: {key} -> {kept["key"]} (same DOI {doi} and title); '
-                          f'change every citation of {key} to {kept["key"]}', file=sys.stderr)
+            if stays[index] != index:
+                if cited and key != kept:
+                    print(f'Duplicate entry dropped: {key} -> {kept} (same DOI {entry["fields"]["doi"]} and title); '
+                          f'change every citation of {key} to {kept}', file=sys.stderr)
                 else:
-                    print(f'Duplicate entry dropped: {key} (the entry {kept["key"]} stays)', file=sys.stderr)
+                    print(f'Duplicate entry dropped: {key} (the entry {kept} stays)', file=sys.stderr)
                 # Notes beside a dropped entry are the author's: keep them.
                 notes += [entry[part] for part in ('leading', 'trailing') if entry.get(part)]
                 continue
-
-            entry = dict(entry)
+            if index in unmerged:
+                print(f'Duplicate entry kept: {kept}; merging it would change an entry that refers to it', file=sys.stderr)
+            elif shared.get(index):
+                others = ', '.join(new_keys[other] for other in shared[index])
+                print(f'Shared DOI {entry["fields"]["doi"]}: {kept} kept beside {others}; check the DOI and the titles',
+                      file=sys.stderr)
+            entry = dict(entry, key=kept)
+            _point_references(entry, targets[index], old_keys, new_keys)
             if notes:
                 entry['leading'] = '\n'.join(notes + ([entry['leading']] if entry.get('leading') else []))
                 notes = []
-            unique_entries.append(entry)
-            places[id(entry)] = index
-            if entry.get('verbatim'):
-                continue
-            if same_doi:
-                shared = ', '.join(other['key'] for other in same_doi)
-                print(f'Shared DOI {doi}: {key} kept beside {shared}; check the DOI and the titles', file=sys.stderr)
-            if key in by_key:
-                suffix_index = 1
-                new_key = f'{key}{_key_suffix(suffix_index)}'
-                while new_key in by_key or new_key in all_keys:
-                    suffix_index += 1
-                    new_key = f'{key}{_key_suffix(suffix_index)}'
-                print(f'Citation key {key} used twice with different titles: the later entry is now {new_key}',
-                      file=sys.stderr)
-                entry['key'] = key = new_key
-            by_key[key] = entry
-            if doi:
-                by_doi.setdefault(doi, []).append(entry)
+            if entry.get('trailing'):
+                trailing.append(entry.pop('trailing'))
+            if index in moved:
+                entry['non_entries_before'] = entries[moved[index]]['non_entries_before']
+            unique_entries.append((moved.get(index, index), index in moved, index, entry))
 
-        if notes and unique_entries:
-            unique_entries[-1]['trailing'] = '\n'.join(notes)
-        _rename_cross_references(unique_entries, key_map)
-        return unique_entries
+        result = [entry for *_, entry in sorted(unique_entries, key=lambda item: item[:3])]
+        if notes + trailing and result:
+            result[-1]['trailing'] = '\n'.join(notes + trailing)
+        return result
 
     def rekey_entries(self, entries: List[Dict]) -> List[Dict]:
         """Rewrite citation keys to this skill's shared scheme.
@@ -311,16 +401,24 @@ class BibTeXFormatter:
         in ``crossref`` and ``xref`` are updated to match the new keys. An
         entry that is written back verbatim, and one it refers to, keeps its key.
         """
-        rekeyed = []
         used: Dict[str, int] = {}
         pinned = _pinned_keys(entries)
         assigned = {entry['key'] for entry in entries if entry['key'].lower() in pinned}
-        key_map: Dict[str, str] = {}
+        old_keys = [entry['key'] for entry in entries]
+        new_keys = list(old_keys)
+        renamed: Dict[str, List[int]] = {}
 
-        for entry in entries:
+        for index, entry in enumerate(entries):
             if entry['key'].lower() in pinned:
-                rekeyed.append(dict(entry))
                 continue
+            # An exact copy of an entry keeps sharing its key.
+            same_key = renamed.setdefault(entry['key'], [])
+            copy = next((other for other in same_key
+                         if _same_work(entry, entries[other]) and _same_data(entry, entries[other])), None)
+            if copy is not None:
+                new_keys[index] = new_keys[copy]
+                continue
+            same_key.append(index)
             fields = entry['fields']
             base = citation_key(
                 fields.get('author', ''),
@@ -341,12 +439,11 @@ class BibTeXFormatter:
             assigned.add(new_key)
             if new_key != entry['key']:
                 print(f'Citation key renamed: {entry["key"]} -> {new_key}', file=sys.stderr)
-            key_map.setdefault(entry['key'].lower(), new_key)
-            updated = dict(entry)
-            updated['key'] = new_key
-            rekeyed.append(updated)
+            new_keys[index] = new_key
 
-        _rename_cross_references(rekeyed, key_map)
+        rekeyed = [dict(entry, key=key) for entry, key in zip(entries, new_keys)]
+        for entry, targets in zip(rekeyed, _reference_targets(entries)):
+            _point_references(entry, targets, old_keys, new_keys)
         return rekeyed
 
     def sort_entries(self, entries: List[Dict], sort_by: str = 'key', descending: bool = False) -> List[Dict]:

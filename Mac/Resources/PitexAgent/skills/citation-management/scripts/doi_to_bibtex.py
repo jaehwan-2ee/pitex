@@ -124,7 +124,7 @@ def main():
         '-o', '--output',
         help='New output file for BibTeX (default: stdout)'
     )
-    
+
     parser.add_argument(
         '--append',
         action='store_true',

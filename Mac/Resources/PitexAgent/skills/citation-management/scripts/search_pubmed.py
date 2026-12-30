@@ -354,7 +354,7 @@ def main():
         '-o', '--output',
         help='New output file (default: stdout)'
     )
-    
+
     parser.add_argument(
         '--append',
         action='store_true',

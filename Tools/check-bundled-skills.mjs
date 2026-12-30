@@ -111,7 +111,7 @@ try {
   const python = ['python3', 'python'].find(cmd => spawnSync(cmd, ['--version'], { stdio: 'ignore' }).status === 0);
   if (python) {
     const pyScript = `
-import io, json, os, sys, tempfile, types
+import io, json, os, shutil, subprocess, sys, tempfile, types
 from pathlib import Path
 
 skills = Path(sys.argv[1])
@@ -316,16 +316,56 @@ assert '{ch1,' in out and '{ch2,' in out and 'Shared DOI 10.1/b' in errors, out
 child = '@misc{child, crossref={CH2}}\\n'
 out, errors = formatted(child + B1 + '% my note\\n' + B1.replace('ch1', 'ch2'), '--deduplicate')
 assert '{ch2,' not in out and 'ch2 -> ch1' in errors and 'crossref = {ch1}' in out and '% my note' in out, out
-# BibTeX finds a target only behind its child, and Biber skips a commented entry: dropping ch2 would lose either.
-for middle in ('@misc{child, crossref={ch2}}\\n', '%@misc{ch2, title={Old}}\\n'):
-    out, errors = formatted(B1 + middle + B1.replace('ch1', 'ch2'), '--deduplicate')
-    assert '\\n@incollection{ch2,' in out and middle.strip()[:-1].split('{')[0] in out and '->' not in errors, out
-same = child.replace('CH2', 'CH1')
-out, errors = formatted(same + B1 + '% my note\\n' + same.replace('child', 'late') + B1, '--deduplicate')
-assert out.count('@incollection') == 1 and out.index('{late,') < out.index('@incollection') and '% my note' in out, out
-B2 = B1.replace('ch1', 'ch2')
-out, errors = formatted(B1 + B2 + child + B2, '--deduplicate')
-assert out.count('@incollection') == 2 and out.index('{child,') < out.index('{ch2,') and '->' not in errors, out
+# Biber skips a commented entry: dropping ch2 would lose it.
+out, errors = formatted(B1 + '%@misc{ch2, title={Old}}\\n' + B1.replace('ch1', 'ch2'), '--deduplicate')
+assert '\\n@incollection{ch2,' in out and '->' not in errors, out
+# Only one title in two spellings is one work: a symbol, an accent or another author makes two.
+def pair(first, second, author='Doe, Jane'):
+    return formatted('@incollection{a, title={' + first + '}, author={Doe, Jane}, doi={10.1/b}}\\n'
+                     '@incollection{b, title={' + second + '}, author={' + author + '}, doi={10.1/b}}\\n', '--deduplicate')
+for first, second in (('Programming in C', 'Programming in C++'), ('Fe', 'Fe+'), ('Resume', 'Résumé'), ('Uptake of Co', 'Uptake of CO'),
+                      ('Spin $K$', 'Spin $k$'), ('A_2 phase', 'A2 phase'), ('Na \\\\textsuperscript{+}', 'Na +'), ('α decay', 'β decay')):
+    out, errors = pair(first, second)
+    assert '{a,' in out and '{b,' in out and 'Shared DOI 10.1/b' in errors and '->' not in errors, out
+assert '{b,' in pair('Introduction', 'Introduction', 'Roe, Ray')[0]
+for first, second in (('Programming in C++', 'Programming in C++'), ('Deep Learning for DNA', '{Deep learning for {DNA}}.'), ('Caf\u00e9', 'Cafe\u0301')):
+    out, errors = pair(first, second)
+    assert '{b,' not in out and 'b -> a' in errors and 'Shared DOI' not in errors, out
+
+# R20D-25: a child finds its parent behind it, whichever copy stays. BibTeX itself judges where it is installed.
+def printed(text, key):
+    folder = r20 / 'bibtex'
+    folder.mkdir(exist_ok=True)
+    (folder / 'refs.bib').write_text(text, encoding='utf-8')
+    (folder / 'refs.aux').write_text('\\\\relax\\n\\\\citation{' + key + '}\\n\\\\bibstyle{plain}\\n\\\\bibdata{refs}\\n', encoding='utf-8')
+    code = subprocess.run(['bibtex', 'refs'], cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE).returncode
+    return code, ' '.join((folder / 'refs.bbl').read_text(encoding='utf-8').split())
+def inherits(text, *options, parents=1):
+    out, errors = formatted(text, *options)
+    key = out.split('@inproceedings{')[1].split(',')[0]
+    parent = out.split('crossref = {')[1].split('}')[0]
+    assert out.count('@proceedings{') == parents and out.rindex('@proceedings{' + parent + ',') > out.index('@inproceedings{'), out
+    if shutil.which('bibtex'):
+        code, reference = printed(text, 'child')
+        assert code == 0 and 'Annual Volume' in reference and '2020' in reference, reference
+        assert (code, reference.replace('{child}', '{' + key + '}')) == printed(out, key), out
+    return out, errors
+book = '@proceedings{book, title={Annual Volume}, booktitle={Annual Volume}, year={2020}, publisher={Pub}, doi={10.1/abc}}\\n'
+paper = '@inproceedings{child, title={A Paper}, author={Smith, John}, crossref={book}}\\n'
+other = book.replace('{book,', '{volume,')
+undated = book.replace(', doi={10.1/abc}', '')
+named = '@string{p = "Pub"}\\n' + book.replace('{Pub}', 'p')
+for options in (['--deduplicate'], ['--rekey', '--deduplicate'], ['--rekey', '--deduplicate', '--sort', 'year']):
+    out, errors = inherits(book + '% my note\\n' + paper + book, *options)
+    assert 'Duplicate entry dropped' in errors and '% my note' in out, errors
+    inherits(other + paper + '@comment{c}\\n' + book, *options)
+    inherits(undated + paper + undated, *options)
+    inherits(book + undated.replace('Annual Volume}, b', 'Another Volume}, b') + paper + book, *options, parents=2)
+    # The copy that the child inherits from differs, or its macro does: both stay at their place.
+    inherits(book.replace('Pub', 'Press') + paper + book, *options, parents=2)
+    inherits(paper + other.replace('Pub', 'Press') + book, *options, parents=2)
+    inherits(named + paper + named.replace('"Pub"', '"Publisher"'), *options, parents=2)
+inherits(book + paper + book, '--rekey', parents=2)
 out, errors = formatted(B1 + B1, '--deduplicate')
 assert out.count('@incollection') == 1 and '->' not in errors, out
 
