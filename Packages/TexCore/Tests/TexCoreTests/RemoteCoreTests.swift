@@ -1342,7 +1342,7 @@ final class RemoteCoreTests: XCTestCase {
             let renamed = try await sync.pull()
             XCTAssertEqual(renamed.conflicts + renamed.caseClashes, [])
             let names = try manager.contentsOfDirectory(atPath: mirror.root.path)
-            XCTAssertEqual(names.map { Array($0.utf8) }, [Array(second.utf8)])
+            XCTAssertEqual(names, [second])
             try "edited".write(to: mirror.root.appendingPathComponent(second), atomically: true, encoding: .utf8)
             let pushed = try await sync.push()
             XCTAssertEqual(pushed.uploaded, [second])
