@@ -1020,18 +1020,27 @@ final class WorkspaceModel: ObservableObject {
             panel.nameFieldStringValue = draft.url.lastPathComponent
             if remote == nil, let projectURL { panel.directoryURL = projectURL }
             guard panel.runModal() == .OK, let url = panel.url else { continue }
-            await MirrorWrites.shared.enter()
-            let written = Result { try Self.saveAsDocument(text: draft.text, to: url) }
-            MirrorWrites.shared.leave()
+            let current = remote
+            let path = projectURL.flatMap { Self.saveAsRelativePath(for: url, root: $0) }
             do {
-                try written.get()
+                // As in `saveAs`: a file in an SSH project must also reach the device.
+                if let current, let path {
+                    try await current.sync.validateSaveAs(path.rawValue, byteCount: draft.text.utf8.count)
+                    guard remote?.instanceID == current.instanceID else { return }
+                }
+                await MirrorWrites.shared.enter()
+                defer { MirrorWrites.shared.leave() }
+                try Self.saveAsDocument(text: draft.text, to: url)
             } catch {
                 NSAlert(error: error).runModal()
                 continue
             }
             try? draft.discard()
             unplacedDrafts.removeAll { $0 == draft }
-            if owns(url) { await rescanProjectNow() }
+            if let path {
+                await rescanProjectNow()
+                if let current { await uploadSavedAs(path.rawValue, text: draft.text, in: current) }
+            }
         }
         if workspaceOperationNotice == shownNotice { workspaceOperationNotice = unplacedDraftsNotice }
     }
