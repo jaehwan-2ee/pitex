@@ -641,7 +641,7 @@ impl Interpreter {
             return Ok(());
         }
         if let Value::File(src_file) = &pending.source {
-            self.materialize_file(src_file)?;
+            self.nested(|s| s.materialize_file(src_file))?;
         }
         let (input, start) = match &pending.source {
             Value::File(src_file) => {

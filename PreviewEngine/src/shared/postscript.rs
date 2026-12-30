@@ -111,12 +111,14 @@ const EPS_PIXELS: f64 = 10.;
 const PRODUCT: &[u8] = b"Pitex embedded PostScript";
 const OTHER_KEY: char = '\u{1}';
 /// One special may run this long and this many steps, whichever ends first.
-const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(4);
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_STEPS: usize = 100_000_000;
 const MAX_STACK: usize = 100_000;
 /// Bytes one special may keep alive in PostScript objects, and bytes of page content it may write.
 const MAX_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
+/// What a page keeps of a figure that hit a limit. Every edit writes and packs it again.
+const MAX_PARTIAL: usize = 32 * 1024 * 1024;
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -597,6 +599,22 @@ impl Default for Page {
     }
 }
 
+/// A figure that took long to draw. Every edit writes the whole document again,
+/// so without this one slow figure would hold up each of them.
+struct Drawn {
+    /// The special, a hash of the file, and what the interpreter numbers its resources by.
+    key: (String, u64, usize, Vec<(String, f64, f64)>, u64),
+    at: (f64, f64),
+    output: String,
+    result: Result<(), String>,
+    shadings: Vec<shading::Shading>,
+    alphas: Vec<(String, f64, f64)>,
+    random: u64,
+}
+static DRAWN: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new(Vec::new());
+/// Figures that take less are simply drawn again.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub struct Interpreter {
     stack: Vec<Value>,
     dicts: Vec<Dict>,
@@ -634,6 +652,8 @@ pub struct Interpreter {
     /// Outlines of the fonts that programs define, by the address of their glyphs.
     embedded: BTreeMap<usize, fonts::Embedded>,
     dvi_global: bool,
+    /// No special but figures ran, so nothing outside a figure changes what it draws.
+    only_figures: bool,
     /// What setpagedevice starts a page with, and the size that the page has
     /// before; None where the operator has no effect.
     new_page: Option<(Graphics, (f64, f64))>,
@@ -680,6 +700,7 @@ impl Interpreter {
             fonts: BTreeMap::new(),
             embedded: BTreeMap::new(),
             dvi_global: false,
+            only_figures: true,
             new_page: None,
             probing: false,
             current_file: None,
@@ -789,6 +810,7 @@ impl Interpreter {
         self.x = x;
         self.y = y;
         self.exit = false;
+        self.only_figures &= s.starts_with("PSfile=") || s.starts_with("psfile=");
         if let Some(file) = s.strip_prefix("header=") {
             let file = file.trim_matches('"');
             if self.headers.contains(file) {
@@ -876,7 +898,55 @@ impl Interpreter {
             (&rest[..i], &rest[i..])
         };
         let bytes = load(file).ok_or_else(|| format!("EPS file not found: {file}"))?;
-        let text = String::from_utf8_lossy(&bytes);
+        if !self.only_figures {
+            return self.draw_eps(&bytes, args, x, y, load);
+        }
+        let hash = {
+            use std::hash::Hasher;
+            let mut hasher = std::hash::DefaultHasher::new();
+            hasher.write(&bytes);
+            hasher.finish()
+        };
+        let key = (s.to_string(), hash, self.shadings.len(), self.alphas.clone(), self.random);
+        let drawn = || DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = drawn().iter().find(|known| known.key == key) {
+            self.output += &format!("q\n1 0 0 1 {:.6} {:.6} cm\n", x - known.at.0, y - known.at.1);
+            self.output += &known.output;
+            self.output += "Q\n";
+            self.shadings.extend(known.shadings.iter().cloned());
+            self.alphas.clone_from(&known.alphas);
+            self.random = known.random;
+            return known.result.clone();
+        }
+        let start = std::time::Instant::now();
+        let result = self.draw_eps(&bytes, args, x, y, load);
+        if start.elapsed() > SLOW {
+            let mut drawn = drawn();
+            // The memory of one special is enough for all that are kept.
+            while drawn.iter().map(|known| known.output.len()).sum::<usize>() + self.output.len() > MAX_MEMORY && !drawn.is_empty() {
+                drawn.remove(0);
+            }
+            drawn.push(Drawn {
+                at: (x, y),
+                output: self.output.clone(),
+                result: result.clone(),
+                shadings: self.shadings[key.2..].to_vec(),
+                alphas: self.alphas.clone(),
+                random: self.random,
+                key,
+            });
+        }
+        result
+    }
+    fn draw_eps(
+        &mut self,
+        bytes: &[u8],
+        args: &str,
+        x: f64,
+        y: f64,
+        load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        let text = String::from_utf8_lossy(bytes);
         let mut opts = BTreeMap::new();
         for word in args.split_whitespace() {
             if let Some((k, v)) = word.split_once('=') {
@@ -887,7 +957,7 @@ impl Interpreter {
         }
         let epstopdf = args.split_whitespace().any(|w| w == "epstopdf");
         let mut bbox = bounding_box(&text, epstopdf);
-        if let Some((width, height)) = epstopdf.then(|| eps_page_size(&bytes)).flatten() {
+        if let Some((width, height)) = epstopdf.then(|| eps_page_size(bytes)).flatten() {
             bbox = vec![0., 0., width, height];
         }
         // Like xdvipdfmx, which converts with Ghostscript's -dEPSCrop, the
@@ -978,7 +1048,13 @@ impl Interpreter {
         // unmatched save or grestore reaches the text and the next figure.
         let job = self.vm.save(&self.graphics, &self.saved, true);
         self.saved.push(self.graphics.clone());
-        let result = self.execute_loaded(&bytes, load);
+        let result = self.execute_loaded(bytes, load);
+        if self.fatal && self.output.len() > MAX_PARTIAL {
+            // Up to the end of an operator's `q ... Q`.
+            let kept = &self.output.as_bytes()[..MAX_PARTIAL];
+            let end = kept.windows(3).rposition(|w| w == b"\nQ\n").map_or(0, |at| at + 3);
+            self.output.truncate(end);
+        }
         self.page = Page::default();
         if let Ok((graphics, saved)) = self.vm.restore(job, &[]) {
             self.graphics = graphics;
@@ -2885,6 +2961,7 @@ mod tests {
         for program in [
             "/s (s //exec) def s exec",
             "/f {{f} //ufill} def f",
+            "currentfile 200000 {/ASCIIHexDecode filter} repeat 1 string readstring",
             // The encrypted program is `s //eexec`.
             "/s <D9D66F632CF8B8292A6A885B5145> def s eexec",
         ] {
@@ -2910,6 +2987,36 @@ mod tests {
             let error = error(program);
             assert!(error.contains("limitcheck: memory"), "{program}: {error}");
         }
+    }
+    #[test]
+    fn a_slow_figure_is_drawn_once() {
+        let draw = |before: &str, at: (f64, f64), program: &str| {
+            let mut i = Interpreter::new();
+            i.special(before, 0., 0., |_| None).unwrap();
+            let start = std::time::Instant::now();
+            let result = i.special("PSfile=\"slow\"", at.0, at.1, |_| Some(program.as_bytes().to_vec()));
+            (result.err(), i.take_partial(), start.elapsed())
+        };
+        let program = "1 1 9000000 {pop} for 0 0 5 5 rectfill mystery";
+        let (error, first, time) = draw("", (1., 2.), program);
+        assert!(error.unwrap().contains("mystery") && first.contains("1.000000 2.000000 m"), "{first}");
+        // The next conversion has it at another place.
+        let (error, second, again) = draw("", (4., 1.), program);
+        assert!(error.unwrap().contains("mystery"));
+        assert_eq!(second, format!("q\n1 0 0 1 3.000000 -1.000000 cm\n{first}Q\n"));
+        assert!(again < time / 2, "{time:?} {again:?}");
+        // Another file, or a program outside the figure that may change what it draws.
+        assert!(draw("", (1., 2.), &program.replace("5 5", "6 6")).1.contains("7.000000 8.000000 l"));
+        assert!(!draw("pst: 1 pop", (4., 1.), program).1.contains(" cm\n"));
+    }
+    #[test]
+    fn little_is_kept_of_an_endless_drawing() {
+        let mut i = Interpreter::new();
+        let program = b"/r 200000 array 0 1 199999 {1 index exch 1 put} for def {r rectfill} loop";
+        assert!(i.special("PSfile=\"endless\"", 0., 0., |_| Some(program.to_vec())).is_err());
+        let kept = i.take_partial();
+        assert!(kept.len() < MAX_PARTIAL && kept.len() > MAX_PARTIAL / 2, "{}", kept.len());
+        assert!(kept.ends_with("\nQ\n") && kept.matches("q\n").count() == kept.matches("Q\n").count());
     }
     #[test]
     fn slow_steps_do_not_hold_up_the_search_for_the_page_size() {
