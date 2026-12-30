@@ -320,6 +320,12 @@ assert '{ch2,' not in out and 'ch2 -> ch1' in errors and 'crossref = {ch1}' in o
 for middle in ('@misc{child, crossref={ch2}}\\n', '%@misc{ch2, title={Old}}\\n'):
     out, errors = formatted(B1 + middle + B1.replace('ch1', 'ch2'), '--deduplicate')
     assert '\\n@incollection{ch2,' in out and middle.strip()[:-1].split('{')[0] in out and '->' not in errors, out
+same = child.replace('CH2', 'CH1')
+out, errors = formatted(same + B1 + '% my note\\n' + same.replace('child', 'late') + B1, '--deduplicate')
+assert out.count('@incollection') == 1 and out.index('{late,') < out.index('@incollection') and '% my note' in out, out
+B2 = B1.replace('ch1', 'ch2')
+out, errors = formatted(B1 + B2 + child + B2, '--deduplicate')
+assert out.count('@incollection') == 2 and out.index('{child,') < out.index('{ch2,') and '->' not in errors, out
 out, errors = formatted(B1 + B1, '--deduplicate')
 assert out.count('@incollection') == 1 and '->' not in errors, out
 

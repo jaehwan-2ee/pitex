@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import html
-import itertools
 import os
 import re
 import sys
@@ -230,28 +229,38 @@ class BibTeXFormatter:
         by_key: Dict[str, Dict] = {}
         all_keys = {entry['key'] for entry in entries}
         pinned = _pinned_keys(entries)
+        children: Dict[str, List[int]] = {}
+        for index, entry in enumerate(entries):
+            for target in _cross_references(entry):
+                children.setdefault(target, []).append(index)
+        places: Dict[int, int] = {}
         seen_keys: set[str] = set()
         key_map: Dict[str, str] = {}
         notes: List[str] = []
         unique_entries: List[Dict] = []
 
-        for entry in entries:
+        for index, entry in enumerate(entries):
             doi = entry['fields'].get('doi', '').strip().lower()
             key = entry['key']
             # BibTeX cites the first entry with a key.
             cited = key.lower() not in seen_keys
             seen_keys.add(key.lower())
             same_doi = by_doi.get(doi, []) if doi else []
-            kept = next((other for other in same_doi if _same_work(entry, other)), None)
-            if kept is None and key in by_key and _same_work(entry, by_key[key]):
-                kept = by_key[key]
-            if kept is not None and key != kept['key']:
-                # BibTeX finds a cross-reference only behind the entry that names it.
-                behind = itertools.dropwhile(lambda other: other is not kept, unique_entries)
-                if key.lower() in pinned or any(key.lower() in _cross_references(other) for other in behind):
-                    kept = None
+            kept = by_key.get(key)
+            if kept is None or not _same_work(entry, kept):
+                kept = next((other for other in same_doi if _same_work(entry, other)), None)
             if entry.get('verbatim'):
                 kept = None
+            if kept is not None:
+                # BibTeX finds a cross-reference only behind the entry that names it.
+                behind = [child for child in children.get(key.lower(), ()) if child >= places[id(kept)]]
+                if key != kept['key']:
+                    if behind or key.lower() in pinned:
+                        kept = None
+                elif behind and behind[0] < index:
+                    unique_entries = [other for other in unique_entries if other is not kept] + [kept]
+                    kept['non_entries_before'] = entry['non_entries_before']
+                    places[id(kept)] = index
 
             if kept is not None:
                 if cited and key != kept['key']:
@@ -269,6 +278,7 @@ class BibTeXFormatter:
                 entry['leading'] = '\n'.join(notes + ([entry['leading']] if entry.get('leading') else []))
                 notes = []
             unique_entries.append(entry)
+            places[id(entry)] = index
             if entry.get('verbatim'):
                 continue
             if same_doi:
