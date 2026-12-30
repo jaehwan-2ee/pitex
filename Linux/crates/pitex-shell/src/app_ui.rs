@@ -9855,6 +9855,9 @@ fn submission_notes(language: &str, report: &crate::submission::ExportReport) ->
         let files = report.commented_files.join(", ");
         notes.push(trn(language, "submission.kept_comments", &[&report.kept_comments.to_string(), &files]));
     }
+    if !report.unread_inputs.is_empty() {
+        notes.push(tr1(language, "submission.unread_inputs", &report.unread_inputs.join(", ")));
+    }
     notes.iter().map(|note| format!(" {note}")).collect()
 }
 
@@ -19586,7 +19589,7 @@ mod remote_save_lifecycle_tests {
 
 #[cfg(test)]
 mod submission_note_tests {
-    /// R20D-04, 15: the message after an export says what the bundle still
+    /// R20D-04, 05, 15: the message after an export says what the bundle still
     /// holds, and nothing when there is nothing to say.
     #[test]
     fn the_export_message_names_what_stays_in_the_bundle() {
@@ -19599,6 +19602,7 @@ mod submission_note_tests {
             kept_text: Vec::new(),
             kept_comments: 0,
             commented_files: Vec::new(),
+            unread_inputs: Vec::new(),
         };
         assert_eq!(super::submission_notes("en", &clean), "");
         let report = crate::submission::ExportReport {
@@ -19606,6 +19610,7 @@ mod submission_note_tests {
             kept_text: vec!["a.tex".into(), "b.tex".into()],
             kept_comments: 7,
             commented_files: vec!["c.tex".into()],
+            unread_inputs: vec!["mnsym".into()],
             ..clean
         };
         let notes = super::submission_notes("en", &report);
@@ -19613,6 +19618,7 @@ mod submission_note_tests {
             " Text TeX never reads (after \\end{document}, or between \\iffalse and \\fi) was left out. Text",
             " is still in a.tex, b.tex. ",
             " 7 comments are still in c.tex, because a source changes the meaning of % or is not UTF-8. ",
+            " did not read it: mnsym",
         ] {
             assert!(notes.contains(part), "{notes}");
         }

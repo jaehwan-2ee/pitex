@@ -3632,3 +3632,72 @@ fn export_strips_comments_up_to_the_first_change_of_percent_and_counts_the_rest(
     assert!(!report.removed_text && !report.latexpand);
     assert_eq!(report.kept_text, ["main.tex"]);
 }
+
+/// R20D-05: an input that is not there, which the last build never asked for,
+/// is a note. Only a clean log of the recorder's own run proves that: the
+/// recorder lists no file TeX failed to open.
+#[test]
+fn export_names_an_input_the_last_build_never_asked_for() {
+    let class = "\\ProvidesClass{local}\n\\newif\\ifsym\n\\ifsym\\input sub/gone \\fi\n\\LoadClass{article}\n";
+    let (dir, main) = project("unread-input", &[
+        ("main.tex", &paper("", "Text").replace("{article}", "{local}")),
+        ("local.cls", class),
+    ]);
+    let age = |name: &str, seconds: u64| {
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        std::fs::File::options().write(true).open(dir.0.join(name)).unwrap().set_modified(time).unwrap();
+    };
+    let (fls, log, zip) = (dir.0.join("main.fls"), dir.0.join("main.log"), dir.0.join("out.zip"));
+    let export_after = |recorder: &str, text: Option<&str>, ages: (u64, u64)| {
+        std::fs::write(&fls, format!("PWD {}\nINPUT ./main.tex\nINPUT ./local.cls\n{recorder}", dir.0.display())).unwrap();
+        age("main.fls", ages.0);
+        let _ = std::fs::remove_file(&log);
+        if let Some(text) = text {
+            std::fs::write(&log, text).unwrap();
+            age("main.log", ages.1);
+        }
+        let _ = std::fs::remove_file(&zip);
+        let result = export(&dir.0, &main, &zip);
+        assert_eq!(result.is_ok(), zip.exists());
+        result
+    };
+    age("main.tex", 100);
+    age("local.cls", 100);
+    // pdfTeX shows a line for its warnings too.
+    let wrote = "pdfTeX warning (ext4): duplicate ignored\nl.12 \\x\nOutput written on main.pdf (1 page, 9 bytes).\n";
+    let report = export_after("", Some(wrote), (50, 50)).unwrap();
+    assert_eq!(report.unread_inputs, ["sub/gone"]);
+    assert!(report.missing_figures.is_empty(), "{report:?}");
+
+    for (recorder, text, ages, why) in [
+        ("", None, (50, 50), "no log"),
+        ("", Some(wrote), (150, 150), "both older than the class"),
+        ("", Some(wrote), (50, 80), "the log of an earlier run"),
+        ("", Some(wrote), (80, 50), "the log of a later run"),
+        ("INPUT ./sub/gone.tex\n", Some(wrote), (50, 50), "read then, gone now"),
+        ("INPUT ../sub/gone.tex\n", Some(wrote), (50, 50), "read outside the project, gone now"),
+        ("", Some("No pages of output.\n"), (50, 50), "no output"),
+        ("", Some(&format!("! LaTeX Error: File `x.sty' not found.\n{wrote}")), (50, 50), "an error"),
+        ("", Some(&format!("./main.tex:12: Undefined control sequence.\n{wrote}")), (50, 50), "an error with its line"),
+        ("", Some(&format!("/a/long/folder/main.tex:1\n2: Undefined control sequence.\n{wrote}")), (50, 50), "a broken line"),
+        ("", Some(&format!("/a/long/folder/main.tex:12\n: Undefined control sequence.\n{wrote}")), (50, 50), "a break behind the number"),
+        ("", Some(&format!("No file sub/go\nne.tex.\n{wrote}")), (50, 50), "asked for by an include"),
+    ] {
+        match export_after(recorder, text, ages) {
+            Err(ExportError::Failed(detail)) => assert!(detail.contains("sub/gone"), "{why}: {detail}"),
+            other => panic!("{why}: {other:?}"),
+        }
+    }
+    std::fs::remove_file(&fls).unwrap();
+    assert!(export(&dir.0, &main, &zip).is_err(), "no recorder");
+
+    // Real runs: the branch not taken, then an `\include` that only warns.
+    let args = ["-interaction=nonstopmode", "-recorder", "main.tex"];
+    if run(&dir.0, "pdflatex", &args).is_none() {
+        return;
+    }
+    assert_eq!(export(&dir.0, &main, &zip).unwrap().unread_inputs, ["sub/gone"]);
+    std::fs::write(&main, paper("", "Text\\include{gone}").replace("{article}", "{local}")).unwrap();
+    run(&dir.0, "pdflatex", &args).unwrap();
+    assert!(export(&dir.0, &main, &zip).is_err(), "the paper asks for gone.tex");
+}

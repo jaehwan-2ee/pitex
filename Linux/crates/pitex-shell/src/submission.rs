@@ -29,6 +29,8 @@ pub struct ExportReport {
     /// printed there, or the file is not UTF-8.
     pub kept_comments: usize,
     pub commented_files: Vec<String>,
+    /// Inputs the project does not have and the last build did not ask for.
+    pub unread_inputs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3510,6 +3512,42 @@ struct RecorderInputs {
     /// A bibliography, index or glossary that build read and that is not here:
     /// an SSH live build does not fetch every output.
     absent: Vec<String>,
+    /// The names of all files that build read, without their folders.
+    read: HashSet<String>,
+    /// The log of that build, its line breaks removed, when it is newer than
+    /// every source and tells of an output and no error (`clean_log`).
+    log: Option<String>,
+}
+
+impl RecorderInputs {
+    /// Whether the last build shows that these sources never ask for `name`, a
+    /// file that is not there. The recorder lists no file TeX failed to open;
+    /// the log names it, as an error or as `No file x.tex.` for an `\include`.
+    fn never_asked_for(&self, name: &str) -> bool {
+        let file = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+        !self.stale
+            && !self.orphaned
+            && !self.read.contains(&file)
+            && !self.read.contains(&format!("{file}.tex"))
+            && self
+                .log
+                .as_ref()
+                .is_some_and(|log| !log.contains(&format!("No file {name}")) && !log.contains(&format!("File `{name}")))
+    }
+}
+
+/// The text of `log` without line breaks, which TeX puts inside names too, if
+/// that run wrote its output without an error. An error starts with `!`, or
+/// with `file:line: ` under `-file-line-error`, which a line break may split.
+fn clean_log(log: &Path) -> Option<String> {
+    let bytes = read_file(log).ok()?;
+    let error = regex::Regex::new(r"(?m)^(?:!|.*:\d+(?:\r?\n)?: |:?\d+: )").unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.lines().any(|line| line.starts_with("Output written on ")) || error.is_match(&text) {
+        return None;
+    }
+    let joined: Vec<u8> = bytes.into_iter().filter(|b| !matches!(b, b'\n' | b'\r')).collect();
+    Some(String::from_utf8_lossy(&joined).into_owned())
 }
 
 /// Reads the newest `<stem>.fls` recorder file from the last build (next to
@@ -3522,7 +3560,15 @@ fn fls_extra_inputs(
     sources: &[PathBuf],
     existing_files: &[PathBuf],
 ) -> RecorderInputs {
-    let none = || RecorderInputs { files: Vec::new(), stale: false, orphaned: false, found: false, absent: Vec::new() };
+    let none = || RecorderInputs {
+        files: Vec::new(),
+        stale: false,
+        orphaned: false,
+        found: false,
+        absent: Vec::new(),
+        read: HashSet::new(),
+        log: None,
+    };
     const BUILD_ARTIFACT_EXTS: &[&str] = &[
         "aux", "log", "out", "toc", "lof", "lot", "fls", "fdb_latexmk", "bcf", "blg",
         "synctex", "gz", "nav", "snm", "vrb", "idx", "ilg", "glo", "glg", "acn",
@@ -3656,6 +3702,10 @@ fn fls_extra_inputs(
     let git_root = root_canon.join(".git");
     let own_bbl = Path::new(&name).with_extension("bbl");
     let own_bbls = [main_dir.join(&own_bbl), live.join(&own_bbl)];
+    let read = raw_inputs
+        .iter()
+        .map(|(_, raw)| raw.rsplit('/').next().unwrap_or(raw).to_lowercase())
+        .collect();
     let mut seen = HashSet::new();
     let mut extras = Vec::new();
     let mut absent = Vec::new();
@@ -3725,7 +3775,17 @@ fn fls_extra_inputs(
     let outdated = extras
         .iter()
         .any(|p| has_extension(p, &["bbl"]) && is_secondary_bbl_outdated(p, built, main_dir, &root_canon, &bib_files, &bst_files));
-    RecorderInputs { files: extras, stale: stale || outdated, orphaned, found: true, absent }
+    // The log of the same run closes with its recorder.
+    let log_path = fls_path.with_extension("log");
+    let same_run = |log: SystemTime, fls: SystemTime| {
+        log.duration_since(fls).or_else(|_| fls.duration_since(log)).is_ok_and(|gap| gap.as_secs() < 2)
+            && newest_any_tex.is_none_or(|t| log >= t)
+    };
+    let log = modified(&log_path)
+        .zip(modified(&fls_path))
+        .filter(|&(log, fls)| same_run(log, fls))
+        .and_then(|_| clean_log(&log_path));
+    RecorderInputs { files: extras, stale: stale || outdated, orphaned, found: true, absent, read, log }
 }
 
 /// Whether BibTeX ran by hand in the folder of `bbl`, where it reads that
@@ -3875,14 +3935,14 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
             names.join(", ")
         )));
     }
-    for path in recorded.files {
-        if has_extension(&path, &["tex"]) {
+    for path in &recorded.files {
+        if has_extension(path, &["tex"]) {
             inputs.unflattened.push(path.clone());
         }
-        if has_extension(&path, &["tex", "sty", "cls"]) && !inputs.sources.contains(&path) {
+        if has_extension(path, &["tex", "sty", "cls"]) && !inputs.sources.contains(path) {
             inputs.sources.push(path.clone());
         }
-        inputs.files.push(path);
+        inputs.files.push(path.clone());
     }
     // R19M-05 (fontspec `Path=` referenced fonts) & R19M-09 (`xr` `\externaldocument` `.aux`).
     {
@@ -3997,12 +4057,12 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         )));
     }
     let directory = main.parent().unwrap_or(root);
-    let missing: Vec<&str> = inputs
+    let (unread_inputs, missing): (Vec<String>, Vec<String>) = inputs
         .missing_inputs
         .iter()
-        .map(String::as_str)
         .filter(|name| !supplied_by_tex(directory, name, &path_env))
-        .collect();
+        .cloned()
+        .partition(|name| recorded.never_asked_for(name));
     if !missing.is_empty() {
         return Err(ExportError::Failed(format!(
             "{} cannot be found in the project",
@@ -4074,6 +4134,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         kept_text,
         kept_comments,
         commented_files,
+        unread_inputs,
     })
 }
 
