@@ -1048,7 +1048,7 @@ pub unsafe extern "C" fn channel_peek_query(
 ) -> query {
     let mut result: uint32_t = read_u32(t, fd);
     if result == 0 as uint32_t {
-        abort();
+        return 0 as query;
     }
     (*t).input.pos -= 4 as ::core::ffi::c_int;
     return result as query;
@@ -1130,7 +1130,7 @@ pub unsafe extern "C" fn channel_read_query(
         1145849923 => {
             (*r).c2rust_unnamed.chld.pid = read_u32(t, fd) as ::core::ffi::c_int;
             if (*t).passed_fd == -(1 as ::core::ffi::c_int) {
-                abort();
+                return false;
             }
             (*r).c2rust_unnamed.chld.fd = (*t).passed_fd;
             (*t).passed_fd = -(1 as ::core::ffi::c_int);
@@ -1145,13 +1145,7 @@ pub unsafe extern "C" fn channel_read_query(
                 tag >> 16 as ::core::ffi::c_int & 0xff as uint32_t,
                 tag >> 24 as ::core::ffi::c_int & 0xff as uint32_t,
             );
-            fprintf(
-                __stderrp,
-                b"Aborting from driver/sprotocol.c:560\n\0" as *const u8
-                    as *const ::core::ffi::c_char,
-            );
-            print_backtrace();
-            abort();
+            return false;
         }
     }
     return 1 as ::core::ffi::c_int != 0;
@@ -1347,6 +1341,29 @@ mod sprotocol_tests {
             );
             let c = channel_new();
             assert!(!channel_handshake(c, fds[0]));
+            channel_free(c);
+            libc::close(fds[0]);
+        }
+    }
+
+    #[test]
+    fn a_closed_socket_and_an_unknown_query_are_reported_to_the_caller() {
+        unsafe {
+            let mut fds: [::core::ffi::c_int; 2] = [-1, -1];
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()),
+                0
+            );
+            let c = channel_new();
+            let mut q: query_t = std::mem::zeroed();
+            // A checkpoint message without its descriptor is as broken as an unknown tag.
+            for message in [b"WHAT\x01\0\0\0\x02\0\0\0", b"CHLD\x01\0\0\0\x02\0\0\0"] {
+                assert_eq!(libc::write(fds[1], message.as_ptr().cast(), 12), 12);
+                assert!(!channel_read_query(c, fds[0], &raw mut q));
+                channel_reset(c);
+            }
+            libc::close(fds[1]);
+            assert_eq!(channel_peek_query(c, fds[0]) as u32, 0);
             channel_free(c);
             libc::close(fds[0]);
         }

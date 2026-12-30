@@ -2829,6 +2829,8 @@ unsafe extern "C" fn on_pass_end() {
             was_running = true_0 != 0;
             return;
         }
+        // Whatever the next edit changes, it gets a new run.
+        engine_started = false;
         emit_failed(
             log,
             b"crashed\0" as *const u8 as *const ::core::ffi::c_char,
