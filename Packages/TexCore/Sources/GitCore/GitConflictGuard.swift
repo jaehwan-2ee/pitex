@@ -103,12 +103,22 @@ extension GitSupport {
         ["-c", #"alias.pitex-bytes=!f() { shift; od -An -v -tx1 <"./$1"; }; f"#, "pitex-bytes", "--", path]
     }
 
+    /// One pass, in memory of the file's own size: a conflicted figure can be large.
     static func dumpedBytes(_ dump: String) -> Data? {
-        var bytes = Data()
-        for pair in dump.utf8.split(whereSeparator: { $0 == 0x20 || $0 == 0x0A || $0 == 0x09 }) {
-            guard pair.count == 2, let byte = UInt8(String(decoding: pair, as: UTF8.self), radix: 16) else { return nil }
-            bytes.append(byte)
+        var bytes: [UInt8] = [], high: UInt8?
+        for character in dump.utf8 {
+            let digit: UInt8
+            switch character {
+            case 0x30...0x39: digit = character - 0x30
+            case 0x61...0x66: digit = character - 0x61 + 10
+            case 0x20, 0x0A, 0x09:
+                guard high == nil else { return nil }
+                continue
+            default: return nil
+            }
+            if let first = high { bytes.append(first << 4 | digit) }
+            high = high == nil ? digit : nil
         }
-        return bytes
+        return high == nil ? Data(bytes) : nil
     }
 }

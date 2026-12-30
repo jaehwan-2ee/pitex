@@ -328,6 +328,30 @@ final class GitConflictGuardTests: XCTestCase {
         }
     }
 
+    /// A copy of a large figure took about 60 times its size in memory.
+    func testALargeDumpIsDecodedInLittleMemory() throws {
+        func peak() -> Int {
+            var usage = rusage()
+            getrusage(0, &usage) // RUSAGE_SELF, which Glibc imports as another type
+            #if canImport(Darwin)
+            return usage.ru_maxrss
+            #else
+            return usage.ru_maxrss * 1024
+            #endif
+        }
+        let size = 3_000_000
+        let dump = String(repeating: " 00 ff 7a\n", count: size / 3)
+        let before = peak()
+        let bytes = try XCTUnwrap(GitSupport.dumpedBytes(dump))
+        XCTAssertLessThan(peak() - before, 20 * size)
+        XCTAssertEqual(bytes.count, size)
+        XCTAssertEqual(bytes.suffix(4), Data([0x7A, 0x00, 0xFF, 0x7A]))
+        XCTAssertEqual(GitSupport.dumpedBytes(""), Data())
+        for broken in ["0", " 00 f", " 0 0", " 000 ", " 0g", " 0x1f", "+1"] {
+            XCTAssertNil(GitSupport.dumpedBytes(broken), broken)
+        }
+    }
+
     /// `ssh` that runs the device's command in a login shell here.
     private func loginShellClient(in scratch: URL) throws -> SSHClient {
         let home = scratch.appendingPathComponent("home"), ssh = scratch.appendingPathComponent("ssh.sh")
