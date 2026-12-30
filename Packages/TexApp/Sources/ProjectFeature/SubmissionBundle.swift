@@ -3765,12 +3765,17 @@ public enum SubmissionBundle {
     }
 
     /// What an archive path holds: transformed text, or a source file the
-    /// stage copies straight from disk so figures never sit in memory, or
-    /// nothing: a folder that names only pass through (`passedFolders`).
+    /// stage copies straight from disk so figures never sit in memory. A
+    /// folder that names only pass through (`passedFolders`) is a copy of an
+    /// empty one, whose URL has a directory path.
     public enum BundleContent {
         case data(Data)
         case file(URL)
-        case directory
+
+        var emptyFolder: URL? {
+            guard case let .file(url) = self, url.hasDirectoryPath else { return nil }
+            return url
+        }
     }
 
     /// The folders that `name` enters and leaves again by `..`, relative to
@@ -3961,6 +3966,7 @@ public enum SubmissionBundle {
                 .map { $0.dropFirst(6).split(separator: "/").joined(separator: "/") }
                 .filter { relativePath(for: mainDir.appendingPathComponent($0).standardizedFileURL).map { map[$0] != nil } ?? false }
         }
+        var emptyFolder: URL?
         for name in Set(passing.flatMap(passedFolders)).sorted(by: >) {
             let folder = mainDir.appendingPathComponent(name).standardizedFileURL
             var isDirectory: ObjCBool = false
@@ -3971,7 +3977,11 @@ public enum SubmissionBundle {
             let names = map.keys.map { $0 + "/." }
             guard !names.contains(where: { $0.hasPrefix(rel + "/") }),
                   caseCollidingDirectorySpellings(in: names + [rel + "/."]) == caseCollidingDirectorySpellings(in: names) else { continue }
-            map[rel] = .directory
+            let empty = emptyFolder ?? FileManager.default.temporaryDirectory
+                .appendingPathComponent("pitex-empty-\(UUID().uuidString)", isDirectory: true)
+            if emptyFolder == nil { try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true) }
+            emptyFolder = empty
+            map[rel] = .file(empty)
         }
 
         if let rel = relativePath(for: mainStd), case let .data(data)? = map[rel] {
@@ -4023,6 +4033,8 @@ public enum SubmissionBundle {
         let entries = try bundleEntries(
             root: root, main: main, files: files, flattened: flattened, bbl: bbl, listings: listings, path: path, changed: { text = $0 }
         )
+        let emptyFolders = entries.compactMap(\.content.emptyFolder)
+        defer { if let folder = emptyFolders.first { try? FileManager.default.removeItem(at: folder) } }
         // MS-01: refuse case-colliding directory spellings before staging on APFS.
         let collisions = caseCollidingDirectorySpellings(in: entries.map(\.path))
         if !collisions.isEmpty {
@@ -4046,7 +4058,6 @@ public enum SubmissionBundle {
                 // case-insensitive stage; the later copy wins, as a write does.
                 if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
                 try fm.copyItem(at: source, to: target)
-            case .directory: try fm.createDirectory(at: target, withIntermediateDirectories: true)
             }
         }
 
@@ -4081,7 +4092,7 @@ public enum SubmissionBundle {
             )
         }
         return Report(
-            files: entries.filter { if case .directory = $0.content { false } else { true } }.count,
+            files: entries.count - emptyFolders.count,
             latexpand: flattened != nil,
             missingFigures: missingFigures + leaving.map { String($0.path.dropFirst(rootPrefix.count)) },
             text: text

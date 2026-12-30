@@ -91,7 +91,6 @@ final class SubmissionBundleTests: XCTestCase {
         switch content {
         case let .data(data): data
         case let .file(url): (try? Data(contentsOf: url)) ?? Data()
-        case .directory: Data()
         }
     }
 
@@ -2325,8 +2324,12 @@ final class SubmissionBundleTests: XCTestCase {
             root: root, main: root.appendingPathComponent("main.tex"), files: files.map { root.appendingPathComponent($0.0) },
             flattened: nil, bbl: nil, listings: listings.map { root.appendingPathComponent($0) }, changed: { changes = $0 }
         )
+        for case let .file(folder) in list.map(\.content) where folder.hasDirectoryPath {
+            XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [], [])
+            try? FileManager.default.removeItem(at: folder)
+        }
         return (Dictionary(uniqueKeysWithValues: list.map {
-            if case .directory = $0.content { return ($0.path + "/", "") }
+            if case let .file(folder) = $0.content, folder.hasDirectoryPath { return ($0.path + "/", "") }
             return ($0.path, String(decoding: bytes($0.content), as: UTF8.self))
         }), changes)
     }
