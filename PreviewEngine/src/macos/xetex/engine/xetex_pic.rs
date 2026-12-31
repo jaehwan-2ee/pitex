@@ -33,10 +33,8 @@ authorization from the copyright holders.
 extern "C" {
     pub type ttbc_input_handle_t;
     pub type ttbc_diagnostic_t;
-    pub type pr_doc;
     fn cos(_: ::core::ffi::c_double) -> ::core::ffi::c_double;
     fn sin(_: ::core::ffi::c_double) -> ::core::ffi::c_double;
-    fn malloc(__size: size_t) -> *mut ::core::ffi::c_void;
     fn free(_: *mut ::core::ffi::c_void);
     fn memcpy(
         __dst: *mut ::core::ffi::c_void,
@@ -51,6 +49,7 @@ extern "C" {
         is_gz: ::core::ffi::c_int,
     ) -> rust_input_handle_t;
     fn ttstub_input_get_size(handle: rust_input_handle_t) -> size_t;
+    fn ttstub_input_get_mtime(handle: rust_input_handle_t) -> libc::time_t;
     fn ttstub_input_seek(
         handle: rust_input_handle_t,
         offset: ssize_t,
@@ -99,16 +98,6 @@ extern "C" {
     fn print_cstr(s: *const ::core::ffi::c_char);
     fn print_file_name(n: int32_t, a: int32_t, e: int32_t);
     fn print_scaled(s: scaled_t);
-    fn pr_open(data: *const ::core::ffi::c_uchar, len: size_t) -> *mut pr_doc;
-    fn pr_close(doc: *mut pr_doc);
-    fn pr_page_count(doc: *mut pr_doc) -> ::core::ffi::c_int;
-    fn pr_page(
-        doc: *mut pr_doc,
-        index0: ::core::ffi::c_int,
-        box_kind: ::core::ffi::c_int,
-        out: *mut pr_page_info,
-    ) -> bool;
-    fn pr_normalize_page(doc: *mut pr_doc, page_arg: ::core::ffi::c_int) -> ::core::ffi::c_int;
     fn pr_rotation_matrix(rotate: ::core::ffi::c_int, m: *mut ::core::ffi::c_double);
     fn pr_transform_box(
         m: *const ::core::ffi::c_double,
@@ -230,75 +219,6 @@ pub const PITEX_IMG_BMP: pitex_img_kind = 3;
 pub const PITEX_IMG_JPEG: pitex_img_kind = 2;
 pub const PITEX_IMG_PNG: pitex_img_kind = 1;
 pub const PITEX_IMG_NONE: pitex_img_kind = 0;
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct pr_page_info {
-    pub box_0: [::core::ffi::c_double; 4],
-    pub rotate: ::core::ffi::c_int,
-    pub page: *mut pr_obj,
-    pub resources: *mut pr_obj,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct pr_obj {
-    pub type_0: pr_type,
-    pub u: C2RustUnnamed,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub union C2RustUnnamed {
-    pub b: ::core::ffi::c_int,
-    pub i: ::core::ffi::c_longlong,
-    pub r: ::core::ffi::c_double,
-    pub str_0: C2RustUnnamed_4,
-    pub arr: C2RustUnnamed_3,
-    pub dict: C2RustUnnamed_2,
-    pub ref_0: C2RustUnnamed_1,
-    pub stream: C2RustUnnamed_0,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct C2RustUnnamed_0 {
-    pub dict: *mut pr_obj,
-    pub offset: size_t,
-    pub length: size_t,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct C2RustUnnamed_1 {
-    pub num: ::core::ffi::c_int,
-    pub gen: ::core::ffi::c_int,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct C2RustUnnamed_2 {
-    pub keys: *mut *mut ::core::ffi::c_char,
-    pub vals: *mut *mut pr_obj,
-    pub n: ::core::ffi::c_int,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct C2RustUnnamed_3 {
-    pub items: *mut *mut pr_obj,
-    pub n: ::core::ffi::c_int,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct C2RustUnnamed_4 {
-    pub s: *mut ::core::ffi::c_char,
-    pub len: size_t,
-}
-pub type pr_type = ::core::ffi::c_uint;
-pub const PR_STREAM: pr_type = 9;
-pub const PR_REF: pr_type = 8;
-pub const PR_DICT: pr_type = 7;
-pub const PR_ARRAY: pr_type = 6;
-pub const PR_STRING: pr_type = 5;
-pub const PR_NAME: pr_type = 4;
-pub const PR_REAL: pr_type = 3;
-pub const PR_INT: pr_type = 2;
-pub const PR_BOOL: pr_type = 1;
-pub const PR_NULL: pr_type = 0;
 pub const __DARWIN_NULL: *mut ::core::ffi::c_void = ::core::ptr::null_mut::<::core::ffi::c_void>();
 pub const M_PI: ::core::ffi::c_double = 3.14159265358979323846264338327950288f64;
 pub const NULL: *mut ::core::ffi::c_void = __DARWIN_NULL;
@@ -312,48 +232,39 @@ pub const pdfbox_none: ::core::ffi::c_int = 6 as ::core::ffi::c_int;
 pub const PIC_NODE: ::core::ffi::c_int = 43 as ::core::ffi::c_int;
 pub const PDF_NODE: ::core::ffi::c_int = 44 as ::core::ffi::c_int;
 pub const SEEK_SET: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-unsafe extern "C" fn read_whole_handle(
-    mut handle: rust_input_handle_t,
-    mut len: *mut size_t,
-) -> *mut ::core::ffi::c_uchar {
-    let mut size: size_t = ttstub_input_get_size(handle);
-    let mut data: *mut ::core::ffi::c_uchar =
-        malloc(size.wrapping_add(1 as size_t)) as *mut ::core::ffi::c_uchar;
-    let mut got: size_t = 0 as size_t;
+unsafe fn read_whole_handle(handle: rust_input_handle_t) -> Vec<u8> {
+    let mut data = vec![0u8; ttstub_input_get_size(handle)];
+    let mut got = 0;
     ttstub_input_seek(handle, 0 as ssize_t, SEEK_SET);
-    while got < size {
-        let mut n: ssize_t = ttstub_input_read(
-            handle,
-            (data as *mut ::core::ffi::c_char).offset(got as isize),
-            size.wrapping_sub(got),
-        );
+    while got < data.len() {
+        let n = ttstub_input_read(handle, data[got..].as_mut_ptr().cast(), data.len() - got);
         if n <= 0 as ssize_t {
             break;
         }
-        got = got.wrapping_add(n as size_t);
+        got += n as usize;
     }
-    *len = got;
-    return data;
+    data.truncate(got);
+    data
+}
+/// The pages of the PDF file that `ttstub_input_open` just opened.
+pub unsafe fn pages_of_opened_pdf(handle: rust_input_handle_t) -> std::sync::Arc<crate::pdf_pages::PdfPages> {
+    let path = std::ffi::CStr::from_ptr((&raw const crate::xetex_main_main::last_open).cast());
+    let size = ttstub_input_get_size(handle);
+    let mtime = ttstub_input_get_mtime(handle);
+    crate::pdf_pages::pdf_pages(path.to_bytes(), size, mtime, || read_whole_handle(handle))
 }
 #[no_mangle]
 pub unsafe extern "C" fn count_pdf_file_pages() -> ::core::ffi::c_int {
-    let mut pages: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    let mut handle: rust_input_handle_t = ::core::ptr::null_mut::<ttbc_input_handle_t>();
-    let mut data: *mut ::core::ffi::c_uchar = ::core::ptr::null_mut::<::core::ffi::c_uchar>();
-    let mut len: size_t = 0;
-    let mut doc: *mut pr_doc = ::core::ptr::null_mut::<pr_doc>();
-    handle = ttstub_input_open(name_of_file, TTBC_FILE_FORMAT_PICT, 0 as ::core::ffi::c_int);
+    let handle: rust_input_handle_t = ttstub_input_open(
+        name_of_file,
+        TTBC_FILE_FORMAT_PICT,
+        0 as ::core::ffi::c_int,
+    );
     if handle.is_null() {
         return 0 as ::core::ffi::c_int;
     }
-    data = read_whole_handle(handle, &raw mut len);
+    let pages = pages_of_opened_pdf(handle).count();
     ttstub_input_close(handle);
-    doc = pr_open(data, len);
-    if !doc.is_null() {
-        pages = pr_page_count(doc);
-        pr_close(doc);
-    }
-    free(data as *mut ::core::ffi::c_void);
     return pages;
 }
 unsafe extern "C" fn pdf_get_rect(
@@ -362,40 +273,15 @@ unsafe extern "C" fn pdf_get_rect(
     mut pdf_box: ::core::ffi::c_int,
     mut box_0: *mut real_rect,
 ) -> ::core::ffi::c_int {
-    let mut data: *mut ::core::ffi::c_uchar = ::core::ptr::null_mut::<::core::ffi::c_uchar>();
-    let mut len: size_t = 0;
-    let mut doc: *mut pr_doc = ::core::ptr::null_mut::<pr_doc>();
-    let mut info: pr_page_info = pr_page_info {
-        box_0: [0.; 4],
-        rotate: 0,
-        page: ::core::ptr::null_mut::<pr_obj>(),
-        resources: ::core::ptr::null_mut::<pr_obj>(),
-    };
     let mut m: [::core::ffi::c_double; 6] = [0.; 6];
     let mut bbox: [::core::ffi::c_double; 4] = [0.; 4];
-    let mut ok: ::core::ffi::c_int = 0;
-    data = read_whole_handle(handle, &raw mut len);
-    doc = pr_open(data, len);
-    if doc.is_null() {
-        free(data as *mut ::core::ffi::c_void);
+    let Some((page_box, rotate)) = pages_of_opened_pdf(handle).page_box(page_num, pdf_box) else {
         return -(1 as ::core::ffi::c_int);
-    }
-    page_num = pr_normalize_page(doc, page_num);
-    ok = pr_page(
-        doc,
-        page_num - 1 as ::core::ffi::c_int,
-        pdf_box,
-        &raw mut info,
-    ) as ::core::ffi::c_int;
-    pr_close(doc);
-    free(data as *mut ::core::ffi::c_void);
-    if ok == 0 {
-        return -(1 as ::core::ffi::c_int);
-    }
-    pr_rotation_matrix(info.rotate, &raw mut m as *mut ::core::ffi::c_double);
+    };
+    pr_rotation_matrix(rotate, &raw mut m as *mut ::core::ffi::c_double);
     pr_transform_box(
         &raw mut m as *mut ::core::ffi::c_double as *const ::core::ffi::c_double,
-        &raw mut info.box_0 as *mut ::core::ffi::c_double as *const ::core::ffi::c_double,
+        &raw const page_box as *const ::core::ffi::c_double,
         &raw mut bbox as *mut ::core::ffi::c_double,
     );
     (*box_0).x = (72.27f64 / 72 as ::core::ffi::c_int as ::core::ffi::c_double
@@ -415,8 +301,6 @@ unsafe extern "C" fn get_image_size_in_inches(
     mut width: *mut ::core::ffi::c_double,
     mut height: *mut ::core::ffi::c_double,
 ) -> ::core::ffi::c_int {
-    let mut data: *mut ::core::ffi::c_uchar = ::core::ptr::null_mut::<::core::ffi::c_uchar>();
-    let mut len: size_t = 0;
     let mut info: pitex_img_info = pitex_img_info {
         kind: PITEX_IMG_NONE,
         width: 0,
@@ -425,9 +309,8 @@ unsafe extern "C" fn get_image_size_in_inches(
         ydpi: 0.,
     };
     let mut err: ::core::ffi::c_int = 0;
-    data = read_whole_handle(handle, &raw mut len);
-    err = pitex_img_info_read(data, len, &raw mut info);
-    free(data as *mut ::core::ffi::c_void);
+    let data = read_whole_handle(handle);
+    err = pitex_img_info_read(data.as_ptr(), data.len(), &raw mut info);
     if err != 0 {
         *width = -(1 as ::core::ffi::c_int) as ::core::ffi::c_double;
         *height = -(1 as ::core::ffi::c_int) as ::core::ffi::c_double;

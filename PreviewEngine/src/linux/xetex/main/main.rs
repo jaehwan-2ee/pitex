@@ -1399,6 +1399,7 @@ pub unsafe extern "C" fn ttstub_output_open(
         abort();
     }
     if !texpresso.is_null() {
+        crate::pdf_pages::forget_pdf(std::ffi::CStr::from_ptr(path).to_bytes());
         let mut id: txp_file_id = next_id();
         let mut opath: *mut ::core::ffi::c_char = txp_open(
             texpresso,

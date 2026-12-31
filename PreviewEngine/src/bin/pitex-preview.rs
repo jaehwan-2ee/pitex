@@ -19,6 +19,9 @@ mod publish_dedup;
 #[path = "../shared/mktexpk.rs"]
 mod mktexpk;
 #[cfg(test)]
+#[path = "../shared/pdf_pages.rs"]
+mod pdf_pages;
+#[cfg(test)]
 #[path = "../shared/open_inputs.rs"]
 mod open_inputs;
 
