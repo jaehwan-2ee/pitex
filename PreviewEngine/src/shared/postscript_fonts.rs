@@ -437,47 +437,42 @@ pub(super) const STANDARD: [Standard; 35] = [
 /// The styles that Ghostscript finds in the name of a font.
 const STYLES: &[(&str, usize)] = &[
     ("It", ITALIC), ("Oblique", ITALIC), ("Black", BOLD), ("Bd", BOLD), ("Bold", BOLD), ("bold", BOLD), ("Demi", BOLD),
-    ("Heavy", BOLD), ("Sb", BOLD), ("Cn", NARROW), ("Cond", NARROW), ("Narrow", NARROW), ("Pkg", NARROW), ("Compr", NARROW),
+    ("Heavy", BOLD), ("L-Medi", BOLD), ("Cn", NARROW), ("Cond", NARROW), ("Narrow", NARROW),
+    // Families that it shows in bold only.
+    ("Geneva", BOLD), ("Monaco", BOLD), ("GillSans", BOLD),
 ];
 const ITALIC: usize = 1;
 const BOLD: usize = 2;
 const NARROW: usize = 4;
-/// The families it finds there, by their first face, with the style that a face of
-/// this name has. The last one that fits counts.
-const FAMILIES: &[(&str, &str, usize)] = &[
-    ("Charter", "Times-Roman", 0), ("Utopia", "Times-Roman", 0), ("Antiqua", "Times-Roman", 0), ("Calligraphic", "Helvetica", 0),
-    ("Book", "NewCenturySchlbk-Roman", 0), ("Grot", "Helvetica", 0), ("Roman", "Times-Roman", 0), ("Chancery", CHANCERY, 0),
-    ("Arial", "Helvetica", 0), ("Avant", "AvantGarde-Book", 0), ("Bookman", "Bookman-Demi", 0), ("Century", "NewCenturySchlbk-Roman", 0),
-    ("Cour", "Courier", 0), ("Frut", "Helvetica", 0), ("Garamond", "Palatino-Roman", 0), ("Geneva", "Helvetica", 0),
-    ("Helv", "Helvetica", 0), ("NewYork", "Bookman-Demi", 0), ("Pala", "Palatino-Roman", 0), ("Schlbk", "NewCenturySchlbk-Roman", 0),
-    ("Swiss", "Helvetica", 0), ("Symbol", "Symbol", 0), ("Times", "Times-Roman", 0), ("Minion", "Times-Roman", 0),
-    ("Myriad", "Helvetica", 0), ("Monospace", "Courier", 0), ("Typewriter", "Courier", 0), ("Albertus", "Palatino-Roman", 0),
-    ("AntiqueOlive", "Helvetica", 0), ("Bodoni", "NewCenturySchlbk-Roman", 0), ("Chicago", "Helvetica", BOLD), ("Clarendon", "Bookman-Demi", 0),
-    ("Cooper", "NewCenturySchlbk-Roman", 0), ("Copperplate", "AvantGarde-Book", 0), ("Coronet", CHANCERY, 0), ("Eurostile", "Helvetica", 0),
-    ("Geneva", "Courier", BOLD), ("GillSans", "Helvetica", BOLD), ("Goudy", "Palatino-Roman", 0), ("Hoefler", "NewCenturySchlbk-Roman", 0),
-    ("Joanna", "Times-Roman", 0), ("LetterGothic", "Courier", 0), ("Lubalin", "Bookman-Demi", BOLD), ("Marigold", CHANCERY, 0),
-    ("MonaLisa", "Palatino-Roman", 0), ("Monaco", "Courier", BOLD), ("Optima", "Helvetica", 0), ("Oxford", CHANCERY, 0),
-    ("Tekton", "Helvetica", 0), ("Univers", "Helvetica", 0),
-    // URW's own names for the same fonts, old and new.
-    ("NimbusRom", "Times-Roman", 0), ("NimbusRomNo9L-Medi", "Times-Roman", BOLD), ("NimbusSan", "Helvetica", 0), ("NimbusMon", "Courier", 0),
-    ("URWPalladio", "Palatino-Roman", 0), ("URWGothic", "AvantGarde-Book", 0), ("P052", "Palatino-Roman", 0), ("C059", "NewCenturySchlbk-Roman", 0),
-    ("StandardSym", "Symbol", 0), ("Dingbats", "ZapfDingbats", 0),
+/// The first face of each standard family, and parts of the names of fonts that look
+/// like it. The first that fits counts, so words that say little stand at the end.
+const FAMILIES: &[(&str, &str)] = &[
+    ("Symbol", "Symbol StandardSym"),
+    ("ZapfDingbats", "Dingbats"),
+    (CHANCERY, "Chancery"),
+    ("Courier", "Cour Monospace Typewriter LetterGothic Monaco Geneva NimbusMon"),
+    ("Palatino-Roman", "Pala Palladio P052 Garamond Goudy Albertus"),
+    ("AvantGarde-Book", "Avant URWGothic"),
+    ("Bookman-Demi", "Bookman NewYork"),
+    ("NewCenturySchlbk-Roman", "Century Schlbk C059 Bodoni"),
+    ("Helvetica", "Helv Arial Swiss NimbusSan Univers Frut Myriad Optima GillSans Eurostile Grot"),
+    ("Times-Roman", "Times NimbusRom Minion Joanna"),
+    ("NewCenturySchlbk-Roman", "Book"),
+    ("Times-Roman", "Roman Charter Utopia Antiqua"),
 ];
 const CHANCERY: &str = "ZapfChancery-MediumItalic";
-/// The standard font that Ghostscript takes for a font which is not installed:
-/// one of a family the name speaks of, else Times or Helvetica in the style it
-/// speaks of. None if there is neither.
+/// The standard font for a font which is not installed: one of a family the name
+/// speaks of, else Times or Helvetica in the style it speaks of, as Ghostscript
+/// chooses. None if there is neither.
 pub(super) fn substitute(name: &str) -> Option<&'static str> {
-    let mut style = STYLES.iter().filter(|(word, _)| name.contains(word)).fold(0, |all, (_, style)| all | style);
-    let mut family = match name {
+    let style = STYLES.iter().filter(|(word, _)| name.contains(word)).fold(0, |all, (_, style)| all | style);
+    let known = FAMILIES.iter().find(|(_, words)| words.split(' ').any(|word| name.contains(word)));
+    let family = match known {
+        Some((face, _)) => Some(*face),
         _ if name.contains("Serif") && !name.contains("Sans") => Some("Times-Roman"),
         _ if style > 0 => Some("Helvetica"),
         _ => None,
     };
-    for (_, face, with) in FAMILIES.iter().filter(|(word, ..)| name.contains(word)) {
-        family = Some(face);
-        style |= with;
-    }
     let first = STANDARD.iter().position(|font| Some(font.name) == family)?;
     let faces = match family? {
         "Helvetica" => 8,
@@ -1065,6 +1060,17 @@ mod tests {
     }
     const PRIVATE: &[u8] = b"\0\0\0\0dup /Private 8 dict dup begin /RD {string currentfile exch readstring pop} executeonly def /ND {noaccess def} executeonly def /NP {noaccess put} executeonly def /BlueValues [] def /password 5839 def /Subrs 1 array dup 0 5 RD ";
     const SQUARE: &str = "0.000000 0.000000 m\n5.000000 0.000000 l\n5.000000 5.000000 l\n0.000000 5.000000 l";
+    #[test]
+    fn a_font_that_is_not_installed_gets_the_face_that_ghostscript_takes() {
+        for (name, face) in [
+            ("ArialNarrow-Bold", "Helvetica-Narrow-Bold"), ("TimesNewRomanPS-BoldItalicMT", "Times-BoldItalic"), ("CourierNewPSMT", "Courier"),
+            ("BookAntiqua-Bold", "NewCenturySchlbk-Bold"), ("Swiss721BT-Roman", "Helvetica"), ("Garamond-Italic", "Palatino-Italic"),
+            ("NimbusRomNo9L-Medi", "Times-Bold"), ("URWPalladioL-Roma", "Palatino-Roman"), ("Monaco", "Courier-Bold"), ("Calibri-Bold", "Helvetica-Bold"),
+        ] {
+            assert_eq!(substitute(name), Some(face), "{name}");
+        }
+        assert_eq!(substitute("Georgia"), None);
+    }
     #[test]
     fn a_font_in_the_figure_does_not_end_it() {
         for hex in [false, true] {
