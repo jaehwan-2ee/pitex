@@ -102,6 +102,16 @@ fn a_spot_colour_uses_a_space_of_the_page_only() {
 }
 
 #[test]
+fn colours_deeper_than_the_stack_are_written_whole() {
+    let page = (100..170).map(|i| special(&format!("color push gray 0.{i}"))).collect();
+    let (pdf, _) = written(1000, &[page], Files::new());
+    for i in 100..170 {
+        let gray = format!("0.{i}").trim_end_matches('0').to_string();
+        assert!(pdf.contains(&format!("{gray} g {gray} G")), "{gray}: {pdf:?}");
+    }
+}
+
+#[test]
 fn a_colour_pair_paints_areas_and_lines() {
     for (spec, ops) in [
         ("[0 1 0] [1 0 0]", Some("0 1 0 rg 1 0 0 RG")),
