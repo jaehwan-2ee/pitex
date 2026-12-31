@@ -4,7 +4,7 @@
 
 use document_session_core::DocumentText;
 use editor_feature::EditorDecoration;
-use gtk_editor_adapter::{GtkEditorAdapter, SpanPainter};
+use gtk_editor_adapter::{GtkEditorAdapter, Layer, SpanPainter};
 use language_core::{SyntaxIndex, TeXDialect, Update};
 use std::cell::RefCell;
 use std::ops::Range;
@@ -104,23 +104,30 @@ pub struct Highlighter {
 }
 
 impl SpanPainter for Highlighter {
-    fn paint(&self, buffer: &gtk4::TextBuffer, text: &DocumentText, range: Range<usize>) {
+    fn paint(&self, layer: Layer, buffer: &gtk4::TextBuffer, text: &DocumentText, range: Range<usize>) {
         let Some(index) = &self.index else { return };
         let index = index.borrow();
-        let decorations: Vec<EditorDecoration> = index
-            .tokens_in(range.clone())
-            .into_iter()
-            .map(|token| EditorDecoration { range: token.range, token_kind: token.kind })
-            .collect();
-        GtkEditorAdapter::paint_decorations(buffer, text, &decorations, range.clone());
-        if let Some(language) = &self.spell {
-            crate::spell::underline_range(buffer, text, &index.prose_in(text, range), language);
+        match (layer, &self.spell) {
+            (Layer::Colors, _) => {
+                let decorations: Vec<EditorDecoration> = index
+                    .tokens_in(range.clone())
+                    .into_iter()
+                    .map(|token| EditorDecoration { range: token.range, token_kind: token.kind })
+                    .collect();
+                GtkEditorAdapter::paint_decorations(buffer, text, &decorations, range);
+            }
+            (Layer::Marks, Some(language)) => {
+                crate::spell::underline_range(buffer, text, &index.prose_in(text, range), language);
+            }
+            (Layer::Marks, None) => {}
         }
     }
 
-    fn clear(&self, buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter) {
-        GtkEditorAdapter::clear_decorations(buffer, start, end);
-        crate::spell::clear(buffer, start, end);
+    fn clear(&self, layer: Layer, buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter) {
+        match layer {
+            Layer::Colors => GtkEditorAdapter::clear_decorations(buffer, start, end),
+            Layer::Marks => crate::spell::clear(buffer, start, end),
+        }
     }
 }
 
