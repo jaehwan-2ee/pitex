@@ -9,7 +9,7 @@ mod session;
 mod tar;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -21,7 +21,7 @@ use app_ports::identity;
 use build_core::{
     BuildID, BuildLogChannel, BuildProcessCommand, BuildProcessExecutorError,
     BuildProcessExecuting, BuildProcessOutput, BuildProcessRequest, BuildProcessResult,
-    EnvironmentPolicy, FileIdentity, WorkingDirectoryPolicy, file_identity,
+    EnvironmentPolicy, FileIdentity, FileStamp, WorkingDirectoryPolicy, file_identity, file_stamp,
 };
 
 fn home_dir() -> PathBuf {
@@ -1992,7 +1992,7 @@ fn adopt_case_renames(
     remote: &HashMap<String, String>,
     known: &HashMap<String, Option<&str>>,
     manifest: &mut HashMap<String, String>,
-    conflicts: &mut BTreeSet<String>,
+    conflicts: &mut HashMap<String, RemoteFileState>,
     local: &mut HashMap<String, String>,
 ) {
     adopt_case_renames_with(
@@ -2010,7 +2010,7 @@ fn adopt_case_renames_with(
     remote: &HashMap<String, String>,
     known: &HashMap<String, Option<&str>>,
     manifest: &mut HashMap<String, String>,
-    conflicts: &mut BTreeSet<String>,
+    conflicts: &mut HashMap<String, RemoteFileState>,
     local: &mut HashMap<String, String>,
     same_entry: impl Fn(&str, &str) -> bool,
 ) {
@@ -2026,8 +2026,8 @@ fn adopt_case_renames_with(
         if let Some(hash) = manifest.remove(&old) {
             manifest.insert(new.clone(), hash);
         }
-        if conflicts.remove(&old) {
-            conflicts.insert(new.clone());
+        if let Some(state) = conflicts.remove(&old) {
+            conflicts.insert(new.clone(), state);
         }
         if let Some(hash) = local.remove(&old) {
             local.insert(new, hash);
@@ -2759,6 +2759,9 @@ pub struct RemoteSync {
     /// the one it placed). A failed build puts the first back; that copy
     /// stands for the device's and is no edit to upload or to conflict.
     replaced_outputs: Arc<Mutex<ReplacedOutputs>>,
+    /// `inner.conflicts` as the last finished operation left it, for the
+    /// window's banner: reading it never waits for a running transfer.
+    reported_conflicts: Arc<Mutex<BTreeMap<String, RemoteFileState>>>,
     /// What went to the device's Trash since `take_trashed_places`.
     trashed: Arc<Mutex<Vec<String>>>,
 }
@@ -2774,7 +2777,10 @@ struct SyncInner {
     manifest: HashMap<String, String>,
     /// Paths changed on both sides, kept here so every window sharing the
     /// engine sees one list, and entries leave it once the sides agree.
-    conflicts: BTreeSet<String>,
+    /// Each holds what the device had when an operation last looked
+    /// (`Unavailable`: not known), so "Keep mine" never replaces a device
+    /// edit that the user has not been told about.
+    conflicts: HashMap<String, RemoteFileState>,
     /// Windows: remote paths folding onto a same-named sibling under the
     /// filesystem's case-insensitivity. Refreshed every pull; `resolve`
     /// and `fetch` refuse them so a sync never writes one over the other.
@@ -2789,6 +2795,14 @@ struct SyncInner {
     device_dirs: BTreeSet<String>,
 }
 
+impl SyncInner {
+    fn conflict_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.conflicts.keys().cloned().collect();
+        paths.sort();
+        paths
+    }
+}
+
 /// A device file changed less than this many seconds before the pull read
 /// the device clock can change again within the same timestamp tick, so
 /// its stat is not trusted to stand for its bytes (the racy-clean rule).
@@ -2796,8 +2810,7 @@ const RACY_SECONDS: i64 = 2;
 
 #[derive(Clone)]
 struct LocalCacheEntry {
-    size: u64,
-    modified: SystemTime,
+    stamp: FileStamp,
     hash: String,
 }
 
@@ -2867,7 +2880,7 @@ impl RemoteSync {
             gate,
             inner: Arc::new(Mutex::new(SyncInner {
                 manifest,
-                conflicts: BTreeSet::new(),
+                conflicts: HashMap::new(),
                 #[cfg(windows)]
                 clashing: HashSet::new(),
                 remote_stats,
@@ -2875,6 +2888,7 @@ impl RemoteSync {
             })),
             local_cache: Arc::new(Mutex::new(HashMap::new())),
             replaced_outputs: Arc::new(Mutex::new(replaced_outputs)),
+            reported_conflicts: Arc::default(),
             trashed: Arc::default(),
         }
     }
@@ -2901,6 +2915,7 @@ impl RemoteSync {
                 inner: existing.inner.clone(),
                 local_cache: existing.local_cache.clone(),
                 replaced_outputs: existing.replaced_outputs.clone(),
+                reported_conflicts: existing.reported_conflicts.clone(),
                 trashed: existing.trashed.clone(),
             });
             engines.insert(key, rebound.clone());
@@ -2969,7 +2984,7 @@ impl RemoteSync {
             .retain(|path, _| !RemoteSyncRules::is_excluded_path(path));
         inner
             .conflicts
-            .retain(|path| !RemoteSyncRules::is_excluded_path(path));
+            .retain(|path, _| !RemoteSyncRules::is_excluded_path(path));
         let (remote, remote_dirs, unreadable) = self.remote_hashes_and_dirs(&mut inner)?;
         let mut report = self.apply_listing(&mut inner, remote, remote_dirs)?;
         if !unreadable.is_empty() {
@@ -2990,7 +3005,7 @@ impl RemoteSync {
         let candidates: BTreeSet<String> = remote
             .keys()
             .chain(inner.manifest.keys())
-            .chain(inner.conflicts.iter())
+            .chain(inner.conflicts.keys())
             .cloned()
             .collect();
         for path in candidates {
@@ -3030,14 +3045,15 @@ impl RemoteSync {
         // An edit here to a path missing from the listing conflicts only
         // with a device file that is gone or readable. A link or folder
         // there settles with neither side: Save reports it not uploaded.
-        let unlisted: Vec<String> = plan.conflicts.iter().filter(|path| !remote.contains_key(*path)).cloned().collect();
-        if !unlisted.is_empty() {
-            let states = self.probe(&unlisted)?;
-            plan.conflicts.retain(|path| {
-                remote.contains_key(path)
-                    || matches!(states.get(path), Some(RemoteFileState::File(_) | RemoteFileState::Absent))
-            });
-        }
+        // Conflicts reported before are asked for too, to renew their state.
+        let unlisted: BTreeSet<&String> =
+            plan.conflicts.iter().chain(inner.conflicts.keys()).filter(|path| !remote.contains_key(*path)).collect();
+        let unlisted: Vec<String> = unlisted.into_iter().cloned().collect();
+        let unlisted_states = if unlisted.is_empty() { HashMap::new() } else { self.probe(&unlisted)? };
+        plan.conflicts.retain(|path| {
+            remote.contains_key(path)
+                || matches!(unlisted_states.get(path), Some(RemoteFileState::File(_) | RemoteFileState::Absent))
+        });
         // Windows: remote paths the mirror cannot hold (reserved names,
         // trailing dots/spaces) are per-file failures, and paths colliding
         // under case folding are per-file failures too — never conflicts:
@@ -3053,7 +3069,7 @@ impl RemoteSync {
                 &self.mirror.root(),
                 &device_names,
                 inner.manifest.keys(),
-                inner.conflicts.iter(),
+                inner.conflicts.keys(),
             );
             let clashing: HashSet<String> =
                 groups.iter().flatten().map(|path| path.trim_end_matches('/').to_owned()).collect();
@@ -3062,7 +3078,7 @@ impl RemoteSync {
             plan.adopt.retain(|p, _| !clashing.contains(p));
             plan.conflicts.retain(|p| !clashing.contains(p));
             plan.delete.retain(|p| !clashing.contains(p));
-            inner.conflicts.retain(|p| !clashing.contains(p));
+            inner.conflicts.retain(|p, _| !clashing.contains(p));
             let (supported, unsupported): (Vec<String>, Vec<String>) = plan
                 .download
                 .drain(..)
@@ -3084,14 +3100,20 @@ impl RemoteSync {
         // Sides that agree again (even back on the old baseline) are settled.
         let settled: Vec<String> = inner
             .conflicts
-            .iter()
+            .keys()
             .filter(|path| local.get(*path) == remote.get(*path))
             .cloned()
             .collect();
         for path in settled.iter().chain(&local_only) {
             inner.conflicts.remove(path);
         }
-        inner.conflicts.extend(plan.conflicts.iter().cloned());
+        inner.conflicts.extend(plan.conflicts.iter().map(|path| (path.clone(), RemoteFileState::Unavailable)));
+        for (path, state) in &mut inner.conflicts {
+            *state = match remote.get(path) {
+                Some(hash) => RemoteFileState::File(hash.clone()),
+                None => unlisted_states.get(path).cloned().unwrap_or(RemoteFileState::Unavailable),
+            };
+        }
         for (path, hash) in &plan.adopt {
             inner.manifest.insert(path.clone(), hash.clone());
             inner.conflicts.remove(path);
@@ -3106,21 +3128,19 @@ impl RemoteSync {
         // unreadable directory…): only a confirmed absence — or a confirmed
         // type change where a regular file now occupies an ancestor or
         // descendant path in `remote` — deletes.
-        let mut gone: Vec<String> = if plan.delete.is_empty() {
-            Vec::new()
+        let gone: BTreeMap<String, RemoteFileState> = if plan.delete.is_empty() {
+            BTreeMap::new()
         } else {
             self.probe(&plan.delete)?
-                .iter()
+                .into_iter()
                 .filter(|(path, state)| {
-                    **state == RemoteFileState::Absent
+                    *state == RemoteFileState::Absent
                         || remote
                             .keys()
                             .any(|r| is_descendant_rel(path, r) || is_descendant_rel(r, path))
                 })
-                .map(|(path, _)| path.clone())
                 .collect()
         };
-        gone.sort();
         // A folder the device had that its listing lacks now: only the
         // device's answer says it is gone, as for files.
         let unlisted: Vec<String> = inner
@@ -3150,13 +3170,13 @@ impl RemoteSync {
             // Apply deletions first so a file <-> folder type change on the
             // device clears the untouched local entry before placing the new
             // one.
-            for path in &gone {
+            for (path, state) in &gone {
                 let mut can_delete = true;
                 if let Some(url) = sync.contained_url(path, false) {
                     if item_exists(&url) {
                         sync.drop_local_cache(path);
                         if sync.local_hash(path).as_deref() != inner.manifest.get(path).map(String::as_str) {
-                            inner.conflicts.insert(path.clone());
+                            inner.conflicts.insert(path.clone(), state.clone());
                             can_delete = false;
                         } else if let Some(kept) = {
                             let is_single_link = {
@@ -3231,7 +3251,7 @@ impl RemoteSync {
                 if current.as_deref() != local.get(path).map(String::as_str)
                     || (current.is_none() && sync.local_unhashable(path))
                 {
-                    inner.conflicts.insert(path.clone());
+                    inner.conflicts.insert(path.clone(), RemoteFileState::File(file.hash.clone()));
                     continue;
                 }
                 if let Err(error) = sync.place_checked(&file.url, path) {
@@ -3298,7 +3318,7 @@ impl RemoteSync {
         if let Ok(bytes) = serde_json::to_vec(&inner.device_dirs) {
             let _ = write_atomic(&self.mirror.device_dirs_path(), &bytes);
         }
-        report.conflicts = inner.conflicts.iter().cloned().collect();
+        report.conflicts = inner.conflict_paths();
         #[cfg(windows)]
         failed.extend(blocked);
         failed.sort();
@@ -3372,7 +3392,7 @@ impl RemoteSync {
                     continue;
                 }
                 if let Some(local) = self.local_hash(path) {
-                    if inner.conflicts.contains(path) {
+                    if inner.conflicts.contains_key(path) {
                         continue;
                     }
                     if inner.manifest.get(path) != Some(&local) {
@@ -3480,7 +3500,7 @@ impl RemoteSync {
             .retain(|path, _| !RemoteSyncRules::is_excluded_path(path));
         inner
             .conflicts
-            .retain(|path| !RemoteSyncRules::is_excluded_path(path));
+            .retain(|path, _| !RemoteSyncRules::is_excluded_path(path));
         let changed: Vec<String> = {
             let local = self.local_hashes();
             #[cfg(windows)]
@@ -3494,7 +3514,7 @@ impl RemoteSync {
             changed
         };
         let mut report = SyncReport::default();
-        report.conflicts = inner.conflicts.iter().cloned().collect();
+        report.conflicts = inner.conflict_paths();
         #[cfg(windows)]
         let changed: Vec<String> = {
             let (allowed, clashing_skipped): (Vec<String>, Vec<String>) = changed
@@ -3540,13 +3560,13 @@ impl RemoteSync {
         let seen = if refused.is_empty() { HashMap::new() } else { self.probe(&refused).unwrap_or_default() };
         for path in refused {
             match seen.get(&path) {
-                Some(RemoteFileState::File(_) | RemoteFileState::Absent) => {
-                    inner.conflicts.insert(path);
+                Some(state @ (RemoteFileState::File(_) | RemoteFileState::Absent)) => {
+                    inner.conflicts.insert(path, state.clone());
                 }
                 _ => failed.push(path),
             }
         }
-        report.conflicts = inner.conflicts.iter().cloned().collect();
+        report.conflicts = inner.conflict_paths();
         self.save_manifest(&mut inner)?;
         if !unsupported.is_empty() {
             return Err(SshError::Remote {
@@ -3618,10 +3638,18 @@ impl RemoteSync {
         Ok(())
     }
 
-    /// Keeps the local draft and accepts the device's current content as
-    /// the baseline for the next explicit Save. Conflict resolution in the
-    /// editor must not upload source files by itself.
-    pub fn accept_local_conflict(&self, path: &str) -> Result<Vec<String>, SshError> {
+    /// The conflicts as the last finished operation reported them, each with
+    /// what the device held then. Never waits for a running transfer.
+    pub fn reported_conflicts(&self) -> BTreeMap<String, RemoteFileState> {
+        lock(&self.reported_conflicts).clone()
+    }
+
+    /// Keeps the local draft and accepts `seen`, the state of the device that
+    /// the user decided on (from `reported_conflicts`), as the baseline for the
+    /// next explicit Save: a device edit made since still conflicts instead of
+    /// being replaced. The device is asked only when that state is not known.
+    /// Conflict resolution in the editor must not upload source files by itself.
+    pub fn accept_local_conflict(&self, path: &str, seen: Option<RemoteFileState>) -> Result<Vec<String>, SshError> {
         let unsupported = !RemoteSyncRules::is_safe_relative_path(path) || RemoteSyncRules::is_excluded_path(path);
         #[cfg(windows)]
         let unsupported = unsupported || !RemoteSyncRules::is_supported_local_path(path);
@@ -3639,26 +3667,37 @@ impl RemoteSync {
                 message: format!("{path} differs only in letter case from another remote file; Windows can't hold both."),
             });
         }
-        match self.probe(&[path.to_string()])?.get(path) {
-            Some(RemoteFileState::File(hash)) => {
-                inner.manifest.insert(path.to_string(), hash.clone());
+        let seen = seen.filter(|state| *state != RemoteFileState::Unavailable);
+        let current = inner.conflicts.get(path).cloned();
+        // The transfer this waited for settled it: its baseline stands.
+        if seen.is_some() && current.is_none() {
+            return Ok(inner.conflict_paths());
+        }
+        // Or it found newer content there, which the user has yet to see.
+        let settled = seen.is_none() || seen == current;
+        let state = match seen {
+            Some(state) => state,
+            None => self.probe(&[path.to_string()])?.remove(path).ok_or_else(|| SshError::Remote {
+                status: -1,
+                message: format!("{path} cannot be read on {}.", self.device_name()),
+            })?,
+        };
+        match state {
+            RemoteFileState::File(hash) => {
+                inner.manifest.insert(path.to_string(), hash);
             }
             // A link or folder there has no content to take as the baseline:
             // the draft stays a change that the next Save reports it could
             // not upload.
-            Some(RemoteFileState::Absent | RemoteFileState::Unavailable) => {
+            RemoteFileState::Absent | RemoteFileState::Unavailable => {
                 inner.manifest.remove(path);
             }
-            None => {
-                return Err(SshError::Remote {
-                    status: -1,
-                    message: format!("{path} cannot be read on {}.", self.device_name()),
-                });
-            }
         }
-        inner.conflicts.remove(path);
+        if settled {
+            inner.conflicts.remove(path);
+        }
         self.save_manifest(&mut inner)?;
-        Ok(inner.conflicts.iter().cloned().collect())
+        Ok(inner.conflict_paths())
     }
 
     /// Build outputs (PDF, SyncTeX, log…) from the remote, overwriting the
@@ -3733,7 +3772,7 @@ impl RemoteSync {
                     .map(|(slash, _)| slash + 1)
                     .chain([path.len()])
                     .all(|end| known.get(&fold_case_bmp(&path[..end])) == Some(&Some(&path[..end])));
-            if old == *path || !listed_alone || inner.conflicts.contains(&old) {
+            if old == *path || !listed_alone || inner.conflicts.contains_key(&old) {
                 continue;
             }
             let Some(base) = inner.manifest.get(&old).cloned() else { continue };
@@ -3879,7 +3918,7 @@ impl RemoteSync {
     /// conflicts.
     pub fn resolve(&self, path: &str, keep_local: bool) -> Result<Vec<String>, SshError> {
         if !RemoteSyncRules::is_safe_relative_path(path) {
-            return Ok(lock(&self.inner).conflicts.iter().cloned().collect());
+            return Ok(lock(&self.inner).conflict_paths());
         }
         // Windows: a name the mirror cannot hold, or one folding onto a
         // remote sibling, can never be settled by picking a side — refuse
@@ -3989,7 +4028,7 @@ impl RemoteSync {
             }
             inner.conflicts.remove(path);
             self.save_manifest(&mut inner)?;
-            return Ok(inner.conflicts.iter().cloned().collect());
+            return Ok(inner.conflict_paths());
         }
         let changed_here = || SshError::Remote {
             status: -1,
@@ -4063,7 +4102,7 @@ impl RemoteSync {
                 sync.save_manifest(inner)
             })?;
         }
-        Ok(inner.conflicts.iter().cloned().collect())
+        Ok(inner.conflict_paths())
     }
 
     /// The remote counterpart of a local path inside the mirror.
@@ -4297,14 +4336,14 @@ impl RemoteSync {
             }
             if replace {
                 remove_prefix_from_map(&mut inner.manifest, &existing);
-                remove_prefix_from_set(&mut inner.conflicts, &existing);
+                remove_prefix_from_map(&mut inner.conflicts, &existing);
                 remove_prefix_from_map(&mut inner.remote_stats, &existing);
                 remove_prefix_from_set(&mut inner.device_dirs, &existing);
                 remove_prefix_from_map(&mut lock(&sync.local_cache), &existing);
                 remove_prefix_from_map(&mut lock(&sync.replaced_outputs), &existing);
             }
             remap_manifest_prefix(&mut inner.manifest, from, to);
-            remap_set_prefix(&mut inner.conflicts, from, to);
+            remap_map_prefix(&mut inner.conflicts, from, to);
             remap_map_prefix(&mut inner.remote_stats, from, to);
             remap_set_prefix(&mut inner.device_dirs, from, to);
             remap_map_prefix(&mut lock(&sync.local_cache), from, to);
@@ -4410,7 +4449,7 @@ impl RemoteSync {
         self.commit_locally(&mut inner, |sync, inner| {
             sync.discard_mirror_entry(inner, path, before, local_only, local_trash)?;
             remove_prefix_from_map(&mut inner.manifest, path);
-            remove_prefix_from_set(&mut inner.conflicts, path);
+            remove_prefix_from_map(&mut inner.conflicts, path);
             remove_prefix_from_map(&mut inner.remote_stats, path);
             remove_prefix_from_set(&mut inner.device_dirs, path);
             remove_prefix_from_map(&mut lock(&sync.local_cache), path);
@@ -4481,7 +4520,7 @@ impl RemoteSync {
             .keys()
             .chain(local_cache.keys())
             .chain(inner.remote_stats.keys())
-            .chain(inner.conflicts.iter())
+            .chain(inner.conflicts.keys())
             .filter(|key| listed(key))
             .filter(|key| !self.contained_url(key, false).is_some_and(|url| item_exists(&url)))
             .cloned()
@@ -5365,33 +5404,27 @@ impl RemoteSync {
         if !is_regular_file(&url) {
             return None;
         }
-        let metadata = std::fs::metadata(&url).ok()?;
-        let size = metadata.len();
-        if size >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
+        let stamp = file_stamp(&url).ok()??;
+        if stamp.size >= RemoteSyncRules::MAXIMUM_FILE_SIZE {
             return None;
         }
-        let modified = metadata.modified().ok()?;
         let cached = lock(&self.local_cache)
             .get(path)
-            .filter(|cached| cached.size == size && cached.modified == modified)
+            .filter(|cached| cached.stamp == stamp)
             .map(|cached| cached.hash.clone());
         let hash = match cached {
             Some(hash) => hash,
             None => {
                 let hash = sha256_hex_file(&url)?;
-                // A write in the same clock tick as this read would keep size and
-                // mtime: remember only a stamp old enough to have settled.
+                // A write in the same clock tick as this read would keep the
+                // stamp: remember only one old enough to have settled.
                 let settled = std::time::SystemTime::now()
-                    .duration_since(modified)
+                    .duration_since(stamp.modified.max(stamp.changed))
                     .is_ok_and(|age| age >= std::time::Duration::from_secs(1));
                 if settled {
                     lock(&self.local_cache).insert(
                         path.to_string(),
-                        LocalCacheEntry {
-                            size,
-                            modified,
-                            hash: hash.clone(),
-                        },
+                        LocalCacheEntry { stamp, hash: hash.clone() },
                     );
                 }
                 hash
@@ -5411,9 +5444,8 @@ impl RemoteSync {
 
     /// Whether any of `paths` (mirror-relative) differs from the saved
     /// manifest, or the manifest cannot be read. Cheap enough for the UI
-    /// thread: it never waits for a transfer, and a file whose size and
-    /// modification time still match the stamp of the hash this engine took
-    /// is not read again.
+    /// thread: it never waits for a transfer, and a file that still has the
+    /// stamp of the hash this engine took is not read again.
     pub fn has_unsynced_changes<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> bool {
         let Some(manifest) = std::fs::read(self.mirror.manifest_path())
             .ok()
@@ -5554,24 +5586,22 @@ impl RemoteSync {
     /// Records `hash` as the content of the file just placed at `path`, so
     /// `has_unsynced_changes` need not read it back.
     fn remember_local_hash(&self, path: &str, hash: &str) {
-        let Some(metadata) = self
+        let Some(stamp) = self
             .contained_url(path, false)
-            .and_then(|url| std::fs::metadata(url).ok())
+            .and_then(|url| file_stamp(&url).ok().flatten())
         else {
             return;
         };
-        let Ok(modified) = metadata.modified() else { return };
-        lock(&self.local_cache).insert(
-            path.to_string(),
-            LocalCacheEntry { size: metadata.len(), modified, hash: hash.to_string() },
-        );
+        lock(&self.local_cache).insert(path.to_string(), LocalCacheEntry { stamp, hash: hash.to_string() });
     }
 
     fn drop_local_cache(&self, path: &str) {
         lock(&self.local_cache).remove(path);
     }
 
+    /// Every operation that changed the manifest or the conflicts finishes here.
     fn save_manifest(&self, inner: &mut SyncInner) -> Result<(), SshError> {
+        *lock(&self.reported_conflicts) = inner.conflicts.clone().into_iter().collect();
         let mut outputs = lock(&self.replaced_outputs);
         outputs.retain(|path, (_, placed)| inner.manifest.get(path) == Some(placed));
         let outputs_path = self.mirror.replaced_outputs_path();
@@ -6491,7 +6521,7 @@ mod windows_tests {
             .collect();
         // As pull() runs them.
         let known = spellings(remote.keys());
-        adopt_case_renames(&root, &remote, &known, &mut manifest, &mut BTreeSet::new(), &mut local);
+        adopt_case_renames(&root, &remote, &known, &mut manifest, &mut HashMap::new(), &mut local);
         assert_eq!(SyncPlanner::pull(&remote, &manifest, &local), PullPlan::default());
         let (renamed, held) = take_device_case(&root, &known);
         assert_eq!((renamed.len(), held.len()), (4, 0), "{renamed:?} {held:?}");
@@ -7095,7 +7125,8 @@ mod git_tests {
             ("Edited.tex", "mine"),
             ("Both.tex", "mine"),
         ]);
-        let mut conflicts = BTreeSet::from(["Both.tex".to_string()]);
+        let theirs = RemoteFileState::File("theirs".into());
+        let mut conflicts = HashMap::from([("Both.tex".to_string(), theirs.clone())]);
         let folded = |a: &str, b: &str| fold_case_bmp(a) == fold_case_bmp(b);
         adopt_case_renames_with(&remote, &spellings(remote.keys()), &mut manifest, &mut conflicts, &mut local, folded);
         assert_eq!(
@@ -7108,7 +7139,7 @@ mod git_tests {
                 ("both.tex", "b"),
             ])
         );
-        assert_eq!(conflicts, BTreeSet::from(["both.tex".to_string()]));
+        assert_eq!(conflicts, HashMap::from([("both.tex".to_string(), theirs)]));
         assert!(RemoteSyncRules::case_clashing_groups(remote.keys().chain(manifest.keys())).is_empty());
         let plan = SyncPlanner::pull(&remote, &manifest, &local);
         assert_eq!(plan.download, ["main.tex"], "the device's edit arrives");
@@ -7127,7 +7158,7 @@ mod git_tests {
             &remote,
             &spellings(remote.keys()),
             &mut manifest,
-            &mut BTreeSet::new(),
+            &mut HashMap::new(),
             &mut hashes(&[("main.tex", "a")]),
         );
         assert_eq!(manifest, hashes(&[("main.tex", "a")]));
@@ -7801,6 +7832,62 @@ mod r14_unit_tests {
         );
     }
 
+    /// An engine for a device that is never reached, and its scratch folder.
+    fn offline_engine() -> (PathBuf, RemoteSync) {
+        let store = std::env::temp_dir().join(format!("pitex-offline-engine-{}", uuid::Uuid::new_v4()));
+        let project = RemoteProject::new(SshConnection::new("lab", "host.test", None, None, None), "/srv/project");
+        let mirror = RemoteMirror::prepare(project, &store).unwrap();
+        let mut client = SshClient::new(mirror.project.connection.clone());
+        client.ssh_executable = store.join("never-run");
+        (store, RemoteSync::new(mirror, client, None))
+    }
+
+    /// A save hashes every file of the mirror: one that is as it was is not
+    /// read again, and one written in the last second is not yet trusted.
+    #[test]
+    fn an_unchanged_file_is_hashed_once_and_a_fresh_one_every_time() {
+        let (store, sync) = offline_engine();
+        let file = sync.mirror.root().join("main.tex");
+        let written = std::time::Instant::now();
+        std::fs::write(&file, "text").unwrap();
+        // The date alone does not make it old.
+        let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+        assert_eq!(sync.local_hashes()["main.tex"], sha256_hex(b"text"));
+        let remembered = !lock(&sync.local_cache).is_empty();
+        assert!(!remembered || written.elapsed().as_secs() >= 1, "written less than a second ago");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(sync.local_hashes()["main.tex"], sha256_hex(b"text"));
+        lock(&sync.local_cache).get_mut("main.tex").unwrap().hash = "remembered".into();
+        assert_eq!(sync.local_hashes()["main.tex"], "remembered", "read again without a change");
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// What a download just put in place is known without reading it.
+    #[test]
+    fn a_placed_file_keeps_the_hash_it_came_with() {
+        let (store, sync) = offline_engine();
+        let staged = store.join("staged");
+        std::fs::write(&staged, "text").unwrap();
+        sync.place(&staged, "main.tex").unwrap();
+        sync.remember_local_hash("main.tex", "as downloaded");
+        assert_eq!(sync.local_hash("main.tex").as_deref(), Some("as downloaded"));
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// The window reads the conflicts while a transfer holds the engine.
+    #[test]
+    fn reported_conflicts_do_not_wait_for_a_transfer() {
+        let (store, sync) = offline_engine();
+        let mut inner = lock(&sync.inner);
+        inner.conflicts.insert("main.tex".into(), RemoteFileState::Absent);
+        assert!(sync.reported_conflicts().is_empty(), "not reported yet");
+        sync.save_manifest(&mut inner).unwrap();
+        assert_eq!(sync.reported_conflicts(), BTreeMap::from([("main.tex".to_string(), RemoteFileState::Absent)]));
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
     /// R17W-05: `Main.pdf` came with the last pull; a build's first `main.pdf` is another file.
     #[cfg(windows)]
     #[test]
@@ -7883,7 +7970,7 @@ mod r14_unit_tests {
                 let mut inner = lock(&sync.inner);
                 inner.manifest.insert("sub/Main.pdf".into(), base_hash.clone());
                 if conflict {
-                    inner.conflicts.insert("sub/Main.pdf".into());
+                    inner.conflicts.insert("sub/Main.pdf".into(), RemoteFileState::Unavailable);
                 }
             }
             let outputs = ["sub/main.pdf".to_string(), "sub/main.log".to_string()];

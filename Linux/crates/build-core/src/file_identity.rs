@@ -2,6 +2,7 @@
 //! identity. Port of `FileIdentity` in `FileStamp.swift`.
 
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 /// The volume and the file on it (`st_dev`/`st_ino`; on Windows the volume
 /// serial number and file index).
@@ -11,16 +12,20 @@ pub struct FileIdentity {
     pub inode: u64,
 }
 
+fn entry_metadata(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// The entry at `path` itself, a link not followed: its identity and
 /// whether it is a regular file. None when nothing is there.
 pub fn file_identity(path: &Path) -> std::io::Result<Option<(FileIdentity, bool)>> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        #[cfg(unix)]
-        Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    let Some(metadata) = entry_metadata(path)? else { return Ok(None) };
     let regular = metadata.file_type().is_file();
     #[cfg(unix)]
     {
@@ -33,22 +38,80 @@ pub fn file_identity(path: &Path) -> std::io::Result<Option<(FileIdentity, bool)
     }
 }
 
-/// `MetadataExt::volume_serial_number` and `file_index` are unstable
-/// (rust-lang/rust#63010): ask `GetFileInformationByHandle` on a handle to
-/// the entry itself, a reparse point not followed.
+/// One version of the entry at a path. A rewrite that keeps the size and puts
+/// the modification time back still moves the change time, and a file put in
+/// its place has another identity. Port of `FileStamp` in `FileStamp.swift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub identity: FileIdentity,
+    pub size: u64,
+    pub modified: SystemTime,
+    pub changed: SystemTime,
+}
+
+/// The stamp of the entry at `path` itself, a link not followed. None when
+/// nothing is there.
+pub fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    let Some(metadata) = entry_metadata(path)? else { return Ok(None) };
+    #[cfg(unix)]
+    let (identity, changed) = {
+        use std::os::unix::fs::MetadataExt;
+        let since_1970 = Duration::new(metadata.ctime().try_into().unwrap_or(0), metadata.ctime_nsec() as u32);
+        (FileIdentity { device: metadata.dev(), inode: metadata.ino() }, SystemTime::UNIX_EPOCH + since_1970)
+    };
+    #[cfg(windows)]
+    let (identity, changed) = {
+        let file = open_entry(path)?;
+        (handle_identity(&file)?, handle_change_time(&file)?)
+    };
+    Ok(Some(FileStamp { identity, size: metadata.len(), modified: metadata.modified()?, changed }))
+}
+
 #[cfg(windows)]
 fn windows_identity(path: &Path) -> std::io::Result<FileIdentity> {
+    handle_identity(&open_entry(path)?)
+}
+
+/// A handle that only asks about the entry itself, a reparse point not followed.
+#[cfg(windows)]
+fn open_entry(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     };
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .access_mode(0)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+        .open(path)
+}
+
+/// `MetadataExt::change_time` is as unstable as `file_index`.
+#[cfg(windows)]
+fn handle_change_time(file: &std::fs::File) -> std::io::Result<SystemTime> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
+    let read = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle() as _, FileBasicInfo, std::ptr::addr_of_mut!(info).cast(), size)
+    };
+    if read == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // 100 ns steps since 1601; 0 where the filesystem keeps no change time.
+    let ticks = u64::try_from(info.ChangeTime).unwrap_or(0);
+    let since_1601 = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+    Ok(SystemTime::UNIX_EPOCH - Duration::from_secs(11_644_473_600) + since_1601)
+}
+
+/// `MetadataExt::volume_serial_number` and `file_index` are unstable
+/// (rust-lang/rust#63010): ask `GetFileInformationByHandle`.
+#[cfg(windows)]
+fn handle_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
@@ -79,6 +142,33 @@ mod tests {
         // A folder is no regular file; a path under a file is nothing.
         assert!(!file_identity(&dir).unwrap().unwrap().1);
         assert_eq!(file_identity(&a.join("below")).unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stamp_tells_versions_of_one_size_and_date_apart() {
+        let dir = std::env::temp_dir().join(format!("pitex-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let write = |path: &Path, text: &str| {
+            std::fs::write(path, text).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+        };
+        let stamp = |path: &Path| file_stamp(path).unwrap().unwrap();
+        write(&a, "x");
+        write(&b, "y");
+        let first = stamp(&a);
+        assert_eq!(first, stamp(&a));
+        assert_eq!((first.size, first.modified), (1, stamp(&b).modified));
+        assert_ne!(first.identity, stamp(&b).identity);
+        // Linux keeps change times by the clock tick.
+        std::thread::sleep(Duration::from_millis(50));
+        write(&a, "z");
+        assert_eq!((stamp(&a).identity, stamp(&a).modified), (first.identity, first.modified));
+        assert!(stamp(&a).changed > first.changed);
+        assert!(SystemTime::now().duration_since(first.changed).unwrap() < Duration::from_secs(600));
+        assert_eq!(file_stamp(&dir.join("none")).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

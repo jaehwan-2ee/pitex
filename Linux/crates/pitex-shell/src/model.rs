@@ -5134,6 +5134,8 @@ impl WorkspaceModel {
         }
         remote.status = crate::remote::RemoteStatus::Syncing;
         let sync = remote.sync.clone();
+        // Taken at the click: a pull running now may find newer content.
+        let seen = remote.conflicts.get(&path).cloned();
         let root = remote.sync.mirror.directory.clone();
         if let Some(sink) = self.sink() {
             std::thread::spawn(move || {
@@ -5141,7 +5143,7 @@ impl WorkspaceModel {
                     root,
                     keep_local,
                     result: if keep_local {
-                        sync.accept_local_conflict(&path)
+                        sync.accept_local_conflict(&path, seen)
                     } else {
                         sync.resolve(&path, false)
                     }.map_err(|e| e.to_string()),
@@ -5159,8 +5161,8 @@ impl WorkspaceModel {
             return;
         }
         match result {
-            Ok(conflicts) => {
-                remote.conflicts = conflicts;
+            Ok(_) => {
+                remote.conflicts = remote.sync.reported_conflicts();
                 if remote.last_pull.is_none() {
                     if let Some(reason) = remote.pending_offline_reason.clone() {
                         remote.status = crate::remote::RemoteStatus::Offline(reason);
@@ -5322,8 +5324,8 @@ impl WorkspaceModel {
             return false;
         }
         match result {
-            Ok(remaining) => {
-                remote.conflicts = remaining;
+            Ok(_) => {
+                remote.conflicts = remote.sync.reported_conflicts();
                 if remote.last_pull.is_none() {
                     if let Some(reason) = remote.pending_offline_reason.clone() {
                         remote.status = crate::remote::RemoteStatus::Offline(reason);
@@ -14176,7 +14178,7 @@ mod wave2a_fixes {
         assert!(model.save_as(mirror_root.join("drifted.tex"), tx).is_none());
         model.push_remote();
         let remote = model.remote.as_ref().unwrap();
-        assert_eq!(remote.conflicts, vec!["drifted.tex".to_string()]);
+        assert_eq!(remote.conflicts.keys().collect::<Vec<_>>(), ["drifted.tex"]);
         assert!(
             matches!(remote.status, crate::remote::RemoteStatus::Synced),
             "expected Synced with recorded conflict, got {:?}",

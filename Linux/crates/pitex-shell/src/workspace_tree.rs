@@ -3624,10 +3624,7 @@ mod gtk_tests {
         );
         landed("device conflict shown", &|| {
             state.borrow().model.remote.as_ref().is_some_and(|remote| {
-                remote
-                    .conflicts
-                    .iter()
-                    .any(|path| path == "sections/clash.tex")
+                remote.conflicts.contains_key("sections/clash.tex")
             })
         });
         assert_eq!(

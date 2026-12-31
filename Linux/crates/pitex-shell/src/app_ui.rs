@@ -7735,7 +7735,7 @@ impl AppState {
                 while let Some(child) = rows.first_child() {
                     rows.remove(&child);
                 }
-                for path in &remote.conflicts {
+                for path in remote.conflicts.keys() {
                     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                     row.set_margin_start(24);
                     let name = gtk4::Label::new(Some(path));
@@ -19148,7 +19148,7 @@ mod remote_save_lifecycle_tests {
         std::fs::write(mirror.root().join("main.tex"), "mine\n").unwrap();
         std::fs::write(root.join("conflict/main.tex"), "theirs\n").unwrap();
         open_mirror(state, &mirror);
-        assert_eq!(state.borrow().model.remote.as_ref().unwrap().conflicts, ["main.tex"]);
+        assert_eq!(state.borrow().model.remote.as_ref().unwrap().conflicts.keys().collect::<Vec<_>>(), ["main.tex"]);
         assert!(banner(), "the conflict can be settled from the window");
         state.borrow_mut().model.resolve_remote_conflict("main.tex".into(), false);
         drive_until("settled", || state.borrow().model.remote.as_ref().unwrap().conflicts.is_empty());

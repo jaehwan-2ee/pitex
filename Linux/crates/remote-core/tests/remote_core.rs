@@ -1828,6 +1828,180 @@ fn pull_keeps_a_local_file_it_cannot_hash() {
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
 }
 
+/// "Keep mine" on the conflict as it was last reported.
+#[cfg(unix)]
+fn keep_mine(sync: &RemoteSync, path: &str) -> Vec<String> {
+    sync.accept_local_conflict(path, sync.reported_conflicts().get(path).cloned()).unwrap()
+}
+
+/// A mirror whose `main.tex` was changed here and on the device.
+#[cfg(unix)]
+fn both_sides_changed(directory: &TempDir) -> (PathBuf, PathBuf, RemoteSync) {
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base\n");
+    let (mirror, sync) = pulled_mirror(directory, &remote);
+    write(&mirror.root().join("main.tex"), "mine\n");
+    write(&remote.join("main.tex"), "theirs\n");
+    (remote.join("main.tex"), mirror.root().join("main.tex"), sync)
+}
+
+/// "Keep mine" replaces what the device held when the conflict was
+/// reported, by a pull or by a save. Text written there since conflicts
+/// again, and a second "Keep mine" takes that too.
+#[cfg(unix)]
+#[test]
+fn keep_mine_does_not_replace_a_device_edit_made_after_the_report() {
+    for by_save in [false, true] {
+        let directory = TempDir::new("keep-mine-late-edit");
+        let (theirs, mine, sync) = both_sides_changed(&directory);
+        let report = if by_save { sync.push() } else { sync.pull() };
+        assert_eq!(report.unwrap().conflicts, ["main.tex"]);
+        write(&theirs, "theirs, written later\n");
+        assert!(keep_mine(&sync, "main.tex").is_empty());
+        assert_eq!(read(&theirs).as_deref(), Some("theirs, written later\n"));
+        let report = sync.push().unwrap();
+        assert_eq!((report.conflicts, report.uploaded), (vec!["main.tex".to_string()], vec![]));
+        assert_eq!(read(&theirs).as_deref(), Some("theirs, written later\n"));
+        assert_eq!(read(&mine).as_deref(), Some("mine\n"));
+
+        assert!(keep_mine(&sync, "main.tex").is_empty());
+        assert_eq!(read(&theirs).as_deref(), Some("theirs, written later\n"), "only Save uploads");
+        assert_eq!(sync.push().unwrap().uploaded, ["main.tex"]);
+        assert_eq!(read(&theirs).as_deref(), Some("mine\n"));
+    }
+}
+
+/// Every pull renews what "Keep mine" decides on: a newer text, a deletion
+/// on the device, and text that came back after one.
+#[cfg(unix)]
+#[test]
+fn a_pull_renews_the_state_of_a_standing_conflict() {
+    let directory = TempDir::new("keep-mine-renewed");
+    let (theirs, _, sync) = both_sides_changed(&directory);
+    let state = || sync.reported_conflicts().get("main.tex").cloned();
+    sync.pull().unwrap();
+    assert_eq!(state(), Some(RemoteFileState::File(sha("theirs\n"))));
+    write(&theirs, "theirs, written later\n");
+    sync.pull().unwrap();
+    assert_eq!(state(), Some(RemoteFileState::File(sha("theirs, written later\n"))));
+    std::fs::remove_file(&theirs).unwrap();
+    sync.pull().unwrap();
+    assert_eq!(state(), Some(RemoteFileState::Absent));
+
+    // Deleted there as far as the user knows: new text is not replaced.
+    write(&theirs, "back\n");
+    assert!(keep_mine(&sync, "main.tex").is_empty());
+    assert_eq!(sync.push().unwrap().conflicts, ["main.tex"]);
+    assert_eq!(read(&theirs).as_deref(), Some("back\n"));
+
+    // Nor does "Keep mine" bring a deleted file back before Save.
+    std::fs::remove_file(&theirs).unwrap();
+    assert_eq!(sync.pull().unwrap().conflicts, ["main.tex"]);
+    assert_eq!(state(), Some(RemoteFileState::Absent));
+    assert!(keep_mine(&sync, "main.tex").is_empty());
+    assert!(!theirs.exists());
+    assert_eq!(sync.push().unwrap().uploaded, ["main.tex"]);
+    assert_eq!(read(&theirs).as_deref(), Some("mine\n"));
+}
+
+/// A file made on both sides has no baseline, so the plan of a pull no
+/// longer names it once the device deletes its copy.
+#[cfg(unix)]
+#[test]
+fn a_pull_renews_a_conflict_of_two_new_files_that_the_device_deleted() {
+    let directory = TempDir::new("keep-mine-new-files");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "main\n");
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    write(&mirror.root().join("new.tex"), "mine\n");
+    write(&remote.join("new.tex"), "theirs\n");
+    assert_eq!(sync.pull().unwrap().conflicts, ["new.tex"]);
+    std::fs::remove_file(remote.join("new.tex")).unwrap();
+    assert_eq!(sync.pull().unwrap().conflicts, ["new.tex"]);
+    assert_eq!(sync.reported_conflicts()["new.tex"], RemoteFileState::Absent);
+    assert!(keep_mine(&sync, "new.tex").is_empty());
+    assert_eq!(sync.push().unwrap().uploaded, ["new.tex"]);
+}
+
+/// A click that waited for a running pull decides on what the banner showed
+/// before it: newer content stays a conflict, and one the pull or another
+/// window settled keeps its baseline.
+#[cfg(unix)]
+#[test]
+fn keep_mine_that_waited_for_a_pull_leaves_its_news_open() {
+    let directory = TempDir::new("keep-mine-waited");
+    let (theirs, mine, sync) = both_sides_changed(&directory);
+    sync.pull().unwrap();
+    let seen = sync.reported_conflicts().remove("main.tex");
+    write(&theirs, "theirs, written later\n");
+    sync.pull().unwrap();
+    assert_eq!(sync.accept_local_conflict("main.tex", seen.clone()).unwrap(), ["main.tex"]);
+    assert_eq!(sync.push().unwrap().conflicts, ["main.tex"]);
+    assert_eq!(read(&theirs).as_deref(), Some("theirs, written later\n"));
+
+    assert!(sync.resolve("main.tex", false).unwrap().is_empty());
+    write(&mine, "mine, on top of theirs\n");
+    assert!(sync.accept_local_conflict("main.tex", seen).unwrap().is_empty());
+    assert_eq!(sync.push().unwrap().uploaded, ["main.tex"], "the settled baseline stands");
+}
+
+/// The device is asked only when the reported state is not known.
+#[cfg(unix)]
+#[test]
+fn keep_mine_reaches_the_device_only_for_an_unknown_state() {
+    let directory = TempDir::new("keep-mine-offline");
+    let (theirs, _, sync) = both_sides_changed(&directory);
+    sync.pull().unwrap();
+    let away = directory.join("away");
+    std::fs::rename(directory.join("remote"), &away).unwrap();
+    for unknown in [None, Some(RemoteFileState::Unavailable)] {
+        assert!(sync.accept_local_conflict("main.tex", unknown).is_err());
+        assert_eq!(sync.reported_conflicts().len(), 1, "a failed answer keeps the conflict");
+    }
+    assert!(keep_mine(&sync, "main.tex").is_empty());
+    std::fs::rename(&away, directory.join("remote")).unwrap();
+    assert_eq!(read(&theirs).as_deref(), Some("theirs\n"));
+    assert_eq!(sync.push().unwrap().uploaded, ["main.tex"]);
+    assert_eq!(read(&theirs).as_deref(), Some("mine\n"));
+
+    write(&theirs, "theirs again\n");
+    assert!(sync.accept_local_conflict("main.tex", None).unwrap().is_empty());
+    assert_eq!(sync.pull().unwrap().downloaded, Vec::<String>::new(), "the device's text is the baseline");
+}
+
+/// Two files of one size and date (as an archive leaves them) that change
+/// places, and one that is rewritten under its old date, are edits.
+#[cfg(unix)]
+#[test]
+fn a_changed_file_with_the_same_size_and_date_is_uploaded() {
+    let directory = TempDir::new("same-date");
+    let remote = directory.join("remote");
+    let names = ["one.dat", "two.dat", "three.dat"];
+    for (name, text) in names.iter().zip(["1111", "2222", "3333"]) {
+        write(&remote.join(name), text);
+    }
+    let (mirror, sync) = pulled_mirror(&directory, &remote);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let local = |name: &str| mirror.root().join(name);
+    let date = |name: &str| std::fs::File::options().write(true).open(local(name)).unwrap().set_modified(old).unwrap();
+    names.iter().for_each(|name| date(name));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(sync.push().unwrap().uploaded.is_empty());
+
+    std::fs::rename(local("one.dat"), local("swap")).unwrap();
+    std::fs::rename(local("two.dat"), local("one.dat")).unwrap();
+    std::fs::rename(local("swap"), local("two.dat")).unwrap();
+    write(&local("three.dat"), "4444");
+    date("three.dat");
+    for name in names {
+        assert!(sync.has_unsynced_changes([name]), "{name}");
+    }
+    assert_eq!(sync.push().unwrap().uploaded, ["one.dat", "three.dat", "two.dat"]);
+    for (name, text) in names.iter().zip(["2222", "1111", "4444"]) {
+        assert_eq!(read(&remote.join(name)).as_deref(), Some(text));
+    }
+}
+
 /// A synced file the device replaced with a link: an edit to it is a file
 /// Save could not upload, never a conflict, and a conflict recorded for it
 /// before the change settles with "Keep mine". The draft is never lost and
@@ -1861,7 +2035,7 @@ fn a_file_the_device_turned_into_a_link_is_not_uploaded_and_settles() {
     assert_eq!(sync.pull().unwrap().conflicts, ["refs.bib"]);
     link();
     assert_eq!(sync.pull().unwrap().conflicts, ["refs.bib"]);
-    assert_eq!(sync.accept_local_conflict("refs.bib").unwrap(), Vec::<String>::new());
+    assert_eq!(keep_mine(&sync, "refs.bib"), Vec::<String>::new());
     assert!(sync.pull().unwrap().conflicts.is_empty());
     let error = sync.push().unwrap_err().to_string();
     assert!(error.contains("Could not upload refs.bib"), "{error}");
@@ -2003,12 +2177,12 @@ fn live_conflict_acceptance_waits_for_explicit_save_and_verifies_remote_bytes() 
     write(&mirror.root().join("main.tex"), draft);
     write(&remote.join("main.tex"), "remote edit\n");
     assert_eq!(sync.push().unwrap().conflicts, ["main.tex"]);
-    assert!(sync.accept_local_conflict("main.tex").unwrap().is_empty());
+    assert!(keep_mine(&sync, "main.tex").is_empty());
     assert_eq!(read(&remote.join("main.tex")).as_deref(), Some("remote edit\n"), "accepting the local draft must not upload it");
     assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some(draft));
     let expected = HashMap::from([("main.tex".to_string(), sha(draft))]);
     for path in ["../escape.tex", ".git/config", ".pitex-live/main.tex"] {
-        assert!(sync.accept_local_conflict(path).is_err(), "an excluded or escaping source must not be accepted");
+        assert!(sync.accept_local_conflict(path, None).is_err(), "an excluded or escaping source must not be accepted");
         assert!(sync.verify_uploaded(&HashMap::from([(path.to_string(), sha(draft))])).is_err(), "an excluded or escaping source must not be verified");
     }
     assert!(sync.verify_uploaded(&expected).is_err(), "an unpublished draft must fail verification");
@@ -2018,7 +2192,7 @@ fn live_conflict_acceptance_waits_for_explicit_save_and_verifies_remote_bytes() 
     let reopened = RemoteSync::new(mirror.clone(), client.clone(), None);
     write(&remote.join("main.tex"), "remote changed again\n");
     assert_eq!(reopened.push().unwrap().conflicts, ["main.tex"]);
-    reopened.accept_local_conflict("main.tex").unwrap();
+    keep_mine(&reopened, "main.tex");
     assert_eq!(read(&remote.join("main.tex")).as_deref(), Some("remote changed again\n"));
     assert_eq!(reopened.push().unwrap().uploaded, ["main.tex"]);
     reopened.verify_uploaded(&expected).unwrap();
@@ -2026,7 +2200,7 @@ fn live_conflict_acceptance_waits_for_explicit_save_and_verifies_remote_bytes() 
 
     std::fs::remove_file(remote.join("main.tex")).unwrap();
     assert!(reopened.verify_uploaded(&expected).is_err(), "a missing remote source must fail verification");
-    reopened.accept_local_conflict("main.tex").unwrap();
+    keep_mine(&reopened, "main.tex");
     assert!(!remote.join("main.tex").exists(), "acceptance must not recreate the remote file");
     reopened.push().unwrap();
     reopened.verify_uploaded(&expected).unwrap();
