@@ -40,6 +40,8 @@ pub(super) struct Sequence<T> {
     length: usize,
     pub access: Access,
     pub packed: bool,
+    /// `cvx` made the string a program; an array says it by being a `Proc`.
+    pub executable: bool,
 }
 impl<T> From<Rc<RefCell<Vec<T>>>> for Sequence<T> {
     fn from(data: Rc<RefCell<Vec<T>>>) -> Self {
@@ -50,6 +52,7 @@ impl<T> From<Rc<RefCell<Vec<T>>>> for Sequence<T> {
             length,
             access: Access::Unlimited,
             packed: false,
+            executable: false,
         }
     }
 }
@@ -114,12 +117,14 @@ impl<T> Sequence<T> {
 pub(super) struct File {
     pub data: Rc<RefCell<(Vec<u8>, usize)>>,
     pub access: Access,
+    pub executable: bool,
 }
 impl From<Rc<RefCell<(Vec<u8>, usize)>>> for File {
     fn from(data: Rc<RefCell<(Vec<u8>, usize)>>) -> Self {
         Self {
             data,
             access: Access::ReadOnly,
+            executable: false,
         }
     }
 }

@@ -1362,6 +1362,7 @@ impl Interpreter {
             Value::Word(name) => s.resolve(&name).and_then(|found| s.execute(found)),
             Value::Op(op) => s.operator(op),
             Value::Proc(p) => s.exec_procedure(&p),
+            Value::String(Sequence { executable: true, .. }) | Value::File(File { executable: true, .. }) => s.run_text(&v),
             _ => {
                 s.vm.track(&v);
                 s.stack.push(v);
@@ -1437,22 +1438,22 @@ impl Interpreter {
         self.stack.push(v);
         Ok(())
     }
-    /// Execute an object; a string or a file is a program.
-    fn run(&mut self, v: Value) -> Result<(), String> {
-        self.vm.execute(&v)?;
+    /// Execute what an executable string or file contains.
+    fn run_text(&mut self, v: &Value) -> Result<(), String> {
+        self.vm.execute(v)?;
         match v {
             Value::String(s) => {
                 let program = s.borrow().to_vec();
-                self.nested(|s| s.execute_bytes(&program))
+                self.execute_bytes(&program)
             }
             Value::File(file) => {
-                self.materialize_file(&file)?;
+                self.materialize_file(file)?;
                 let previous = self.current_file.replace(file.clone());
-                let result = self.nested(|s| s.run_file(&file));
+                let result = self.run_file(file);
                 self.current_file = previous;
                 result
             }
-            _ => self.execute(v),
+            _ => unreachable!(),
         }
     }
     /// The value of an executable name.
@@ -2225,7 +2226,8 @@ impl Interpreter {
             }
             "exec" => {
                 let p = self.pop()?;
-                self.run(p)?
+                self.vm.execute(&p)?;
+                self.execute(p)?
             }
             "bind" => {
                 let procedure = self.pop()?;
@@ -2244,6 +2246,14 @@ impl Interpreter {
                 self.stack.push(match v {
                     Value::Name(n) => Value::Word(n),
                     Value::Array(a) => Value::Proc(a),
+                    Value::String(mut s) => {
+                        s.executable = true;
+                        Value::String(s)
+                    }
+                    Value::File(mut f) => {
+                        f.executable = true;
+                        Value::File(f)
+                    }
                     v => v,
                 })
             }
@@ -2253,6 +2263,14 @@ impl Interpreter {
                     Value::Word(n) => Value::Name(n),
                     Value::Op(n) => Value::Name(n.into()),
                     Value::Proc(p) => Value::Array(p),
+                    Value::String(mut s) => {
+                        s.executable = false;
+                        Value::String(s)
+                    }
+                    Value::File(mut f) => {
+                        f.executable = false;
+                        Value::File(f)
+                    }
                     v => v,
                 })
             }
@@ -2260,7 +2278,11 @@ impl Interpreter {
                 let v = self.pop()?;
                 self.stack.push(Value::Bool(matches!(
                     v,
-                    Value::Word(_) | Value::Proc(_) | Value::Op(_)
+                    Value::Word(_)
+                        | Value::Proc(_)
+                        | Value::Op(_)
+                        | Value::String(Sequence { executable: true, .. })
+                        | Value::File(File { executable: true, .. })
                 )))
             }
             "type" => {
@@ -2447,7 +2469,7 @@ impl Interpreter {
             "stopped" => {
                 let p = self.pop()?;
                 self.catching += 1;
-                let result = self.run(p);
+                let result = self.vm.execute(&p).and_then(|()| self.execute(p));
                 self.catching -= 1;
                 if self.fatal || self.page.done {
                     return result;
@@ -3071,7 +3093,7 @@ mod tests {
     #[test]
     fn programs_that_run_themselves_reach_the_recursion_limit() {
         for program in [
-            "/s (s //exec) def s exec",
+            "/s (s //exec) cvx def s exec",
             "/f {{f} //ufill} def f",
             "currentfile 200000 {/ASCIIHexDecode filter} repeat 1 string readstring",
             // The encrypted program is `s //eexec`.
@@ -3091,7 +3113,7 @@ mod tests {
         let (open, close) = ("{".repeat(255), "}".repeat(255));
         for program in [
             format!("/s {{({open}{close}) cvx exec pop s}} def s"),
-            format!("/s (({open}{close}) token pop bind pop pop s //exec) def s exec"),
+            format!("/s (({open}{close}) token pop bind pop pop s //exec) cvx def s exec"),
         ] {
             for size in [8 << 20, 2 << 20] {
                 let program = program.clone();

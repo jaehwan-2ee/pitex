@@ -304,8 +304,9 @@ impl Interpreter {
             "cachestatus" => self.stack.extend([0., 1_000_000., 0., 100., 0., 1000., 100_000.].map(Value::Number)),
             "vmstatus" => self.stack.extend([self.vm.saves() as f64, 0., MAX_MEMORY as f64].map(Value::Number)),
             "cvn" => {
-                let name = self.code_string()?;
-                self.stack.push(Value::Name(String::from_utf8_lossy(&name).as_ref().into()));
+                let executable = matches!(self.stack.last(), Some(Value::String(Sequence { executable: true, .. })));
+                let name = String::from_utf8_lossy(&self.code_string()?).as_ref().into();
+                self.stack.push(if executable { Value::Word(name) } else { Value::Name(name) });
             }
             "cvs" => {
                 let target = self.pop()?;
@@ -699,6 +700,28 @@ mod tests {
             "{12345 2 string cvs} stopped exch pop exch pop",
             "(12.5) cvr 12.5 eq",
             "(16#ff) cvi 255 eq",
+        ] {
+            holds(program);
+        }
+    }
+    #[test]
+    fn a_string_or_file_runs_only_when_it_is_executable() {
+        for program in [
+            "(3 4 add) cvx exec 7 eq",
+            "/s (7) cvx def s 7 eq",
+            "[(7) cvx] cvx exec 7 eq",
+            "mark (>>) cvx exec length 0 eq",
+            "{(stop) cvx exec} stopped",
+            "(stop) cvx stopped",
+            "(stop) stopped not exch (stop) eq and",
+            "(stop) exec (stop) eq",
+            "(41>) /ASCIIHexDecode filter dup xcheck not exch cvx xcheck and",
+            "(3334>) /ASCIIHexDecode filter exec type /filetype eq (3334>) /ASCIIHexDecode filter cvx exec 34 eq and",
+            // It is a string all the same.
+            "(abc) cvx dup xcheck exch dup type /stringtype eq exch dup length 3 eq exch dup 0 get 97 eq exch (abc) eq and and and and",
+            "(abc) cvx cvlit dup xcheck not exch exec (abc) eq and",
+            "(abc) cvx 0 2 getinterval xcheck (abc) xcheck not and",
+            "(abc) cvx cvn xcheck (abc) cvn xcheck not and",
         ] {
             holds(program);
         }
