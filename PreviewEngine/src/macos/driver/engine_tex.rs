@@ -1847,6 +1847,12 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             if data_1.is_null() {
                 return stop_broken_process(self_0, q);
             }
+            let e_3: *mut fileentry_t = (*cell_2).entry;
+            // Any change of the file can change its size, so TeX has seen it all.
+            if len_1 > (*e_3).seen {
+                log_fileentry((*self_0).log, e_3);
+                record_seen(self_0, e_3, len_1, (*q).time);
+            }
             a.tag = A_SIZE;
             a.c2rust_unnamed.size.size = len_1 as uint32_t;
             channel_write_answer((*self_0).c, (*p).fd, &raw mut a);
@@ -3185,6 +3191,19 @@ mod live_session_tests {
             assert_eq!(text(1, 0), "old text");
             assert_eq!((*(*s.eng).st.table.as_ptr().add(1)).read, ::core::ptr::null_mut());
             assert_eq!(txp_engine_get_status(s.eng), DOC_RUNNING);
+        }
+    }
+
+    #[test]
+    fn any_change_of_a_file_leads_back_behind_the_question_for_its_size() {
+        unsafe {
+            let s = Session::new();
+            let part = s.open(c"part.pdf", 1, "0123456789", 0);
+            s.ask(query(Q_SIZE, C2RustUnnamed { size: C2RustUnnamed_5 { fid: 1 } }));
+            assert_eq!(s.received(), b"SIZE\x0a\0\0\0");
+            txp_engine_begin_changes(s.eng);
+            txp_engine_notify_file_changes(s.eng, part, 9);
+            assert!((*part).seen < 9, "{}", (*part).seen);
         }
     }
 
