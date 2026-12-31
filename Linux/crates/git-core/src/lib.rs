@@ -461,8 +461,8 @@ impl RowGuard {
         lists_submodule(index, &self.row.path)
     }
 
-    /// Whether Discard of a submodule's row only resets the commit it records.
-    /// With `submodule.recurse` it also checks that commit out in the folder.
+    /// Whether Discard of a submodule's row only resets the commit it records,
+    /// which leaves the files in its folder alone.
     pub fn resets_recorded_commit(&self, status: &[u8]) -> bool {
         self.row.kind == GitChangeKind::Modified
             && worktree_column(&parse_status(status, ""), &self.row.path) != Some(GitChangeKind::TypeChanged)
@@ -473,6 +473,7 @@ impl RowGuard {
     pub fn submodule_work_args(&self) -> Vec<String> {
         submodule_work_args(&self.row.path, self.row.kind != GitChangeKind::TypeChanged)
     }
+
     /// The error when `submodule_work_args` finds something to lose.
     pub fn submodule_work_message(&self) -> String {
         format!("Cannot change '{}': the submodule's folder holds work that would be lost. Commit, move or remove it there first; nothing was changed.", self.row.path)
@@ -535,6 +536,7 @@ impl RowGuard {
         None
     }
 }
+
 /// The mode of a submodule's index entry.
 const SUBMODULE_MODE: &str = "160000";
 
@@ -572,17 +574,11 @@ pub fn submodule_work_args(path: &str, keeps_history: bool) -> Vec<String> {
         "alias.pitex-submodule-work=!f() { shift; unset $(git rev-parse --local-env-vars); ",
         "if [ -L \"$2\" ] || [ ! -d \"$2\" ]; then exit 0; ",
         "elif [ \"$1\" \"$2/.git\" ]; then ",
-        "s=$(git --no-optional-locks -C \"$2\" status --porcelain --untracked-files=all --ignore-submodules=none) && [ -z \"$s\" ]; ",
-        "else for e in \"$2\"/* \"$2\"/.[!.]* \"$2\"/..?*; do ",
-        "if [ -e \"$e\" ] || [ -L \"$e\" ]; then exit 1; fi; done; fi; }; f"
+        "s=$(git --no-optional-locks -C \"$2\" status --porcelain --untracked-files=all --ignore-submodules=none); ",
+        "else s=$(ls -A -- \"$2\"); fi && [ -z \"$s\" ]; }; f"
     );
     let repository = if keeps_history { "-e" } else { "-f" };
     ["-c", alias, "pitex-submodule-work", "--", repository, path].map(String::from).to_vec()
-}
-
-/// `true` when checkouts also update the folders of submodules.
-pub fn submodule_recurse_args() -> [&'static str; 3] {
-    ["config", "--type=bool", "submodule.recurse"]
 }
 
 /// The `XY path` records of `status --porcelain=v1 -z` output as raw bytes.
@@ -1184,9 +1180,10 @@ pub fn discard_args(path: &str) -> [String; 3] {
     ["checkout".into(), "--".into(), literal_pathspec(path)]
 }
 /// Staged discard — restores index+worktree from HEAD (fails for paths
-/// added since the last commit; those use `remove_file_args`).
-pub fn discard_staged_args(path: &str) -> [String; 4] {
-    ["checkout".into(), "HEAD".into(), "--".into(), literal_pathspec(path)]
+/// added since the last commit; those use `remove_file_args`). With the user's
+/// `submodule.recurse` it would also erase the edits inside a submodule.
+pub fn discard_staged_args(path: &str) -> [String; 5] {
+    ["checkout".into(), "--no-recurse-submodules".into(), "HEAD".into(), "--".into(), literal_pathspec(path)]
 }
 /// Staged-new discard — drops index entry and the worktree file.
 pub fn remove_file_args(path: &str) -> [String; 4] {

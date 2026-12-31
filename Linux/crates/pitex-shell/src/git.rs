@@ -886,11 +886,7 @@ fn unstaged_work_refusal(runner: &GitRunner, root: &str, guard: &git_core::RowGu
         // Edits inside a submodule can be neither staged nor discarded here, so
         // they must not stand in the way of a Discard that leaves them alone.
         if guard.resets_recorded_commit(status) {
-            match runner.output(root, &git_core::submodule_recurse_args().map(String::from)).map(GitOutput::text) {
-                Ok(recurse) if recurse.trim() != "true" => return None,
-                Ok(_) => {}
-                Err(error) => return Some(error),
-            }
+            return None;
         }
         match runner.output(root, &guard.submodule_work_args()) {
             Ok(output) if output.code == 0 => {}
@@ -7895,11 +7891,8 @@ mod tests {
         run_git(&project.0, ["add", "sm"]).unwrap();
         std::fs::write(folder.join("one.tex"), "work\n").unwrap();
         let recorded = || run_git(&project.0, ["rev-parse", ":sm"]).unwrap();
-        // With this setting the checkout would go through the folder too.
+        // This setting makes a plain checkout write over the folder too.
         run_git(&project.0, ["config", "submodule.recurse", "true"]).unwrap();
-        assert!(changes_row(&project, "sm", true, discard).unwrap().contains("holds work that would be lost"));
-        assert_eq!(recorded().trim(), commits[0]);
-        run_git(&project.0, ["config", "submodule.recurse", "false"]).unwrap();
         assert_eq!(changes_row(&project, "sm", true, discard), None);
         assert_eq!(recorded().trim(), commits[2]);
         assert_eq!(std::fs::read_to_string(folder.join("one.tex")).unwrap(), "work\n");
