@@ -1211,7 +1211,11 @@ impl Interpreter {
         // For xdvipdfmx, a drawing has the definitions of headers and `PST:`, not of other drawings.
         let job = isolated.then(|| self.vm.save(&self.graphics, &self.saved, true));
         if isolated {
-            self.graphics = prior_graphics.clone();
+            if s.starts_with("pst:") {
+                // Only the place and the clip of other specials reach the job.
+                let Graphics { clips, clip_stack, .. } = prior_graphics.clone();
+                self.graphics = Graphics { clips, clip_stack, ..Graphics::default() };
+            }
             self.graphics.matrix = multiply(prior_graphics.matrix, [1., 0., 0., 1., x, y]);
             self.graphics.path.clear();
             // DVI PostScript literals enter with a moveto at TeX's current
@@ -3547,6 +3551,9 @@ mod tests {
         i.special("header=a.pro", 0., 0., |_| Some(b"/one 1 def /table 9 dict def table begin /two 2 def".to_vec())).unwrap();
         i.special("header=b.pro", 0., 0., |_| Some(b"/three 0 def".to_vec())).unwrap();
         for page in 0..2 {
+            drawn(&mut i, "PST: /Darken .setblendmode 1 0 0 setrgbcolor");
+            let content = drawn(&mut i, "pst: 0 0 9 9 rectfill");
+            assert!(!content.contains(" gs\n") && !content.contains("1.000000 0.000000 0.000000 rg"), "page {page}: {content}");
             let content = drawn(&mut i, "pst: 0 three moveto 9 9 lineto stroke");
             assert!(content.contains("0.000000 0.000000 m\n"), "page {page}: {content}");
             drawn(&mut i, "PST: /three 3 def globaldict /three 3 put");
