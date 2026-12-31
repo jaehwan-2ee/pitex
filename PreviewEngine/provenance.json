@@ -1718,7 +1718,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/epstopdf.rs",
-   "sha256": "181f52486c77042f43cc6020813b5a5f375892aedbdd9fd78dfcbf6ca4afe8aa"
+   "sha256": "55568458c84b395512b17c52a347acad04809818dfc69afd0a60d7aea8b044bc"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
@@ -1853,7 +1853,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/mktexpk.rs",
-   "sha256": "a5a010d5e5f012eece65439851a41f3af1c2a1620028537153e788264d566889"
+   "sha256": "71d63d02ef646d6c8a5f2b4eaaad27cb71d2895b5e2b8e6d6b962ff6039d0436"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
