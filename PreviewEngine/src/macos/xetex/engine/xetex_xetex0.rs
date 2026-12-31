@@ -23760,28 +23760,35 @@ unsafe fn pitex_outline() {
 }
 
 
-unsafe fn pitex_parameter_location(name: *const ::core::ffi::c_char, command: i32) -> Option<int32_t> {
-    let name=std::ffi::CStr::from_ptr(name).to_string_lossy().encode_utf16().collect::<Vec<_>>();
-    for index in 1..=PRIM_SIZE as usize {
+/// The command and the place of the parameter that the primitive `name` stands for.
+unsafe fn pitex_parameter(name: *const ::core::ffi::c_char) -> Option<(i32, int32_t)> {
+    let name=std::ffi::CStr::from_ptr(name).to_bytes();
+    // prim_lookup's hash and chain, without making a string of the name.
+    let mut index=name.iter().fold(0,|h,&byte|(2*h+byte as i32)%PRIM_PRIME)+1;
+    while index>0 {
         // prim_lookup encodes both one-character and string names as s+1.
         // Decode before consulting str_start; otherwise the next name is read
         // while retaining this entry's definition (often a hidden storage CS).
-        let number=prim[index].s1-1;
-        if number < TOO_BIG_CHAR as i32 || number >= str_ptr {continue;}
-        let begin=*str_start.offset((number-TOO_BIG_CHAR as i32) as isize);
-        let end=*str_start.offset((number+1-TOO_BIG_CHAR as i32) as isize);
-        if end-begin != name.len() as i32 {continue;}
-        if std::slice::from_raw_parts(str_pool.offset(begin as isize),name.len()) != name {continue;}
-        let definition=&*eqtb.offset((PRIM_EQTB_BASE + index as i32) as isize);
-        let location=definition.b32.s1;
-        if definition.b16.s1 as i32==command && location>=HASH_BASE && location<=eqtb_top {return Some(location);}
-        return None;
+        let number=prim[index as usize].s1-1;
+        if number >= TOO_BIG_CHAR as i32 && number < str_ptr {
+            let begin=*str_start.offset((number-TOO_BIG_CHAR as i32) as isize);
+            let end=*str_start.offset((number+1-TOO_BIG_CHAR as i32) as isize);
+            if std::slice::from_raw_parts(str_pool.offset(begin as isize),(end-begin) as usize).iter().copied().eq(name.iter().map(|&byte|byte as u16)) {
+                let definition=&*eqtb.offset((PRIM_EQTB_BASE + index) as isize);
+                let location=definition.b32.s1;
+                return (location>=HASH_BASE && location<=eqtb_top).then(||(definition.b16.s1 as i32,location));
+            }
+        }
+        index=prim[index as usize].s0;
     }
     None
 }
+unsafe fn pitex_parameter_location(name: *const ::core::ffi::c_char, command: i32) -> Option<int32_t> {
+    pitex_parameter(name).filter(|parameter|parameter.0==command).map(|parameter|parameter.1)
+}
 #[no_mangle]
 pub unsafe extern "C" fn pitex_output_parameter(name: *const ::core::ffi::c_char) -> int32_t {
-    if let Some(location)=pitex_parameter_location(name,ASSIGN_INT).or_else(||pitex_parameter_location(name,ASSIGN_DIMEN)) {
+    if let Some((ASSIGN_INT|ASSIGN_DIMEN,location))=pitex_parameter(name) {
         return (*eqtb.offset(location as isize)).b32.s1;
     }
     match std::ffi::CStr::from_ptr(name).to_bytes() {

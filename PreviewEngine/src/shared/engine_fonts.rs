@@ -703,4 +703,26 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn each_parameter_is_found_by_its_name() {
+        let _memory = engine_memory::lock();
+        unsafe {
+            state::prim_used = tex::PRIM_SIZE;
+            let names = crate::backend_definitions::PARAMETERS.iter().chain(crate::pdf_definitions::PARAMETERS).map(|parameter| parameter.name);
+            let names = names.collect::<std::collections::BTreeSet<_>>();
+            assert!(names.len() > 20);
+            for (value, name) in names.iter().enumerate() {
+                let primitive = tex::prim_lookup(engine_memory::string(name));
+                let entry = state::eqtb.offset((tex::PRIM_EQTB_BASE + primitive) as isize);
+                (*entry).b16.s1 = if value % 2 == 0 { tex::ASSIGN_INT } else { tex::ASSIGN_DIMEN } as u16;
+                (*entry).b32.s1 = tex::INT_BASE + 200 + value as i32;
+                (*state::eqtb.offset((*entry).b32.s1 as isize)).b32.s1 = 1000 + value as i32;
+            }
+            for (value, name) in names.iter().enumerate() {
+                assert_eq!(parameter(std::ffi::CString::new(*name).unwrap().as_bytes_with_nul()), 1000 + value as i32, "{name}");
+            }
+            assert_eq!(parameter(b"nosuchparameter\0"), 0);
+        }
+    }
 }
