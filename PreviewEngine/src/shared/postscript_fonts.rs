@@ -380,6 +380,110 @@ impl Drop for Font {
     }
 }
 
+/// The files of a font that every PostScript interpreter has: the one of TeX Live,
+/// of URW's newer release, of TeX Gyre, and of Latin Modern.
+pub(super) struct Standard {
+    pub name: &'static str,
+    pub texlive: &'static str,
+    pub urw: &'static str,
+    pub gyre: &'static str,
+    pub modern: &'static str,
+}
+const fn standard(name: &'static str, texlive: &'static str, urw: &'static str, gyre: &'static str, modern: &'static str) -> Standard {
+    Standard { name, texlive, urw, gyre, modern }
+}
+/// In each family the plain face, the italic, the bold and the bold italic one; the
+/// first face of Bookman is bold in Ghostscript, too.
+pub(super) const STANDARD: [Standard; 35] = [
+    standard("AvantGarde-Book", "uagk8a", "URWGothic-Book", "qagr", "lmsans10-regular"),
+    standard("AvantGarde-BookOblique", "uagko8a", "URWGothic-BookOblique", "qagri", "lmsans10-oblique"),
+    standard("AvantGarde-Demi", "uagd8a", "URWGothic-Demi", "qagb", "lmsans10-bold"),
+    standard("AvantGarde-DemiOblique", "uagdo8a", "URWGothic-DemiOblique", "qagbi", "lmsans10-boldoblique"),
+    standard("Bookman-Demi", "ubkd8a", "URWBookman-Demi", "qbkb", "lmroman10-bold"),
+    standard("Bookman-DemiItalic", "ubkdi8a", "URWBookman-DemiItalic", "qbkbi", "lmroman10-bolditalic"),
+    standard("Bookman-Light", "ubkl8a", "URWBookman-Light", "qbkr", "lmroman10-regular"),
+    standard("Bookman-LightItalic", "ubkli8a", "URWBookman-LightItalic", "qbkri", "lmroman10-italic"),
+    standard("Courier", "ucrr8a", "NimbusMonoPS-Regular", "qcrr", "lmmono10-regular"),
+    standard("Courier-Oblique", "ucrro8a", "NimbusMonoPS-Italic", "qcrri", "lmmonolt10-oblique"),
+    standard("Courier-Bold", "ucrb8a", "NimbusMonoPS-Bold", "qcrb", "lmmonolt10-bold"),
+    standard("Courier-BoldOblique", "ucrbo8a", "NimbusMonoPS-BoldItalic", "qcrbi", "lmmonolt10-boldoblique"),
+    standard("Helvetica", "uhvr8a", "NimbusSans-Regular", "qhvr", "lmsans10-regular"),
+    standard("Helvetica-Oblique", "uhvro8a", "NimbusSans-Italic", "qhvri", "lmsans10-oblique"),
+    standard("Helvetica-Bold", "uhvb8a", "NimbusSans-Bold", "qhvb", "lmsans10-bold"),
+    standard("Helvetica-BoldOblique", "uhvbo8a", "NimbusSans-BoldItalic", "qhvbi", "lmsans10-boldoblique"),
+    standard("Helvetica-Narrow", "uhvr8ac", "NimbusSansNarrow-Regular", "qhvcr", "lmsans10-regular"),
+    standard("Helvetica-Narrow-Oblique", "uhvro8ac", "NimbusSansNarrow-Oblique", "qhvcri", "lmsans10-oblique"),
+    standard("Helvetica-Narrow-Bold", "uhvb8ac", "NimbusSansNarrow-Bold", "qhvcb", "lmsans10-bold"),
+    standard("Helvetica-Narrow-BoldOblique", "uhvbo8ac", "NimbusSansNarrow-BoldOblique", "qhvcbi", "lmsans10-boldoblique"),
+    standard("NewCenturySchlbk-Roman", "uncr8a", "C059-Roman", "qcsr", "lmroman10-regular"),
+    standard("NewCenturySchlbk-Italic", "uncri8a", "C059-Italic", "qcsri", "lmroman10-italic"),
+    standard("NewCenturySchlbk-Bold", "uncb8a", "C059-Bold", "qcsb", "lmroman10-bold"),
+    standard("NewCenturySchlbk-BoldItalic", "uncbi8a", "C059-BdIta", "qcsbi", "lmroman10-bolditalic"),
+    standard("Palatino-Roman", "uplr8a", "P052-Roman", "qplr", "lmroman10-regular"),
+    standard("Palatino-Italic", "uplri8a", "P052-Italic", "qplri", "lmroman10-italic"),
+    standard("Palatino-Bold", "uplb8a", "P052-Bold", "qplb", "lmroman10-bold"),
+    standard("Palatino-BoldItalic", "uplbi8a", "P052-BoldItalic", "qplbi", "lmroman10-bolditalic"),
+    standard("Times-Roman", "utmr8a", "NimbusRoman-Regular", "qtmr", "lmroman10-regular"),
+    standard("Times-Italic", "utmri8a", "NimbusRoman-Italic", "qtmri", "lmroman10-italic"),
+    standard("Times-Bold", "utmb8a", "NimbusRoman-Bold", "qtmb", "lmroman10-bold"),
+    standard("Times-BoldItalic", "utmbi8a", "NimbusRoman-BoldItalic", "qtmbi", "lmroman10-bolditalic"),
+    standard("ZapfChancery-MediumItalic", "uzcmi8a", "Z003-MediumItalic", "qzcmi", "lmroman10-italic"),
+    standard("Symbol", "usyr", "StandardSymbolsPS", "", ""),
+    standard("ZapfDingbats", "uzdr", "D050000L", "", ""),
+];
+/// The styles that Ghostscript finds in the name of a font.
+const STYLES: &[(&str, usize)] = &[
+    ("It", ITALIC), ("Oblique", ITALIC), ("Black", BOLD), ("Bd", BOLD), ("Bold", BOLD), ("bold", BOLD), ("Demi", BOLD),
+    ("Heavy", BOLD), ("Sb", BOLD), ("Cn", NARROW), ("Cond", NARROW), ("Narrow", NARROW), ("Pkg", NARROW), ("Compr", NARROW),
+];
+const ITALIC: usize = 1;
+const BOLD: usize = 2;
+const NARROW: usize = 4;
+/// The families it finds there, by their first face, with the style that a face of
+/// this name has. The last one that fits counts.
+const FAMILIES: &[(&str, &str, usize)] = &[
+    ("Charter", "Times-Roman", 0), ("Utopia", "Times-Roman", 0), ("Antiqua", "Times-Roman", 0), ("Calligraphic", "Helvetica", 0),
+    ("Book", "NewCenturySchlbk-Roman", 0), ("Grot", "Helvetica", 0), ("Roman", "Times-Roman", 0), ("Chancery", CHANCERY, 0),
+    ("Arial", "Helvetica", 0), ("Avant", "AvantGarde-Book", 0), ("Bookman", "Bookman-Demi", 0), ("Century", "NewCenturySchlbk-Roman", 0),
+    ("Cour", "Courier", 0), ("Frut", "Helvetica", 0), ("Garamond", "Palatino-Roman", 0), ("Geneva", "Helvetica", 0),
+    ("Helv", "Helvetica", 0), ("NewYork", "Bookman-Demi", 0), ("Pala", "Palatino-Roman", 0), ("Schlbk", "NewCenturySchlbk-Roman", 0),
+    ("Swiss", "Helvetica", 0), ("Symbol", "Symbol", 0), ("Times", "Times-Roman", 0), ("Minion", "Times-Roman", 0),
+    ("Myriad", "Helvetica", 0), ("Monospace", "Courier", 0), ("Typewriter", "Courier", 0), ("Albertus", "Palatino-Roman", 0),
+    ("AntiqueOlive", "Helvetica", 0), ("Bodoni", "NewCenturySchlbk-Roman", 0), ("Chicago", "Helvetica", BOLD), ("Clarendon", "Bookman-Demi", 0),
+    ("Cooper", "NewCenturySchlbk-Roman", 0), ("Copperplate", "AvantGarde-Book", 0), ("Coronet", CHANCERY, 0), ("Eurostile", "Helvetica", 0),
+    ("Geneva", "Courier", BOLD), ("GillSans", "Helvetica", BOLD), ("Goudy", "Palatino-Roman", 0), ("Hoefler", "NewCenturySchlbk-Roman", 0),
+    ("Joanna", "Times-Roman", 0), ("LetterGothic", "Courier", 0), ("Lubalin", "Bookman-Demi", BOLD), ("Marigold", CHANCERY, 0),
+    ("MonaLisa", "Palatino-Roman", 0), ("Monaco", "Courier", BOLD), ("Optima", "Helvetica", 0), ("Oxford", CHANCERY, 0),
+    ("Tekton", "Helvetica", 0), ("Univers", "Helvetica", 0),
+    // URW's own names for the same fonts, old and new.
+    ("NimbusRom", "Times-Roman", 0), ("NimbusRomNo9L-Medi", "Times-Roman", BOLD), ("NimbusSan", "Helvetica", 0), ("NimbusMon", "Courier", 0),
+    ("URWPalladio", "Palatino-Roman", 0), ("URWGothic", "AvantGarde-Book", 0), ("P052", "Palatino-Roman", 0), ("C059", "NewCenturySchlbk-Roman", 0),
+    ("StandardSym", "Symbol", 0), ("Dingbats", "ZapfDingbats", 0),
+];
+const CHANCERY: &str = "ZapfChancery-MediumItalic";
+/// The standard font that Ghostscript takes for a font which is not installed:
+/// one of a family the name speaks of, else Times or Helvetica in the style it
+/// speaks of. None if there is neither.
+pub(super) fn substitute(name: &str) -> Option<&'static str> {
+    let mut style = STYLES.iter().filter(|(word, _)| name.contains(word)).fold(0, |all, (_, style)| all | style);
+    let mut family = match name {
+        _ if name.contains("Serif") && !name.contains("Sans") => Some("Times-Roman"),
+        _ if style > 0 => Some("Helvetica"),
+        _ => None,
+    };
+    for (_, face, with) in FAMILIES.iter().filter(|(word, ..)| name.contains(word)) {
+        family = Some(face);
+        style |= with;
+    }
+    let first = STANDARD.iter().position(|font| Some(font.name) == family)?;
+    let faces = match family? {
+        "Helvetica" => 8,
+        CHANCERY | "Symbol" | "ZapfDingbats" => 1,
+        _ => 4,
+    };
+    Some(STANDARD[first + style % faces].name)
+}
+
 /// Under this key a font dictionary tells which installed font it comes from. A copy made
 /// to change the encoding takes the entry along, whatever name it gets.
 pub(super) const INSTALLED: &str = ".installed";
@@ -586,7 +690,7 @@ impl Interpreter {
             (Some(font), _) => Shapes::Named(font),
             _ => {
                 let name = get(INSTALLED).or(get("FontName")).ok_or("invalidfont: name")?.name()?;
-                let name = self.resolve_font(&name)?;
+                let (name, _) = self.resolve_font(&name)?;
                 Shapes::Named(self.fonts.get(&name).ok_or("invalidfont: no outlines")?.clone())
             }
         };
@@ -811,6 +915,17 @@ mod tests {
             assert!(out.contains("28.000000 8.000000 l"), "{out}");
             assert!(out.contains("7.000000 1.000000 l") && out.contains("3.000000 3.000000 l"), "{out}");
         }
+    }
+    #[test]
+    fn a_font_in_the_figure_comes_before_an_installed_one() {
+        let mut eps = b"%!PS\n%%BoundingBox: 0 0 100 100\n".to_vec();
+        eps.extend(type1_font("Palatino-Roman", 50, true));
+        eps.extend(b"/Palatino-Roman findfont 100 scalefont setfont 0 0 moveto (A) show\n");
+        let drawn = Interpreter::new().special("PSfile=\"f\"", 0., 0., |name| match name {
+            "f" => Some(eps.clone()),
+            _ => Some(type1_font("Palatino-Roman", 80, false)),
+        });
+        assert!(drawn.unwrap().unwrap().contains(SQUARE));
     }
     #[test]
     fn an_installed_font_is_like_one_that_a_program_defines() {

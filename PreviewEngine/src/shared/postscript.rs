@@ -774,6 +774,8 @@ pub struct Interpreter {
     headers: std::collections::BTreeSet<String>,
     random: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
+    /// Fonts without a file, and whether that needs no warning (any more).
+    missing_fonts: BTreeMap<String, bool>,
     /// Outlines of the fonts that programs define, by the address of their glyphs.
     embedded: BTreeMap<usize, fonts::Embedded>,
     dvi_global: bool,
@@ -826,6 +828,7 @@ impl Interpreter {
             headers: Default::default(),
             random: 1,
             fonts: BTreeMap::new(),
+            missing_fonts: BTreeMap::new(),
             embedded: BTreeMap::new(),
             dvi_global: false,
             only_figures: true,
@@ -1000,6 +1003,7 @@ impl Interpreter {
             };
             self.execute_loaded(code.as_bytes(), &mut load)
         };
+        let result = result.and_then(|()| if isolated { self.report_missing_fonts() } else { Ok(()) });
         if isolated {
             self.graphics = prior_graphics;
             self.saved.truncate(prior_saved);
@@ -1181,7 +1185,7 @@ impl Interpreter {
         if page.patterns {
             return Err("pattern fills are left out".into());
         }
-        Ok(())
+        self.report_missing_fonts()
     }
     fn execute_loaded(
         &mut self,
@@ -1259,65 +1263,31 @@ impl Interpreter {
         let Some(loader_ptr) = self.loader else {
             return Ok(false);
         };
-        let aliases: &[&str] = match name {
-            "Times-Roman" => &["utmr8a.pfb", "NimbusRoman-Regular.otf"],
-            "Times-Bold" => &["utmb8a.pfb", "NimbusRoman-Bold.otf"],
-            "Times-Italic" => &["utmri8a.pfb", "NimbusRoman-Italic.otf"],
-            "Times-BoldItalic" => &["utmbi8a.pfb", "NimbusRoman-BoldItalic.otf"],
-            "Helvetica" => &["uhvr8a.pfb", "NimbusSans-Regular.otf"],
-            "Helvetica-Bold" => &["uhvb8a.pfb", "NimbusSans-Bold.otf"],
-            "Helvetica-Oblique" => &["uhvro8a.pfb", "NimbusSans-Italic.otf"],
-            "Helvetica-BoldOblique" => &["uhvbo8a.pfb", "NimbusSans-BoldItalic.otf"],
-            "Courier" => &["ucrr8a.pfb", "NimbusMonoPS-Regular.otf"],
-            "Courier-Bold" => &["ucrb8a.pfb", "NimbusMonoPS-Bold.otf"],
-            "Courier-Oblique" => &["ucrro8a.pfb", "NimbusMonoPS-Italic.otf"],
-            "Courier-BoldOblique" => &["ucrbo8a.pfb", "NimbusMonoPS-BoldItalic.otf"],
-            "Symbol" => &["usyr.pfb", "StandardSymbolsPS.otf"],
-            "ZapfDingbats" => &["uzdr.pfb", "D050000L.otf"],
-            _ => &[],
-        };
         let load = |candidate: &str| unsafe { (*loader_ptr)(candidate) };
+        let standard = fonts::STANDARD.iter().find(|font| font.name == name);
         let mut data = load(name);
-        for alias in aliases {
-            if data.is_none() {
-                data = load(alias);
-            }
+        if let Some(font) = standard {
+            data = data.or_else(|| load(&format!("{}.pfb", font.texlive))).or_else(|| load(&format!("{}.otf", font.urw)));
         }
         for ext in ["pfb", "pfa", "otf", "ttf"] {
             if data.is_none() {
                 data = load(&format!("{name}.{ext}"));
             }
         }
-        if let (None, Some(urw)) = (&data, aliases.last()) {
+        if let (None, Some(font)) = (&data, standard) {
             // Ghostscript always has the standard fonts, TeX does not: look where
             // Linux and macOS keep theirs, then take the clones and the Latin
             // Modern of a small TeX Live. All but the last have the same widths.
-            let base = name.split('-').next().unwrap_or(name);
-            let (gyre, modern) = match name {
-                "Times-Roman" => ("qtmr", "lmroman10-regular"),
-                "Times-Bold" => ("qtmb", "lmroman10-bold"),
-                "Times-Italic" => ("qtmri", "lmroman10-italic"),
-                "Times-BoldItalic" => ("qtmbi", "lmroman10-bolditalic"),
-                "Helvetica" => ("qhvr", "lmsans10-regular"),
-                "Helvetica-Bold" => ("qhvb", "lmsans10-bold"),
-                "Helvetica-Oblique" => ("qhvri", "lmsans10-oblique"),
-                "Helvetica-BoldOblique" => ("qhvbi", "lmsans10-boldoblique"),
-                "Courier" => ("qcrr", "lmmono10-regular"),
-                "Courier-Bold" => ("qcrb", "lmmonolt10-bold"),
-                "Courier-Oblique" => ("qcrri", "lmmonolt10-oblique"),
-                "Courier-BoldOblique" => ("qcrbi", "lmmonolt10-boldoblique"),
-                _ => return Ok(false),
-            };
-            data = [
-                format!("/usr/share/fonts/opentype/urw-base35/{urw}"),
-                format!("/usr/share/fonts/urw-base35/{urw}"),
-                format!("/usr/share/fonts/gsfonts/{urw}"),
-                format!("/System/Library/Fonts/{base}.ttc"),
-                format!("{gyre}.pfb"),
-                format!("{modern}.otf"),
-            ]
-            .iter()
-            .find_map(|file| load(file));
+            let mut files = ["opentype/urw-base35", "urw-base35", "gsfonts"].map(|folder| format!("/usr/share/fonts/{folder}/{}.otf", font.urw)).to_vec();
+            if !font.gyre.is_empty() {
+                let base = name.split('-').next().unwrap_or(name);
+                // The Helvetica of macOS has no narrow faces.
+                if !name.contains("Narrow") {
+                    files.push(format!("/System/Library/Fonts/{base}.ttc"));
+                }
+                files.extend([format!("{}.pfb", font.gyre), format!("{}.otf", font.modern)]);
+            }
+            data = files.iter().find_map(|file| load(file));
         }
         if let Some(data) = data {
             self.fonts.insert(name.into(), Rc::new(fonts::Font::named(data, name)?));
@@ -1326,16 +1296,30 @@ impl Interpreter {
             Ok(false)
         }
     }
-    fn resolve_font(&mut self, name: &str) -> Result<String, String> {
+    /// The font that stands for this name, and whether it is one like it.
+    fn resolve_font(&mut self, name: &str) -> Result<(String, bool), String> {
         // Text ends a probe, and no font is needed until then.
-        if self.probing || self.load_font_by_name(name)? {
-            return Ok(name.into());
+        if self.probing || !self.missing_fonts.contains_key(name) && self.load_font_by_name(name)? {
+            return Ok((name.into(), true));
+        }
+        if let Some(alike) = fonts::substitute(name) {
+            if self.load_font_by_name(alike)? {
+                self.missing_fonts.insert(name.into(), true);
+                return Ok((alike.into(), true));
+            }
         }
         // Per Adobe PLRM §5.1 / Ghostscript, substitute Courier when an unknown font is requested.
         if name != "Courier" && self.load_font_by_name("Courier")? {
-            return Ok("Courier".into());
+            self.missing_fonts.entry(name.into()).or_insert(false);
+            return Ok(("Courier".into(), false));
         }
         Err(format!("invalidfont: installed font {name} is unavailable"))
+    }
+    /// Once for each font that nothing like it stands for.
+    fn report_missing_fonts(&mut self) -> Result<(), String> {
+        let missing = self.missing_fonts.iter_mut().filter(|(_, reported)| !**reported);
+        let names = missing.map(|(name, reported)| { *reported = true; name.as_str() }).collect::<Vec<_>>();
+        if names.is_empty() { Ok(()) } else { Err(format!("font not found, Courier stands for it: {}", names.join(", "))) }
     }
     fn execute_bytes(&mut self, b: &[u8]) -> Result<(), String> {
         let mut reader = Reader { bytes: b, pos: 0, one: true };
@@ -1813,13 +1797,14 @@ impl Interpreter {
                         return Ok(());
                     }
                 }
-                let resolved = self.resolve_font(&name)?;
+                let (resolved, alike) = self.resolve_font(&name)?;
                 // A probe for the page size has no fonts.
                 let font = self.fonts.get(&resolved).cloned();
                 let units = font.as_ref().map_or(1000., |font| font.units);
                 let mut dict = font.map_or_else(BTreeMap::new, |font| font.entries());
                 dict.insert(fonts::INSTALLED.into(), Value::Name(resolved.as_str().into()));
-                dict.insert("FontName".into(), Value::Name(resolved.as_str().into()));
+                // Programs see by the name whether they got another font.
+                dict.insert("FontName".into(), if alike { Value::Name(name) } else { Value::Name(resolved.as_str().into()) });
                 dict.insert("FontType".into(), Value::Number(1.));
                 dict.insert(
                     "FontMatrix".into(),
@@ -3480,7 +3465,7 @@ mod tests {
             ("Helvetica-Oblique", vec![helvetica, courier], 300, 500),
             ("Helvetica-BoldOblique", vec![helvetica], 100, 500), // no such face: the first
             ("Courier-Bold", vec![helvetica, courier], 200, 600),
-            ("Unknown", vec![helvetica, courier], 100, 600),
+            ("Unknown-Bold", vec![helvetica, courier], 200, 500),
             // What TeX and Ghostscript have comes first.
             ("Helvetica", vec![helvetica, ("uhvr8a.pfb", &["x", "Helvetica"])], 200, 500),
             ("Helvetica", vec![helvetica, ("/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf", &["x", "Helvetica"])], 200, 500),
@@ -3496,6 +3481,51 @@ mod tests {
         for font in ["Helvetica", "Symbol"] {
             assert!(show(font, &[]).unwrap_err().contains("invalidfont"), "{font}");
         }
+    }
+    #[test]
+    fn a_font_that_is_only_named_is_set_in_the_standard_font_of_its_kind() {
+        for (font, file) in [
+            ("Palatino-Roman", "uplr8a.pfb"),
+            ("Palatino-Roman", "P052-Roman.otf"),
+            ("Palatino-Italic", "/System/Library/Fonts/Palatino.ttc"),
+            ("NewCenturySchlbk-Bold", "/usr/share/fonts/opentype/urw-base35/C059-Bold.otf"),
+            ("Bookman-Light", "ubkl8a.pfb"),
+            ("AvantGarde-DemiOblique", "lmsans10-boldoblique.otf"),
+            ("Helvetica-Narrow-Bold", "qhvcb.pfb"),
+            ("ArialMT", "uhvr8a.pfb"),
+            ("Arial,BoldItalic", "uhvbo8a.pfb"),
+            ("ArialNarrow", "uhvr8ac.pfb"),
+            ("TimesNewRomanPSMT", "utmr8a.pfb"),
+            ("TimesNewRoman,Bold", "utmb8a.pfb"),
+            ("CourierNewPS-ItalicMT", "ucrro8a.pfb"),
+            ("Verdana-Bold", "uhvb8a.pfb"),
+            ("SomeSerif", "utmr8a.pfb"),
+            ("NimbusRomNo9L-MediItal", "utmbi8a.pfb"),
+            ("Ownfont", "Ownfont.ttf"),
+        ] {
+            let program = format!("pst: 0 0 moveto /{font} findfont dup /FontName get /{font} ne {{fail}} if 1000 scalefont setfont (A) show");
+            let load = |name: &str| (name == file).then(|| collection(&["Any"]));
+            let drawn = Interpreter::new().special(&program, 0., 0., load);
+            assert!(drawn.as_ref().is_ok_and(|out| out.as_ref().is_some_and(|out| out.contains("100.000000 100.000000 l"))), "{font}: {drawn:?}");
+        }
+    }
+    #[test]
+    fn courier_for_another_kind_of_font_is_reported_once() {
+        let mut i = Interpreter::new();
+        let mut show = |font: &str| {
+            let eps = format!("%!PS\n%%BoundingBox: 0 0 100 100\n%%EndComments\n0 0 moveto /{font} findfont 1000 scalefont setfont (A) show showpage\n");
+            let drawn = i.special("PSfile=\"f\" epstopdf", 0., 0., |name| match name {
+                "f" => Some(eps.clone().into_bytes()),
+                "ucrr8a.pfb" => Some(collection(&["Courier"])),
+                _ => None,
+            });
+            drawn.map(|out| out.unwrap()).map_err(|error| (error, i.take_partial()))
+        };
+        assert!(show("Courier").unwrap().contains("100.000000 100.000000 l"));
+        let (warning, drawn) = show("Tahoma").unwrap_err();
+        assert!(warning.contains("Tahoma") && drawn.contains("100.000000 100.000000 l"), "{warning}");
+        assert!(show("Tahoma").is_ok());
+        assert!(show("Wingdings").unwrap_err().0.contains(": Wingdings"));
     }
     #[test]
     fn bounded_execution() {
