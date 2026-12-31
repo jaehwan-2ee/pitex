@@ -1,3 +1,4 @@
+// Pitex-authored. Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
 //! The files the engine reads itself. A fork shares their offsets: the copy that
 //! runs on moves them, and the older process must find them where it left them.
 

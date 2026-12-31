@@ -1,3 +1,4 @@
+// Pitex-authored. Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
 //! What TeX asks about a PDF figure: the number of its pages and their boxes. One
 //! figure command asks several times, and a document can include every page of a
 //! file, so the answers are kept as long as the file has the same size and time.
@@ -7,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 /// Crop, media, bleed, trim and art, in the order of `boxes`.
 const BOX_KINDS: std::ops::RangeInclusive<i32> = 1..=5;
-/// Pages kept in all: a page takes 164 bytes.
+/// Pages kept in all: a page takes 168 bytes.
 const MAX_PAGES: usize = 100_000;
 
 struct Page {

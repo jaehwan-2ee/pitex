@@ -24389,7 +24389,6 @@ static mut PITEX_PDF_IMAGE_BOXES: std::collections::BTreeMap<i32,[i32;4]> = std:
 // Object number, size (width, depth, height) and, until it is written, the box of each \pdfxform.
 pub static mut PITEX_PDF_FORMS: Vec<(int32_t, [int32_t; 3], int32_t)> = Vec::new();
 static mut PITEX_PDF_IMAGES: Vec<(int32_t, int32_t)> = Vec::new();
-
 static mut PITEX_PDF_OUTLINE_COUNTS: Vec<i32> = Vec::new();
 
 /// Size and box of a form that is not written yet; the caller writes it.

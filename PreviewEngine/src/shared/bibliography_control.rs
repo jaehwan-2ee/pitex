@@ -1733,7 +1733,7 @@ pub(super) fn sort(
         .map(|field| field.text.trim())
         .chain(["citeorder", "intciteorder"])
         .collect::<BTreeSet<_>>();
-    // \\DeclareSortExclusion: fields that do not count for an entry type.
+    // \DeclareSortExclusion: fields that do not count for an entry type.
     let excluded = |list: &str, kind: &str, field: &str| {
         root.children(list)
             .filter(|node| node.attr("type") == kind)
