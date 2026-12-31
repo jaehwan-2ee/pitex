@@ -22772,19 +22772,10 @@ pub unsafe extern "C" fn alter_box_dimen() {
         (*mem.offset((b + c as int32_t) as isize)).b32.s1 = cur_val;
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn new_font(mut a: small_number) {
-    let mut current_block: u64;
-    let mut u: int32_t = 0;
-    let mut s: scaled_t = 0;
-    let mut f: internal_font_number = 0;
-    let mut t: str_number = 0;
-    let mut old_setting_0: ::core::ffi::c_uchar = 0;
-    if job_name == 0 as str_number {
-        open_log_file();
-    }
-    get_r_token();
-    u = cur_cs;
+/// The name of the control sequence `u`, which \the shows for the font that it defines.
+pub unsafe fn font_identifier(u: int32_t) -> str_number {
+    let t: str_number;
+    let old_setting_0: ::core::ffi::c_uchar;
     if u >= HASH_BASE as int32_t {
         t = (*hash.offset(u as isize)).s1 as str_number;
     } else if u >= SINGLE_BASE as int32_t {
@@ -22807,6 +22798,21 @@ pub unsafe extern "C" fn new_font(mut a: small_number) {
         }
         t = make_string();
     }
+    t
+}
+#[no_mangle]
+pub unsafe extern "C" fn new_font(mut a: small_number) {
+    let mut current_block: u64;
+    let mut u: int32_t = 0;
+    let mut s: scaled_t = 0;
+    let mut f: internal_font_number = 0;
+    let mut t: str_number = 0;
+    if job_name == 0 as str_number {
+        open_log_file();
+    }
+    get_r_token();
+    u = cur_cs;
+    t = font_identifier(u);
     if a as ::core::ffi::c_int >= 4 as ::core::ffi::c_int {
         geq_define(u, SET_FONT as uint16_t, FONT_BASE as int32_t);
     } else {
