@@ -1928,6 +1928,11 @@ impl Interpreter {
             self.continue_path();
             self.graphics.path.push(Segment::Line(x, y))
         } else {
+            // It takes the place of one that nothing followed: some programs move ten
+            // thousand times between `gsave` and `grestore`, which would copy them all.
+            if matches!(self.graphics.path.last(), Some(Segment::Move(..))) {
+                self.graphics.path.pop();
+            }
             self.graphics.path.push(Segment::Move(x, y));
             self.graphics.start = Some((x, y));
         }
