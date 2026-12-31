@@ -8,6 +8,9 @@ final class RemoteRound21RegressionTests: XCTestCase {
     private var mirror: RemoteMirror!
     private var client: SSHClient!
     private var sync: RemoteSync!
+    /// While this file exists each upload fails: `before` it reaches the device, `cut` in the middle, on a
+    /// `full` disk, or `after` the device stored it but before it can say so.
+    private var broken: URL { base.appendingPathComponent("broken") }
 
     override func setUpWithError() throws {
         let fm = FileManager.default
@@ -18,6 +21,12 @@ final class RemoteRound21RegressionTests: XCTestCase {
         try """
         #!/bin/sh
         for argument do command=$argument; done
+        case $command in *pitex-upload.lock*) case $(cat "\(broken.path)" 2>/dev/null) in
+          before) exit 255 ;;
+          cut) head -c 700 | /bin/sh -c "$command" >/dev/null 2>&1; exit 255 ;;
+          full) echo "No space left on device" >&2; exit 5 ;;
+          after) /bin/sh -c "$command" >/dev/null; exit 255 ;;
+        esac ;; esac
         exec /bin/sh -c "$command"
         """.write(to: ssh, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ssh.path)
@@ -78,7 +87,7 @@ final class RemoteRound21RegressionTests: XCTestCase {
         try put(Dictionary(uniqueKeysWithValues: chapters.map { ($0, "old") }), in: device)
         _ = try await sync.pull()
         try put(Dictionary(uniqueKeysWithValues: chapters.map { ($0, "NEW") }), in: mirror.root)
-        try put([".git/config": "git", "node_modules/pkg/index.js": "js", "outside/secret.tex": "secret"], in: base)
+        try put(["outside/secret.tex": "secret"], in: base)
         for folder in folders {
             try put([folder + ".DS_Store": "finder", folder + ".git/config": "git", folder + "node_modules/pkg/index.js": "js"], in: mirror.root)
             try fm.createSymbolicLink(at: mirror.root.appendingPathComponent(folder + "link"),
@@ -94,5 +103,242 @@ final class RemoteRound21RegressionTests: XCTestCase {
                 XCTAssertFalse(fm.fileExists(atPath: device.appendingPathComponent(folder + name).path), folder + name)
             }
         }
+    }
+
+    // MARK: - R21D-14
+
+    /// A Finder drop with Replace as the app does it: `dropped` goes over the mirror's files, and what the device
+    /// does not take is undone there. Returns the message.
+    private func drop(_ dropped: [String: String], items: [String]) async throws -> String? {
+        let sent = dropped.keys.sorted()
+        let old = Dictionary(uniqueKeysWithValues: sent.compactMap { path in text(path, in: mirror.root).map { (path, $0) } })
+        try put(dropped, in: mirror.root)
+        do {
+            try await sync.uploadAddedFiles(sent, overwritePaths: Set(old.keys))
+            return nil
+        } catch {
+            let stored = Set((error as? RemotePartialUpload)?.stored ?? [])
+            for path in RemoteSyncRules.notStored(of: sent, in: items, stored: stored) {
+                try FileManager.default.removeItem(at: mirror.root.appendingPathComponent(path))
+                if let text = old[path] { try put([path: text], in: mirror.root) }
+            }
+            return error.localizedDescription
+        }
+    }
+
+    func testR21D14ARefusedFileLeavesTheOnesTheDeviceTook() async throws {
+        try put(["ch/one.tex": "old one", "ch/two.tex": "old two", "ch/gone.tex": "old gone"], in: device)
+        _ = try await sync.pull()
+        try put(["ch/two.tex": "THEIRS"], in: device)
+        try FileManager.default.removeItem(at: device.appendingPathComponent("ch/gone.tex"))
+
+        let message = try await drop(["ch/one.tex": "NEW one", "ch/two.tex": "NEW two", "ch/gone.tex": "NEW gone", "ch/new.tex": "NEW"],
+                                     items: ["ch/one.tex", "ch/two.tex", "ch/gone.tex", "ch/new.tex"])
+
+        XCTAssertEqual(message, "Already exists or changed since the last sync on device: ch/gone.tex, ch/two.tex.")
+        XCTAssertEqual(text("ch/one.tex", in: mirror.root), "NEW one")
+        XCTAssertEqual(text("ch/new.tex", in: mirror.root), "NEW")
+        XCTAssertEqual(text("ch/two.tex", in: mirror.root), "old two")
+        // The manifest is saved: a relaunched app has nothing to upload or to ask about these files.
+        let relaunched = RemoteSync(mirror: mirror, client: client)
+        let pushed = try await relaunched.push()
+        XCTAssertEqual(pushed, SyncReport())
+        let pulled = try await relaunched.pull()
+        XCTAssertEqual(pulled.downloaded, ["ch/two.tex"])
+        XCTAssertEqual(pulled.deleted, ["ch/gone.tex"])
+        XCTAssertEqual(pulled.conflicts, [])
+        XCTAssertEqual(text("ch/one.tex", in: device), "NEW one")
+    }
+
+    /// Both groups are undone in the mirror, so the message names both.
+    func testR21D14MessageNamesConflictsAndFailures() async throws {
+        try put(["a.tex": "old a", "b.tex": "old b"], in: device)
+        _ = try await sync.pull()
+        try put(["a.tex": "THEIRS", "figs": "a file where the drop has a folder"], in: device)
+
+        let message = try await drop(["a.tex": "NEW a", "b.tex": "NEW b", "figs/x.tex": "NEW x"], items: ["a.tex", "b.tex", "figs"])
+
+        XCTAssertEqual(message, "Already exists or changed since the last sync on device: a.tex. Could not upload figs/x.tex to device.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: mirror.root.appendingPathComponent("figs").path))
+        XCTAssertEqual(text("a.tex", in: mirror.root), "old a")
+        XCTAssertEqual(text("b.tex", in: mirror.root), "NEW b")
+        let pulled = try await sync.pull()
+        XCTAssertEqual(pulled.downloaded, ["a.tex", "figs"])
+    }
+
+    private func drop(_ dropped: [String: String], brokenOff how: String) async throws {
+        try how.write(to: broken, atomically: true, encoding: .utf8)
+        let old = dropped.keys.map { text($0, in: mirror.root) }
+        let message = try await drop(dropped, items: dropped.keys.sorted())
+        XCTAssertNotNil(message, how)
+        XCTAssertEqual(dropped.keys.map { text($0, in: mirror.root) }, old, how)
+        try FileManager.default.removeItem(at: broken)
+    }
+
+    /// A drop that never changed the device costs nothing later: it can be repeated, and an edit goes up.
+    func testR21D14ADropThatBreaksOffBeforeTheDeviceChangesLeavesTheFilesInSync() async throws {
+        for how in ["before", "cut", "full"] {
+            let paths = ["again", "edited", "pulled", "relaunched"].map { "\(how)/\($0).tex" }
+            try put(Dictionary(uniqueKeysWithValues: paths.map { ($0, "old") }), in: device)
+            _ = try await sync.pull()
+            for path in paths { try await drop([path: "NEW"], brokenOff: how) }
+            XCTAssertEqual(paths.map { text($0, in: device) }, paths.map { _ in "old" }, how)
+
+            let message = try await drop([paths[0]: "NEW"], items: [paths[0]])
+            XCTAssertNil(message, how)
+            XCTAssertEqual(text(paths[0], in: device), "NEW", how)
+
+            try put([paths[1]: "old, edited"], in: mirror.root)
+            let pushed = try await sync.push()
+            XCTAssertEqual(pushed.uploaded, [paths[1]], how)
+            XCTAssertEqual(pushed.conflicts, [], how)
+
+            try await drop([paths[2]: "NEW"], brokenOff: how)
+            let pulled = try await sync.pull()
+            XCTAssertEqual(pulled, SyncReport(), how)
+            try put([paths[2]: "old, edited"], in: mirror.root)
+            let later = try await sync.push()
+            XCTAssertEqual(later.uploaded, [paths[2]], how)
+
+            try await drop([paths[3]: "NEW"], brokenOff: how)
+            sync = RemoteSync(mirror: mirror, client: client)
+            let relaunched = try await sync.pull()
+            XCTAssertEqual(relaunched, SyncReport(), how)
+        }
+    }
+
+    /// The device took the drop but could not say so: the old text put back here is no longer in the
+    /// Trash, so neither a pull nor an upload may take it for an unchanged copy.
+    func testR21D14ADropTheDeviceTookWithoutSayingSoNeverCostsTheOldText() async throws {
+        let paths = ["pulled", "pushed", "edited", "again", "other", "moved", "copied", "relaunched"].map { "\($0).tex" }
+        /// The file is a conflict with both texts intact.
+        func asks(_ path: String, _ report: SyncReport, here: String = "old", line: UInt = #line) {
+            XCTAssertEqual(report.conflicts, [path], line: line)
+            XCTAssertFalse(report.downloaded.contains(path), line: line)
+            XCTAssertEqual(text(path, in: mirror.root), here, line: line)
+            XCTAssertEqual(text(path, in: device), "NEW", line: line)
+        }
+        for path in paths {
+            try put([path: "old"], in: device)
+            _ = try await sync.pull()
+            try await drop([path: "NEW", "new-" + path: "NEW"], brokenOff: "after")
+            XCTAssertEqual(text(path, in: device), "NEW")
+            var path = path, report = SyncReport()
+            switch path {
+            case "pulled.tex":
+                report = try await sync.pull()
+                XCTAssertEqual(report.downloaded, ["new-pulled.tex"])
+                asks(path, report)
+            case "pushed.tex":
+                report = try await sync.push()
+                asks(path, report)
+            case "edited.tex":
+                try put([path: "old, edited"], in: mirror.root)
+                report = try await sync.push()
+                asks(path, report, here: "old, edited")
+            case "again.tex":
+                let message = try await drop([path: "NEW"], items: [path])
+                XCTAssertNil(message)
+                XCTAssertEqual(text(path, in: mirror.root), "NEW")
+                report = try await sync.pull()
+                XCTAssertEqual(report.conflicts, [])
+            case "other.tex":
+                let message = try await drop([path: "OTHER"], items: [path])
+                XCTAssertEqual(message, "Already exists or changed since the last sync on device: other.tex.")
+                report = try await sync.pull()
+                asks(path, report)
+            case "moved.tex":
+                try await sync.moveRemoteItem(from: path, to: "ch/moved.tex")
+                path = "ch/moved.tex"
+                report = try await sync.pull()
+                asks(path, report)
+            case "copied.tex":
+                try await sync.duplicateRemoteItem(from: path, to: "copy.tex")
+                report = try await sync.pull()
+                XCTAssertEqual(report.conflicts, ["copied.tex", "copy.tex"])
+                XCTAssertEqual(text("copy.tex", in: mirror.root), "old")
+                _ = try await sync.resolve("copy.tex", keepLocal: true)
+                report.conflicts.removeLast()
+                asks(path, report)
+            default:
+                sync = RemoteSync(mirror: mirror, client: client)
+                report = try await sync.pull()
+                asks(path, report)
+            }
+            for conflict in report.conflicts { _ = try await sync.resolve(conflict, keepLocal: true) }
+            XCTAssertEqual(text(path, in: device), text(path, in: mirror.root))
+            _ = try await sync.pull()
+            let settled = try await sync.push()
+            XCTAssertEqual(settled, SyncReport())
+        }
+    }
+
+    /// Settled by an upload, the file is in sync for good: a relaunched app sends the next edit.
+    func testR21D14AFileUploadedAfterABrokenDropIsSyncedAfterARelaunch() async throws {
+        try put(["one.tex": "old", "two.tex": "old"], in: device)
+        _ = try await sync.pull()
+        try await drop(["one.tex": "NEW", "two.tex": "NEW"], brokenOff: "before")
+        let message = try await drop(["one.tex": "NEW"], items: ["one.tex"])
+        XCTAssertNil(message)
+        let settled = try await sync.push(only: ["two.tex"])
+        XCTAssertEqual(settled, SyncReport())
+
+        sync = RemoteSync(mirror: mirror, client: client)
+        try put(["one.tex": "NEW, edited", "two.tex": "old, edited"], in: mirror.root)
+        let pushed = try await sync.push()
+
+        XCTAssertEqual(pushed.uploaded, ["one.tex", "two.tex"])
+        XCTAssertEqual(pushed.conflicts, [])
+    }
+
+    /// An output that a failed build put back here stands for the device's newer one, also after a broken drop.
+    func testR21D14ABrokenDropSendsNoOutputThatAFailedBuildPutBack() async throws {
+        try put(["main.pdf": "old output"], in: device)
+        _ = try await sync.pull()
+        try put(["main.pdf": "new output"], in: device)
+        _ = try await sync.fetch(["main.pdf"])
+        try put(["main.pdf": "old output"], in: mirror.root)
+        try await drop(["main.pdf": "DROPPED"], brokenOff: "before")
+
+        let pushed = try await sync.push()
+
+        XCTAssertEqual(pushed, SyncReport())
+        XCTAssertEqual(text("main.pdf", in: device), "new output")
+    }
+
+    /// Such a conflict has no baseline. Once the device deletes its file, Keep Mine must still settle it.
+    func testR21D14AConflictWithoutABaselineSeesTheDeviceDeleteItsFile() async throws {
+        try put(["main.tex": "main"], in: device)
+        _ = try await sync.pull()
+        try put(["one.tex": "MINE"], in: mirror.root)
+        try put(["one.tex": "THEIRS"], in: device)
+        let clash = try await sync.pull()
+        XCTAssertEqual(clash.conflicts, ["one.tex"])
+        try FileManager.default.removeItem(at: device.appendingPathComponent("one.tex"))
+        _ = try await sync.pull()
+
+        let left = try await sync.resolve("one.tex", keepLocal: true)
+
+        XCTAssertEqual(left, [])
+        XCTAssertEqual(text("one.tex", in: device), "MINE")
+    }
+
+    func testR21D14OnlyWhatTheDeviceLacksIsUndone() {
+        func undone(_ sent: [String], _ items: [String], stored: Set<String>) -> [String] {
+            RemoteSyncRules.notStored(of: sent, in: items, stored: stored)
+        }
+        // `new` is a dropped folder in `ch`, which holds other files of the project.
+        let folder = ["ch/new/empty", "ch/new/a/x.tex", "ch/new/a/y.tex", "ch/new/b/z.tex"]
+        XCTAssertEqual(undone(folder, ["ch/new"], stored: Set(folder)), [])
+        XCTAssertEqual(undone(folder, ["ch/new"], stored: []), ["ch/new"])
+        XCTAssertEqual(undone(folder, ["ch/new"], stored: ["ch/new/a/x.tex"]), ["ch/new/empty", "ch/new/a/y.tex", "ch/new/b"])
+        XCTAssertEqual(undone(folder, ["ch/new"], stored: ["ch/new/empty"]), ["ch/new/a", "ch/new/b"])
+        XCTAssertEqual(undone(folder + ["ch/new.tex"], ["ch/new", "ch/new.tex"], stored: ["ch/new.tex"]), ["ch/new"])
+        XCTAssertEqual(undone(["x/y.tex", "z.tex"], ["x", "z.tex"], stored: ["z.tex"]), ["x"])
+        // One name in two Unicode forms is one path; a path outside the items is left alone.
+        let name = "ch/\u{C7A5}/x.tex"
+        XCTAssertEqual(undone([name, "ch/\u{C7A5}/y.tex"], ["ch/\u{C7A5}".decomposedStringWithCanonicalMapping],
+                              stored: [name.decomposedStringWithCanonicalMapping]), ["ch/\u{C7A5}/y.tex"])
+        XCTAssertEqual(undone(["ch/other.tex"], ["ch/new"], stored: []), [])
     }
 }

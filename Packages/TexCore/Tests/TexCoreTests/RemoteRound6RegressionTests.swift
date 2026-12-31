@@ -90,10 +90,10 @@ final class RemoteRound6RegressionTests: XCTestCase {
         XCTAssertEqual(Set(pulled.downloaded), ["chapters/ch1.aux", "main.gls"])
     }
 
-    /// R6M-22: When a multi-file uploadAddedFiles batch partially fails, files
-    /// already stored on the device are not recorded in the manifest, so after
-    /// local rollback the next pull downloads them back into the mirror.
-    func testPartlyRefusedUploadAddedFilesDoesNotRecordStoredEntriesInManifest() async throws {
+    /// R6M-22: When a multi-file uploadAddedFiles batch partially fails and the
+    /// caller removes every file it copied, those already stored on the device
+    /// come back with the next pull (since R21D-14 the app keeps them).
+    func testFilesStoredByAPartlyRefusedUploadAddedFilesAreNeverMissingAfterAPull() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         try put("main", "main.tex", in: fixture.remote)

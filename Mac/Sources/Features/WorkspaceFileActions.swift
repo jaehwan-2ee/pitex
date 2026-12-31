@@ -1013,36 +1013,47 @@ extension WorkspaceModel {
         }
 
         if let remote, !copiedPaths.isEmpty {
+            var stored: Set<String> = []
             do {
                 for dir in remoteEmptyDirs {
                     try await remote.sync.createRemoteDirectory(dir)
+                    stored.insert(dir)
                 }
                 if !remoteUploadFiles.isEmpty {
                     try await remote.sync.uploadAddedFiles(remoteUploadFiles, overwritePaths: remoteOverwriteFiles)
                 }
             } catch {
-                // Roll back the local mirror if the remote upload failed so mirror and device stay consistent.
+                // Undo only what the device did not take. The old text of a file it replaced stays in the
+                // Trash: put back here, the next pull would write the dropped text over it (R21D-14).
+                stored.formUnion((error as? RemotePartialUpload)?.stored ?? [])
+                let undone = RemoteSyncRules.notStored(of: remoteEmptyDirs + remoteUploadFiles, in: copiedPaths, stored: stored)
                 var unrestored: [String] = []
                 await MirrorWrites.shared.enter()
-                for url in copiedURLs where FileManager.default.fileExists(atPath: url.path) {
+                for path in undone {
+                    let url = root.appendingPathComponent(path).standardizedFileURL
                     do {
-                        let parent = try Self.containedParent(try Self.relativePath(for: url, root: root).rawValue, in: root)
-                        // shortcut: removeItem acts by path; a swap inside the call window is not caught, upgrade if NSFileManager gains an fd form.
-                        try withExtendedLifetime(parent) { try FileManager.default.removeItem(at: url) }
+                        if FileManager.default.fileExists(atPath: url.path) {
+                            let parent = try Self.containedParent(path, in: root)
+                            // shortcut: removeItem acts by path; a swap inside the call window is not caught, upgrade if NSFileManager gains an fd form.
+                            try withExtendedLifetime(parent) { try FileManager.default.removeItem(at: url) }
+                        }
+                        if let pair = replacedTrashPairs.first(where: { $0.original.path == url.path }),
+                           FileManager.default.fileExists(atPath: pair.trashed.path),
+                           try !Self.restoreContained(pair, in: root) {
+                            unrestored.append(url.lastPathComponent)
+                        }
                     } catch {
                         unrestored.append(url.lastPathComponent)
                     }
                 }
-                for pair in replacedTrashPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
-                    && !FileManager.default.fileExists(atPath: pair.original.path) {
-                    if (try? Self.restoreContained(pair, in: root)) != true {
-                        unrestored.append(pair.original.lastPathComponent)
-                    }
-                }
                 MirrorWrites.shared.leave()
                 workspaceOperationNotice = ([error.localizedDescription] + Self.unrestoredNotice(unrestored)).joined(separator: " ")
-                await rescanProjectNow()
-                return false
+                copiedURLs = zip(copiedPaths, copiedURLs).filter { !undone.contains($0.0) }.map(\.1)
+                copiedPaths.removeAll { undone.contains($0) }
+                if copiedPaths.isEmpty {
+                    await rescanProjectNow()
+                    return false
+                }
             }
         }
 
