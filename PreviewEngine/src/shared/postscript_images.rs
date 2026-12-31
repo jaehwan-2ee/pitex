@@ -57,6 +57,26 @@ pub(super) fn is_supported_filter(name: &str) -> bool {
 pub(super) fn decode(input: &[u8], name: &str) -> Result<(Vec<u8>, usize), String> {
     decode_parameters(input, name, &BTreeMap::new())
 }
+/// The number of components of a JPEG and the colour transform that Adobe's marker names.
+fn jpeg_components(data: &[u8]) -> (u8, Option<u8>) {
+    let (mut components, mut transform, mut at) = (0, None, 2);
+    while let Some(&[mark, kind, high, low]) = data.get(at..at + 4) {
+        if mark != 0xFF || kind == 0xFF {
+            at += 1;
+            continue;
+        }
+        let body = &data[at + 4..];
+        match kind {
+            0xC4 | 0xC8 | 0xCC => {}
+            0xC0..=0xCF => components = body.get(5).copied().unwrap_or(0),
+            0xEE if body.starts_with(b"Adobe") => transform = body.get(11).copied(),
+            0xDA => break,
+            _ => {}
+        }
+        at += 2 + usize::from(u16::from_be_bytes([high, low]));
+    }
+    (components, transform)
+}
 fn decode_parameters(
     input: &[u8],
     name: &str,
@@ -188,20 +208,34 @@ fn decode_parameters(
         "DCTDecode" => {
             let prefix = input.iter().take_while(|b| b.is_ascii_whitespace()).count();
             let mut cursor = std::io::Cursor::new(&input[prefix..]);
-            let result = {
-                let mut decoder = jpeg_decoder::Decoder::new(&mut cursor);
+            let (components, adobe) = jpeg_components(&input[prefix..]);
+            // The marker goes before the parameter, and both before the usual coding.
+            let transformed = match (adobe, parameters.get("ColorTransform").and_then(|v| v.number().ok())) {
+                (Some(transform), _) => transform != 0,
+                (None, Some(transform)) => transform != 0.,
+                (None, None) => components == 3,
+            };
+            let mut result = {
+                use {jpeg_decoder::ColorTransform::*, std::io::Read};
+                // Behind data that end early the rest of the picture is empty.
+                let mut decoder = jpeg_decoder::Decoder::new((&mut cursor).chain(&b"\xFF\xD9"[..]));
                 decoder.set_max_decoding_buffer_size(128 * 1024 * 1024);
-                if parameters
-                    .get("ColorTransform")
-                    .and_then(|v| v.number().ok())
-                    == Some(0.)
-                {
-                    decoder.set_color_transform(jpeg_decoder::ColorTransform::None);
-                }
+                decoder.set_color_transform(match (components, transformed) {
+                    (1, _) => Grayscale,
+                    (3, true) => YCbCr,
+                    (3, false) => RGB,
+                    (4, true) => YCCK,
+                    (4, false) => CMYK,
+                    _ => return Err(error()),
+                });
                 decoder
                     .decode()
                     .map_err(|e| format!("ioerror: DCTDecode {e}"))?
             };
+            // The decoder gives the four inks inverted.
+            if components == 4 {
+                result.iter_mut().for_each(|v| *v = !*v);
+            }
             Ok((result, prefix + cursor.position() as usize))
         }
         "LZWDecode" => {
@@ -1519,6 +1553,62 @@ mod regression_tests {
         }
         // The filter for the same digits is strict.
         assert!(run("(41zz42>) /ASCIIHexDecode filter 9 string readstring").unwrap_err().contains("ioerror"));
+    }
+    /// A JPEG of one pixel; each sample is at least 64 away from 128. `marker` is the transform of Adobe's marker.
+    fn jpeg(samples: &[u8], marker: Option<u8>) -> Vec<u8> {
+        let count = samples.len() as u8;
+        let mut data = b"\xFF\xD8".to_vec();
+        if let Some(transform) = marker {
+            data.extend(b"\xFF\xEE\0\x0EAdobe\0\x64\0\0\0\0");
+            data.push(transform);
+        }
+        data.extend(b"\xFF\xDB\0\x43\0");
+        data.extend([1; 64]);
+        data.extend([0xFF, 0xC0, 0, 8 + 3 * count, 8, 0, 1, 0, 1, count]);
+        (1..=count).for_each(|id| data.extend([id, 0x11, 0]));
+        // One code for a difference of ten bits, and one for the end of the block.
+        for (table, symbol) in [(0, 10), (0x10, 0)] {
+            data.extend([0xFF, 0xC4, 0, 20, table, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, symbol]);
+        }
+        data.extend([0xFF, 0xDA, 0, 6 + 2 * count, count]);
+        (1..=count).for_each(|id| data.extend([id, 0]));
+        data.extend([0, 63, 0]);
+        let bits = samples.iter().map(|v| {
+            let level = (i32::from(*v) - 128) * 8;
+            format!("0{:010b}0", if level < 0 { level + 1023 } else { level })
+        });
+        let bits = bits.collect::<String>() + "1111111";
+        data.extend(bits.as_bytes().chunks_exact(8).map(|byte| byte.iter().fold(0, |v, b| v * 2 + (b - b'0'))));
+        data.extend([0xFF, 0xD9]);
+        data
+    }
+    #[test]
+    fn jpeg_samples_are_those_of_the_filter() {
+        let samples = [200, 40, 220, 30];
+        let (rgb, cmyk) = ([255, 165, 44], [0, 90, 211, 30]);
+        for (count, marker, parameter, wanted) in [
+            // Three components are YCbCr, four are plain, and either can be told otherwise.
+            (3, None, None, &rgb[..]),
+            (3, None, Some(0.), &samples[..3]),
+            (4, None, None, &samples[..]),
+            (4, None, Some(1.), &cmyk[..]),
+            // Adobe's marker decides alone.
+            (3, Some(0), Some(1.), &samples[..3]),
+            (3, Some(1), Some(0.), &rgb[..]),
+            (4, Some(0), Some(1.), &samples[..]),
+            (4, Some(2), None, &cmyk[..]),
+            (1, None, Some(1.), &samples[..1]),
+        ] {
+            let parameters = parameter.map(|v| ("ColorTransform".to_string(), Value::Number(v))).into_iter().collect();
+            let mut data = jpeg(&samples[..count], marker);
+            let length = data.len();
+            data.extend(b"\nshowpage");
+            assert_eq!(decode_parameters(&data, "DCTDecode", &parameters).unwrap(), (wanted.to_vec(), length), "{count} {marker:?} {parameter:?}");
+            // The end mark may be missing.
+            assert_eq!(decode_parameters(&data[..length - 2], "DCTDecode", &parameters).unwrap().0, wanted);
+        }
+        // No other number of components has colours.
+        assert!(decode(&jpeg(&samples[..2], None), "DCTDecode").is_err());
     }
     #[test]
     fn a_long_end_mark_is_refused() {
