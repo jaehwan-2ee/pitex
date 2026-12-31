@@ -1773,7 +1773,6 @@ fn bibliography(
     }
     let mut cited = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut all_cited = false;
     let mut occurrences = Vec::new();
     for command in [
         "cite",
@@ -1835,19 +1834,24 @@ fn bibliography(
             }
         }
     }
-    let mut cited_aliases = Vec::new();
+    let mut cited_aliases = BTreeMap::new();
+    let mut all_cited = false;
     for (_, keys) in occurrences {
         for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
             if key == "*" {
+                // The whole database is cited at the place of the star.
                 all_cited = true;
+                cited_aliases.clone_from(&aliases);
+                for key in &database_order {
+                    if all.contains_key(&lookup(key)) && seen.insert(lookup(key)) {
+                        cited.push(key.clone());
+                    }
+                }
                 continue;
             }
             let key = match aliases.get(key) {
                 Some(target) => {
-                    let alias = (key.to_string(), target.clone());
-                    if !cited_aliases.contains(&alias) {
-                        cited_aliases.push(alias);
-                    }
+                    cited_aliases.insert(key.to_string(), target.clone());
                     target.as_str()
                 }
                 None => key,
@@ -1857,12 +1861,10 @@ fn bibliography(
             }
         }
     }
-    if all_cited {
-        for key in &database_order {
-            if seen.insert(lookup(key)) {
-                cited.push(key.clone());
-            }
-        }
+    if all_cited && control.is_some_and(|(_, list)| list.sorting != "none") {
+        // Biber then starts to sort from the order of the database.
+        let position = database_order.iter().enumerate().map(|(i, key)| (key, i)).collect::<BTreeMap<_, _>>();
+        cited.sort_by_key(|key| position.get(key).copied().unwrap_or(usize::MAX));
     }
     if biblatex {
         let mut parents = Vec::new();
@@ -2934,7 +2936,7 @@ fn range_length(value: &str) -> i64 {
 }
 fn biblatex_bbl(
     entries: &[Entry],
-    aliases: &[(String, String)],
+    aliases: &BTreeMap<String, String>,
     sorting: &str,
     label_prefix: &str,
     load: &mut impl FnMut(&str) -> Option<String>,
@@ -4696,6 +4698,42 @@ mod tests {
     }
 
     #[test]
+    fn a_star_puts_the_rest_of_the_database_at_its_place() {
+        let bib = "@article{a, title={A}, ids={old}}\n@article{b, title={B}}\n@article{c, title={C}}\n@article{B, title={Again}}\n@article{d, title={D}}\n";
+        let bibtex = |citations: &str| {
+            let aux = format!("{citations}\\bibdata{{refs}}\\bibstyle{{keys}}");
+            let p = prepare_from_controls("main.tex", |path| match path {
+                "main.aux" => Some(aux.clone()),
+                "refs.bib" => Some(bib.into()),
+                "keys.bst" => Some(KEYS_BST.into()),
+                _ => None,
+            });
+            assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+            p.files["main.bbl"].lines().filter_map(|line| line.split(' ').next()).collect::<String>()
+        };
+        assert_eq!(bibtex(r"\citation{*}\citation{c}\citation{a}"), "abcd");
+        assert_eq!(bibtex(r"\citation{d}\citation{*}\citation{B}\citation{*}"), "dabc");
+        assert_eq!(bibtex(r"\citation{c,a}\citation{*}"), "cabd");
+
+        let biber = |sorting: &str, keys: &[&str]| {
+            let cites = keys.iter().enumerate().map(|(i, key)| format!(r#"<bcf:citekey order="{}">{key}</bcf:citekey>"#, i + 1)).collect::<String>();
+            let lists = format!(
+                r#"<bcf:sortingtemplate name="cited"><bcf:sort order="1"><bcf:sortitem order="1">year</bcf:sortitem></bcf:sort><bcf:sort order="2"><bcf:sortitem order="1">citeorder</bcf:sortitem></bcf:sort></bcf:sortingtemplate><bcf:datalist section="0" name="{sorting}/global//global/global" type="entry" sortingtemplatename="{sorting}"/>"#
+            );
+            let p = biber_section("", &cites, &lists, bib);
+            assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+            let bbl = &p.files["main.bbl"];
+            assert_eq!(bbl.contains("\\keyalias{old}{a}"), true, "{bbl}");
+            bbl.split("\\entry{").skip(1).filter_map(|entry| entry.split('}').next()).collect::<String>()
+        };
+        for sorting in ["none", "cited"] {
+            assert_eq!(biber(sorting, &["*", "c", "a"]), "abcBd", "{sorting}");
+            assert_eq!(biber(sorting, &["d", "*", "b"]), "dabcB", "{sorting}");
+            assert_eq!(biber(sorting, &["d", "c", "*"]), "dcabB", "{sorting}");
+        }
+    }
+
+    #[test]
     fn bibtex_keys_keep_parentheses_ignore_case_and_keep_the_first_entry() {
         let data: BTreeMap<&str, &str> = BTreeMap::from([
             (
@@ -5071,7 +5109,7 @@ mod tests {
         let labels = bibliography_control::labels(&entries, &document, None, &mut Vec::new());
         for (version, options) in [("3.0", 0), ("3.1", 2), ("3.2", 2), ("3.3", 2)] {
             let mut load = |_: &str| Some(format!("\\def\\blx@bblversion{{{version}}}"));
-            let bbl = biblatex_bbl(&entries, &[], "nyt", "", &mut load, &document, &labels);
+            let bbl = biblatex_bbl(&entries, &BTreeMap::new(), "nyt", "", &mut load, &document, &labels);
             assert_eq!(bbl.matches("un=1,uniquepart=given,").count(), options, "{version}: {bbl}");
         }
     }

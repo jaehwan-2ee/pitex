@@ -1498,6 +1498,8 @@ pub(super) fn sort(
                 .or_insert((order, internal));
         }
     }
+    let star = emitted_order.get("*").map(|(order, _)| *order);
+    let last_cited = emitted_order.values().map(|(order, _)| *order).max().unwrap_or(0);
     let mut groups = template.children("sort").collect::<Vec<_>>();
     groups.sort_by_key(|n| n.attr("order").parse::<usize>().unwrap_or(0));
     let global_locale =
@@ -1560,6 +1562,7 @@ pub(super) fn sort(
         .flat_map(|fields| fields.children("field"))
         .filter(|field| ["integer", "datepart"].contains(&field.attr("datatype")))
         .map(|field| field.text.trim())
+        .chain(["citeorder", "intciteorder"])
         .collect::<BTreeSet<_>>();
     let keys = entries
         .iter()
@@ -1590,20 +1593,17 @@ pub(super) fn sort(
                         entry.key.clone()
                     } else if field == "labelalpha" {
                         label.sort_alpha.clone()
-                    } else if field == "citeorder" || field == "intciteorder" {
-                        let order = emitted_order
-                            .get(&entry.key)
-                            .map(|(order, internal)| {
-                                if field == "citeorder" {
-                                    *order
-                                } else {
-                                    *internal
-                                }
-                            })
-                            .unwrap_or_else(|| {
-                                citation_order.get(&entry.key).copied().unwrap_or(0)
-                            });
-                        format!("{:020}", order)
+                    } else if field == "citeorder" {
+                        // With \nocite{*} the entries that are not cited in front of
+                        // it follow in the order of the database.
+                        match (emitted_order.get(&entry.key), star) {
+                            (Some((order, _)), None) => order.to_string(),
+                            (Some((order, _)), Some(star)) if *order <= star => order.to_string(),
+                            (None, None) => String::new(),
+                            _ => (last_cited + 1 + citation_order[&entry.key]).to_string(),
+                        }
+                    } else if field == "intciteorder" {
+                        emitted_order.get(&entry.key).map_or(String::new(), |(_, internal)| internal.to_string())
                     } else if field == "presort" && super::field(entry, field).is_empty() {
                         root.child("presort")
                             .map(|n| n.text.clone())
