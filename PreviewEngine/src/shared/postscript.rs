@@ -1817,9 +1817,6 @@ impl Interpreter {
         {
             return Err("rangecheck: non-finite arc parameter".into());
         }
-        if r < 0. {
-            return Err("rangecheck: negative arc radius".into());
-        }
         let raw = end - start;
         if !raw.is_finite() {
             return Err("rangecheck: non-finite arc sweep".into());
@@ -2037,6 +2034,13 @@ impl Interpreter {
                     let space = space.filter(|s| s.0 == codes[i]).map_or((0., 0.), |s| (s.1, s.2));
                     (width.0 + extra.0 + space.0, width.1 + extra.1 + space.1)
                 })?;
+            }
+            "arcsin" | "arccos" => {
+                let x = single(self.num()?);
+                if x.abs() > 1. {
+                    return Err(format!("rangecheck: {op}"));
+                }
+                self.pushreal(if op == "arcsin" { x.asin() } else { x.acos() }.to_degrees())?
             }
             "add" | "sub" | "mul" | "div" | "idiv" | "mod" | "exp" | "atan" => {
                 let real = self.stack[self.stack.len().saturating_sub(2)..].iter().any(Value::is_real);
@@ -2781,7 +2785,7 @@ impl Interpreter {
                     let center = (a[0] + bis.0 / norm * cdist, a[1] + bis.1 / norm * cdist);
                     let s = (t1.1 - center.1).atan2(t1.0 - center.0).to_degrees();
                     let e = (t2.1 - center.1).atan2(t2.0 - center.0).to_degrees();
-                    self.arc(center.0, center.1, a[4], s, e, u.0 * v.1 - u.1 * v.0 > 0.)?;
+                    self.arc(center.0, center.1, a[4].abs(), s, e, u.0 * v.1 - u.1 * v.0 > 0.)?;
                 }
                 if op == "arcto" {
                     for n in [t1.0, t1.1, t2.0, t2.1] {
@@ -3038,9 +3042,9 @@ impl Interpreter {
             "print" => {
                 self.pop()?;
             }
-            "showpage" if self.probing => self.output.push('\n'),
+            "showpage" | "copypage" if self.probing => self.output.push('\n'),
             // TeX includes the first page only, and what follows is on the next one.
-            "showpage" if self.page.unit != 1. => {
+            "showpage" | "copypage" if self.page.unit != 1. => {
                 self.page.done = true;
                 return Err("end of the page".into());
             }
@@ -3151,6 +3155,9 @@ impl Interpreter {
                     self.graphics.color.clear();
                     self.graphics.pattern = Some(pattern);
                 }
+            }
+            "filter" if matches!(self.stack.last(), Some(Value::Name(n) | Value::Word(n)) if n.ends_with("Encode")) => {
+                self.encode_filter()?
             }
             _ if op == "shfill" || images::recognizes(op) => {
                 // An image reads its data even where nothing of it shows.

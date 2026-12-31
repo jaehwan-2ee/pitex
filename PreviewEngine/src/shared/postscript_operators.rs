@@ -16,7 +16,8 @@ const IGNORED: &[(&str, usize)] = &[
     ("setcolorrendering", 1), ("setoverprint", 1), ("setstrokeadjust", 1), ("setsmoothness", 1),
     ("setsystemparams", 1), ("setuserparams", 1), ("setcachelimit", 1), ("vmreclaim", 1),
     ("setvmthreshold", 1), ("setbbox", 4), ("setobjectformat", 1), ("ucache", 0), ("=", 1),
-    ("==", 1), ("stack", 0), ("pstack", 0), ("handleerror", 0),
+    ("==", 1), ("=only", 1), ("=print", 1), ("stack", 0), ("pstack", 0), ("handleerror", 0), ("echo", 1),
+    ("printobject", 2), ("writeobject", 3),
 ];
 /// Operators that set the page to a paper size. dvips writes them.
 pub(super) const PAPERS: &[(&str, [f64; 2])] = &[
@@ -46,7 +47,8 @@ const OPERATORS: &str = "currentscreen currentcolorscreen currenthalftone curren
     dictstack cleardictstack internaldict status flushfile eexec currenthsbcolor initgraphics \
     initmatrix gstate currentgstate setgstate clippath clipsave cliprestore reversepath uappend ufill ueofill ustroke \
     setcachedevice setcachedevice2 setcharwidth glyphshow xshow yshow xyshow kshow cshow rootfont \
-    strokepath ustrokepath upath infill ineofill instroke inufill inueofill inustroke \
+    arcsin arccos execform file run write writestring writehexstring serialnumber \
+    setucacheparams ucachestatus strokepath ustrokepath upath infill ineofill instroke inufill inueofill inustroke \
     settransfer setcolortransfer .setblendmode nulldevice identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
     OPERATORS
@@ -285,6 +287,33 @@ pub(super) fn encoded_numbers(data: &[u8]) -> Result<Vec<f64>, String> {
         .collect())
 }
 impl Interpreter {
+    /// A filter that writes: what goes in goes nowhere, like all that a file takes.
+    pub(super) fn encode_filter(&mut self) -> Result<(), String> {
+        let name = self.pop()?.name()?;
+        if !matches!(name.as_str(), "NullEncode" | "ASCIIHexEncode" | "ASCII85Encode" | "RunLengthEncode"
+            | "LZWEncode" | "FlateEncode" | "CCITTFaxEncode" | "DCTEncode") {
+            return Err(format!("undefined: filter {name}"));
+        }
+        if matches!(self.stack.last(), Some(Value::Dict(_))) {
+            self.pop()?;
+        }
+        if name == "RunLengthEncode" {
+            self.num()?;
+        }
+        let target = self.pop()?;
+        if !matches!(target, Value::File(_)) {
+            return Err(format!("undefined: filter {name} without a file"));
+        }
+        self.vm.write(&target)?;
+        self.stack.push(Self::nowhere());
+        Ok(())
+    }
+    /// A file to write to.
+    fn nowhere() -> Value {
+        let mut file: File = Rc::new(RefCell::new((vec![], 0))).into();
+        file.access = Access::Unlimited;
+        Value::File(file)
+    }
     /// The matrix that ustroke, ustrokepath, inustroke and rectstroke take or leave.
     pub(super) fn matrix_operand(&mut self) -> Option<[f64; 6]> {
         let matrix = Self::matrix_value(self.stack.last()?).ok()?;
@@ -666,7 +695,12 @@ impl Interpreter {
                 self.stack.push(Value::Mark);
                 self.stack.extend([1_000_000., 100., 100_000.].map(Value::Number));
             }
-            "setcacheparams" | "pdfmark" => self.operator("cleartomark")?,
+            "ucachestatus" => {
+                self.stack.push(Value::Mark);
+                self.stack.extend([0., 1_000_000., 0., 1000., 5000.].map(Value::Number));
+            }
+            "serialnumber" => self.pushnum(42.)?,
+            "setcacheparams" | "setucacheparams" | "pdfmark" => self.operator("cleartomark")?,
             "cachestatus" => self.stack.extend([0., 1_000_000., 0., 100., 0., 1000., 100_000.].map(Value::Number)),
             "vmstatus" => self.stack.extend([self.vm.saves() as f64, 0., MAX_MEMORY as f64].map(Value::Number)),
             "cvn" => {
@@ -803,6 +837,35 @@ impl Interpreter {
                 };
                 self.stack.push(Value::Bool(open));
             }
+            // As for the Ghostscript that TeX starts, there are no files, neither those of
+            // the user nor those of the TeX installation, only the three streams.
+            "file" => {
+                let access = self.code_string()?;
+                let name = self.code_string()?;
+                let file = match (&name[..], access.first()) {
+                    (b"%stdout" | b"%stderr", Some(b'w')) => Self::nowhere(),
+                    // epstopdf gives the figure to Ghostscript on this stream.
+                    (b"%stdin", Some(b'r')) => Value::File(self.current_file.clone().ok_or("invalidfileaccess: %stdin")?),
+                    _ => return Err(format!("invalidfileaccess: {}", String::from_utf8_lossy(&name))),
+                };
+                self.stack.push(file);
+            }
+            "run" => {
+                let name = self.code_string()?;
+                return Err(format!("invalidfileaccess: {}", String::from_utf8_lossy(&name)));
+            }
+            "write" | "writestring" | "writehexstring" => {
+                if op == "write" {
+                    self.num()?;
+                } else {
+                    self.code_string()?;
+                }
+                let file = self.pop()?;
+                if !matches!(file, Value::File(_)) {
+                    return Err(format!("typecheck: {op}"));
+                }
+                self.vm.write(&file)?;
+            }
             "flushfile" => {
                 let Value::File(file) = self.pop()? else {
                     return Err("typecheck: flushfile".into());
@@ -834,6 +897,27 @@ impl Interpreter {
                 let array = self.array()?;
                 self.set_array_matrix(&array, [1., 0., 0., 1., 0., 0.])?;
                 self.stack.push(Value::Array(array));
+            }
+            "execform" => {
+                let Value::Dict(form) = self.pop()? else {
+                    return Err("typecheck: execform".into());
+                };
+                let get = |key: &str| form.borrow().get(key).cloned().ok_or_else(|| format!("undefined: form {key}"));
+                let (matrix, bbox) = (Self::matrix_value(&get("Matrix")?)?, color::numbers(&get("BBox")?)?);
+                let (procedure, dicts) = (get("PaintProc")?, self.dicts.len());
+                let [l, b, r, t] = bbox[..] else {
+                    return Err("rangecheck: form BBox".into());
+                };
+                let (saved, prior) = (self.saved.len(), self.graphics.clone());
+                self.graphics.matrix = multiply(prior.matrix, matrix);
+                self.stack.extend([l, b, r - l, t - b].map(Value::Number));
+                self.operator("rectclip")?;
+                self.stack.push(Value::Dict(form.clone()));
+                let result = self.holding(prior.weight(), |s| s.execute(procedure));
+                self.graphics = prior;
+                self.saved.truncate(saved);
+                self.dicts.truncate(dicts);
+                result?;
             }
             "nulldevice" => {
                 self.graphics.null = true;
@@ -1396,10 +1480,53 @@ mod tests {
     }
     #[test]
     fn no_operator_reaches_files_or_programs() {
-        for op in ["file", "deletefile", "renamefile", "filenameforall", "run"] {
+        for op in ["deletefile", "renamefile", "filenameforall"] {
             holds(&format!("{{(%pipe%true) (r) {op}}} stopped 3 1 roll pop pop"));
             assert!(!Interpreter::new().system.borrow().contains_key(op));
         }
+        let asked = RefCell::new(vec![]);
+        for name in ["%pipe%true", "/etc/passwd", "main.tex", "pstricks.pro", "../x", "%stdout%", ""] {
+            for (program, operands) in [(format!("({name}) (r) file"), 2), (format!("({name}) (w) file"), 2), (format!("({name}) run"), 1)] {
+                let program = format!("{{{program}}} stopped {{$error /errorname get /invalidfileaccess eq {{{} 0 0 9 9 rectfill}} if}} if", "pop ".repeat(operands));
+                let mut i = Interpreter::new();
+                let out = i.special(&format!("pst: {program}"), 0., 0., |file| {
+                    asked.borrow_mut().push(file.to_string());
+                    None
+                });
+                assert!(out.unwrap().unwrap().contains("9.000000 9.000000 l"), "{program}");
+            }
+        }
+        assert!(asked.borrow().is_empty());
+    }
+    #[test]
+    fn what_a_program_writes_goes_nowhere() {
+        for program in [
+            "(%stdout) (w) file dup (note) writestring dup 65 write dup (x) writehexstring dup flushfile closefile true",
+            "(%stderr) (w) file dup /NullEncode filter dup (note) writestring closefile wcheck",
+            "(%stdout) (w) file << /K 0 >> /CCITTFaxEncode filter /ASCII85Encode filter 5 /RunLengthEncode filter (note) writestring true",
+            "true echo 5 =only (a) =print 7 1 printobject true",
+            "{(41>) /ASCIIHexDecode filter (note) writestring} stopped exch pop exch pop $error /errorname get /invalidaccess eq and",
+            "{(%stdout) (w) file /RotEncode filter} stopped exch pop exch pop",
+            "mark 1 2 setucacheparams count 0 eq ucachestatus counttomark 5 eq 7 1 roll cleartomark and",
+            "serialnumber type /integertype eq",
+            ".5 arcsin 30 sub abs 1e-4 lt .5 arccos 60 sub abs 1e-4 lt and {2 arcsin} stopped exch pop and",
+            "newpath 0 0 -10 0 90 arc currentpoint 10 add abs 1e-4 lt exch abs 1e-4 lt and",
+            "newpath 0 0 -10 0 90 arcn 0 {pop pop} dup {pop pop pop pop pop pop 1 add} {} pathforall 3 eq",
+            "newpath 10 10 moveto 20 10 20 20 -5 arct currentpoint 5 sub abs 1e-3 lt exch 20 sub abs 1e-3 lt and",
+        ] {
+            holds(program);
+        }
+    }
+    #[test]
+    fn a_form_is_drawn_in_its_box() {
+        let form = |paint: &str| format!("pst: 0 0 moveto << /FormType 1 /BBox [1 2 5 6] /Matrix [2 0 0 2 0 0] /PaintProc {{{paint}}} >> execform currentpoint add 0 eq {{3 3 rlineto stroke}} if");
+        let draw = |paint: &str| Interpreter::new().special(&form(paint), 0., 0., |_| None).unwrap().unwrap();
+        let out = draw("/BBox get 0 get 1 eq {0 0 9 9 rectfill} if gsave 5 dict begin 7 7 translate");
+        assert!(out.contains("2.000000 4.000000 m\n10.000000 4.000000 l\n10.000000 12.000000 l"), "{out}");
+        assert!(out.contains("18.000000 18.000000 l") && out.contains("3.000000 3.000000 l"), "{out}");
+        assert_eq!(out.matches("W n").count(), 1);
+        let itself = "pst: /f << /FormType 1 /BBox [1 2 5 6] /Matrix matrix /PaintProc {execform} >> def f execform";
+        assert!(Interpreter::new().special(itself, 0., 0., |_| None).unwrap_err().contains("recursion"));
     }
     #[test]
     fn a_figure_without_a_clip_sees_its_own_box() {
