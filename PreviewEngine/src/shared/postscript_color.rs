@@ -204,16 +204,16 @@ impl Interpreter {
     ) -> Result<Vec<f64>, String> {
         let previous = std::mem::take(&mut self.stack);
         self.stack.extend(input.iter().map(|v| Value::Number(*v)));
-        let result = (|| {
-            self.execute(procedure.clone())?;
-            if self.stack.len() < outputs {
+        let result = self.holding(std::mem::size_of_val(&previous[..]), |s| {
+            s.execute(procedure.clone())?;
+            if s.stack.len() < outputs {
                 return Err("rangecheck: color procedure result".into());
             }
-            self.stack[self.stack.len() - outputs..]
+            s.stack[s.stack.len() - outputs..]
                 .iter()
                 .map(Value::number)
                 .collect()
-        })();
+        });
         self.stack = previous;
         result
     }

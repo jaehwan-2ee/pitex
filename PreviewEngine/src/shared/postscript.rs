@@ -3531,8 +3531,8 @@ mod tests {
             "currentfile 200000 {/ASCIIHexDecode filter} repeat 1 string readstring",
             // The encrypted program is `s //eexec`.
             "/s <D9D66F632CF8B8292A6A885B5145> def s eexec",
-        ] {
             "/d << /Filter /ReusableStreamDecode >> def d /DecodeParms d put (abc) d /ReusableStreamDecode filter",
+        ] {
             // The stack of a main thread, and that of another one.
             for size in [8 << 20, 2 << 20] {
                 let thread = std::thread::Builder::new().stack_size(size);
@@ -3541,8 +3541,6 @@ mod tests {
             }
         }
     }
-    /// The work that recurses by itself must fit behind the last level, too.
-    #[test]
     #[test]
     fn arrays_that_hold_one_array_many_times_reach_a_limit() {
         let function = "/f << /FunctionType 2 /Domain [0 1] /N 1 >> def";
@@ -3575,6 +3573,8 @@ mod tests {
             assert!(error.contains("execution time"), "{program}: {error}");
         }
     }
+    /// The work that recurses by itself must fit behind the last level, too.
+    #[test]
     fn deep_work_at_the_recursion_limit_fits_the_stack() {
         let (open, close) = ("{".repeat(255), "}".repeat(255));
         for program in [
@@ -3605,6 +3605,10 @@ mod tests {
             let error = error(program);
             assert!(error.contains("limitcheck: memory"), "{program}: {error}");
         }
+        // The operands wait while a procedure for a colour runs. That takes the stack of a main thread.
+        let program = "/p {pop 340000 {1} repeat [/Indexed /DeviceGray 1 /p load] setcolorspace 0} def [/Indexed /DeviceGray 1 /p load] setcolorspace";
+        let error = std::thread::Builder::new().stack_size(8 << 20).spawn(|| error(program)).unwrap().join().unwrap();
+        assert!(error.contains("limitcheck: memory"), "{error}");
     }
     #[test]
     fn a_slow_figure_is_drawn_once() {
@@ -3979,17 +3983,17 @@ mod tests {
         assert!(out.contains("W n\n6.0000000000 0.0000000000 0.0000000000 6.0000000000 0.0000000000 0.0000000000 cm\n/PSTshade0 sh"), "{out}");
     }
     #[test]
-    fn a_cie_based_space_is_worked_out_once() {
-        let mut i = Interpreter::new();
-        i.special("pst: /s [/CIEBasedABC << /WhitePoint [0.95 1 1.09] /DecodeABC [{dup mul} dup dup] >>] def s setcolorspace 0 setgray s setcolorspace", 0., 0., |_| None).unwrap();
-        assert_eq!(i.shadings.len(), 1);
-        assert_eq!(i.graphics.color_resource, "/DeviceGray");
     fn a_shading_may_change_its_pattern_while_it_is_worked_out() {
         let (out, error) = figure("/P << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace [/Separation /x /DeviceGray {P /Shading 1 put}]
             /Coords [0 0 9 0] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >> >> matrix makepattern def P setpattern 0 0 9 9 rectfill");
         assert!(out.contains("sh") && error.is_none(), "{out} {error:?}");
     }
     #[test]
+    fn a_cie_based_space_is_worked_out_once() {
+        let mut i = Interpreter::new();
+        i.special("pst: /s [/CIEBasedABC << /WhitePoint [0.95 1 1.09] /DecodeABC [{dup mul} dup dup] >>] def s setcolorspace 0 setgray s setcolorspace", 0., 0., |_| None).unwrap();
+        assert_eq!(i.shadings.len(), 1);
+        assert_eq!(i.graphics.color_resource, "/DeviceGray");
     }
     /// One TrueType collection: a face per name, with no glyph names and with one
     /// glyph for "A", a square whose side is 100 times the number of the face.
