@@ -4382,6 +4382,7 @@ unsafe extern "C" fn do_special(
                 (*t).saved_render = (*c).render;
                 (*c).render = true_0 != 0;
                 push_offset(c, cx, cy);
+                pdf_document::Document::switch_colors(c);
             } else if cl
                 == (::core::mem::size_of::<[::core::ffi::c_char; 6]>() as usize)
                     .wrapping_sub(1 as usize)
@@ -4407,6 +4408,7 @@ unsafe extern "C" fn do_special(
                     emit_Q(c);
                 }
                 pop_offset(c);
+                pdf_document::Document::switch_colors(c);
                 let primitive_form = std::ffi::CStr::from_ptr((*target_form(c,cur(c))).name).to_bytes().starts_with(b"@pitexform");
                 let raw_extra = String::from_utf8_lossy(std::slice::from_raw_parts(arg.cast::<u8>(),end.offset_from(arg) as usize));
                 let extra_text = if primitive_form { pdf_document::pdftex_references(&raw_extra) } else { raw_extra.into_owned() };

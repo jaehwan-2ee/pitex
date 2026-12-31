@@ -304,3 +304,26 @@ fn a_figure_keeps_the_order_of_its_font() {
         assert!(object(&pdf, "/F").replace(' ', "").contains(name), "{pdf}");
     }
 }
+
+#[test]
+fn colours_do_not_pass_between_a_page_and_its_forms() {
+    let stack = |text: &str| special(&format!("pdfcolorstack 0 {text}"));
+    let form = |id: u8, content: Vec<Vec<u8>>| {
+        let begin = special(&format!("pdf:bxobj @pitexform{id} width 10pt height 10pt depth 0pt"));
+        [vec![begin], content, vec![special("pdf:exobj << >>")]].concat()
+    };
+    // XDV has a form in front of its page. The first one leaves its color on the stack.
+    let page = [
+        form(1, vec![stack("push (1 0 0 rg)")]),
+        form(2, vec![stack("push (0 1 0 rg)"), stack("pop"), stack("pop")]),
+        vec![stack("push (0 0 1 rg)"), special("pdf:uxobj @pitexform1"), stack("pop")],
+    ].concat();
+    let (pdf, warnings) = written(1000, &[page.clone(), page], Files::new());
+    assert_eq!(warnings, "");
+    let streams: Vec<Vec<&str>> = pdf.split("\nstream\n").skip(1).map(|stream| {
+        let content = stream.split("endstream").next().unwrap();
+        content.lines().filter(|line| line.contains("rg") || line.ends_with('G')).collect()
+    }).filter(|colors: &Vec<&str>| !colors.is_empty()).collect();
+    let [first, second, page] = [vec!["1 0 0 rg"], vec!["0 1 0 rg", "1 0 0 rg", "0 g 0 G"], vec!["0 g 0 G", "0 0 1 rg", "0 g 0 G"]];
+    assert_eq!(streams, [&first, &second, &page, &first, &second, &page].map(Clone::clone));
+}
