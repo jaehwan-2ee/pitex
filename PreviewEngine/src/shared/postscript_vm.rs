@@ -419,8 +419,12 @@ impl Vm {
         active: &mut BTreeSet<Key>,
         memo: &mut BTreeMap<Key, usize>,
     ) -> Result<usize, ()> {
-        if !matches!(value, Value::Array(_) | Value::Proc(_) | Value::Dict(_)) {
-            return Ok(0);
+        let holds = |v: &Value| matches!(v, Value::Array(_) | Value::Proc(_) | Value::Dict(_));
+        match value {
+            // Most arrays hold numbers only, as the points of a solid do.
+            Value::Array(a) | Value::Proc(a) if limit > 0 && !a.borrow().iter().any(holds) => return Ok(1),
+            _ if !holds(value) => return Ok(0),
+            _ => {}
         }
         let Some(key) = Self::key(value) else {
             return Ok(0);

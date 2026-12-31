@@ -127,8 +127,11 @@ fn single(n: f64) -> f64 {
 }
 
 const MAX_PS_DEPTH: usize = 256;
-/// Device pixels per point inside an EPS figure.
+/// Device pixels per point.
 const EPS_PIXELS: f64 = 10.;
+/// The procedures of PSTricks by which xdvipdfmx moves and turns TeX's text. It takes
+/// from other `PST:` specials what they define and draw, not their coordinates.
+const MOVES_TEXT: [&str; 4] = ["PutBegin", "PutEnd", "RotBegin", "RotEnd"];
 const PRODUCT: &[u8] = b"Pitex embedded PostScript";
 const OTHER_KEY: char = '\u{1}';
 /// One special may run this long and this many steps, whichever ends first.
@@ -375,10 +378,22 @@ enum Segment {
 }
 impl Segment {
     fn scaled(&self, by: f64) -> Self {
+        self.transformed([by, 0., 0., by, 0., 0.])
+    }
+    fn transformed(&self, m: [f64; 6]) -> Self {
         match self {
-            Self::Move(x, y) => Self::Move(x * by, y * by),
-            Self::Line(x, y) => Self::Line(x * by, y * by),
-            Self::Curve(a) => Self::Curve(a.map(|v| v * by)),
+            Self::Move(x, y) => {
+                let (x, y) = transform(m, *x, *y);
+                Self::Move(x, y)
+            }
+            Self::Line(x, y) => {
+                let (x, y) = transform(m, *x, *y);
+                Self::Line(x, y)
+            }
+            Self::Curve(a) => {
+                let (p, q, r) = (transform(m, a[0], a[1]), transform(m, a[2], a[3]), transform(m, a[4], a[5]));
+                Self::Curve([p.0, p.1, q.0, q.1, r.0, r.1])
+            }
             Self::Close => Self::Close,
         }
     }
@@ -425,7 +440,7 @@ impl std::fmt::Debug for Graphics {
 impl Default for Graphics {
     fn default() -> Self {
         Self {
-            matrix: [1., 0., 0., 1., 0., 0.],
+            matrix: [EPS_PIXELS, 0., 0., EPS_PIXELS, 0., 0.],
             path: vec![],
             point: None,
             start: None,
@@ -667,6 +682,8 @@ struct Page {
     corners: [(f64, f64); 4],
     /// Points of the PDF page per unit of the matrix.
     unit: f64,
+    /// The page of a figure, not the one that TeX's text is on.
+    figure: bool,
     /// showpage ended the page of a figure.
     done: bool,
     /// Something was painted with a pattern, which the preview leaves out.
@@ -675,10 +692,11 @@ struct Page {
 impl Default for Page {
     fn default() -> Self {
         Self {
-            matrix: [1., 0., 0., 1., 0., 0.],
+            matrix: Graphics::default().matrix,
             clips: vec![],
-            corners: [(0., 0.), (612., 0.), (612., 792.), (0., 792.)],
-            unit: 1.,
+            corners: [(0., 0.), (612., 0.), (612., 792.), (0., 792.)].map(|(x, y)| (x * EPS_PIXELS, y * EPS_PIXELS)),
+            unit: 1. / EPS_PIXELS,
+            figure: false,
             done: false,
             patterns: false,
         }
@@ -740,6 +758,8 @@ pub struct Interpreter {
     y: f64,
     alphas: Vec<(String, f64, f64)>,
     headers: std::collections::BTreeSet<String>,
+    /// The dictionaries that are open on a new page: a header may leave its own open.
+    open_dicts: Vec<Dict>,
     random: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
     /// Outlines of the fonts that programs define, by the address of their glyphs.
@@ -768,9 +788,10 @@ impl Interpreter {
         let system = Rc::new(RefCell::new(BTreeMap::new()));
         let user = Rc::new(RefCell::new(BTreeMap::new()));
         let global = Rc::new(RefCell::new(BTreeMap::new()));
+        let dicts = vec![system.clone(), global.clone(), user.clone()];
         let mut s = Self {
             stack: vec![],
-            dicts: vec![system.clone(), global.clone(), user.clone()],
+            dicts: dicts.clone(),
             system,
             user,
             graphics: Graphics::default(),
@@ -796,6 +817,7 @@ impl Interpreter {
             y: 0.,
             alphas: vec![],
             headers: Default::default(),
+            open_dicts: dicts,
             random: 1,
             fonts: BTreeMap::new(),
             embedded: BTreeMap::new(),
@@ -884,11 +906,53 @@ impl Interpreter {
     pub fn opacity_resources(&self) -> Vec<(String, f64, f64)> {
         self.alphas.clone()
     }
+    /// Where a special left the coordinates, in points of the page.
+    pub fn text_matrix(&self) -> [f64; 6] {
+        self.graphics.matrix.map(|v| v * self.page.unit)
+    }
+    /// The colour operators that a special left; empty for a pattern.
+    pub fn text_color(&self) -> &str {
+        &self.graphics.color
+    }
+    /// A box that TeX clips or turns keeps to itself what specials in it do to the
+    /// graphics. Returns what `end_box` needs, or None before the first of them.
+    pub fn begin_box(&mut self) -> Option<usize> {
+        let saved = self.saved.len();
+        (!self.only_figures && self.special("PST: gsave", 0., 0., |_| None).is_ok()).then_some(saved)
+    }
+    pub fn end_box(&mut self, saved: usize) {
+        self.saved.truncate(saved + 1);
+        if self.saved.len() > saved {
+            self.graphics = self.saved.pop().unwrap();
+        }
+    }
+    pub fn transform(&mut self, m: [f64; 6]) {
+        self.graphics.matrix = multiply(self.graphics.matrix, m);
+    }
+    pub fn clips(&self) -> usize {
+        self.graphics.clips.len()
+    }
+    /// The clips after the first `known` ones as page content. xdvipdfmx cuts no text by
+    /// a clip without a path, which `pscharclip` sets.
+    pub fn clips_behind(&self, known: usize, m: [f64; 6]) -> String {
+        let unit = self.page.unit;
+        let m = multiply(m, [unit, 0., 0., unit, 0., 0.]);
+        let mut content = String::new();
+        for (path, even) in self.graphics.clips.iter().skip(known) {
+            if !path.iter().any(|segment| matches!(segment, Segment::Line(..) | Segment::Curve(_))) {
+                continue;
+            }
+            let path = path.iter().map(|segment| segment.transformed(m)).collect::<Vec<_>>();
+            content += &format_path(&path, 1.);
+            content += if *even { "W* n\n" } else { "W n\n" };
+        }
+        content
+    }
     pub fn begin_page(&mut self) {
         self.graphics = Graphics::default();
         self.saved.clear();
         self.stack.clear();
-        self.dicts.truncate(3);
+        self.dicts.clone_from(&self.open_dicts);
     }
     pub fn recognizes(s: &str) -> bool {
         s.starts_with("header=")
@@ -937,18 +1001,21 @@ impl Interpreter {
                 self.dicts.truncate(dicts);
                 return Err(e);
             }
+            self.open_dicts.extend(self.dicts.iter().skip(dicts).cloned());
             return Ok(Some(std::mem::take(&mut self.output)));
         }
         let prior_graphics = self.graphics.clone();
         let prior_saved = self.saved.len();
         let prior_saves = self.vm.saves();
-        let prior_dicts = self.dicts.len();
+        let prior_dicts = self.dicts.clone();
         let prior_stack = self.stack.len();
         let isolated = s.starts_with("pst:")
             || s.starts_with('"')
             || s.starts_with("PSfile=")
             || s.starts_with("psfile=");
         self.dvi_global = s.starts_with("PST:");
+        // For xdvipdfmx, a drawing has the definitions of headers and `PST:`, not of other drawings.
+        let job = isolated.then(|| self.vm.save(&self.graphics, &self.saved, true));
         if isolated {
             self.graphics = prior_graphics.clone();
             self.graphics.matrix = multiply(prior_graphics.matrix, [1., 0., 0., 1., x, y]);
@@ -959,10 +1026,13 @@ impl Interpreter {
             self.graphics.path.push(Segment::Move(origin.0, origin.1));
             self.graphics.point = Some(origin);
             self.graphics.start = Some(origin);
+            self.saved.push(self.graphics.clone());
         } else {
             self.graphics.point = Some(transform(self.graphics.matrix, x, y));
         }
         let result = if s.starts_with("PSfile=") || s.starts_with("psfile=") {
+            // The page content moves and cuts a figure like the text around it.
+            self.graphics.clips.clear();
             self.eps(s, x, y, &mut load)
         } else {
             let code = if s.starts_with('!') || s.starts_with('"') {
@@ -972,18 +1042,22 @@ impl Interpreter {
             };
             self.execute_loaded(code.as_bytes(), &mut load)
         };
-        if isolated {
+        if let Some((_, saved)) = job.and_then(|job| self.vm.restore(job, &[]).ok()) {
+            self.saved = saved;
+        }
+        if isolated || result.is_err() {
+            // TeX's text is placed by the coordinates that a special leaves.
             self.graphics = prior_graphics;
             self.saved.truncate(prior_saved);
             self.vm.forget_saves(prior_saves);
-            self.dicts.truncate(prior_dicts);
+            self.dicts = prior_dicts;
             self.stack.truncate(prior_stack);
+        } else if self.dvi_global && !MOVES_TEXT.iter().any(|name| s.contains(name)) {
+            self.graphics.matrix = prior_graphics.matrix;
         }
         self.new_page = None;
         if let Err(e) = result {
             // What was drawn so far stays in `output`; see `take_partial`.
-            self.stack.truncate(prior_stack);
-            self.dicts.truncate(prior_dicts);
             return Err(format!("embedded PostScript: {e}"));
         }
         Ok(Some(std::mem::take(&mut self.output)))
@@ -1114,11 +1188,6 @@ impl Interpreter {
         self.graphics.matrix = m.map(|v| v * EPS_PIXELS);
         self.graphics.path.clear();
         self.graphics.point = None;
-        for (path, _) in &mut self.graphics.clips {
-            for segment in path {
-                *segment = segment.scaled(EPS_PIXELS);
-            }
-        }
         if args.split_whitespace().any(|w| w == "clip") {
             let p = vec![
                 Segment::Move(
@@ -1147,6 +1216,7 @@ impl Interpreter {
             clips: self.graphics.clips.clone(),
             corners: [(l, b), (r, b), (r, t), (l, t)].map(|(x, y)| transform(m, x, y)),
             unit: 1. / EPS_PIXELS,
+            figure: true,
             done: false,
             patterns: false,
         };
@@ -1861,6 +1931,20 @@ impl Interpreter {
             a = b;
         }
         Ok(())
+    }
+    /// `Rot` of pstricks.pro turns TeX's text: `neg rotate NET` counts in axes that
+    /// point down. The page here points up, as the drawings of PSTricks expect.
+    fn in_tex_axes(&self) -> bool {
+        self.dvi_global
+            && self.executing.last().is_some_and(|procedure| {
+                procedure.borrow().windows(3).any(|tokens| {
+                    tokens.iter().zip(["neg", "rotate", "NET"]).all(|(token, name)| match token {
+                        Value::Word(word) => word == name,
+                        Value::Op(op) => *op == name,
+                        _ => false,
+                    })
+                })
+            })
     }
     fn guard_operator(&self,op:&str)->Result<(),String>{
         let get=|depth:usize|self.stack.get(self.stack.len().checked_sub(depth+1).unwrap_or(usize::MAX)).ok_or_else(||"stackunderflow".to_string());
@@ -2674,9 +2758,7 @@ impl Interpreter {
                 };
                 let m = if op == "rotate" {
                     let angle = self.num()?;
-                    // PST globals use the DVI rotation convention, while
-                    // isolated PostScript literals use PostScript's axes.
-                    let a = (if self.dvi_global { -angle } else { angle }).to_radians();
+                    let a = (if self.in_tex_axes() { -angle } else { angle }).to_radians();
                     [a.cos(), a.sin(), -a.sin(), a.cos(), 0., 0.]
                 } else {
                     let a = self.pair()?;
@@ -2777,7 +2859,9 @@ impl Interpreter {
                 let v2 = (a[2] - a[0], a[3] - a[1]);
                 let n1 = v1.0.hypot(v1.1);
                 let n2 = v2.0.hypot(v2.1);
-                if n1 == 0. || n2 == 0. {
+                // Two points that differ by rounding only have no direction.
+                let same = 1e-6 * a[0].abs().max(a[1].abs()).max(1.);
+                if n1 < same || n2 < same {
                     return Err("undefinedresult: arc tangent".into());
                 }
                 let u = (v1.0 / n1, v1.1 / n1);
@@ -3035,13 +3119,14 @@ impl Interpreter {
             "currentpacking" => self.stack.push(Value::Bool(self.vm.packing)),
             "packedarray" => {let n=self.num()? as usize;if n>self.stack.len(){return Err("stackunderflow".into());}let mut array:Array=self.stack.split_off(self.stack.len()-n).into();array.packed=true;array.access=Access::ReadOnly;self.stack.push(Value::Array(array));},
             "rand" => {
-                self.random = self
-                    .random
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1);
-                self.pushnum(((self.random >> 32) & 0x7fffffff) as f64)?
+                // The numbers of Ghostscript.
+                self.random = self.random * 16807 % 0x7fffffff;
+                self.pushnum(self.random as f64)?
             }
-            "srand" => self.random = self.num()? as u64,
+            "srand" => {
+                let seed = self.num()? as i32 as i64;
+                self.random = if seed < 1 { 1 - seed % 0x7ffffffe } else { seed.min(0x7ffffffe) } as u64;
+            }
             "rrand" => self.pushnum(self.random as f64)?,
             "realtime" | "usertime" => self.pushnum(
                 std::time::SystemTime::now()
@@ -3054,7 +3139,7 @@ impl Interpreter {
             }
             "showpage" | "copypage" if self.probing => self.output.push('\n'),
             // TeX includes the first page only, and what follows is on the next one.
-            "showpage" | "copypage" if self.page.unit != 1. => {
+            "showpage" | "copypage" if self.page.figure => {
                 self.page.done = true;
                 return Err("end of the page".into());
             }
@@ -3161,7 +3246,7 @@ impl Interpreter {
                 }
                 // shortcut: a figure's tiles are left out, which shows more than one
                 // solid colour over everything; run PaintProc when real figures need it.
-                if self.page.unit != 1. {
+                if self.page.figure {
                     self.graphics.color.clear();
                     self.graphics.pattern = Some(pattern);
                 }
@@ -3231,6 +3316,69 @@ mod tests {
         assert!(i.output.is_empty());
         // The page after it is as if the special had not been there.
         assert!(i.stack.is_empty() && i.saved.is_empty() && i.dicts.len() == 3);
+    }
+    fn drawn(i: &mut Interpreter, special: &str) -> String {
+        i.special(special, 0., 0., |_| None).unwrap().unwrap()
+    }
+    #[test]
+    fn a_drawing_sees_headers_and_globals_but_no_other_drawing() {
+        let mut i = Interpreter::new();
+        i.special("header=a.pro", 0., 0., |_| Some(b"/one 1 def /table 9 dict def table begin /two 2 def".to_vec())).unwrap();
+        drawn(&mut i, "PST: /three 3 def");
+        for page in 0..2 {
+            drawn(&mut i, "pst: /own 4 def /three 5 def globaldict /shared 6 put 7 dict begin");
+            let content = drawn(&mut i, "pst: one two moveto three /own where {pop 1}{0} ifelse lineto \
+                /shared where {pop 1}{0} ifelse currentdict /two known {7}{0} ifelse lineto stroke");
+            assert!(content.contains("1.000000 2.000000 m\n3.000000 0.000000 l\n0.000000 7.000000 l\n"), "page {page}: {content}");
+            // Without its `end`, which the next page makes good.
+            drawn(&mut i, "PST: 7 dict begin");
+            i.begin_page();
+        }
+    }
+    #[test]
+    fn node_connections_turn_as_postscript_does_and_text_as_tex_does() {
+        let mut i = Interpreter::new();
+        let content = drawn(&mut i, "PST: gsave 90 rotate 0 0 moveto 10 0 lineto stroke grestore");
+        assert!(content.contains("0.000000 10.000000 l"), "{content}");
+        drawn(&mut i, "PST: /NET {neg exch neg exch translate} def /Rot {0 0 translate 0 0 3 -1 roll neg rotate NET} bind def");
+        drawn(&mut i, "PST: 90 Rot /RotBegin {} def");
+        let [a, b, ..] = i.text_matrix();
+        assert!(a.abs() < 1e-9 && (b - 1.).abs() < 1e-9);
+    }
+    #[test]
+    fn only_put_and_rot_move_the_text() {
+        let mut i = Interpreter::new();
+        let page = i.text_matrix();
+        // What xdvipdfmx does not follow, and what fails half way.
+        drawn(&mut i, "PST: [1 0 .5 1 9 9] concat");
+        assert_eq!(i.text_matrix(), page);
+        i.special("PST: gsave 5 5 translate 0 0 moveto 1 1 lineto stroke /PutBegin undefinedname", 0., 0., |_| None).unwrap_err();
+        assert_eq!(i.text_matrix(), page);
+        assert!(i.take_partial().contains("6.000000 6.000000 l"));
+        drawn(&mut i, "PST: 5 7 translate /PutBegin {} def");
+        assert_eq!(i.text_matrix(), [1., 0., 0., 1., 5., 7.]);
+    }
+    #[test]
+    fn a_drawing_on_the_page_rounds_to_fine_device_pixels() {
+        let content = drawn(&mut Interpreter::new(), "pst: 1.26 0 dtransform exch round exch idtransform moveto 9 9 lineto stroke");
+        assert!(content.contains("1.300000 0.000000 m"), "{content}");
+    }
+    #[test]
+    fn a_corner_is_not_rounded_towards_its_own_end() {
+        // The corners of pspolygonbox: PSTricks goes on without the arc then.
+        for x in ["100", "100.00000000001"] {
+            let mut i = Interpreter::new();
+            let content = drawn(&mut i, &format!("pst: newpath 100 100 moveto {{{x} 100 150 150 5 arcto}} stopped {{9 9 lineto}} if stroke"));
+            assert!(content.contains("100.000000 100.000000 m\n9.000000 9.000000 l\nS"), "{content}");
+        }
+    }
+    #[test]
+    fn random_numbers_are_those_of_ghostscript() {
+        let mut i = Interpreter::new();
+        i.budget = 1000;
+        i.execute_bytes(b"rand rand 5 srand rand 0 srand rand -3 srand rrand -2147483648 srand rrand").unwrap();
+        let numbers = i.stack.iter().map(|v| v.number().unwrap()).collect::<Vec<_>>();
+        assert_eq!(numbers, [16807., 282475249., 84035., 16807., 4., 3.]);
     }
     /// How a program ends that has all the steps and time of a special.
     fn error(program: &str) -> String {
