@@ -993,6 +993,9 @@ fn prepare_from_controls_uncached(
     }
     if !assembled.is_empty() {
         assembled.push_str("\\endinput\n");
+        if let Some(encoding) = control.document.as_ref().and_then(|document| bibliography_control::encoding(document, None)) {
+            assembled = bibliography_control::encoded(&assembled, &encoding);
+        }
         result.files.insert(output, assembled);
     }
     result
@@ -1295,53 +1298,99 @@ const NAME_FIELDS: [&str; 19] = [
     "sortname",
 ];
 const VERBATIM_FIELDS: [&str; 7] = ["url", "doi", "eprint", "file", "verba", "verbb", "verbc"];
+/// The TeX accent commands and their combining marks.
+const ACCENTS: [(&str, char); 20] = [
+    ("`", '\u{300}'),
+    ("'", '\u{301}'),
+    ("^", '\u{302}'),
+    ("~", '\u{303}'),
+    ("=", '\u{304}'),
+    ("u", '\u{306}'),
+    (".", '\u{307}'),
+    ("\"", '\u{308}'),
+    ("h", '\u{309}'),
+    ("r", '\u{30a}'),
+    ("H", '\u{30b}'),
+    ("v", '\u{30c}'),
+    ("G", '\u{30f}'),
+    ("d", '\u{323}'),
+    ("textcommabelow", '\u{326}'),
+    ("c", '\u{327}'),
+    ("k", '\u{328}'),
+    ("b", '\u{331}'),
+    ("t", '\u{311}'),
+    ("textrighthorn", '\u{31b}'),
+];
 /// The combining mark of a TeX accent command.
 fn accent_mark(command: &str) -> Option<char> {
-    Some(match command {
-        "`" => '\u{300}',
-        "'" => '\u{301}',
-        "^" => '\u{302}',
-        "~" => '\u{303}',
-        "=" => '\u{304}',
-        "u" => '\u{306}',
-        "." => '\u{307}',
-        "\"" => '\u{308}',
-        "r" => '\u{30a}',
-        "H" => '\u{30b}',
-        "v" => '\u{30c}',
-        "d" => '\u{323}',
-        "c" => '\u{327}',
-        "k" => '\u{328}',
-        "b" => '\u{331}',
-        _ => return None,
-    })
+    ACCENTS.iter().find(|(name, _)| *name == command).map(|(_, mark)| *mark)
+}
+/// The letters TeX has commands for. The first command is the one Biber writes.
+const TEX_LETTERS: [(&str, &str); 30] = [
+    ("aa", "å"), ("AA", "Å"), ("ae", "æ"), ("AE", "Æ"), ("oe", "œ"), ("OE", "Œ"), ("o", "ø"), ("O", "Ø"), ("l", "ł"),
+    ("L", "Ł"), ("ss", "ß"), ("i", "ı"), ("j", "ȷ"), ("dh", "ð"), ("DH", "Ð"), ("dj", "đ"), ("DJ", "Đ"), ("ng", "ŋ"),
+    ("NG", "Ŋ"), ("th", "þ"), ("TH", "Þ"), ("ij", "ĳ"), ("IJ", "Ĳ"), ("ohorn", "ơ"), ("OHORN", "Ơ"), ("uhorn", "ư"),
+    ("UHORN", "Ư"), ("textflorin", "ƒ"), ("textthorn", "þ"), ("Thorn", "Þ"),
+];
+/// The other characters that Biber reads from a command.
+const TEX_SYMBOLS: [(&str, &str); 53] = [
+    ("textendash", "–"), ("textemdash", "—"), ("textquoteleft", "‘"), ("textquoteright", "’"),
+    ("quotesinglbase", "‚"), ("textquotedblleft", "“"), ("textquotedblright", "”"), ("quotedblbase", "„"),
+    ("guilsinglleft", "‹"), ("guilsinglright", "›"), ("guillemotleft", "«"), ("guillemotright", "»"),
+    ("textexclamdown", "¡"), ("textquestiondown", "¿"), ("dag", "†"), ("ddag", "‡"), ("textbullet", "•"),
+    ("textperthousand", "‰"), ("textpertenthousand", "‱"), ("textreferencemark", "※"), ("textinterrobang", "‽"),
+    ("textoverline", "‾"), ("langle", "⟨"), ("rangle", "⟩"), ("S", "§"), ("textsection", "§"), ("P", "¶"),
+    ("textparagraph", "¶"), ("pounds", "£"), ("textsterling", "£"), ("copyright", "©"), ("textcopyright", "©"),
+    ("textregistered", "®"), ("textcent", "¢"), ("textcurrency", "¤"), ("textyen", "¥"), ("textbrokenbar", "¦"),
+    ("textasciidieresis", "¨"), ("textasciimacron", "¯"), ("textasciiacute", "´"), ("textasciicedilla", "¸"),
+    ("textordfeminine", "ª"), ("textordmasculine", "º"), ("textdegree", "°"), ("textminus", "−"),
+    ("textonesuperior", "¹"), ("texttwosuperior", "²"), ("textthreesuperior", "³"), ("textperiodcentered", "·"),
+    ("textcentereddot", "·"), ("textonequarter", "¼"), ("textonehalf", "½"), ("textthreequarters", "¾"),
+];
+fn named(table: &[(&str, &'static str)], command: &str) -> Option<&'static str> {
+    table.iter().find(|(name, _)| *name == command).map(|(_, text)| *text)
 }
 /// The letter a TeX command stands for.
 fn tex_letter(command: &str) -> Option<&'static str> {
-    Some(match command {
-        "aa" => "å",
-        "AA" => "Å",
-        "ae" => "æ",
-        "AE" => "Æ",
-        "oe" => "œ",
-        "OE" => "Œ",
-        "o" => "ø",
-        "O" => "Ø",
-        "l" => "ł",
-        "L" => "Ł",
-        "ss" => "ß",
-        "i" => "ı",
-        "j" => "ȷ",
-        "dh" => "ð",
-        "DH" => "Ð",
-        "dj" => "đ",
-        "DJ" => "Đ",
-        "ng" => "ŋ",
-        "NG" => "Ŋ",
-        "th" => "þ",
-        "TH" => "Þ",
-        _ => return None,
-    })
+    named(&TEX_LETTERS, command)
+}
+/// Decomposed text with its accents and special characters as TeX commands. Of
+/// the characters without a command here, Biber knows only phonetic letters.
+fn tex_commands(text: &str) -> String {
+    let accent = |c: char| ACCENTS.iter().find(|(_, mark)| *mark == c).map(|(name, _)| *name);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut buffer = [0; 4];
+        let c = &*c.encode_utf8(&mut buffer);
+        let name = |table: &[(&'static str, &str)]| table.iter().find(|(_, text)| *text == c).map(|(name, _)| *name);
+        let mut letter = match c {
+            "\u{2010}" | "\u{2011}" => "-".into(),
+            "\u{2012}" | "–" => "--".into(),
+            "—" => "---".into(),
+            "…" => "{$\\dots$}".into(),
+            // Biber leaves these two to the encoding.
+            "£" | "¶" => c.into(),
+            "i" if chars.peek().is_some_and(|next| accent(*next).is_some()) => "\\i".into(),
+            _ => match (name(&TEX_LETTERS), name(&TEX_SYMBOLS)) {
+                (Some(name), _) => format!("\\{name}{{}}"),
+                (None, Some(name)) if name.starts_with("text") || name.starts_with("guil") => format!("\\{name}{{}}"),
+                (None, Some(name)) => format!("{{$\\{name}$}}"),
+                _ => c.into(),
+            },
+        };
+        if !c.chars().all(char::is_alphabetic) {
+            out.push_str(&std::mem::take(&mut letter));
+        }
+        // shortcut: more marks than any letter has stay as they are.
+        for _ in 0..8 {
+            let Some(name) = chars.peek().and_then(|next| accent(*next)) else { break };
+            chars.next();
+            letter = format!("\\{name}{{{letter}}}");
+        }
+        out.push_str(&letter);
+    }
+    out
 }
 /// Where the command after the backslash at `start` ends: a word or one character.
 fn command_end(s: &str, start: usize) -> usize {
@@ -1416,9 +1465,29 @@ fn decode_accents(s: &str) -> String {
                 continue;
             }
             let end = command_end(s, i);
-            if let Some(letter) = tex_letter(&s[i + 1..end]) {
+            let command = &s[i + 1..end];
+            let dashes = s[end..].len() - s[end..].trim_start_matches('-').len();
+            // The space of \TeX\ is a plain one behind \TeX{}.
+            let control_space = command.starts_with(|c: char| c.is_ascii_alphabetic()) && s[end..].starts_with('\\') && whitespace(s, end + 1) > end + 1;
+            if let Some(letter) = tex_letter(command) {
                 out.push_str(letter);
-                i = if s[end..].starts_with("{}") { end + 2 } else { whitespace(s, end) };
+                i = if control_space {
+                    end + 1
+                } else if s[end..].starts_with("{}") {
+                    end + 2
+                } else {
+                    whitespace(s, end)
+                };
+            } else if control_space {
+                out.push_str(named(&TEX_SYMBOLS, command).unwrap_or(&s[i..end]));
+                out.push_str("{}");
+                i = end + 1;
+            } else if let Some(symbol) = named(&TEX_SYMBOLS, command) {
+                out.push_str(symbol);
+                i = whitespace(s, end);
+            } else if command == "-" && (1..3).contains(&dashes) && s[end + dashes..].starts_with(|c: char| c.is_alphanumeric() || c.is_whitespace()) {
+                out.push(if dashes > 1 { '—' } else { '–' });
+                i = whitespace(s, end + dashes);
             } else {
                 out.push_str(&s[i..end]);
                 i = end;
@@ -1695,6 +1764,8 @@ fn bibliography(
         .as_deref()
         .map(bibtex_style::macros)
         .unwrap_or_default();
+    let empty = bibliography_control::Xml::default();
+    let document = control.map_or(&empty, |(document, _)| document);
     let mut all = BTreeMap::new();
     let mut database_order = Vec::new();
     let mut database = String::new();
@@ -1713,7 +1784,7 @@ fn bibliography(
                 None
             };
             if let Some(source) = beside.or_else(|| load(&path)) {
-                database.push_str(&source);
+                database.push_str(&bibliography_control::database(document, &path, source));
                 database.push('\n');
             } else {
                 result
@@ -1723,8 +1794,8 @@ fn bibliography(
         }
     }
     if biblatex {
-        // Biber writes UTF-8; a file it can read with other bytes declares a
-        // Latin encoding in bibencoding. Normalize NFD input to NFC for biblatex only.
+        // Biber cannot read other bytes than the encoding has; show them as
+        // Latin letters. Normalize NFD input to NFC for biblatex only.
         database = database.chars().map(|c| raw_byte(c).map_or(c, char::from)).collect();
         if let Some(composed) = bibliography_control::compose(&database) {
             database = composed;
@@ -1747,16 +1818,12 @@ fn bibliography(
             slot.insert(entry);
         }
     }
-    let empty = bibliography_control::Xml::default();
-    let document = control.map_or(&empty, |(document, _)| document);
     let model = bibliography_control::data_model(document);
     if let Some((document, list)) = control {
-        if bibliography_control::writes_utf8(document) {
-            for entry in all.values_mut() {
-                for (name, value) in &mut entry.fields {
-                    if value.contains('\\') && !model.verbatim_fields.contains(name) {
-                        *value = decode_accents(value);
-                    }
+        for entry in all.values_mut() {
+            for (name, value) in &mut entry.fields {
+                if value.contains('\\') && !model.verbatim_fields.contains(name) {
+                    *value = decode_accents(value);
                 }
             }
         }
@@ -5331,8 +5398,61 @@ mod tests {
         // Accents that stay commands end no word either.
         let latin = r#"<bcf:options component="biber" type="global"><bcf:option type="singlevalued"><bcf:key>output_encoding</bcf:key><bcf:value>latin1</bcf:value></bcf:option></bcf:options>"#;
         let (bbl, _) = biber(&[], latin, r"@article{a, author={Mu\~noz, \v Zo\'e and \O ksendal, B.}, title={A}, year=2001}");
-        for part in [r"family={Mu\~noz}", r"familyi={M\bibinitperiod}", r"given={\v Zo\'e}", r"giveni={{\v Z}\bibinitperiod}", r"family={\O ksendal}"] {
+        for part in [r"family={Mu\~{n}oz}", r"familyi={M\bibinitperiod}", r"given={\v{Z}o\'{e}}", r"giveni={\v{Z}\bibinitperiod}", r"family={\O{}ksendal}"] {
             assert!(bbl.contains(part), "{part} not in {bbl}");
+        }
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn the_list_is_written_in_the_encoding_of_the_document() {
+        let bibliography = |output: &str, input: &str, source: &str, bib: &[u8]| {
+            let option = |key: &str, value: &str| format!(r#"<bcf:option type="singlevalued"><bcf:key>{key}</bcf:key><bcf:value>{value}</bcf:value></bcf:option>"#);
+            let bcf = format!(
+                r#"<bcf:controlfile><bcf:options component="biber" type="global">{}{}</bcf:options><bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex"{source}>refs.bib</bcf:datasource></bcf:bibdata><bcf:section number="0"><bcf:citekey>*</bcf:citekey></bcf:section></bcf:controlfile>"#,
+                option("output_encoding", output), option("input_encoding", input)
+            );
+            let p = prepare_from_controls("main.tex", |path| match path {
+                "main.bcf" => Some(bcf.clone()),
+                "refs.bib" => Some(bib_text(bib)),
+                _ => None,
+            });
+            assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+            file_bytes(&p.files["main.bbl"])
+        };
+        let has = |bbl: &[u8], title: &[u8]| {
+            let field = [b"\\field{title}{", title, b"}\n"].concat();
+            assert!(bbl.windows(field.len()).any(|text| text == field), "{:?} in {}", String::from_utf8_lossy(title), String::from_utf8_lossy(bbl));
+        };
+        // One letter that the encoding lacks makes commands of all in its entry.
+        let bib = "@book{a, title={Caf\\'e \u{a7}5}} @book{b, title={\u{160}\u{ed}n \u{2013} \u{201c}x\u{201d}\u{2020} \u{e6}\u{df} \u{1ed9} \u{d55c}}}";
+        for (name, cafe) in [("latin1", b"Caf\xe9 \xa75".as_slice()), ("latin9", b"Caf\xe9 \xa75"), ("applemac", b"Caf\x8e \xa45"), ("cp850", b"Caf\x82 \xf55"), ("utf8", "Café §5".as_bytes())] {
+            let bbl = bibliography(name, "utf8", "", bib.as_bytes());
+            has(&bbl, cafe);
+            has(&bbl, if name == "utf8" { "Šín – “x”† æß ộ 한".as_bytes() } else { br#"\v{S}\'{\i}n -- \textquotedblleft{}x\textquotedblright{}{$\dag$} \ae{}\ss{} \^{\d{o}} \x{d55c}"# });
+        }
+        has(&bibliography("ascii", "utf8", "", bib.as_bytes()), br"Caf\'{e} {$\S$}5");
+        // The database is read in its own encoding.
+        has(&bibliography("utf8", "cp1251", "", b"@book{a, title={\xcc\xe8\xf0}}"), "Мир".as_bytes());
+        has(&bibliography("cp1251", "cp1251", "", b"@book{a, title={\xcc\xe8\xf0}}"), b"\xcc\xe8\xf0");
+        has(&bibliography("ansinew", "utf8", r#" encoding="latin2""#, b"@book{a, title={\xb9\xe1}}"), b"\x9a\xe1");
+        has(&bibliography("gbk", "gbk", "", b"@book{a, title={\xce\xc4}}"), b"\xce\xc4");
+        // A name that no encoding has leaves plain TeX.
+        has(&bibliography("nothing", "utf8", "", bib.as_bytes()), br"Caf\'{e} {$\S$}5");
+    }
+
+    #[test]
+    fn commands_for_signs_and_dashes_become_characters() {
+        for (text, read) in [
+            (r"\pounds 5 \S~4, \textendash{} \copyright", "£5 §~4, –{} ©"),
+            (r"Dor\-ma\--Stür a\---b \--, \----x", r"Dor\-ma–Stür a—b \--, \----x"),
+            (r"\TeX\ is \o\ x \S\ 5", r"\TeX{} is ø x §{} 5"),
+            (r"\dagger \dots \textbar \&", r"\dagger \dots \textbar \&"),
+            (r"\c s \textcommabelow{s} \h{a} \G{a}", "ş ș ả ȁ"),
+        ] {
+            if cfg!(pitex_native_icu) || !text.contains("comma") {
+                assert_eq!(decode_accents(text), read, "{text}");
+            }
         }
     }
 
@@ -5402,10 +5522,10 @@ mod tests {
         assert_eq!(entry_keys(&bbl), ["v", "u", "z", "w", "x", "y"]);
         // Labels take the letter, not the command that writes it.
         assert!(bbl.contains(r"\field{labelalpha}{Álv07}"), "{bbl}");
-        // Biber leaves TeX accents alone when it does not write UTF-8.
+        // A document in another encoding gets the letter in that encoding.
         let latin = r#"<bcf:options component="biber" type="global"><bcf:option type="singlevalued"><bcf:key>output_encoding</bcf:key><bcf:value>latin1</bcf:value></bcf:option></bcf:options>"#;
         let (bbl, _) = biber(&[], latin, bib);
-        assert!(entry_text(&bbl, "v").contains(r"family={{\'A}lvarez},"), "{bbl}");
+        assert!(file_bytes(entry_text(&bbl, "v")).windows(16).any(|text| text == b"family={\xc1lvarez}"), "{bbl}");
     }
 
     #[test]

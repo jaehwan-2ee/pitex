@@ -669,11 +669,69 @@ pub(super) fn inherited_fields(
 pub(super) fn compose(text: &str) -> Option<String> {
     bibliography_icu::normalize(text, true).ok()
 }
-/// Biber writes the .bbl in the document's encoding; only UTF-8 holds every
-/// letter its accents decode to.
-pub(super) fn writes_utf8(root: &Xml) -> bool {
-    option(root, "biber", "output_encoding", None)
-        .map_or(true, |encoding| ["utf8", "utf-8"].contains(&encoding.to_lowercase().as_str()))
+/// The encoding of a database when `file` names it, or else of the .bbl, which
+/// Biber writes as the document is written. None for UTF-8.
+pub(super) fn encoding(root: &Xml, file: Option<&str>) -> Option<String> {
+    if cfg!(not(pitex_native_icu)) {
+        return None;
+    }
+    let own = file.and_then(|file| {
+        let mut sources = root.children("bibdata").flat_map(|node| node.children("datasource"));
+        sources.find(|source| source.text.trim() == file).map(|source| source.attr("encoding")).filter(|name| !name.is_empty())
+    });
+    let name = match own {
+        Some(name) => name.to_string(),
+        None => option(root, "biber", if file.is_some() { "input_encoding" } else { "output_encoding" }, None)?,
+    };
+    // The names of inputenc that ICU does not know.
+    let name = match name.to_lowercase().as_str() {
+        "utf8" | "utf-8" | "utf8x" | "lutf8" => return None,
+        // Biber reads such a database as UTF-8.
+        "ascii" | "x-ascii" if file.is_some() => return None,
+        "ascii" | "x-ascii" => "us-ascii",
+        "ansinew" => "cp1252",
+        "applemac" | "x-mac-roman" | "macroman" | "next" | "x-nextstep" => "macintosh",
+        "macce" | "applemacce" | "x-mac-centeuro" => "x-mac-centraleurroman",
+        "maccyr" => "x-mac-cyrillic",
+        "cp437de" => "cp437",
+        "iso88595" => "iso-8859-5",
+        _ => return Some(name),
+    };
+    Some(name.into())
+}
+/// A database as the control file says it is written.
+pub(super) fn database(root: &Xml, file: &str, text: String) -> String {
+    encoding(root, Some(file)).and_then(|encoding| bibliography_icu::decode(&super::file_bytes(&text), &encoding)).unwrap_or(text)
+}
+/// The .bbl in the encoding of the document. Biber writes every accent and
+/// special character of an entry as a command when the encoding lacks one.
+pub(super) fn encoded(bbl: &str, encoding: &str) -> String {
+    let bytes = |text: &str| bibliography_icu::encode(text, encoding).map(|bytes| super::bib_text(&bytes));
+    let mut known = BTreeMap::new();
+    let mut out = String::with_capacity(bbl.len());
+    for part in bbl.split_inclusive("\\endentry\n") {
+        // The first part also has what stands in front of the entry.
+        let (before, entry) = part.split_at(part.find("\\entry{").unwrap_or(0));
+        for text in [before, entry] {
+            if text.is_ascii() {
+                out.push_str(text);
+                continue;
+            }
+            if let Some(text) = bytes(text) {
+                out.push_str(&text);
+                continue;
+            }
+            let text = super::tex_commands(&bibliography_icu::normalize(text, false).unwrap_or_else(|_| text.into()));
+            for c in compose(&text).unwrap_or(text).chars() {
+                if c.is_ascii() {
+                    out.push(c);
+                } else {
+                    out.push_str(known.entry(c).or_insert_with(|| bytes(&c.to_string()).unwrap_or_else(|| format!("\\x{{{:04x}}}", c as u32))));
+                }
+            }
+        }
+    }
+    out
 }
 // Read actual emitted option scopes; per-entry data options take precedence.
 fn option_node<'a>(root: &'a Xml, component: &str, name: &str, entry: Option<&Entry>) -> Option<&'a Xml> {
