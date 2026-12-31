@@ -1827,7 +1827,7 @@ pub unsafe fn probe_postscript_state(c: *mut conv_ctx) {
     (*c).ps_has_color = false;
     (*c).ps_color = [0; 128];
     let Ok(Some(probe)) = (*(*c).postscript).special(
-        "pst: newpath 0 0 moveto 1 0 lineto 0 1 lineto fill",
+        "pst: initclip newpath 0 0 moveto 1 0 lineto 0 1 lineto fill",
         0.,
         0.,
         |_| None,
