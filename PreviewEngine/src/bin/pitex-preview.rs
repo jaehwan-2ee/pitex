@@ -18,6 +18,9 @@ mod preview_diagnostics;
 mod publish_dedup;
 #[path = "../shared/mktexpk.rs"]
 mod mktexpk;
+#[cfg(test)]
+#[path = "../shared/open_inputs.rs"]
+mod open_inputs;
 
 #[path = "../shared/pdf_definitions.rs"]
 mod pdf_definitions;

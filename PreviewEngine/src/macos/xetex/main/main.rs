@@ -702,6 +702,7 @@ pub unsafe extern "C" fn ttstub_input_open(
         }
         (*input).id = -(1 as ::core::ffi::c_int) as txp_file_id;
         (*input).file = f;
+        crate::open_inputs::opened(fileno(f));
         return txp_as_input(input as *mut txp_input) as rust_input_handle_t;
     }
     if !texpresso.is_null() {
@@ -836,6 +837,7 @@ pub unsafe extern "C" fn ttstub_input_open(
         }
         (*input_1).id = -(1 as ::core::ffi::c_int) as txp_file_id;
         (*input_1).file = f_0;
+        crate::open_inputs::opened(fileno(f_0));
         return txp_as_input(input_1 as *mut txp_input) as rust_input_handle_t;
     } else {
         return file_as_input(f_0) as rust_input_handle_t;
@@ -871,6 +873,7 @@ pub unsafe extern "C" fn ttstub_input_close(
     if !texpresso.is_null() {
         let mut input: *mut txp_input = input_as_txp(handle);
         if (*input).id == -(1 as txp_file_id) {
+            crate::open_inputs::closed(fileno((*input).c2rust_unnamed.file));
             let mut result: ::core::ffi::c_int = fclose((*input).c2rust_unnamed.file);
             free(input as *mut ::core::ffi::c_void);
             return result;
