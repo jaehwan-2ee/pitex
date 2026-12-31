@@ -2434,6 +2434,11 @@ impl Interpreter {
                 }
                 self.pushreal(if op == "arcsin" { x.asin() } else { x.acos() }.to_degrees())?
             }
+            "max" | "min" => {
+                let (b, a) = (self.pop()?, self.pop()?);
+                let more = a.number()? > b.number()?;
+                self.stack.push(if more == (op == "max") { a } else { b })
+            }
             "add" | "sub" | "mul" | "div" | "idiv" | "mod" | "exp" | "atan" => {
                 let real = self.stack[self.stack.len().saturating_sub(2)..].iter().any(Value::is_real);
                 let a = self.pair()?.map(|n| if real { single(n) } else { n });
@@ -4178,6 +4183,7 @@ mod tests {
         assert!(run(&format!("{{1 exch sub}} settransfer initgraphics {draw}")).0.contains("/PSTstate0 gs"));
         // What changes nothing leaves nothing behind.
         for program in ["{} settransfer", "{1 mul} settransfer", "{} {} {} {} setcolortransfer", "{1 exch sub} settransfer {} settransfer",
+            "{0 max 1 min} bind settransfer",
             "gsave {1 exch sub} settransfer grestore", "/Multiply .setblendmode /Normal .setblendmode"] {
             assert_eq!(run(&format!("{program} {draw}")).0, run(draw).0, "{program}");
         }
