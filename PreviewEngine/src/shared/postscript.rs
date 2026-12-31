@@ -205,6 +205,9 @@ const SYSTEM_NAMES: &str = "\
     execuserobject currentcolor currentcolorspace currentglobal execform filter findresource globaldict makepattern \
     setcolor setcolorspace setglobal setpagedevice setpattern";
 
+fn white(b: u8) -> bool {
+    b == 0 || b.is_ascii_whitespace()
+}
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -219,7 +222,7 @@ impl<'a> Reader<'a> {
                         self.pos += 1;
                     }
                 }
-                b if b.is_ascii_whitespace() => self.pos += 1,
+                b if white(b) => self.pos += 1,
                 _ => break,
             }
         }
@@ -387,7 +390,7 @@ impl<'a> Reader<'a> {
                     while self.pos < self.bytes.len() && self.bytes[self.pos] != b'>' {
                         let c = self.bytes[self.pos];
                         self.pos += 1;
-                        if !c.is_ascii_whitespace() {
+                        if !white(c) {
                             hex.push((c as char).to_digit(16).ok_or("syntaxerror: hexadecimal")? as u8)
                         }
                     }
@@ -409,7 +412,7 @@ impl<'a> Reader<'a> {
                     let start = if literal { self.pos } else { self.pos - 1 };
                     self.pos += immediate as usize;
                     while self.pos < self.bytes.len()
-                        && !self.bytes[self.pos].is_ascii_whitespace()
+                        && !white(self.bytes[self.pos])
                         && !b"()<>[]{}/%".contains(&self.bytes[self.pos])
                         && !(128..160).contains(&self.bytes[self.pos])
                     {
@@ -422,7 +425,7 @@ impl<'a> Reader<'a> {
                             if self.bytes.get(self.pos) == Some(&b'\n') {
                                 self.pos += 1;
                             }
-                        } else if self.bytes[self.pos].is_ascii_whitespace() {
+                        } else if white(self.bytes[self.pos]) {
                             self.pos += 1;
                         }
                     }
@@ -3945,6 +3948,11 @@ mod tests {
         for cut in [&b"\x84\0\0"[..], b"\x8e\x05ab", b"\x95\x20\xff\xff\0", b"\x92", b"\x92\xff", b"\x80\0\0\0\x9f"] {
             assert!(drawn(cut).is_err(), "{cut:?}");
         }
+    }
+    #[test]
+    fn a_zero_byte_is_white_space() {
+        let spaced = figure("/s 4 string def s 0 (12) putinterval 0 0 s cvi\09 rectfill\0");
+        assert_eq!(spaced, figure("0 0 12 9 rectfill"));
     }
     #[test]
     fn a_figure_is_its_first_page() {
