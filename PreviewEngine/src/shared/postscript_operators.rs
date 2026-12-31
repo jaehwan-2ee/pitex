@@ -616,7 +616,7 @@ impl Interpreter {
         }
         if let Some((_, size)) = PAPERS.iter().find(|(name, _)| *name == op) {
             let size = Value::Array(size.map(Value::Number).to_vec().into());
-            let request = BTreeMap::from([("PageSize".into(), size)]);
+            let request = Entries::from_iter([("PageSize".into(), size)]);
             self.stack.push(Value::Dict(Rc::new(RefCell::new(request))));
             // By name: programs replace setpagedevice to keep their page.
             return self.execute(Value::Word("setpagedevice".into()));
@@ -633,7 +633,7 @@ impl Interpreter {
             }
             "currenthalftone" => {
                 let spot = procedure(b"dup mul exch dup mul add 1 exch sub")?;
-                self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([
+                self.stack.push(Value::Dict(Rc::new(RefCell::new(Entries::from_iter([
                     ("HalftoneType".into(), Value::Number(1.)),
                     ("Frequency".into(), Value::Number(60.)),
                     ("Angle".into(), Value::Number(45.)),
@@ -670,7 +670,7 @@ impl Interpreter {
                     _ => return Err("rangecheck: blend mode".into()),
                 };
             }
-            "currentcolorrendering" => self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([(
+            "currentcolorrendering" => self.stack.push(Value::Dict(Rc::new(RefCell::new(Entries::from_iter([(
                 "ColorRenderingType".into(),
                 Value::Number(1.),
             )]))))),
@@ -682,7 +682,7 @@ impl Interpreter {
             "currentsmoothness" => self.pushnum(0.02)?,
             "currentobjectformat" => self.pushnum(0.)?,
             "currentsystemparams" | "currentuserparams" => {
-                let mut entries = BTreeMap::from([
+                let mut entries = Entries::from_iter([
                     ("AccurateScreens".to_string(), Value::Bool(false)),
                     ("IdiomRecognition".into(), Value::Bool(false)),
                     ("ByteOrder".into(), Value::Bool(true)),
@@ -1200,7 +1200,8 @@ impl Interpreter {
                         _ => None,
                     }
                 };
-                let keys = entries.map_or(vec![], |e| e.borrow().keys().cloned().collect::<Vec<_>>());
+                let mut keys = entries.map_or(vec![], |e| e.borrow().keys().cloned().collect::<Vec<_>>());
+                keys.sort_unstable();
                 for key in &keys {
                     self.check_time()?;
                     if !matches_template(&template, key.as_bytes()) { continue; }

@@ -160,7 +160,7 @@ impl Bits<'_> {
     }
 }
 /// The rows of the image and the number of bytes that they took. Damaged data end the image.
-pub(super) fn decode(data: &[u8], parameters: &BTreeMap<String, Value>) -> Result<(Vec<u8>, usize), String> {
+pub(super) fn decode(data: &[u8], parameters: &Entries) -> Result<(Vec<u8>, usize), String> {
     let number = |key: &str, default: f64| parameters.get(key).map_or(Ok(default), Value::number);
     let flag = |key: &str, default: bool| parameters.get(key).map_or(Ok(default), Value::boolean);
     let k = number("K", 0.)? as i32;
@@ -229,7 +229,7 @@ mod tests {
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len() / 2).map(|i| u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap()).collect()
     }
-    fn parameters(entries: &[(&str, Value)]) -> BTreeMap<String, Value> {
+    fn parameters(entries: &[(&str, Value)]) -> Entries {
         entries.iter().map(|(key, value)| (key.to_string(), value.clone())).collect()
     }
     #[test]

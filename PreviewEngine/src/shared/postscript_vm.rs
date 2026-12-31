@@ -1,6 +1,6 @@
 // Pitex-authored PostScript VM, following Adobe PLRM §§3.3, 3.7.
 // Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
-use super::{Dict, Graphics, Value};
+use super::{Dict, Entries, Graphics, Value};
 use std::{
     cell::{Ref, RefCell, RefMut},
     collections::{BTreeMap, BTreeSet},
@@ -202,7 +202,7 @@ struct Contents {
 }
 enum Values {
     Array(Rc<RefCell<Vec<Value>>>, Vec<Value>),
-    Dict(Dict, BTreeMap<String, Value>),
+    Dict(Dict, Entries),
 }
 struct Save {
     id: u64,

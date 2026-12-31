@@ -18,7 +18,22 @@ mod shading;
 mod vm;
 use vm::{Access,Sequence};
 
-type Dict = Rc<RefCell<BTreeMap<String, Value>>>;
+/// Programs look for most names in half a dozen dictionaries, one after the other.
+type Entries = std::collections::HashMap<String, Value, std::hash::BuildHasherDefault<NameHasher>>;
+type Dict = Rc<RefCell<Entries>>;
+#[derive(Default)]
+struct NameHasher(u64);
+impl std::hash::Hasher for NameHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let word = part.iter().fold(0, |word, byte| word << 8 | *byte as u64);
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
 type Array = Sequence<Value>;
 type File = vm::File;
 /// The text of a name; programs copy names all the time.
@@ -686,7 +701,7 @@ struct PendingFilter {
     target: std::rc::Weak<RefCell<(Vec<u8>, usize)>>,
     source: Value,
     name: String,
-    parameters: BTreeMap<String, Value>,
+    parameters: Entries,
 }
 
 /// Set an entry; most of the time it is there already.
@@ -900,9 +915,9 @@ pub struct Interpreter {
 }
 impl Interpreter {
     pub fn new() -> Self {
-        let system = Rc::new(RefCell::new(BTreeMap::new()));
-        let user = Rc::new(RefCell::new(BTreeMap::new()));
-        let global = Rc::new(RefCell::new(BTreeMap::new()));
+        let system = Rc::new(RefCell::new(Entries::default()));
+        let user = Rc::new(RefCell::new(Entries::default()));
+        let global = Rc::new(RefCell::new(Entries::default()));
         let dicts = vec![system.clone(), global.clone(), user.clone()];
         let mut s = Self {
             stack: vec![],
@@ -1012,7 +1027,7 @@ impl Interpreter {
         s.errors.borrow_mut().extend(
             operators::ERRORS.split_whitespace().map(|e| (e.into(), Value::Proc(vec![Value::Op("stop")].into()))),
         );
-        let font_dir = Rc::new(RefCell::new(BTreeMap::new()));
+        let font_dir = Rc::new(RefCell::new(Entries::default()));
         s.system.borrow_mut().insert("FontDirectory".into(), Value::Dict(font_dir.clone()));
         s.system.borrow_mut().insert("GlobalFontDirectory".into(), Value::Dict(font_dir.clone()));
         s.system.borrow_mut().insert("SharedFontDirectory".into(), Value::Dict(font_dir));
@@ -1020,13 +1035,13 @@ impl Interpreter {
         let iso_enc = Value::Array(iso_latin1_encoding());
         s.system.borrow_mut().insert("StandardEncoding".into(), std_enc.clone());
         s.system.borrow_mut().insert("ISOLatin1Encoding".into(), iso_enc.clone());
-        let sd = Rc::new(RefCell::new(BTreeMap::new()));
+        let sd = Rc::new(RefCell::new(Entries::default()));
         sd.borrow_mut()
             .insert("normalscale".into(), Value::Proc(vec![].into()));
         s.user.borrow_mut().insert("SDict".into(), Value::Dict(sd));
         s.user.borrow_mut().insert(
             "TeXDict".into(),
-            Value::Dict(Rc::new(RefCell::new(BTreeMap::new()))),
+            Value::Dict(Rc::new(RefCell::new(Entries::default()))),
         );
         s.vm.set_space(&Value::Dict(s.system.clone()),true);
         s.vm.set_space(&std_enc, true);
@@ -2125,7 +2140,7 @@ impl Interpreter {
                 // A probe for the page size has no fonts.
                 let font = self.fonts.get(&resolved).cloned();
                 let units = font.as_ref().map_or(1000., |font| font.units);
-                let mut dict = font.map_or_else(BTreeMap::new, |font| font.entries());
+                let mut dict = font.map_or_else(Entries::default, |font| font.entries());
                 dict.insert(fonts::INSTALLED.into(), Value::Name(resolved.as_str().into()));
                 // Programs see by the name whether they got another font.
                 dict.insert("FontName".into(), if alike { Value::Name(name.clone()) } else { Value::Name(resolved.as_str().into()) });
@@ -2404,7 +2419,7 @@ impl Interpreter {
                     if a.len() % 2 != 0 {
                         return Err("rangecheck: dictionary pairs".into());
                     }
-                    let mut d = BTreeMap::new();
+                    let mut d = Entries::default();
                     for pair in a.chunks(2) {
                         d.entry(pair[0].key()?.to_string()).or_insert_with(||pair[1].clone());
                     }
@@ -2414,7 +2429,7 @@ impl Interpreter {
             "dict" => {
                 self.num()?;
                 self.stack
-                    .push(Value::Dict(Rc::new(RefCell::new(BTreeMap::new()))))
+                    .push(Value::Dict(Rc::new(RefCell::new(Entries::default()))))
             }
             "begin" => {
                 if let Value::Dict(d) = self.pop()? {
@@ -2824,11 +2839,13 @@ impl Interpreter {
                         .iter()
                         .map(|b| vec![Value::Number(*b as f64)])
                         .collect(),
-                    Value::Dict(d) => d
-                        .borrow()
-                        .iter()
-                        .map(|(k, v)| vec![Value::from_key(k), v.clone()])
-                        .collect(),
+                    Value::Dict(d) => {
+                        // Drawn in the same order each time.
+                        let entries = d.borrow();
+                        let mut entries = entries.iter().collect::<Vec<_>>();
+                        entries.sort_unstable_by_key(|(name, _)| *name);
+                        entries.into_iter().map(|(k, v)| vec![Value::from_key(k), v.clone()]).collect()
+                    }
                     _ => return Err("typecheck: forall".into()),
                 };
                 // Each has a list of its own for one or two values.
@@ -3326,7 +3343,7 @@ impl Interpreter {
             "currentpagedevice" => {
                 let pair = |(a, b): (f64, f64)| Value::Array(vec![Value::Number(a), Value::Number(b)].into());
                 let size = self.new_page.as_ref().map_or((612., 792.), |(_, size)| *size);
-                self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([
+                self.stack.push(Value::Dict(Rc::new(RefCell::new(Entries::from_iter([
                     ("PageSize".into(), pair(self.graphics.page_size.unwrap_or(size))),
                     ("HWResolution".into(), pair((720., 720.))),
                     ("ImagingBBox".into(), Value::Null),

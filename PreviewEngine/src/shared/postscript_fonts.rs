@@ -264,7 +264,7 @@ impl Font {
         }
     }
     /// What programs look up in the dictionary of an installed font.
-    pub(super) fn entries(&self) -> BTreeMap<String, Value> {
+    pub(super) fn entries(&self) -> Entries {
         let name = |glyph: u32| {
             let mut name = [0u8; 128];
             let error = unsafe { FT_Get_Glyph_Name(self.face, glyph, name.as_mut_ptr().cast(), name.len() as c_uint) };
@@ -274,16 +274,16 @@ impl Font {
         let face = unsafe { &*self.face };
         let glyphs = (0..face.num_glyphs.clamp(0, 65536) as u32)
             .filter_map(|i| Some((name(i)?, Value::Number(i as f64))))
-            .collect::<BTreeMap<_, _>>();
+            .collect::<Entries>();
         let encoding = (0..256)
             .map(|code| Value::Name(name(unsafe { FT_Get_Char_Index(self.face, code) }).unwrap_or(".notdef".into()).into()))
             .collect::<Vec<_>>();
-        let info = BTreeMap::from([
+        let info = Entries::from_iter([
             ("UnderlinePosition".into(), Value::Number(face.underline_position as f64)),
             ("UnderlineThickness".into(), Value::Number(face.underline_thickness as f64)),
         ]);
         let bbox = [face.bbox.x_min, face.bbox.y_min, face.bbox.x_max, face.bbox.y_max].map(|v| Value::Number(v as f64));
-        BTreeMap::from([
+        Entries::from_iter([
             ("PaintType".into(), Value::Number(0.)),
             ("FontBBox".into(), Value::Proc(bbox.to_vec().into())),
             ("FontInfo".into(), Value::Dict(Rc::new(RefCell::new(info)))),
@@ -541,7 +541,7 @@ fn decrypt(data: &[u8]) -> (Vec<u8>, impl Fn(usize) -> usize + '_) {
 /// The outlines of a font that a program defines, made when it is first shown.
 pub(super) struct Embedded {
     /// The CharStrings; while this exists nothing else gets their address.
-    glyphs: std::rc::Weak<RefCell<BTreeMap<String, Value>>>,
+    glyphs: std::rc::Weak<RefCell<Entries>>,
     /// How many there were. Some programs add glyphs as they need them.
     count: usize,
     font: Option<Rc<Font>>,
@@ -560,7 +560,7 @@ const MAX_FONT: usize = 64 * 1024 * 1024;
 /// Under this key a font has the CFF data it comes from.
 pub(super) const CFF: &str = ".cff";
 /// The fonts in CFF data as programs find them, by name.
-pub(super) fn font_set(data: Vec<u8>) -> Result<Vec<(String, BTreeMap<String, Value>)>, String> {
+pub(super) fn font_set(data: Vec<u8>) -> Result<Vec<(String, Entries)>, String> {
     const CID_KEYED: c_long = 1 << 12;
     let names = font_names(&data).ok_or("invalidfont: CFF data")?;
     let shared: vm::Sequence<u8> = data.clone().into();
@@ -591,7 +591,7 @@ fn font_names(data: &[u8]) -> Option<Vec<String>> {
     (0..count).map(|i| Some(String::from_utf8_lossy(data.get(offset(i)?..offset(i + 1)?)?).into_owned())).collect()
 }
 /// Font data from the dictionaries of a Type 1 (CharStrings, Private) or Type 42 (sfnts) font.
-fn font_data(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
+fn font_data(dict: &Entries) -> Option<Vec<u8>> {
     if let Some(Value::String(data)) = dict.get(CFF) {
         return Some(data.borrow().to_vec());
     }
@@ -603,7 +603,7 @@ fn font_data(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
         _ => None,
     }
 }
-fn sfnt(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
+fn sfnt(dict: &Entries) -> Option<Vec<u8>> {
     let Value::Array(strings) = dict.get("sfnts")? else {
         return None;
     };
@@ -684,7 +684,7 @@ fn with_glyphs(data: &[u8], directory: &Value, metrics: usize) -> Option<Vec<u8>
     Some(out)
 }
 /// Write the dictionaries back as a font program, the form FreeType reads.
-fn type1(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
+fn type1(dict: &Entries) -> Option<Vec<u8>> {
     let (Value::Dict(private), Value::Dict(glyphs)) = (dict.get("Private")?, dict.get("CharStrings")?) else {
         return None;
     };
@@ -1450,7 +1450,7 @@ mod tests {
             let _ = font_set(data[..at].to_vec());
         }
         let data = truetype(1);
-        let glyphs = Value::Dict(Rc::new(RefCell::new(BTreeMap::from([("\u{1}1".into(), Value::String(square().into()))]))));
+        let glyphs = Value::Dict(Rc::new(RefCell::new(Entries::from_iter([("\u{1}1".into(), Value::String(square().into()))]))));
         for at in 0..data.len() {
             let mut broken = data.clone();
             broken[at] ^= 0x7f;

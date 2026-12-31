@@ -21,10 +21,10 @@ const IDENTITY: [f64; 6] = [1., 0., 0., 1., 0., 0.];
 /// The ProcSets that programs look for before they use composite fonts.
 pub(super) fn procsets() -> Value {
     let set = |names: &'static str| {
-        let entries = names.split_whitespace().map(|name| (name.into(), Value::Op(name))).collect::<BTreeMap<_, _>>();
+        let entries = names.split_whitespace().map(|name| (name.into(), Value::Op(name))).collect::<Entries>();
         Value::Dict(Rc::new(RefCell::new(entries)))
     };
-    let sets = BTreeMap::from([("CIDInit".into(), set(CID_INIT)), ("FontSetInit".into(), set("StartData"))]);
+    let sets = Entries::from_iter([("CIDInit".into(), set(CID_INIT)), ("FontSetInit".into(), set("StartData"))]);
     Value::Dict(Rc::new(RefCell::new(sets)))
 }
 /// The CMaps that every interpreter has: two bytes are the CID.
@@ -35,12 +35,12 @@ pub(super) fn identity_cmap(name: &str) -> Option<Value> {
         _ => return None,
     };
     let range = |kind| Mapping { kind, length: 2, font: 0, low: 0, high: 0xffff, value: 0 }.bytes();
-    let info = BTreeMap::from([
+    let info = Entries::from_iter([
         ("Registry".into(), Value::String(b"Adobe".to_vec().into())),
         ("Ordering".into(), Value::String(b"Identity".to_vec().into())),
         ("Supplement".into(), Value::Number(0.)),
     ]);
-    Some(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([
+    Some(Value::Dict(Rc::new(RefCell::new(Entries::from_iter([
         ("CMapName".into(), Value::Name(name.into())),
         ("CMapType".into(), Value::Number(1.)),
         ("CIDSystemInfo".into(), Value::Dict(Rc::new(RefCell::new(info)))),
@@ -161,7 +161,7 @@ impl Interpreter {
                     });
                 }
                 let count = descendants.len();
-                let font = BTreeMap::from([
+                let font = Entries::from_iter([
                     ("FontType".into(), Value::Number(0.)),
                     ("FMapType".into(), Value::Number(9.)),
                     ("FontName".into(), name.clone()),
@@ -505,7 +505,7 @@ impl Interpreter {
     fn collect_type1(&mut self, font: &Dict, parts: &Dict) -> Result<(), String> {
         let Some(Value::Array(list) | Value::Proc(list)) = entry(font, "FDArray") else { return Err("invalidfont: FDArray".into()) };
         let list = list.borrow().to_vec();
-        let mut glyphs = vec![BTreeMap::new(); list.len()];
+        let mut glyphs = vec![Entries::default(); list.len()];
         let cids: Vec<u32> = match entry(font, "GlyphDirectory") {
             Some(Value::Dict(all)) => all.borrow().keys().filter_map(|key| Value::from_key(key).number().ok()).map(|cid| cid as u32).collect(),
             Some(Value::Array(all)) => (0..all.borrow().len() as u32).collect(),

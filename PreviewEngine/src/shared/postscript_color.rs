@@ -13,7 +13,7 @@ pub(super) enum Space {
     },
     Cie {
         kind: String,
-        parameters: BTreeMap<String, Value>,
+        parameters: Entries,
         count: usize,
         ranges: Vec<f64>,
     },
@@ -44,7 +44,7 @@ pub(super) fn numbers(value: &Value) -> Result<Vec<f64>, String> {
     }
 }
 fn parameter(
-    dict: &BTreeMap<String, Value>,
+    dict: &Entries,
     key: &str,
     default: &[f64],
 ) -> Result<Vec<f64>, String> {
@@ -58,7 +58,7 @@ fn parameter(
     }
     Ok(value)
 }
-fn vector(dict: &BTreeMap<String, Value>, key: &str) -> Result<Vec<Value>, String> {
+fn vector(dict: &Entries, key: &str) -> Result<Vec<Value>, String> {
     match dict.get(key) {
         Some(Value::Array(a)) => {
             a.read()?;
@@ -407,7 +407,7 @@ impl Interpreter {
     fn cie_xyz(
         &mut self,
         kind: &str,
-        dict: &BTreeMap<String, Value>,
+        dict: &Entries,
         input: &[f64],
     ) -> Result<Vec<f64>, String> {
         let mut values = input.to_vec();
@@ -1287,7 +1287,7 @@ mod tests {
     }
     #[test]
     fn cubic_nonunit_cie_normalization_preserves_native_samples(){
-        let mut i=Interpreter::new();i.budget=100000;i.execute_bytes(b"<< /FunctionType 0 /Domain [0 1] /Range [20 80] /Size [4] /BitsPerSample 8 /Order 3 /Encode [0 3] /Decode [-20 120] /DataSource <0055AAFF> >>").unwrap();let value=i.pop().unwrap();let space=Space::Cie{kind:"CIEBasedA".into(),parameters:BTreeMap::new(),count:1,ranges:vec![0.,100.]};let mut objects=Vec::new();i.normalized_color_function(&value,&space,&mut objects).unwrap();let object=objects.last().unwrap();assert_eq!(object.data.as_deref(),Some(&[0,0x55,0xaa,0xff][..]));assert!(object.dictionary.contains("/Order 3"));assert!(object.dictionary.contains("/BitsPerSample 8"));assert!(object.dictionary.contains("/Range [0.2 0.8]"),"{}",object.dictionary);assert!(object.dictionary.contains("/Decode [-0.2 1.2]"),"{}",object.dictionary);
+        let mut i=Interpreter::new();i.budget=100000;i.execute_bytes(b"<< /FunctionType 0 /Domain [0 1] /Range [20 80] /Size [4] /BitsPerSample 8 /Order 3 /Encode [0 3] /Decode [-20 120] /DataSource <0055AAFF> >>").unwrap();let value=i.pop().unwrap();let space=Space::Cie{kind:"CIEBasedA".into(),parameters:Entries::default(),count:1,ranges:vec![0.,100.]};let mut objects=Vec::new();i.normalized_color_function(&value,&space,&mut objects).unwrap();let object=objects.last().unwrap();assert_eq!(object.data.as_deref(),Some(&[0,0x55,0xaa,0xff][..]));assert!(object.dictionary.contains("/Order 3"));assert!(object.dictionary.contains("/BitsPerSample 8"));assert!(object.dictionary.contains("/Range [0.2 0.8]"),"{}",object.dictionary);assert!(object.dictionary.contains("/Decode [-0.2 1.2]"),"{}",object.dictionary);
     }
     #[test]
     fn cyclic_colorspace_and_color_function_return_limitcheck() {
@@ -1309,7 +1309,7 @@ mod tests {
         let func_val = i.pop().unwrap();
         let space = Space::Cie {
             kind: "CIEBasedA".into(),
-            parameters: BTreeMap::new(),
+            parameters: Entries::default(),
             count: 1,
             ranges: vec![0., 100.],
         };
