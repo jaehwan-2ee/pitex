@@ -1219,11 +1219,14 @@ public enum SubmissionBundle {
         return (imports, styles, conditionals, listings, glossaries, data)
     }
 
-    /// Local font files referenced via `fontspec` `Path=` options (R19M-05).
+    /// Local font files referenced via `fontspec` `Path=` options (R19M-05) or by file name.
     /// Only explicitly named font files (never whole directories) are listed.
     public struct FontspecFonts: Equatable, Sendable {
         /// Ordered relative candidate paths for each referenced font file.
         public let referenced: [[String]]
+        /// Such candidates for the fonts named without a `Path=`: TeX looks beside the main file
+        /// first, then in its own tree, so one that is not there is not missing (R21D-03).
+        public let beside: [[String]]
         /// Macro-containing `Path=` or font names that cannot be resolved statically.
         public let unresolved: [String]
     }
@@ -1239,12 +1242,31 @@ public enum SubmissionBundle {
     ]
     private static let fontspecExtensions: Set<String> = ["otf", "ttf", "ttc", "otc"]
 
+    /// Font commands behind which a group is text, not a font.
+    private static let fontSwitches: Set<String> = [
+        "normalfont", "selectfont", "usefont", "fontsize", "fontfamily", "fontseries", "fontshape", "fontencoding",
+    ]
+
+    /// What a source has that names a font file, a `Path=` or a font of its own choice.
+    private static let namesFontFileRegex = try? NSRegularExpression(
+        pattern: #"[Pp]ath|\.(?:[Oo][Tt]|[Tt][Tt])[FfCc]|\\font\s*\\|\\(?:set|new)[a-zA-Z]*font"#
+    )
+    /// The font file of `\font`: `[name]`, `"name"`, `{name}` or `file:name`, which need no extension, or `name.otf`.
+    private static let fontPrimitiveRegex = try? NSRegularExpression(
+        pattern: #"\\font\s*\\(?:[a-zA-Z@]+|.)\s*=?[\s{"]*(?:(?:\[|(?<=[{"])(?:file:)?)([^\[\]{}:"\r\n]+)"#
+            + #"|file:([^\s\[\]{}:"\\]+)|([^\s\[\]{}:"\\]+\.(?i:otf|ttf|ttc|otc))(?![a-zA-Z0-9]))"#
+    )
+    /// A font file by its name in an argument of a font command.
+    private static let fontFileNameRegex = try? NSRegularExpression(
+        pattern: #"(?<![^\[\]{}:"=,<>|\\\r\n])([^\[\]{}:"=,<>|\\\r\n]+\.(?i:otf|ttf|ttc|otc))(?![a-zA-Z0-9])"#
+    )
+
     /// Parses `fontspec` font-loading commands and `\defaultfontfeatures` in
     /// `source` outside comments/verbatim to return only explicitly referenced
-    /// local font files under `Path=` and any macro-containing `Path=` / names.
+    /// local font files, by `Path=` or by their names, and any macro-containing `Path=` / names.
     public static func fontspecFonts(in source: String, verbatimEnvironments: Set<String> = []) -> FontspecFonts {
-        guard source.contains("Path") || source.contains("path") else {
-            return FontspecFonts(referenced: [], unresolved: [])
+        guard namesFontFileRegex?.firstMatch(in: source, range: NSRange(location: 0, length: source.utf16.count)) != nil else {
+            return FontspecFonts(referenced: [], beside: [], unresolved: [])
         }
         let cleaned = blankingLiteralsAndVerbatim(
             stripComments(source, verbatimEnvironments: verbatimEnvironments),
@@ -1330,8 +1352,31 @@ public enum SubmissionBundle {
 
         var defaultPath: String? = nil
         var defaultExt: String? = nil
+        var defaults = ""
         var referenced: [[String]] = []
+        var beside: [[String]] = []
         var unresolved: [String] = []
+
+        /// `name` as a file beside the main one, with each of `extensions` when it has none.
+        func addBeside(_ name: String, extensions: [String]) {
+            let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.first != "/", !name.contains(where: { "#*\\".contains($0) }) else { return }
+            let isFile = fontspecExtensions.contains((name as NSString).pathExtension.lowercased())
+            let candidates = isFile ? [name] : extensions.map { name + $0 }
+            if !candidates.isEmpty, !beside.contains(candidates) { beside.append(candidates) }
+        }
+        // LuaTeX finds a file by its name alone too.
+        let anyExtension = [".otf", ".ttf", ".ttc", ".otc"]
+        for match in fontPrimitiveRegex?.matches(in: cleaned, range: NSRange(location: 0, length: cleaned.utf16.count)) ?? [] {
+            for range in (1...3).compactMap({ Range(match.range(at: $0), in: cleaned) }) {
+                addBeside(String(cleaned[range]), extensions: anyExtension)
+            }
+        }
+        func addFileNames(in argument: String) {
+            for match in fontFileNameRegex?.matches(in: argument, range: NSRange(location: 0, length: argument.utf16.count)) ?? [] {
+                if let range = Range(match.range(at: 1), in: argument) { addBeside(String(argument[range]), extensions: []) }
+            }
+        }
 
         var i = 0
         while i < n {
@@ -1341,11 +1386,12 @@ public enum SubmissionBundle {
             guard end > i + 1 else { i = min(i + 2, n); continue }
             let cmd = String(decoding: bytes[(i + 1)..<end], as: UTF8.self)
             var p = end
-            if p < n, bytes[p] == 0x2A { p += 1 } // optional '*'
+            if p < n, bytes[p] == 0x2A || bytes[p] == 0x2B { p += 1 } // optional '*', or '+' of `\defaultfontfeatures+`
 
             if cmd == "defaultfontfeatures" {
                 let targetFont = readGroup(&p, open: 0x5B, close: 0x5D)
                 if let optsRaw = readGroup(&p, open: 0x7B, close: 0x7D) {
+                    defaults += optsRaw + ","
                     // Only global `\defaultfontfeatures{...}` sets defaults for subsequent commands.
                     if targetFont == nil || targetFont?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
                         for (k, v) in parseOptions(optsRaw) {
@@ -1360,10 +1406,13 @@ public enum SubmissionBundle {
                 continue
             }
 
-            guard fontspecCommandNames.contains(cmd) else { i = end; continue }
-            if fontspecMacroCommandNames.contains(cmd) {
+            // Others (`\setCJKmainfont`, `\setmathrm`) take the same arguments; only a file that is there counts for them.
+            let isFontspec = fontspecCommandNames.contains(cmd)
+            guard isFontspec || (cmd.contains("font") || cmd.contains("Font")) && !fontSwitches.contains(cmd)
+                    || cmd.hasPrefix("setmath") || cmd.hasPrefix("setboldmath") else { i = end; continue }
+            if fontspecMacroCommandNames.contains(cmd) || !isFontspec {
                 skipBlanks(&p)
-                if p < n, bytes[p] == 0x7B {
+                if isFontspec, p < n, bytes[p] == 0x7B {
                     _ = readGroup(&p, open: 0x7B, close: 0x7D)
                 } else if p < n, bytes[p] == 0x5C {
                     p += 1
@@ -1373,7 +1422,12 @@ public enum SubmissionBundle {
             let optsBefore = readGroup(&p, open: 0x5B, close: 0x5D)
             guard let fontArg = readGroup(&p, open: 0x7B, close: 0x7D) else { i = end; continue }
             let optsAfter = readGroup(&p, open: 0x5B, close: 0x5D)
-            i = p
+            i = isFontspec ? p : end
+            // The font may stand in a later argument: `\babelfont{rm}{name.otf}`, `\DeclareFontShape`.
+            var laterArguments: [String] = []
+            while !isFontspec, !cmd.hasPrefix("If"), let argument = readGroup(&p, open: 0x7B, close: 0x7D) ?? readGroup(&p, open: 0x5B, close: 0x5D) {
+                laterArguments.append(argument)
+            }
 
             let pairs = (optsBefore.map(parseOptions) ?? []) + (optsAfter.map(parseOptions) ?? [])
             var pathOpt = defaultPath
@@ -1390,7 +1444,22 @@ public enum SubmissionBundle {
                     variantValues.append(v)
                 }
             }
-            guard let rawPath = pathOpt, !rawPath.isEmpty else { continue }
+            // A default `Path=` holds for the commands of fontspec only.
+            if (isFontspec ? pathOpt : pairs.first { $0.key == "path" }?.value) == nil {
+                ([fontArg] + laterArguments).forEach(addFileNames)
+            }
+            guard let rawPath = pathOpt, !rawPath.isEmpty else {
+                // Any word of the options may complete a file name: `*-Bold`, or a shape in `FontFace=`.
+                let words = (defaults + (optsBefore ?? "") + "," + (optsAfter ?? "")).split { "{}[]=,".contains($0) }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                let family = stripOuterBraces(fontArg)
+                let written = words.filter { $0.first == "." && fontspecExtensions.contains($0.dropFirst().lowercased()) }
+                let extensions = written.isEmpty ? anyExtension : written
+                addBeside(family, extensions: extensions)
+                for word in words { addBeside(word.replacingOccurrences(of: "*", with: family), extensions: extensions) }
+                continue
+            }
+            guard isFontspec else { continue }
             if rawPath.contains("\\") || rawPath.contains("#") {
                 if !unresolved.contains(rawPath) { unresolved.append(rawPath) }
                 continue
@@ -1426,7 +1495,7 @@ public enum SubmissionBundle {
                 referenced.append(candidates)
             }
         }
-        return FontspecFonts(referenced: referenced, unresolved: unresolved)
+        return FontspecFonts(referenced: referenced, beside: beside, unresolved: unresolved)
     }
 
     /// `.aux` files referenced by `xr` / `xr-hyper` / `zref-xr`

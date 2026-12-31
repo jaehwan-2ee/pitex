@@ -732,20 +732,23 @@ struct TeXProjectResolver {
                     missing.append(graphic.name)
                 }
             }
-            // R19M-05: bundle only explicitly referenced local `fontspec` `Path=` font files.
+            // R19M-05: bundle only explicitly referenced local `fontspec` font files. Without `Path=`
+            // a name that is not here may be a font of the system or of TeX (R21D-03).
             let fontspec = SubmissionBundle.fontspecFonts(in: info.snapshot.source, verbatimEnvironments: declaredVerbatim)
-            for candidates in fontspec.referenced {
+            for (candidates, isRequired) in fontspec.referenced.map({ ($0, true) }) + fontspec.beside.map({ ($0, false) }) {
                 var foundFont: URL? = nil
+                var outside: String? = nil
                 for candidate in candidates {
-                    if let target = namedTarget(candidate, ext: (candidate as NSString).pathExtension, in: [base]),
-                       canonical(target).path.hasPrefix(rootPath) {
+                    guard let target = namedTarget(candidate, ext: (candidate as NSString).pathExtension, in: [base]) else { continue }
+                    if canonical(target).path.hasPrefix(rootPath) {
                         foundFont = target
                         break
                     }
+                    outside = candidate
                 }
                 if let foundFont {
                     push(foundFont)
-                } else if let label = candidates.first, !missing.contains(label) {
+                } else if let label = isRequired ? candidates.first : outside, !missing.contains(label) {
                     missing.append(label)
                 }
             }
