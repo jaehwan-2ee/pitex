@@ -157,8 +157,8 @@ impl Storage {
     fn weight(&self) -> Option<usize> {
         const VALUE: usize = std::mem::size_of::<Value>();
         Some(OVERHEAD + match self {
-            Self::Array(a) => a.borrow().len() * VALUE,
-            Self::Dict(d) => d.borrow().len() * OVERHEAD,
+            Self::Array(a) => a.borrow().iter().map(|v| VALUE + long_name(v)).sum(),
+            Self::Dict(d) => d.borrow().iter().map(|(key, v)| OVERHEAD.max(key.len()) + long_name(v)).sum(),
             Self::String(s) => s.upgrade()?.borrow().len(),
             Self::File(f) => f.upgrade()?.borrow().0.len(),
             Self::State(s) => s.upgrade()?.borrow().weight(),
@@ -179,6 +179,13 @@ impl Storage {
             Self::Dict(d) => d.take().into_values().collect(),
             _ => vec![],
         }
+    }
+}
+/// What a name takes beside its value. A string of any length can become one.
+pub(super) fn long_name(value: &Value) -> usize {
+    match value {
+        Value::Name(name) | Value::Word(name) if name.len() > 64 => name.len(),
+        _ => 0,
     }
 }
 /// About what an object, or an entry of a dictionary, costs besides its data.
@@ -286,6 +293,7 @@ impl Vm {
     }
     pub fn track(&mut self, value: &Value) {
         let Some(key) = Self::key(value) else {
+            self.allocated += long_name(value);
             return;
         };
         let recent = &mut self.recent[key.1 / 32 % 32];

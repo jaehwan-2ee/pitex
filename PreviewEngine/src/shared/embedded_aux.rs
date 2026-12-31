@@ -1006,6 +1006,8 @@ struct BibParser<'a> {
     biber: bool,
     i: usize,
     strings: BTreeMap<String, String>,
+    /// Bytes that strings may still add: each may name the one before twice, and so on.
+    room: usize,
     warnings: Vec<String>,
     /// Strings nothing defines, with the key of the entry that names them.
     undefined: Vec<(String, String)>,
@@ -1076,7 +1078,12 @@ impl<'a> BibParser<'a> {
                     // A number, or a slip such as 2020-05: no string name starts with a digit.
                     output.push_str(&token);
                 } else if let Some(value) = self.strings.get(&token.to_lowercase()) {
-                    output.push_str(value);
+                    if let Some(room) = self.room.checked_sub(value.len()) {
+                        self.room = room;
+                        output.push_str(value);
+                    } else if std::mem::take(&mut self.room) > 0 {
+                        self.warnings.push(format!("BibTeX string '{token}' and what follows is left out, since the strings are too long"));
+                    }
                 } else if !token.is_empty() {
                     self.undefined.push((self.entry.clone(), token));
                 }
@@ -1260,6 +1267,7 @@ fn parse_bib_with_macros(
         biber,
         i: 0,
         strings,
+        room: 16 << 20,
         warnings: Vec::new(),
         undefined: Vec::new(),
         entry: String::new(),
@@ -3290,6 +3298,8 @@ fn biblatex_bbl(
         // A set shows nothing but its label; its members have the data.
         let set = e.kind == "set";
         let mut members = comma_list(field(e, "entryset"));
+        // biblatex would follow a set in a set until TeX stops.
+        members.retain(|member| !position.get(member).is_some_and(|i| set && entries[*i].kind == "set"));
         if set && bibliography_control::sorts_sets(document) {
             members.sort_by_key(|member| position.get(member));
         }
@@ -5811,6 +5821,16 @@ mod tests {
     }
 
     #[test]
+    fn strings_made_of_each_other_do_not_grow_without_end() {
+        let doubled = (0..60).map(|i| format!("@string{{s{} = s{i} # s{i}}}\n", i + 1)).collect::<String>();
+        let bib = format!("@string{{s0 = \"abcdefgh\"}}\n{doubled}@book{{a, note=s3, title=s60, year=2020}} @book{{b, title={{Plain}}}}");
+        let (entries, warnings, ..) = parse_bib_with_macros(&bib, &BTreeMap::new(), true);
+        assert!(field(&entries[0], "title").len() < 32 << 20 && field(&entries[0], "year") == "2020");
+        assert_eq!(field(&entries[1], "title"), "Plain");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
     fn undefined_bib_strings_are_empty() {
         let macros = BTreeMap::from([("acmcs".to_string(), "Surveys".to_string())]);
         let bib = r#"@article{a, month=July, journal=physrev, note="A" # unknown # 42, year=2020, volume=ACMCS, title={July}, number=jul, publisher=July, date=2020-05}"#;
@@ -5850,6 +5870,14 @@ mod tests {
         assert_eq!(p.files["main.bbl"], "a First\n");
         let p = biber_section("", "<bcf:citekey>a</bcf:citekey>", "", bib);
         assert!(p.files["main.bbl"].contains("\\field{title}{Second}"), "{}", p.files["main.bbl"]);
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn a_set_leaves_out_members_that_are_sets() {
+        let (bbl, _) = biber(&[], "", "@set{a, entryset={a,b}} @set{b, entryset={a,b}} @set{s, entryset={c}} @article{c, title={C}}");
+        assert_eq!(entry_keys(&bbl).len(), 4);
+        assert!(bbl.contains("\\set{c}\n") && bbl.matches("\\set{").count() == 1, "{bbl}");
     }
 
     #[test]

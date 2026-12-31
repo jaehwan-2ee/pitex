@@ -212,11 +212,12 @@ fn polygons(path: &[Segment]) -> Result<Vec<(Vec<Point>, bool)>, String> {
     out.retain(|(corners, closed)| corners.len() > 1 || *closed);
     Ok(out)
 }
-/// The pieces of a line that the dashes leave.
-fn dashed(corners: &[Point], dash: &[f64], phase: f64) -> Result<Vec<Vec<Point>>, String> {
+/// The pieces of a line that the dashes leave. `room` is how many the path may still have.
+fn dashed(corners: &[Point], dash: &[f64], phase: f64, room: &mut f64) -> Result<Vec<Vec<Point>>, String> {
     let length = |a: Point, b: Point| (b.0 - a.0).hypot(b.1 - a.1);
     let (all, period) = (corners.windows(2).map(|p| length(p[0], p[1])).sum::<f64>(), dash.iter().sum::<f64>());
-    if !(all / period * (dash.len() as f64) < 1e6) {
+    *room -= all / period * (dash.len() as f64);
+    if !(*room > 0.) {
         return Err("limitcheck: number of dashes".into());
     }
     let (mut i, mut left) = (0, dash[0]);
@@ -357,12 +358,13 @@ impl Interpreter {
             out.push(Segment::Close);
         };
         let dash = g.dash.iter().sum::<f64>() > 0. && g.dash.iter().all(|d| *d >= 0.);
+        let mut room = 1e6;
         for (corners, closed) in polygons(path)? {
             let mut corners = corners.into_iter().map(|p| transform(back, p.0, p.1)).collect::<Vec<_>>();
             if closed && dash {
                 corners.push(corners[0]);
             }
-            let lines = if dash { dashed(&corners, &g.dash, g.phase)? } else { vec![corners] };
+            let lines = if dash { dashed(&corners, &g.dash, g.phase, &mut room)? } else { vec![corners] };
             let closed = closed && !dash;
             for mut line in lines {
                 line.dedup();
@@ -1241,6 +1243,7 @@ mod tests {
             "/abc 10 string cvs (abc) eq",
             "true 10 string cvs (true) eq",
             "255 16 10 string cvrs (FF) eq",
+            "1 -2147483648 bitshift 0 eq",
             "-1 16 10 string cvrs (FFFFFFFF) eq",
             "{12345 2 string cvs} stopped exch pop exch pop",
             "(12.5) cvr 12.5 eq",
@@ -1286,6 +1289,7 @@ mod tests {
             "10 20 moveto 30 40 lineto 1 2 3 4 5 6 curveto closepath false upath length 19 eq",
             "10 20 moveto 30 40 lineto false upath dup 0 get 10 eq exch dup 3 get 40 eq exch dup 4 get /setbbox eq exch dup xcheck exch 0 get type /realtype eq and and and and",
             "newpath false upath length 5 eq",
+            "/n 0 def newpath 0 0 moveto 1 1 lineto 2 2 lineto {pop pop} {pop pop /n n 1 add def exit} {} {} pathforall n 1 eq",
             "1 1 moveto true upath 0 get /ucache eq",
             "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath 5 5 infill 11 5 infill not and -.4 5 infill not and",
             "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath {3 3 20 20 setbbox 3 3 moveto 5 0 rlineto 0 5 rlineto closepath} infill",
@@ -1318,6 +1322,8 @@ mod tests {
         }
         for program in [
             "newpath 0 0 moveto 1e6 0 lineto [1e-3] 0 setdash strokepath",
+            // Dashes without a length and without a cap leave no outline.
+            "newpath 100 {0 0 moveto 1e3 0 lineto} repeat [0 .05] 0 setdash strokepath",
             "newpath 0 0 moveto 160000 {1 1 2 2 3 3 curveto} repeat flattenpath",
             "[<9530FFFF> <00>] uappend",
             "[[1 2] <01 21 01>] uappend",

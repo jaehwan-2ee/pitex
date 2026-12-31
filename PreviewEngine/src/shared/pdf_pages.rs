@@ -116,6 +116,10 @@ mod tests {
         }
         assert!(PdfPages::read(b"not a PDF").page_box(1, 1).is_none());
         assert!(PdfPages::read(b"").page_box(1, 1).is_none());
+        // Each node names the next one twice, and the last one is missing.
+        let ring: String = (3..60).map(|n| format!("{n} 0 obj<</Kids[{0} 0 R {0} 0 R]>>endobj\n", n + 1)).collect();
+        let text = format!("%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 3 0 R>>endobj\n{ring}trailer<</Root 1 0 R>>");
+        assert_eq!(PdfPages::read(text.as_bytes()).count(), 0);
     }
 
     #[test]

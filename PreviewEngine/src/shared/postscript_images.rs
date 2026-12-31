@@ -586,6 +586,7 @@ impl Interpreter {
         let mut result = vec![0; length];
         let part = if sources.len() == 1 { row } else { (image.width * image.bits + 7) / 8 };
         for y in 0..image.height {
+            self.check_time()?;
             let mut planes = Vec::new();
             for source in &mut sources {
                 planes.push(self.image_row(source, part)?);
@@ -695,6 +696,7 @@ impl Interpreter {
         if let Value::Proc(_) = pending.source {
             pending.source = self.procedure_data(pending.source)?;
         }
+        self.check_time()?;
         let data = filtered(&pending.source, &pending.name, &pending.parameters)?;
         *file.borrow_mut() = (data, 0);
         Ok(())
@@ -1066,7 +1068,8 @@ impl Interpreter {
                 }
                 self.check_time()?;
                 if name == "ReusableStreamDecode" {
-                    return self.reusable_stream(source, &parameters);
+                    // Its own filters may be of this kind, too.
+                    return self.nested(|s| s.reusable_stream(source, &parameters));
                 }
                 let defer = match &source {
                     Value::File(src) => {

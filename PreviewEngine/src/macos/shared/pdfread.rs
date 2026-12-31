@@ -2302,15 +2302,19 @@ unsafe extern "C" fn collect_pages(
     mut node: *mut pr_obj,
     mut inherit: page_entry,
     mut depth: ::core::ffi::c_int,
+    // Nodes left to look at: a damaged tree may name one of them any number of times.
+    left: &mut u32,
 ) {
     if node.is_null()
         || (*node).type_0 as ::core::ffi::c_uint
             != PR_DICT as ::core::ffi::c_int as ::core::ffi::c_uint
         || depth > 64 as ::core::ffi::c_int
         || (*d).npages > 1000000 as ::core::ffi::c_int
+        || *left == 0
     {
         return;
     }
+    *left -= 1;
     let mut v: *mut pr_obj = ::core::ptr::null_mut::<pr_obj>();
     v = pr_get(
         d,
@@ -2375,7 +2379,7 @@ unsafe extern "C" fn collect_pages(
                 if !((*e).loading != 0) {
                     let mut kd: *mut pr_obj = pr_resolve(d, k);
                     (*e).loading = 1 as ::core::ffi::c_uchar;
-                    collect_pages(d, kd, inherit, depth + 1 as ::core::ffi::c_int);
+                    collect_pages(d, kd, inherit, depth + 1 as ::core::ffi::c_int, left);
                     (*e).loading = 0 as ::core::ffi::c_uchar;
                 }
             } else {
@@ -2384,6 +2388,7 @@ unsafe extern "C" fn collect_pages(
                     pr_resolve(d, k),
                     inherit,
                     depth + 1 as ::core::ffi::c_int,
+                    left,
                 );
             }
             i += 1;
@@ -2431,7 +2436,7 @@ unsafe extern "C" fn load_pages(mut d: *mut pr_doc) {
         cropbox: ::core::ptr::null_mut::<pr_obj>(),
         rotate: 0,
     };
-    collect_pages(d, pages, base, 0 as ::core::ffi::c_int);
+    collect_pages(d, pages, base, 0 as ::core::ffi::c_int, &mut 2_000_000);
 }
 #[no_mangle]
 pub unsafe extern "C" fn pr_page_count(mut d: *mut pr_doc) -> ::core::ffi::c_int {

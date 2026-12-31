@@ -1717,6 +1717,14 @@ mod tests {
         assert_eq!(page(&[("x:gsave", 0.), ("rule", 0.), ("x:grestore", 0.)]).split_whitespace().collect::<Vec<_>>().join(" "), "q 0 0 5 2 re f Q");
     }
     #[test]
+    fn an_arc_ends_whatever_its_angles_are() {
+        let arc = |angles: &str| page(&[("sh 1", 0.), (&format!("ia 0 0 9000 9000 {angles}"), 0.)]);
+        assert_eq!(arc("3 1").matches(" c\n").count(), 3);
+        for angles in ["1e11 1", "1e30 -1e30", "0 -1e300"] {
+            assert!(arc(angles).contains(" c\n"), "{angles}");
+        }
+    }
+    #[test]
     fn moved_text_starts_a_new_text_object_and_other_text_does_not() {
         let ends = |special: &str| page(&[("text", 0.), (special, 0.), ("text", 0.)]).contains("ET");
         assert!(ends(PUT));
@@ -2377,12 +2385,11 @@ pub unsafe fn tpic_special(c: *mut conv_ctx, text: &str, cx: f64, cy: f64) -> bo
                 return true;
             }
             let sa = nums[4];
-            let mut ea = nums[5];
             let two_pi = std::f64::consts::TAU;
-            while ea < sa {
-                ea += two_pi;
+            let mut sweep = nums[5] - sa;
+            if sweep < 0. {
+                sweep = sweep.rem_euclid(two_pi);
             }
-            let mut sweep = ea - sa;
             if sweep < 1e-6 || sweep > two_pi {
                 sweep = two_pi;
             }

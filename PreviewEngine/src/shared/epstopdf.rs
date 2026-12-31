@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// Most figures take a tenth of a second, large images one or two.
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 const WORKERS: usize = 2;
-/// One endless figure must fill neither the disk nor the memory.
+/// One endless figure must fill neither the disk nor the memory. A figure may write
+/// any number of scratch files; all of its files may take twice this.
 const MAX_FILE: u64 = 256 << 20;
 const MAX_ADDRESS_SPACE: u64 = 4 << 30;
 /// EPS files that wait for a worker. The caller asks for the others again later.
@@ -144,7 +145,11 @@ fn run(program: &Path, eps: &[u8], hires: bool, work: &Path, limit: Duration) ->
         });
     }
     let mut child = command.spawn().ok()?;
-    if !crate::mktexpk::finish(&mut child, limit) {
+    let full = || {
+        let files = std::fs::read_dir(work).into_iter().flatten().flatten();
+        files.filter_map(|file| file.metadata().ok()).map(|file| file.len()).sum::<u64>() > 2 * MAX_FILE
+    };
+    if !crate::mktexpk::finish(&mut child, limit, full) {
         return None;
     }
     std::fs::read(work.join("figure.pdf")).ok().filter(|pdf| page_size(pdf).is_some())
@@ -371,6 +376,15 @@ mod tests {
             unsafe { libc::kill(child, 0) != 0 }
         });
         assert!(gone, "the child outlived its group");
+    }
+    #[test]
+    fn a_conversion_that_fills_the_disk_is_stopped() {
+        let scratch = Scratch::new("full");
+        // Files without data have a size, too, but take no place.
+        let program = scratch.program("for i in 1 2 3; do dd if=/dev/zero of=scratch$i bs=1048576 count=0 seek=200; done\nsleep 600");
+        let start = Instant::now();
+        assert_eq!(scratch.run(&program, false, Duration::from_secs(60)), None);
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
     #[test]
     fn the_folder_keeps_the_figures_that_were_used_last() {

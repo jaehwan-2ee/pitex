@@ -1753,6 +1753,7 @@ impl Interpreter {
         self.pending_filters.retain(|_, filter| filter.target.strong_count() > 0);
         self.embedded.retain(|_, font| font.alive());
         let other = self.held
+            + self.stack.iter().map(vm::long_name).sum::<usize>()
             + self.graphics.weight()
             + self.embedded.values().map(fonts::Embedded::weight).sum::<usize>()
             + self.saved.iter().map(Graphics::weight).sum::<usize>()
@@ -2161,9 +2162,9 @@ impl Interpreter {
     /// Fill the current path with a shading pattern.
     fn pattern_fill(&mut self, even: bool) -> Result<(), String> {
         let pattern = self.graphics.pattern.clone().ok_or("undefined: pattern")?;
-        let pattern = pattern.borrow();
-        let shading = pattern.get("Shading").ok_or("undefined: Shading")?.clone();
-        let matrix = Self::matrix_value(pattern.get("Implementation").ok_or("undefined: Implementation")?)?;
+        // The shading may run procedures that change the pattern: no borrow lasts.
+        let get = |key: &str| pattern.borrow().get(key).cloned().ok_or_else(|| format!("undefined: {key}"));
+        let (shading, matrix) = (get("Shading")?, Self::matrix_value(&get("Implementation")?)?);
         let prior = self.graphics.clone();
         self.graphics.clips.push((prior.path.clone(), even));
         self.graphics.matrix = matrix;
@@ -2919,7 +2920,7 @@ impl Interpreter {
                 self.pushnum(if n >= 0 {
                     v.checked_shl(n as u32).unwrap_or(0)
                 } else {
-                    ((v as u64).checked_shr((-n) as u32).unwrap_or(0)) as i64
+                    ((v as u64).checked_shr(n.unsigned_abs()).unwrap_or(0)) as i64
                 } as f64)?
             }
             "if" => {
@@ -3307,6 +3308,7 @@ impl Interpreter {
                             s.pushreal(p.1)?
                         }
                         s.execute(p)?;
+                        if std::mem::take(&mut s.exit) { break; }
                     }
                     Ok::<_, String>(())
                 })?;
@@ -3728,6 +3730,7 @@ mod tests {
             "currentfile 200000 {/ASCIIHexDecode filter} repeat 1 string readstring",
             // The encrypted program is `s //eexec`.
             "/s <D9D66F632CF8B8292A6A885B5145> def s eexec",
+            "/d << /Filter /ReusableStreamDecode >> def d /DecodeParms d put (abc) d /ReusableStreamDecode filter",
         ] {
             // The stack of a main thread, and that of another one.
             for size in [8 << 20, 2 << 20] {
@@ -3735,6 +3738,38 @@ mod tests {
                 let error = thread.spawn(|| error(program)).unwrap().join().unwrap();
                 assert!(error.contains("limitcheck: recursion"), "{program}: {error}");
             }
+        }
+    }
+    #[test]
+    fn arrays_that_hold_one_array_many_times_reach_a_limit() {
+        let function = "/f << /FunctionType 2 /Domain [0 1] /N 1 >> def";
+        let twice = "60 {/a [a a] def} repeat";
+        let shading = |space: &str, rest: &str| format!("<< /ShadingType 2 /ColorSpace {space} /Coords [0 0 1 1] {rest} >> shfill");
+        let cie = "[/CIEBasedABC << /WhitePoint [.9 1 1] /RangeABC [0 2 0 2 0 2] >>]";
+        for program in [
+            format!("{function} /a [f f] def {twice} {}", shading("/DeviceRGB", "/Function a")),
+            format!("{function} /a [f f] def {twice} {}", shading(cie, "/Function a")),
+            format!("{function} f /C0 500000 array 0 1 499999 {{1 index exch 0 put}} for put f /C1 f /C0 get put /a [f f] def {twice} {}", shading(cie, "/Function a")),
+            format!("{function} /a [0 1] def {twice} {}", shading("/DeviceRGB", "/BBox a /Function f")),
+            format!("/a [(ab) (cd)] def {twice} [/CIEBasedDEF << /WhitePoint [.9 1 1] /Table [2 2 2 a] >>] setcolorspace"),
+        ] {
+            let error = error(&program);
+            assert!(error.contains("limitcheck: size of a color or shading object"), "{program}: {error}");
+        }
+    }
+    #[test]
+    fn one_long_operator_after_another_ends_in_time() {
+        for program in [
+            // Nothing of the images shows, so their size does not end the program.
+            "newpath clip 30000 1400 8 [1 0 0 1 0 0] (a) (b) (c) true 3 colorimage",
+            "currentfile << /EODCount 0 /EODString () >> /SubFileDecode filter 9 string readstring ",
+        ] {
+            let mut i = Interpreter::new();
+            // Too few steps for a look at the clock between them.
+            i.budget = 1000;
+            i.deadline = Some(std::time::Instant::now());
+            let error = i.execute_loaded(program.as_bytes(), &mut |_| None).unwrap_err();
+            assert!(error.contains("execution time"), "{program}: {error}");
         }
     }
     /// The work that recurses by itself must fit behind the last level, too.
@@ -3764,11 +3799,17 @@ mod tests {
         for program in [
             "/r 100000 array 0 1 99999 {1 index exch 1 put} for def {r rectclip} loop",
             "/f {1000000 array {pop f} forall} def f",
+            "/s 1000000 string def {s cvn} loop",
+            "/s 1000000 string def 0 {s 1 index 1 put s cvn 1 def 1 add} loop",
             "/s 1000000 string def {<< /ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 1 0 1 0 1] /DataSource s >> shfill} loop",
         ] {
             let error = error(program);
             assert!(error.contains("limitcheck: memory"), "{program}: {error}");
         }
+        // The operands wait while a procedure for a colour runs. That takes the stack of a main thread.
+        let program = "/p {pop 340000 {1} repeat [/Indexed /DeviceGray 1 /p load] setcolorspace 0} def [/Indexed /DeviceGray 1 /p load] setcolorspace";
+        let error = std::thread::Builder::new().stack_size(8 << 20).spawn(|| error(program)).unwrap().join().unwrap();
+        assert!(error.contains("limitcheck: memory"), "{error}");
     }
     #[test]
     fn a_slow_figure_is_drawn_once() {
@@ -4181,6 +4222,12 @@ mod tests {
         let (out, error) = box_and("2 2 scale << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> [3 0 0 3 0 0]");
         assert_eq!(error, None);
         assert!(out.contains("W n\n6.0000000000 0.0000000000 0.0000000000 6.0000000000 0.0000000000 0.0000000000 cm\n/PSTshade0 sh"), "{out}");
+    }
+    #[test]
+    fn a_shading_may_change_its_pattern_while_it_is_worked_out() {
+        let (out, error) = figure("/P << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace [/Separation /x /DeviceGray {P /Shading 1 put}]
+            /Coords [0 0 9 0] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >> >> matrix makepattern def P setpattern 0 0 9 9 rectfill");
+        assert!(out.contains("sh") && error.is_none(), "{out} {error:?}");
     }
     #[test]
     fn a_cie_based_space_is_worked_out_once() {

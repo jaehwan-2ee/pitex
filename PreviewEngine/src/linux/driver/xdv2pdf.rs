@@ -5792,7 +5792,8 @@ unsafe extern "C" fn write_xobject(mut c: *mut conv_ctx, mut u: *mut xobj_use) {
                 || (*s).type_0 as ::core::ffi::c_uint
                     != PR_STREAM as ::core::ffi::c_int as ::core::ffi::c_uint)
             {
-                if !pr_stream_decode((*ci).doc, s, &raw mut data) {
+                // An array may name one stream any number of times.
+                if data.len > 1 << 30 || !pr_stream_decode((*ci).doc, s, &raw mut data) {
                     warn_once(
                         c,
                         b"pdfcontent\0" as *const u8 as *const ::core::ffi::c_char,

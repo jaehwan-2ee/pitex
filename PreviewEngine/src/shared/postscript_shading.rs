@@ -13,13 +13,18 @@ pub struct Shading {
     pub root: usize,
 }
 const MAX_SHADING_DEPTH: usize = 256;
-fn pdf(value: &Value, vm: &vm::Vm) -> Result<String, String> {
-    pdf_depth(value, vm, 0)
+/// Arrays that hold one array many times, level by level, would grow without end. This is
+/// for all bytes that one object of a program may come to.
+pub(super) const MAX_UNFOLDED: usize = 16 * 1024 * 1024;
+pub(super) fn unfold(room: &mut usize, bytes: usize) -> Result<(), String> {
+    *room = room.checked_sub(bytes).ok_or("limitcheck: size of a color or shading object")?;
+    Ok(())
 }
-fn pdf_depth(value: &Value, vm: &vm::Vm, depth: usize) -> Result<String, String> {
+fn pdf_depth(value: &Value, vm: &vm::Vm, depth: usize, room: &mut usize) -> Result<String, String> {
     if depth > MAX_SHADING_DEPTH {
         return Err("limitcheck: PDF shading recursion".into());
     }
+    unfold(room, 32 + if let Value::String(data) = value { data.borrow().len() } else { 0 })?;
     vm.read(value)?;
     Ok(match value {
         Value::Number(n) | Value::Real(n) if n.is_finite() => { let mut text=format!("{n:.10}");while text.ends_with('0'){text.pop();}if text.ends_with('.'){text.pop();}if text=="-0"{text="0".into();}text },
@@ -47,7 +52,7 @@ fn pdf_depth(value: &Value, vm: &vm::Vm, depth: usize) -> Result<String, String>
             array
                 .borrow()
                 .iter()
-                .map(|v| pdf_depth(v, vm, depth + 1))
+                .map(|v| pdf_depth(v, vm, depth + 1, room))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(" ")
         ),
@@ -57,8 +62,8 @@ fn pdf_depth(value: &Value, vm: &vm::Vm, depth: usize) -> Result<String, String>
                 .iter()
                 .map(|(k, v)| Ok(format!(
                     "{} {}",
-                    pdf_depth(&Value::Name(k.as_str().into()), vm, depth + 1)?,
-                    pdf_depth(v, vm, depth + 1)?
+                    pdf_depth(&Value::Name(k.as_str().into()), vm, depth + 1, room)?,
+                    pdf_depth(v, vm, depth + 1, room)?
                 )))
                 .collect::<Result<Vec<_>, String>>()?
                 .join(" ")
@@ -139,21 +144,22 @@ fn add(objects: &mut Vec<Object>, dictionary: String, data: Option<Vec<u8>>) -> 
     format!("@@{id}@@")
 }
 fn entries(dict: &Entries, keys: &[&str], vm: &vm::Vm) -> Result<String, String> {
-    let mut out = String::new();
+    let (mut out, mut room) = (String::new(), MAX_UNFOLDED);
     for key in keys {
         if let Some(value) = dict.get(*key) {
-            out += &format!("/{key} {} ", pdf(value, vm)?);
+            out += &format!("/{key} {} ", pdf_depth(value, vm, 0, &mut room)?);
         }
     }
     Ok(out)
 }
 pub(super) fn function(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm) -> Result<String, String> {
-    function_depth(value, objects, vm, 0)
+    function_depth(value, objects, vm, 0, &mut { MAX_UNFOLDED })
 }
-fn function_depth(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm, depth: usize) -> Result<String, String> {
+fn function_depth(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm, depth: usize, room: &mut usize) -> Result<String, String> {
     if depth > MAX_SHADING_DEPTH {
         return Err("limitcheck: shading function recursion".into());
     }
+    unfold(room, 128)?;
     vm.read(value)?;
     if let Value::Array(array) = value {
         return Ok(format!(
@@ -161,7 +167,7 @@ fn function_depth(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm, depth: 
             array
                 .borrow()
                 .iter()
-                .map(|v| function_depth(v, objects, vm, depth + 1))
+                .map(|v| function_depth(v, objects, vm, depth + 1, room))
                 .collect::<Result<Vec<_>, _>>()?
                 .join(" ")
         ));
@@ -196,7 +202,7 @@ fn function_depth(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm, depth: 
         vm,
     )?;
     if let Some(children) = dict.get("Functions") {
-        body += &format!("/Functions {} ", function_depth(children, objects, vm, depth + 1)?);
+        body += &format!("/Functions {} ", function_depth(children, objects, vm, depth + 1, room)?);
     }
     let data = if kind == 0 || kind == 4 {
         Some(source(
@@ -207,6 +213,7 @@ fn function_depth(value: &Value, objects: &mut Vec<Object>, vm: &vm::Vm, depth: 
     } else {
         None
     };
+    unfold(room, body.len() + data.as_ref().map_or(0, Vec::len))?;
     Ok(add(objects, body, data))
 }
 impl Shading {

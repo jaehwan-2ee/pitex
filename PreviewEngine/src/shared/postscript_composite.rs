@@ -532,6 +532,7 @@ impl Interpreter {
                 };
                 let mut subrs = Vec::new();
                 for i in 0..count {
+                    self.tick()?;
                     let (start, end) = (offset(i)?, offset(i + 1)?);
                     subrs.push(self::part(&data, start, end.saturating_sub(start)).ok_or("invalidfont: Subrs")?);
                 }
