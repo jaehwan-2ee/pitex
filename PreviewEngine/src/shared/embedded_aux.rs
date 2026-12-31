@@ -1933,6 +1933,9 @@ fn bibliography(
     }
     let mut cited_aliases = BTreeMap::new();
     let mut all_cited = false;
+    // Where the star put the entries, for BibTeX, which spells their keys as a
+    // later citation does.
+    let mut by_star = BTreeMap::new();
     for (_, keys) in occurrences {
         for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
             if key == "*" {
@@ -1941,6 +1944,7 @@ fn bibliography(
                 cited_aliases.clone_from(&aliases);
                 for key in &database_order {
                     if all.contains_key(&lookup(key)) && seen.insert(lookup(key)) {
+                        by_star.insert(lookup(key), cited.len());
                         cited.push(key.clone());
                     }
                 }
@@ -1955,6 +1959,8 @@ fn bibliography(
             };
             if seen.insert(lookup(key)) {
                 cited.push(key.to_string());
+            } else if let Some(place) = by_star.remove(&lookup(key)) {
+                cited[place] = key.to_string();
             }
         }
     }
@@ -5044,6 +5050,7 @@ mod tests {
         assert_eq!(bibtex(r"\citation{*}\citation{c}\citation{a}"), "abcd");
         assert_eq!(bibtex(r"\citation{d}\citation{*}\citation{B}\citation{*}"), "dabc");
         assert_eq!(bibtex(r"\citation{c,a}\citation{*}"), "cabd");
+        assert_eq!(bibtex(r"\citation{*}\citation{C}\citation{c}"), "abCd");
 
         let biber = |sorting: &str, keys: &[&str]| {
             let cites = keys.iter().enumerate().map(|(i, key)| format!(r#"<bcf:citekey order="{}">{key}</bcf:citekey>"#, i + 1)).collect::<String>();
