@@ -2888,13 +2888,8 @@ impl Interpreter {
                     }
                 }
             }
-            "setlinewidth" => {
-                let v = self.num()?;
-                if v < 0. {
-                    return Err("rangecheck: linewidth".into());
-                }
-                self.graphics.width = v
-            }
+            // Ghostscript takes the absolute value of a negative width.
+            "setlinewidth" => self.graphics.width = self.num()?.abs(),
             "currentlinewidth" => self.pushnum(self.graphics.width)?,
             "setlinecap" => self.graphics.cap = self.num()? as i32,
             "currentlinecap" => self.pushnum(self.graphics.cap as f64)?,
@@ -3335,6 +3330,11 @@ mod tests {
         assert_eq!(figure(&format!("{page} 50 50 9 9 rectfill nosuchoperator")), first);
         assert_eq!(figure(&format!("{{{page}}} stopped {{50 50 9 9 rectfill}} if")), first);
         assert_eq!(figure(&format!("/showpage {{}} def {page} 9 9 rectfill")).0.matches("Q\n").count(), 1);
+    }
+    #[test]
+    fn a_negative_line_width_counts_without_its_sign() {
+        let out = figure("-7 setlinewidth currentlinewidth 7 eq {0 0 moveto 9 0 lineto stroke} if");
+        assert!(out.0.contains("\n7.000000 w\n") && out.1.is_none(), "{out:?}");
     }
     #[test]
     fn pattern_fills_are_shaded_or_left_out() {
