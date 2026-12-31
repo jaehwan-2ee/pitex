@@ -736,6 +736,33 @@ pub enum SaveResult {
     CommitFailed(String),
 }
 
+impl SaveResult {
+    /// What to tell the user when the text of `session` did not reach its file.
+    fn problem(self, session: &DocumentSession) -> Option<String> {
+        let path = session.path().raw_value();
+        match self {
+            Self::Saved | Self::Skipped => {
+                (session.snapshot().save_state == DocumentSaveState::Conflicted).then(|| {
+                    format!("The file {path} has an unresolved external-change conflict. Resolve it before saving.")
+                })
+            }
+            Self::Conflict => Some(format!("The file {path} changed on disk while saving. Resolve the conflict first.")),
+            Self::PermissionFailure(_) | Self::InterruptedWrite(_) => Some(format!("The file {path} could not be saved.")),
+            Self::Locked(path) => Some(WorkspaceOpenError::SaveLocked(path).to_string()),
+            Self::TooLarge(_) => Some(WorkspaceOpenError::SaveTooLarge(path.to_string()).to_string()),
+            Self::CommitFailed(error) => Some(error),
+        }
+    }
+}
+
+/// A save on a worker thread, for a copy that must not start before it ends.
+struct SaveUnderWay {
+    /// `None`: an upload, which can hold any file of the project.
+    path: Option<NormalizedRelativePath>,
+    /// The files left in conflict, or why the save failed.
+    outcome: std::sync::mpsc::Receiver<Result<Vec<String>, String>>,
+}
+
 /// The in-flight build's identity — the worker's `BuildID` plus the
 /// live scheduler token that reserved the slot. `live` is `Some` for
 /// live runs and carries the isolated `.pitex-live` output context.
@@ -856,6 +883,12 @@ impl SessionWrites {
         self.own.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Held while the file at `path` is written.
+    fn lock_of(&self, path: &NormalizedRelativePath) -> Arc<std::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.entry(path.clone()).or_default().clone()
+    }
+
     /// Writes `session` to `url` once the file's previous write — commit
     /// included — has finished. The session is read after waiting, so a
     /// queued save always writes the newest text with the baseline the
@@ -864,13 +897,7 @@ impl SessionWrites {
     /// `resolving` is the keep-mine path: it writes a conflicted session
     /// against the observed disk hash and clears that conflict.
     fn write(&self, session: &DocumentSession, url: &Path, resolving: bool) -> SaveResult {
-        let lock = self
-            .locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(session.path().clone())
-            .or_default()
-            .clone();
+        let lock = self.lock_of(session.path());
         let _serialized = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // A remote project's sync never replaces this file between the
         // disk check and the rename — the gate ticket makes the
@@ -3863,6 +3890,8 @@ pub struct WorkspaceModel {
     writes: Arc<SessionWrites>,
     /// Save workers still writing — `close()` and quit wait for them.
     pending_writes: Vec<std::thread::JoinHandle<()>>,
+    /// Saves and uploads whose result has not arrived yet.
+    saves_under_way: Vec<SaveUnderWay>,
     /// Sessions whose save hit a sharing lock during a build and should flush once it finishes.
     deferred_saves: Vec<NormalizedRelativePath>,
     /// In-flight saves initiated by autosave (so transient lock retries avoid modal spam).
@@ -4029,6 +4058,7 @@ impl WorkspaceModel {
             event_sink: None,
             writes: Arc::default(),
             pending_writes: Vec::new(),
+            saves_under_way: Vec::new(),
             deferred_saves: Vec::new(),
             pending_autosave_paths: HashSet::new(),
             autosave_lock_retries: HashMap::new(),
@@ -4594,8 +4624,10 @@ impl WorkspaceModel {
         match self.sink() {
             Some(sink) => {
                 self.pending_writes.retain(|handle| !handle.is_finished());
+                let ended = self.note_save_under_way(Some(path.clone()));
                 self.pending_writes.push(std::thread::spawn(move || {
                     let result = writes.write(&session, &url, false);
+                    let _ = ended.send(result.clone().problem(&session).map_or(Ok(Vec::new()), Err));
                     let _ = sink.send(WorkspaceMessage::SaveFinished { path, result });
                 }));
             }
@@ -4606,11 +4638,73 @@ impl WorkspaceModel {
         }
     }
 
+    fn note_save_under_way(
+        &mut self,
+        path: Option<NormalizedRelativePath>,
+    ) -> Sender<Result<Vec<String>, String>> {
+        let (ended, outcome) = std::sync::mpsc::channel();
+        self.saves_under_way.push(SaveUnderWay { path, outcome });
+        ended
+    }
+
+    /// Drops the saves of `path` that have ended: the window tells about them.
+    fn forget_ended_saves(&mut self, path: Option<&NormalizedRelativePath>) {
+        self.saves_under_way.retain(|save| {
+            save.path.as_ref() != path
+                || matches!(save.outcome.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+        });
+    }
+
+    /// Waits, on a worker, for the saves under way of the documents in
+    /// `targets`. An error when one of them failed: the files are older than
+    /// what the user saved.
+    pub(crate) fn wait_for_saves_under(
+        &mut self,
+        targets: &[PathBuf],
+    ) -> impl FnOnce() -> Result<(), String> + Send + 'static {
+        let root = self.project_url.clone().unwrap_or_default();
+        let targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
+        let covered = move |path: &str| {
+            let url = standardize(remote_core::join_relative(&root, path));
+            targets.iter().any(|target| url.starts_with(target))
+        };
+        let (awaited, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.saves_under_way)
+            .into_iter()
+            .partition(|save| save.path.as_ref().map_or(true, |path| covered(path.raw_value())));
+        self.saves_under_way = others;
+        move || {
+            let outcomes: Vec<_> = awaited.iter().filter_map(|save| save.outcome.recv().ok()).collect();
+            for outcome in outcomes {
+                if let Some(path) = outcome?.iter().find(|path| covered(path)) {
+                    return Err(format!("The file {path} changed on disk while saving. Resolve the conflict first."));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// `std::fs::copy` in turn with the saves of the same document: Windows
+    /// refuses to replace a file that a copy holds open.
+    pub(crate) fn copy_between_saves(&self) -> impl Fn(&Path, &Path) -> std::io::Result<u64> + Send + 'static {
+        let writes = self.writes.clone();
+        let root = self.project_url.clone().unwrap_or_default();
+        let open: HashSet<NormalizedRelativePath> = self.registered_sessions.iter().map(|s| s.path().clone()).collect();
+        move |from, to| {
+            let lock = Self::relative_path(from, &root)
+                .ok()
+                .filter(|path| open.contains(path))
+                .map(|path| writes.lock_of(&path));
+            let _serialized = lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+            std::fs::copy(from, to)
+        }
+    }
+
     /// Publishes a finished save: the session already holds the committed
     /// state (edits typed during the write included), so the active
     /// document simply re-reads it.
     pub fn apply_save_finished(&mut self, path: &NormalizedRelativePath, result: SaveResult) {
         const MAX_AUTOSAVE_LOCK_RETRIES: u8 = 6;
+        self.forget_ended_saves(Some(path));
         let from_autosave = self.pending_autosave_paths.remove(path);
         let Some(session) = self.registered_sessions.iter().find(|s| s.path() == path).cloned()
         else {
@@ -4906,8 +5000,11 @@ impl WorkspaceModel {
             Ok(report.conflicts)
         };
         if let Some(sink) = self.sink() {
+            let ended = self.note_save_under_way(None);
             std::thread::spawn(move || {
-                let _ = sink.send(WorkspaceMessage::RemoteSaveFinished { root, result: upload() });
+                let result = upload();
+                let _ = ended.send(result.clone());
+                let _ = sink.send(WorkspaceMessage::RemoteSaveFinished { root, result });
             });
             Ok(())
         } else {
@@ -4992,8 +5089,10 @@ impl WorkspaceModel {
             Ok(report.conflicts)
         };
         if let Some(sink) = self.sink() {
+            let ended = self.note_save_under_way(None);
             std::thread::spawn(move || {
                 let result = run();
+                let _ = ended.send(result.clone());
                 let _ = sink.send(WorkspaceMessage::RemotePushFinished { root: mirror_root, result });
             });
         } else {
@@ -5054,6 +5153,7 @@ impl WorkspaceModel {
     /// Applies a finished push — ignores results from a session that
     /// already closed.
     pub fn apply_remote_push(&mut self, root: &Path, result: Result<Vec<String>, String>) {
+        self.forget_ended_saves(None);
         let Some(remote) = self.remote.as_mut() else { return };
         if remote.sync.mirror.directory != root {
             return;
@@ -5384,6 +5484,7 @@ impl WorkspaceModel {
         // The UI completes the forced remote Save before releasing this
         // workspace. Only local writes may still need to finish here.
         self.wait_for_pending_writes();
+        self.saves_under_way.clear();
         self.writes.own().clear();
         self.deferred_saves.clear();
         self.pending_autosave_paths.clear();
@@ -5923,45 +6024,8 @@ impl WorkspaceModel {
             }
             // Synchronous — builds and agent runs need the files on disk
             // before they start — but serialized behind any in-flight save.
-            match self.writes.write(&session, &file_url, false) {
-                SaveResult::CommitFailed(error) => {
-                    problem.get_or_insert(error);
-                }
-                SaveResult::Saved | SaveResult::Skipped => {
-                    if session.snapshot().save_state == DocumentSaveState::Conflicted {
-                        problem.get_or_insert_with(|| {
-                            format!(
-                                "The file {} has an unresolved external-change conflict. Resolve it before saving.",
-                                snapshot.path.raw_value()
-                            )
-                        });
-                    }
-                }
-                SaveResult::Conflict => {
-                    problem.get_or_insert_with(|| {
-                        format!(
-                            "The file {} changed on disk while saving. Resolve the conflict first.",
-                            snapshot.path.raw_value()
-                        )
-                    });
-                }
-                SaveResult::TooLarge(_) => {
-                    problem.get_or_insert_with(|| {
-                        WorkspaceOpenError::SaveTooLarge(snapshot.path.raw_value().to_string())
-                            .to_string()
-                    });
-                }
-                SaveResult::Locked(path) => {
-                    problem.get_or_insert_with(|| WorkspaceOpenError::SaveLocked(path).to_string());
-                }
-                SaveResult::PermissionFailure(_) | SaveResult::InterruptedWrite(_) => {
-                    problem.get_or_insert_with(|| {
-                        format!(
-                            "The file {} could not be saved.",
-                            snapshot.path.raw_value()
-                        )
-                    });
-                }
+            if let Some(error) = self.writes.write(&session, &file_url, false).problem(&session) {
+                problem.get_or_insert(error);
             }
         }
         problem
@@ -14303,6 +14367,103 @@ mod wave2a_fixes {
         assert_eq!(std::fs::read_to_string(root.join("c.tex")).unwrap(), "edited c.tex\n");
         assert_eq!(model.registered_sessions[1].snapshot().save_state, DocumentSaveState::Clean);
         assert_eq!(model.registered_sessions[2].snapshot().save_state, DocumentSaveState::Clean);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_waits_for_the_saves_of_its_documents_only() {
+        let root = temp_dir("copy-after-saves");
+        std::fs::create_dir(root.join("parts")).unwrap();
+        let (sink, events) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(sink);
+        model.project_url = Some(root.clone());
+        for name in ["main.tex", "parts/one.tex", "parts/two.tex"] {
+            std::fs::write(root.join(name), "old\n").unwrap();
+            let file = WorkspaceModel::project_file(&root.join(name), &root).unwrap();
+            let session = DocumentSession::new(&file, "old\n".into(), None);
+            session.apply(DocumentMutation::ReplaceText("new\n".into()), 0).unwrap();
+            model.registered_sessions.push(session);
+        }
+        let path = |name: &str| NormalizedRelativePath::new(name).unwrap();
+        let save = |model: &mut WorkspaceModel, name: &str| model.save_session_at(&path(name), root.join(name), true);
+        let lock = model.writes.lock_of(&path("parts/one.tex"));
+        let held = lock.lock().unwrap();
+        save(&mut model, "parts/one.tex");
+        save(&mut model, "parts/two.tex");
+
+        // The save of a chapter does not hold up a copy of the main file.
+        model.wait_for_saves_under(&[root.join("main.tex")])().unwrap();
+
+        // A copy of the folder waits for the chapters inside it.
+        let wait = model.wait_for_saves_under(&[root.join("parts")]);
+        assert!(model.saves_under_way.is_empty());
+        let copy = model.copy_between_saves();
+        let (done, ended) = std::sync::mpsc::channel();
+        let folder = root.join("parts");
+        let project = root.clone();
+        let worker = std::thread::spawn(move || {
+            let result = wait().map(|()| crate::workspace_ops::duplicate_entry(&folder, &project, &copy).unwrap().0);
+            done.send(result).unwrap();
+        });
+        let early = ended.recv_timeout(std::time::Duration::from_millis(200));
+        assert!(early.is_err(), "copied before the save ended");
+        drop(held);
+        let copied = ended.recv_timeout(std::time::Duration::from_secs(20)).unwrap().unwrap();
+        worker.join().unwrap();
+        for name in ["one.tex", "two.tex"] {
+            assert_eq!(std::fs::read_to_string(copied.join(name)).unwrap(), "new\n", "{name}");
+        }
+        model.wait_for_pending_writes();
+
+        // A save that failed refuses the copy until the window has shown it.
+        std::fs::write(root.join("main.tex"), "elsewhere\n").unwrap();
+        save(&mut model, "main.tex");
+        model.wait_for_pending_writes();
+        let refused = model.wait_for_saves_under(std::slice::from_ref(&root))();
+        assert!(refused.unwrap_err().contains("main.tex changed on disk"));
+        model.registered_sessions[0] = DocumentSession::new(
+            &WorkspaceModel::project_file(&root.join("main.tex"), &root).unwrap(),
+            "base\n".into(),
+            None,
+        );
+        model.registered_sessions[0].apply(DocumentMutation::ReplaceText("mine\n".into()), 0).unwrap();
+        save(&mut model, "main.tex");
+        model.wait_for_pending_writes();
+        while let Ok(WorkspaceMessage::SaveFinished { path, result }) = events.try_recv() {
+            model.apply_save_finished(&path, result);
+        }
+        assert!(model.saves_under_way.is_empty());
+        model.wait_for_saves_under(std::slice::from_ref(&root))().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Windows refuses to replace a file that a copy holds open.
+    #[test]
+    fn a_copy_and_a_save_of_one_document_take_turns() {
+        let root = temp_dir("copy-turns");
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        for name in ["main.tex", "notes.txt"] {
+            std::fs::write(root.join(name), "text\n").unwrap();
+        }
+        let file = WorkspaceModel::project_file(&root.join("main.tex"), &root).unwrap();
+        model.registered_sessions.push(DocumentSession::new(&file, "text\n".into(), None));
+        let lock = model.writes.lock_of(&file.path);
+        let copy = model.copy_between_saves();
+        let writing = lock.lock().unwrap();
+        // A file no tab shows has no save to wait for.
+        copy(&root.join("notes.txt"), &root.join("notes copy.txt")).unwrap();
+        let (from, to) = (root.join("main.tex"), root.join("main copy.tex"));
+        let worker = std::thread::spawn({
+            let to = to.clone();
+            move || copy(&from, &to).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!to.exists(), "copied while the document was being written");
+        drop(writing);
+        worker.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "text\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 

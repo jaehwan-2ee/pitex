@@ -7528,6 +7528,11 @@ impl AppState {
             || self.queued_remote_save.as_ref().is_some_and(RemoteSaveAction::closes_workspace)
     }
 
+    /// A Save pressed during an upload or a remote build has written nothing yet.
+    pub(crate) fn remote_save_is_queued(&self) -> bool {
+        self.queued_remote_save.is_some()
+    }
+
     /// Persist/upload is authorized only by a manual action or forced close.
     /// Closing freezes input and stops project processes before the snapshot.
     fn begin_remote_save(&mut self, action: RemoteSaveAction) {
@@ -19122,6 +19127,7 @@ mod remote_save_lifecycle_tests {
 
         a_project_with_a_conflict_opens_with_the_banner(&state, &root);
         a_queued_save_builds_the_document_it_was_pressed_in(&state, &root);
+        a_duplicate_on_the_device_holds_the_saved_text(&state, &root);
         closing_during_a_build_frees_the_next_project(&state, &root);
         closing_before_the_reply_of_a_save_leaves_the_window_working(&state, &root);
 
@@ -19148,6 +19154,64 @@ mod remote_save_lifecycle_tests {
         drive_until("settled", || state.borrow().model.remote.as_ref().unwrap().conflicts.is_empty());
         state.borrow_mut().close_action();
         drive_until("closed again", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+    }
+
+    fn a_duplicate_on_the_device_holds_the_saved_text(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let mirror = local_device(root, "copies", &[("notes.md", "start\n"), ("paper.tex", "\\documentclass{article}\n")], 0.1);
+        let device = root.join("copies");
+        open_mirror(state, &mirror);
+        let show = |name: &str| {
+            let url = mirror.root().join(name);
+            state.borrow_mut().activate_document(url.clone());
+            drive_until(name, || {
+                let st = state.borrow();
+                st.model.active_document_url.as_ref() == Some(&url) && !st.model.is_activating()
+            });
+        };
+        let duplicate = |name: &str| {
+            LAST_TOAST.take();
+            state.borrow_mut().workspace_duplicate_entries(&[name.to_string()]);
+        };
+        let settled = || drive_until("the save and the copy end", || idle(state) && !state.borrow().file_op_running());
+        show("notes.md");
+        edit(state, "saved\n");
+        save();
+        duplicate("notes.md");
+        settled();
+        assert_eq!(read(device.join("notes copy.md")), "start\nsaved\n");
+
+        // The upload ends in a conflict: the device has other text.
+        std::fs::write(device.join("notes.md"), "theirs\n").unwrap();
+        edit(state, "mine\n");
+        save();
+        duplicate("notes.md");
+        settled();
+        assert!(LAST_TOAST.with_borrow(|toast| toast.contains("notes.md")));
+        assert!(!device.join("notes copy 2.md").exists());
+        state.borrow_mut().model.resolve_remote_conflict("notes.md".into(), false);
+        drive_until("settled", || state.borrow().model.remote.as_ref().unwrap().conflicts.is_empty());
+
+        // A Save pressed during a build waits for its end.
+        state.borrow_mut().model.build_command_text =
+            "echo {file} >> built.log; while [ ! -e go ]; do sleep 0.02; done; printf '%%PDF' > {filename}.pdf".into();
+        show("paper.tex");
+        edit(state, "% one\n");
+        save();
+        drive_until("the build runs", || device.join("built.log").exists());
+        edit(state, "% two\n");
+        save();
+        duplicate("paper.tex");
+        assert!(!state.borrow().file_op_running());
+        assert!(LAST_TOAST.with_borrow(|toast| toast.contains("Wait for the current file operation")));
+        duplicate("notes copy.md");
+        drive_until("a file without edits is copied meanwhile", || device.join("notes copy copy.md").exists());
+        std::fs::write(device.join("go"), "").unwrap();
+        settled();
+        duplicate("paper.tex");
+        settled();
+        assert!(read(device.join("paper copy.tex")).ends_with("% two\n"));
+        state.borrow_mut().close_action();
+        drive_until("closed", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
     }
 
     fn a_queued_save_builds_the_document_it_was_pressed_in(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
@@ -23038,6 +23102,7 @@ mod fold_multi_cursor_tests {
         return_on_item_lines_with_several_carets_reaches_each_one();
         a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
+        a_duplicate_waits_for_the_save_before_it();
         a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
         a_rename_shows_what_another_program_wrote_just_before_it();
         a_rename_does_not_take_the_apps_own_save_for_an_outside_change();
@@ -24079,6 +24144,76 @@ mod fold_multi_cursor_tests {
         assert!(press(&view, gdk::Key::braceleft));
         assert_eq!(text(&buf), "{alpha} and alpha\n");
 
+        close(state, root);
+    }
+
+    fn a_duplicate_waits_for_the_save_before_it() {
+        let (state, root) = open("DuplicateAfterSave", "first line\n");
+        state.borrow_mut().autosave_suspended = true;
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap_or_default();
+        let toast = || LAST_TOAST.with_borrow(|toast| toast.clone());
+        let type_and_save = |word: &str| {
+            let buf = editor(&state).buffer().clone();
+            buf.place_cursor(&buf.start_iter());
+            buf.insert_interactive_at_cursor(word, true);
+            state.borrow_mut().save_action();
+        };
+        let duplicate = |name: &str| {
+            let started = std::time::Instant::now();
+            state.borrow_mut().workspace_duplicate_entries(&[name.to_string()]);
+            assert!(started.elapsed() < Duration::from_millis(500), "the window stood still");
+        };
+        let settled = |label: &str| drive_until(label, || !state.borrow().file_op_running());
+
+        // The save is held back, as by a slow disk: the window goes on.
+        let gate = remote_core::MirrorWrites::shared();
+        use remote_core::MirrorWriteGate as _;
+        gate.begin_sync_commit();
+        type_and_save("one ");
+        duplicate("main.tex");
+        for _ in 0..40 {
+            drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.borrow().file_op_running() && !root.join("main copy.tex").exists());
+        // A second one says it has to wait, and takes nothing from the first.
+        LAST_TOAST.take();
+        duplicate("main.tex");
+        assert!(toast().contains("Wait for the current file operation"), "{}", toast());
+        gate.end_sync_commit();
+        settled("the copy");
+        assert_eq!(read("main copy.tex"), "one first line\n");
+        assert!(!root.join("main copy 2.tex").exists());
+
+        // Edits nobody saved stay in the window, as before.
+        let buf = editor(&state).buffer().clone();
+        buf.insert_interactive_at_cursor("unsaved ", true);
+        duplicate("main.tex");
+        settled("the copy beside unsaved edits");
+        assert_eq!(read("main copy 2.tex"), "one first line\n");
+
+        // A failed save: no copy of the older text, and the reason is shown.
+        std::fs::write(root.join("main.tex"), "written by another program\n").unwrap();
+        LAST_TOAST.take();
+        type_and_save("two ");
+        duplicate("main.tex");
+        settled("the refused copy");
+        assert!(toast().contains("main.tex changed on disk while saving"), "{}", toast());
+        assert!(!root.join("main copy 3.tex").exists());
+
+        // The project closes while the copy waits: closing ends the save, and
+        // the copy still gets the saved text.
+        state.borrow_mut().model.resolve_conflict(true);
+        state.borrow_mut().refresh_editor_from_session();
+        drain();
+        gate.begin_sync_commit();
+        type_and_save("three ");
+        duplicate("main.tex");
+        gate.end_sync_commit();
+        state.borrow_mut().close_after_save();
+        drive_until("the copy of the closed project", || !read("main copy 3.tex").is_empty());
+        assert!(read("main copy 3.tex").starts_with("three "), "{}", read("main copy 3.tex"));
+        drain();
         close(state, root);
     }
 

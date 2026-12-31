@@ -1295,7 +1295,20 @@ fn first_unsyncable_file(from: &Path) -> Option<PathBuf> {
 /// block the copy), and a name the disk cannot tell from one already copied. The caller reports those, so a partial copy never
 /// looks complete.
 pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, WorkspaceOpError> {
-    fn walk(from: &Path, to: &Path, depth: usize, skipped: &mut Vec<PathBuf>) -> Result<(), WorkspaceOpError> {
+    copy_entry_with(from, to, &|from, to| std::fs::copy(from, to))
+}
+
+/// Copies one file, as `std::fs::copy` does.
+type CopyFile<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<u64>;
+
+fn copy_entry_with(from: &Path, to: &Path, copy_file: CopyFile) -> Result<Vec<PathBuf>, WorkspaceOpError> {
+    fn walk(
+        from: &Path,
+        to: &Path,
+        copy_file: CopyFile,
+        depth: usize,
+        skipped: &mut Vec<PathBuf>,
+    ) -> Result<(), WorkspaceOpError> {
         if depth > 64 {
             return Err(WorkspaceOpError::Io(
                 "Folder nesting depth limit exceeded while copying.".into(),
@@ -1316,7 +1329,7 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, Work
                 .map_err(|e| WorkspaceOpError::Io(format!("Could not list {}: {e}", from.display())))?
             {
                 let entry = entry.map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
-                walk(&entry.path(), &to.join(entry.file_name()), depth + 1, skipped)?;
+                walk(&entry.path(), &to.join(entry.file_name()), copy_file, depth + 1, skipped)?;
             }
             return Ok(());
         }
@@ -1330,12 +1343,12 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, Work
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
         }
-        std::fs::copy(from, to)
+        copy_file(from, to)
             .map_err(|e| WorkspaceOpError::Io(format!("Could not copy {}: {e}", from.display())))?;
         Ok(())
     }
     let mut skipped = Vec::new();
-    walk(from, to, 0, &mut skipped)?;
+    walk(from, to, copy_file, 0, &mut skipped)?;
     Ok(skipped)
 }
 
@@ -1471,10 +1484,12 @@ pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Resul
 }
 
 /// Duplicates a file or directory beside itself using a non-colliding copy
-/// name. The duplicate comes back with what it left out, if anything.
+/// name, each file with `copy_file`. The duplicate comes back with what it
+/// left out, if anything.
 pub fn duplicate_entry(
     source: &Path,
     project_root: &Path,
+    copy_file: CopyFile,
 ) -> Result<(PathBuf, Option<WorkspaceOpError>), WorkspaceOpError> {
     let src = ensure_within_root(source, project_root)?;
     let meta = std::fs::symlink_metadata(&src).map_err(|_| WorkspaceOpError::NotFound(src.clone()))?;
@@ -1486,7 +1501,7 @@ pub fn duplicate_entry(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "item".to_string());
     let dest = next_available_copy_name(parent, &name, meta.is_dir());
-    let skipped = copy_entry_recursive(&src, &dest)?;
+    let skipped = copy_entry_with(&src, &dest, copy_file)?;
     Ok((dest, skipped_entries_error(&skipped)))
 }
 
@@ -4123,9 +4138,9 @@ mod tests {
             Err(WorkspaceOpError::AlreadyExists(_))
         ));
 
-        let (dup1, partial) = duplicate_entry(&file, &project.0).unwrap();
+        let (dup1, partial) = duplicate_entry(&file, &project.0, &|from, to| std::fs::copy(from, to)).unwrap();
         assert!(partial.is_none());
-        let (dup2, _) = duplicate_entry(&file, &project.0).unwrap();
+        let (dup2, _) = duplicate_entry(&file, &project.0, &|from, to| std::fs::copy(from, to)).unwrap();
         assert!(dup1.ends_with("intro copy.tex"));
         assert!(dup2.ends_with("intro copy 2.tex"));
         assert_eq!(std::fs::read_to_string(&dup1).unwrap(), "content");
@@ -4788,7 +4803,7 @@ mod tests {
 
         // Duplicate inside the project.
         std::os::unix::fs::symlink(ext.0.join("pictures-real"), root.join("photos/pictures")).unwrap();
-        let (copy, partial) = duplicate_entry(&root.join("photos"), &root).unwrap();
+        let (copy, partial) = duplicate_entry(&root.join("photos"), &root, &|from, to| std::fs::copy(from, to)).unwrap();
         assert!(copy.exists());
         assert!(partial.is_some_and(|e| e.to_string().contains("pictures")));
 
