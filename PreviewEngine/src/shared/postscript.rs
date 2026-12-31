@@ -18,7 +18,22 @@ mod shading;
 mod vm;
 use vm::{Access,Sequence};
 
-type Dict = Rc<RefCell<BTreeMap<String, Value>>>;
+/// Programs look for most names in half a dozen dictionaries, one after the other.
+type Entries = std::collections::HashMap<String, Value, std::hash::BuildHasherDefault<NameHasher>>;
+type Dict = Rc<RefCell<Entries>>;
+#[derive(Default)]
+struct NameHasher(u64);
+impl std::hash::Hasher for NameHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let word = part.iter().fold(0, |word, byte| word << 8 | *byte as u64);
+            self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
 type Array = Sequence<Value>;
 type File = vm::File;
 /// The text of a name; programs copy names all the time.
@@ -142,7 +157,7 @@ const PRODUCT: &[u8] = b"Pitex embedded PostScript";
 const OTHER_KEY: char = '\u{1}';
 /// One special may run this long and this many steps, whichever ends first.
 const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10);
-const MAX_STEPS: usize = 100_000_000;
+const MAX_STEPS: usize = 300_000_000;
 /// Ghostscript's operand stack takes 300,000.
 const MAX_STACK: usize = 350_000;
 /// Bytes one special may keep alive in PostScript objects, and bytes of page content it may write.
@@ -685,11 +700,22 @@ fn format_path(path: &[Segment], unit: f64) -> String {
     s
 }
 
+/// Exact for right angles: a program may ask whether its viewer looks straight down.
+fn sin_cos(degrees: f64) -> (f64, f64) {
+    match (degrees / 90.).rem_euclid(4.) {
+        0. => (0., 1.),
+        1. => (1., 0.),
+        2. => (0., -1.),
+        3. => (-1., 0.),
+        _ => degrees.to_radians().sin_cos(),
+    }
+}
+
 struct PendingFilter {
     target: std::rc::Weak<RefCell<(Vec<u8>, usize)>>,
     source: Value,
     name: String,
-    parameters: BTreeMap<String, Value>,
+    parameters: Entries,
 }
 
 /// Set an entry; most of the time it is there already.
@@ -806,11 +832,11 @@ impl Default for Page {
     }
 }
 
-/// A figure that took long to draw. Every edit writes the whole document again,
-/// so without this one slow figure would hold up each of them.
+/// A figure or a drawing that took long. Every edit writes the whole document again,
+/// so without this a slow one would hold up each of them.
 struct Drawn {
-    /// The special, a hash of the file, and what the interpreter numbers its resources by.
-    key: (String, u64, usize, Vec<(String, f64, f64)>, u64),
+    /// The special, a hash of all else that it depends on, and what the interpreter numbers its resources by.
+    key: (String, u64, usize, Vec<(String, f64, f64)>),
     at: (f64, f64),
     output: String,
     result: Result<(), String>,
@@ -819,8 +845,14 @@ struct Drawn {
     random: u64,
 }
 static DRAWN: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new(Vec::new());
-/// Figures that take less are simply drawn again.
-const SLOW: std::time::Duration = std::time::Duration::from_millis(100);
+/// What takes less is simply drawn again.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(20);
+fn hash(values: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::hash::DefaultHasher::new();
+    values.hash(&mut hasher);
+    hasher.finish()
+}
 
 pub struct Interpreter {
     stack: Vec<Value>,
@@ -865,7 +897,21 @@ pub struct Interpreter {
     headers: std::collections::BTreeSet<String>,
     /// The dictionaries that are open on a new page: a header may leave its own open.
     open_dicts: Vec<Dict>,
+    /// xdvipdfmx forgets with each page what `PST:` defined on it. With the `state` of its start.
+    page_save: Option<(u64, u64)>,
+    /// A hash of all that was done so far and that a drawing may depend on.
+    state: u64,
     random: u64,
+    /// The commands of the DVI file so far.
+    pub commands: u64,
+    /// The last `pst:` special, as a command, and the random number it left: those that
+    /// follow each other at once are one job.
+    drawing: (u64, u64),
+    /// xdvipdfmx cuts nothing by a clip without a path, which `pscharclip` sets, but
+    /// keeps it for the next special that has to do with Ghostscript.
+    empty_clip: bool,
+    /// The last drawing that such a clip hid, as a command.
+    hidden: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
     /// Fonts without a file.
     missing_fonts: std::collections::BTreeSet<String>,
@@ -898,9 +944,9 @@ pub struct Interpreter {
 }
 impl Interpreter {
     pub fn new() -> Self {
-        let system = Rc::new(RefCell::new(BTreeMap::new()));
-        let user = Rc::new(RefCell::new(BTreeMap::new()));
-        let global = Rc::new(RefCell::new(BTreeMap::new()));
+        let system = Rc::new(RefCell::new(Entries::default()));
+        let user = Rc::new(RefCell::new(Entries::default()));
+        let global = Rc::new(RefCell::new(Entries::default()));
         let dicts = vec![system.clone(), global.clone(), user.clone()];
         let mut s = Self {
             stack: vec![],
@@ -932,7 +978,13 @@ impl Interpreter {
             alphas: vec![],
             headers: Default::default(),
             open_dicts: dicts,
+            page_save: None,
+            state: 0,
             random: 1,
+            commands: 0,
+            drawing: (0, 1),
+            empty_clip: false,
+            hidden: 0,
             fonts: BTreeMap::new(),
             missing_fonts: Default::default(),
             unlike_fonts: BTreeMap::new(),
@@ -1009,7 +1061,7 @@ impl Interpreter {
         s.errors.borrow_mut().extend(
             operators::ERRORS.split_whitespace().map(|e| (e.into(), Value::Proc(vec![Value::Op("stop")].into()))),
         );
-        let font_dir = Rc::new(RefCell::new(BTreeMap::new()));
+        let font_dir = Rc::new(RefCell::new(Entries::default()));
         s.system.borrow_mut().insert("FontDirectory".into(), Value::Dict(font_dir.clone()));
         s.system.borrow_mut().insert("GlobalFontDirectory".into(), Value::Dict(font_dir.clone()));
         s.system.borrow_mut().insert("SharedFontDirectory".into(), Value::Dict(font_dir));
@@ -1017,13 +1069,13 @@ impl Interpreter {
         let iso_enc = Value::Array(iso_latin1_encoding());
         s.system.borrow_mut().insert("StandardEncoding".into(), std_enc.clone());
         s.system.borrow_mut().insert("ISOLatin1Encoding".into(), iso_enc.clone());
-        let sd = Rc::new(RefCell::new(BTreeMap::new()));
+        let sd = Rc::new(RefCell::new(Entries::default()));
         sd.borrow_mut()
             .insert("normalscale".into(), Value::Proc(vec![].into()));
         s.user.borrow_mut().insert("SDict".into(), Value::Dict(sd));
         s.user.borrow_mut().insert(
             "TeXDict".into(),
-            Value::Dict(Rc::new(RefCell::new(BTreeMap::new()))),
+            Value::Dict(Rc::new(RefCell::new(Entries::default()))),
         );
         s.vm.set_space(&Value::Dict(s.system.clone()),true);
         s.vm.set_space(&std_enc, true);
@@ -1051,26 +1103,24 @@ impl Interpreter {
         (!self.only_figures && self.special("PST: gsave", 0., 0., |_| None).is_ok()).then_some(saved)
     }
     pub fn end_box(&mut self, saved: usize) {
+        self.state = hash((self.state, saved));
         self.saved.truncate(saved + 1);
         if self.saved.len() > saved {
             self.graphics = self.saved.pop().unwrap();
         }
     }
     pub fn transform(&mut self, m: [f64; 6]) {
+        self.state = hash((self.state, m.map(f64::to_bits)));
         self.graphics.matrix = multiply(self.graphics.matrix, m);
     }
     pub fn clips(&self) -> usize {
         self.graphics.clips.len()
     }
-    /// The clips after the first `known` ones as page content. xdvipdfmx cuts no text by
-    /// a clip without a path, which `pscharclip` sets.
+    /// The clips after the first `known` ones as page content.
     pub fn clips_behind(&self, known: usize, m: [f64; 6]) -> String {
         let m = multiply(m, [UNIT, 0., 0., UNIT, 0., 0.]);
         let mut content = String::new();
         for (path, even) in self.graphics.clips.iter().skip(known) {
-            if !path.iter().any(|segment| matches!(segment, Segment::Line(..) | Segment::Curve(_))) {
-                continue;
-            }
             let path = path.iter().map(|segment| segment.transformed(m)).collect::<Vec<_>>();
             content += &format_path(&path, 1.);
             content += if *even { "W* n\n" } else { "W n\n" };
@@ -1078,8 +1128,15 @@ impl Interpreter {
         content
     }
     pub fn begin_page(&mut self) {
+        if let Some((save, state)) = self.page_save.take() {
+            let _ = self.vm.restore(save, &[]);
+            self.state = state;
+        }
         self.graphics = Graphics::default();
-        self.saved.clear();
+        self.random = 1;
+        self.empty_clip = false;
+        self.page_save = Some((self.vm.save(&self.graphics, &[], true), self.state));
+        self.saved = vec![self.graphics.clone()];
         self.stack.clear();
         self.dicts.clone_from(&self.open_dicts);
     }
@@ -1123,8 +1180,18 @@ impl Interpreter {
             let data = load(file).ok_or_else(|| format!("PostScript header not found: {file}"))?;
             // Once is enough for a header that fails, too: every page names it again.
             self.headers.insert(file.into());
+            // Only xdvipdfmx has headers, and it runs Ghostscript without -dALLOWPSTRANSPARENCY.
+            // pstricks.pro then ignores opacity.
+            for name in [".setopacityalpha", ".setshapealpha", ".setfillconstantalpha", ".setstrokeconstantalpha", ".setalphaisshape"] {
+                self.system.borrow_mut().remove(name);
+            }
             let (dicts, stack) = (self.dicts.len(), self.stack.len());
-            if let Err(e) = self.execute_loaded(&data, &mut load) {
+            let result = self.execute_loaded(&data, &mut load);
+            // The pages behind this one have its definitions, too.
+            self.vm.forget_saves(0);
+            self.state = hash((self.state, file, data));
+            self.page_save = self.page_save.map(|_| (self.vm.save(&self.graphics, &[], true), self.state));
+            if let Err(e) = result {
                 self.output.clear();
                 self.stack.truncate(stack);
                 self.dicts.truncate(dicts);
@@ -1138,6 +1205,8 @@ impl Interpreter {
         let prior_saves = self.vm.saves();
         let prior_dicts = self.dicts.clone();
         let prior_stack = self.stack.len();
+        let prior_random = self.random;
+        let prior_clips = self.graphics.clips.len();
         let isolated = s.starts_with("pst:")
             || s.starts_with('"')
             || s.starts_with("PSfile=")
@@ -1146,7 +1215,11 @@ impl Interpreter {
         // For xdvipdfmx, a drawing has the definitions of headers and `PST:`, not of other drawings.
         let job = isolated.then(|| self.vm.save(&self.graphics, &self.saved, true));
         if isolated {
-            self.graphics = prior_graphics.clone();
+            if s.starts_with("pst:") {
+                // Only the place and the clip of other specials reach the job.
+                let Graphics { clips, clip_stack, .. } = prior_graphics.clone();
+                self.graphics = Graphics { clips, clip_stack, ..Graphics::default() };
+            }
             self.graphics.matrix = multiply(prior_graphics.matrix, [1., 0., 0., 1., x, y]);
             self.graphics.path.clear();
             // DVI PostScript literals enter with a moveto at TeX's current
@@ -1162,6 +1235,7 @@ impl Interpreter {
         let result = if s.starts_with("PSfile=") || s.starts_with("psfile=") {
             // The page content moves and cuts a figure like the text around it.
             self.graphics.clips.clear();
+            self.random = 1;
             self.eps(s, x, y, &mut load)
         } else {
             let code = if s.starts_with('!') || s.starts_with('"') {
@@ -1169,11 +1243,28 @@ impl Interpreter {
             } else {
                 s.split_once(':').unwrap().1
             };
-            self.execute_loaded(code.as_bytes(), &mut load)
+            let state = hash((self.state, x.to_bits(), y.to_bits()));
+            if isolated {
+                if self.commands == self.drawing.0 + 1 {
+                    self.random = self.drawing.1;
+                }
+                let result = self.remembered(s, hash((state, self.random)), x, y, |i| {
+                    i.execute_loaded(code.as_bytes(), &mut load)?;
+                    i.report_missing_fonts()
+                });
+                self.drawing = (self.commands, self.random);
+                result
+            } else {
+                self.state = hash((state, s));
+                self.execute_loaded(code.as_bytes(), &mut load)
+            }
         };
-        let result = result.and_then(|()| if isolated { self.report_missing_fonts() } else { Ok(()) });
         if let Some((_, saved)) = job.and_then(|job| self.vm.restore(job, &[]).ok()) {
             self.saved = saved;
+        }
+        if isolated {
+            // Each is a job of its own that begins with the `PST:` specials of the page.
+            self.random = prior_random;
         }
         if isolated || result.is_err() {
             // TeX's text is placed by the coordinates that a special leaves.
@@ -1184,6 +1275,20 @@ impl Interpreter {
             self.stack.truncate(prior_stack);
         } else if self.dvi_global && !MOVES_TEXT.iter().any(|name| s.contains(name)) {
             self.graphics.matrix = prior_graphics.matrix;
+        }
+        if self.dvi_global {
+            let has_area = |path: &[Segment]| path.iter().any(|segment| matches!(segment, Segment::Line(..) | Segment::Curve(_)));
+            if let Some((path, _)) = self.graphics.clips.get(prior_clips) {
+                // It takes the next clip along, or hides the next drawing.
+                let empty = !has_area(path);
+                if empty || self.empty_clip {
+                    self.graphics.clips.truncate(prior_clips);
+                }
+                self.empty_clip = empty;
+            }
+        } else if s.starts_with("pst:") && (self.empty_clip || self.hidden > 0 && self.hidden + 1 == self.commands) {
+            self.output.clear();
+            (self.empty_clip, self.hidden) = (false, self.commands);
         }
         self.new_page = None;
         if let Err(e) = result {
@@ -1231,13 +1336,11 @@ impl Interpreter {
         if !self.only_figures {
             return self.draw_eps(&bytes, args, x, y, load);
         }
-        let hash = {
-            use std::hash::Hasher;
-            let mut hasher = std::hash::DefaultHasher::new();
-            hasher.write(&bytes);
-            hasher.finish()
-        };
-        let key = (s.to_string(), hash, self.shadings.len(), self.alphas.clone(), self.random);
+        self.remembered(s, hash(&bytes), x, y, |i| i.draw_eps(&bytes, args, x, y, load))
+    }
+    /// Draw, or take what the same drawing came to the last time.
+    fn remembered(&mut self, s: &str, hash: u64, x: f64, y: f64, draw: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let key = (s.to_string(), hash, self.shadings.len(), self.alphas.clone());
         let drawn = || DRAWN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(known) = drawn().iter().find(|known| known.key == key) {
             self.output += &format!("q\n1 0 0 1 {:.6} {:.6} cm\n", x - known.at.0, y - known.at.1);
@@ -1249,7 +1352,7 @@ impl Interpreter {
             return known.result.clone();
         }
         let start = std::time::Instant::now();
-        let result = self.draw_eps(&bytes, args, x, y, load);
+        let result = draw(self);
         if start.elapsed() > SLOW && !self.stopped_for_form() {
             let mut drawn = drawn();
             // The memory of one special is enough for all that are kept.
@@ -1846,6 +1949,11 @@ impl Interpreter {
             self.continue_path();
             self.graphics.path.push(Segment::Line(x, y))
         } else {
+            // It takes the place of one that nothing followed: some programs move ten
+            // thousand times between `gsave` and `grestore`, which would copy them all.
+            if matches!(self.graphics.path.last(), Some(Segment::Move(..))) {
+                self.graphics.path.pop();
+            }
             self.graphics.path.push(Segment::Move(x, y));
             self.graphics.start = Some((x, y));
         }
@@ -2098,7 +2206,7 @@ impl Interpreter {
                 // A probe for the page size has no fonts.
                 let font = self.fonts.get(&resolved).cloned();
                 let units = font.as_ref().map_or(1000., |font| font.units);
-                let mut dict = font.map_or_else(BTreeMap::new, |font| font.entries());
+                let mut dict = font.map_or_else(Entries::default, |font| font.entries());
                 dict.insert(fonts::INSTALLED.into(), Value::Name(resolved.as_str().into()));
                 // Programs see by the name whether they got another font.
                 dict.insert("FontName".into(), if alike { Value::Name(name.clone()) } else { Value::Name(resolved.as_str().into()) });
@@ -2254,6 +2362,7 @@ impl Interpreter {
                     "idiv" => (a[0] / a[1]).trunc(),
                     "mod" => a[0] % a[1],
                     "exp" => a[0].powf(a[1]),
+                    _ if a == [0., 0.] => return Err("undefinedresult: atan".into()),
                     _ => (a[0].atan2(a[1]).to_degrees() + 360.) % 360.,
                 };
                 // Sums and products of integers are integers as long as they fit.
@@ -2283,8 +2392,8 @@ impl Interpreter {
                     "sqrt" => x.sqrt(),
                     "ln" => x.ln(),
                     "log" => x.log10(),
-                    "sin" => x.to_radians().sin(),
-                    "cos" => x.to_radians().cos(),
+                    "sin" => sin_cos(x).0,
+                    "cos" => sin_cos(x).1,
                     "floor" => x.floor(),
                     "ceiling" => x.ceil(),
                     "round" => (x + 0.5).floor(),
@@ -2377,7 +2486,7 @@ impl Interpreter {
                     if a.len() % 2 != 0 {
                         return Err("rangecheck: dictionary pairs".into());
                     }
-                    let mut d = BTreeMap::new();
+                    let mut d = Entries::default();
                     for pair in a.chunks(2) {
                         d.entry(pair[0].key()?.to_string()).or_insert_with(||pair[1].clone());
                     }
@@ -2387,7 +2496,7 @@ impl Interpreter {
             "dict" => {
                 self.num()?;
                 self.stack
-                    .push(Value::Dict(Rc::new(RefCell::new(BTreeMap::new()))))
+                    .push(Value::Dict(Rc::new(RefCell::new(Entries::default()))))
             }
             "begin" => {
                 if let Value::Dict(d) = self.pop()? {
@@ -2797,11 +2906,13 @@ impl Interpreter {
                         .iter()
                         .map(|b| vec![Value::Number(*b as f64)])
                         .collect(),
-                    Value::Dict(d) => d
-                        .borrow()
-                        .iter()
-                        .map(|(k, v)| vec![Value::from_key(k), v.clone()])
-                        .collect(),
+                    Value::Dict(d) => {
+                        // Drawn in the same order each time.
+                        let entries = d.borrow();
+                        let mut entries = entries.iter().collect::<Vec<_>>();
+                        entries.sort_unstable_by_key(|(name, _)| *name);
+                        entries.into_iter().map(|(k, v)| vec![Value::from_key(k), v.clone()]).collect()
+                    }
                     _ => return Err("typecheck: forall".into()),
                 };
                 // Each has a list of its own for one or two values.
@@ -2866,8 +2977,8 @@ impl Interpreter {
                 };
                 let m = if op == "rotate" {
                     let angle = self.num()?;
-                    let a = (if self.in_tex_axes() { -angle } else { angle }).to_radians();
-                    [a.cos(), a.sin(), -a.sin(), a.cos(), 0., 0.]
+                    let (sin, cos) = sin_cos(if self.in_tex_axes() { -angle } else { angle });
+                    [cos, sin, -sin, cos, 0., 0.]
                 } else {
                     let a = self.pair()?;
                     if op == "scale" {
@@ -3077,25 +3188,19 @@ impl Interpreter {
                         // A moveto that nothing follows is no part of the box.
                         Segment::Move(..) if path.get(i + 1).map_or(i > 0, |next| matches!(next, Segment::Move(..))) => {}
                         Segment::Move(x, y) | Segment::Line(x, y) => {
-                            points.push(transform(inv, *x, *y))
+                            points.push((*x, *y))
                         }
-                        Segment::Curve(a) => {
-                            for p in a.chunks(2) {
-                                points.push(transform(inv, p[0], p[1]))
-                            }
-                        }
+                        Segment::Curve(a) => points.extend(a.chunks(2).map(|p| (p[0], p[1]))),
                         _ => {}
                     }
                 }
                 if points.is_empty() {
                     return Err("nocurrentpoint".into());
                 }
-                for n in [
-                    points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
-                    points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
-                    points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
-                    points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
-                ] {
+                // The box on the page, and around it the one in the coordinates of the program.
+                let [l, b, r, t] = operators::bounds(points.into_iter());
+                let corners = [(l, b), (r, b), (r, t), (l, t)].into_iter();
+                for n in operators::bounds(corners.map(|(x, y)| transform(inv, x, y))) {
                     self.pushreal(n)?;
                 }
             }
@@ -3299,7 +3404,7 @@ impl Interpreter {
             "currentpagedevice" => {
                 let pair = |(a, b): (f64, f64)| Value::Array(vec![Value::Number(a), Value::Number(b)].into());
                 let size = self.new_page.as_ref().map_or((612., 792.), |(_, size)| *size);
-                self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([
+                self.stack.push(Value::Dict(Rc::new(RefCell::new(Entries::from_iter([
                     ("PageSize".into(), pair(self.graphics.page_size.unwrap_or(size))),
                     ("HWResolution".into(), pair((720., 720.))),
                     ("ImagingBBox".into(), Value::Null),
@@ -3443,11 +3548,18 @@ mod tests {
         i.special(special, 0., 0., |_| None).unwrap().unwrap()
     }
     #[test]
-    fn a_drawing_sees_headers_and_globals_but_no_other_drawing() {
+    fn a_drawing_sees_headers_and_its_page_but_no_other_drawing() {
         let mut i = Interpreter::new();
+        i.begin_page();
         i.special("header=a.pro", 0., 0., |_| Some(b"/one 1 def /table 9 dict def table begin /two 2 def".to_vec())).unwrap();
-        drawn(&mut i, "PST: /three 3 def");
+        i.special("header=b.pro", 0., 0., |_| Some(b"/three 0 def".to_vec())).unwrap();
         for page in 0..2 {
+            drawn(&mut i, "PST: /Darken .setblendmode 1 0 0 setrgbcolor");
+            let content = drawn(&mut i, "pst: 0 0 9 9 rectfill");
+            assert!(!content.contains(" gs\n") && !content.contains("1.000000 0.000000 0.000000 rg"), "page {page}: {content}");
+            let content = drawn(&mut i, "pst: 0 three moveto 9 9 lineto stroke");
+            assert!(content.contains("0.000000 0.000000 m\n"), "page {page}: {content}");
+            drawn(&mut i, "PST: /three 3 def globaldict /three 3 put");
             drawn(&mut i, "pst: /own 4 def /three 5 def globaldict /shared 6 put 7 dict begin");
             let content = drawn(&mut i, "pst: one two moveto three /own where {pop 1}{0} ifelse lineto \
                 /shared where {pop 1}{0} ifelse currentdict /two known {7}{0} ifelse lineto stroke");
@@ -3456,6 +3568,14 @@ mod tests {
             drawn(&mut i, "PST: 7 dict begin");
             i.begin_page();
         }
+    }
+    #[test]
+    fn pstricks_ignores_opacity_as_in_xdvipdfmx() {
+        let mut i = Interpreter::new();
+        let header = b"systemdict /.setopacityalpha known not {/.setopacityalpha {pop} def} if";
+        i.special("header=a.pro", 0., 0., |_| Some(header.to_vec())).unwrap();
+        let content = drawn(&mut i, "pst: .5 .setopacityalpha 0 0 9 9 rectfill");
+        assert!(content.contains("9.000000 9.000000 l") && !content.contains(" gs\n"), "{content}");
     }
     #[test]
     fn node_connections_turn_as_postscript_does_and_text_as_tex_does() {
@@ -3501,6 +3621,18 @@ mod tests {
         i.execute_bytes(b"rand rand 5 srand rand 0 srand rand -3 srand rrand -2147483648 srand rrand").unwrap();
         let numbers = i.stack.iter().map(|v| v.number().unwrap()).collect::<Vec<_>>();
         assert_eq!(numbers, [16807., 282475249., 84035., 16807., 4., 3.]);
+        // Each drawing is a job of its own that begins with the `PST:` specials of its page.
+        i.begin_page();
+        let random = |i: &mut Interpreter| drawn(i, "pst: rand 1000 mod 0 moveto 9 9 lineto stroke");
+        let first = random(&mut i);
+        assert!(first.contains("807.000000 0.000000 m") && random(&mut i) == first, "{first}");
+        i.commands = 5;
+        assert_eq!(random(&mut i), first);
+        i.commands = 6;
+        assert!(random(&mut i).contains("249.000000 0.000000 m"), "nothing between them: one job");
+        drawn(&mut i, "PST: rand pop");
+        i.commands = 9;
+        assert!(random(&mut i).contains("249.000000 0.000000 m"));
     }
     /// How a program ends that has all the steps and time of a special.
     fn error(program: &str) -> String {
@@ -3578,6 +3710,24 @@ mod tests {
         // Another file, or a program outside the figure that may change what it draws.
         assert!(draw("", (1., 2.), &program.replace("5 5", "6 6")).1.contains("7.000000 8.000000 l"));
         assert!(!draw("pst: 1 pop", (4., 1.), program).1.contains(" cm\n"));
+    }
+    #[test]
+    fn a_slow_drawing_is_drawn_once_for_the_same_page() {
+        let turns = if cfg!(debug_assertions) { 900_000 } else { 9_000_000 };
+        let slow = format!("pst: 1 1 {turns} {{pop}} for 0 0 size 5 rectfill");
+        let draw = |before: &str| {
+            let mut i = Interpreter::new();
+            i.begin_page();
+            drawn(&mut i, before);
+            let start = std::time::Instant::now();
+            (drawn(&mut i, &slow), start.elapsed())
+        };
+        let (first, time) = draw("PST: /size 5 def");
+        let (second, again) = draw("PST: /size 5 def");
+        assert_eq!(second, format!("q\n1 0 0 1 0.000000 0.000000 cm\n{first}Q\n"));
+        assert!(again < time / 2, "{time:?} {again:?}");
+        assert!(draw("PST: /size 6 def").0.contains("6.000000 5.000000 l"));
+        assert!(!draw("PST: /size 5 def 2 0 0 2 0 0 6 array astore concat").0.contains(" cm\n"));
     }
     #[test]
     fn little_is_kept_of_an_endless_drawing() {

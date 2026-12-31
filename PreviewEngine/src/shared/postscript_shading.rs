@@ -138,7 +138,7 @@ fn add(objects: &mut Vec<Object>, dictionary: String, data: Option<Vec<u8>>) -> 
     objects.push(Object { dictionary, data });
     format!("@@{id}@@")
 }
-fn entries(dict: &BTreeMap<String, Value>, keys: &[&str], vm: &vm::Vm) -> Result<String, String> {
+fn entries(dict: &Entries, keys: &[&str], vm: &vm::Vm) -> Result<String, String> {
     let mut out = String::new();
     for key in keys {
         if let Some(value) = dict.get(*key) {

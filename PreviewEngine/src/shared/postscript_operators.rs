@@ -616,7 +616,7 @@ impl Interpreter {
         }
         if let Some((_, size)) = PAPERS.iter().find(|(name, _)| *name == op) {
             let size = Value::Array(size.map(Value::Number).to_vec().into());
-            let request = BTreeMap::from([("PageSize".into(), size)]);
+            let request = Entries::from_iter([("PageSize".into(), size)]);
             self.stack.push(Value::Dict(Rc::new(RefCell::new(request))));
             // By name: programs replace setpagedevice to keep their page.
             return self.execute(Value::Word("setpagedevice".into()));
@@ -633,7 +633,7 @@ impl Interpreter {
             }
             "currenthalftone" => {
                 let spot = procedure(b"dup mul exch dup mul add 1 exch sub")?;
-                self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([
+                self.stack.push(Value::Dict(Rc::new(RefCell::new(Entries::from_iter([
                     ("HalftoneType".into(), Value::Number(1.)),
                     ("Frequency".into(), Value::Number(60.)),
                     ("Angle".into(), Value::Number(45.)),
@@ -670,7 +670,7 @@ impl Interpreter {
                     _ => return Err("rangecheck: blend mode".into()),
                 };
             }
-            "currentcolorrendering" => self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([(
+            "currentcolorrendering" => self.stack.push(Value::Dict(Rc::new(RefCell::new(Entries::from_iter([(
                 "ColorRenderingType".into(),
                 Value::Number(1.),
             )]))))),
@@ -682,7 +682,7 @@ impl Interpreter {
             "currentsmoothness" => self.pushnum(0.02)?,
             "currentobjectformat" => self.pushnum(0.)?,
             "currentsystemparams" | "currentuserparams" => {
-                let mut entries = BTreeMap::from([
+                let mut entries = Entries::from_iter([
                     ("AccurateScreens".to_string(), Value::Bool(false)),
                     ("IdiomRecognition".into(), Value::Bool(false)),
                     ("ByteOrder".into(), Value::Bool(true)),
@@ -1200,7 +1200,8 @@ impl Interpreter {
                         _ => None,
                     }
                 };
-                let keys = entries.map_or(vec![], |e| e.borrow().keys().cloned().collect::<Vec<_>>());
+                let mut keys = entries.map_or(vec![], |e| e.borrow().keys().cloned().collect::<Vec<_>>());
+                keys.sort_unstable();
                 for key in &keys {
                     self.check_time()?;
                     if !matches_template(&template, key.as_bytes()) { continue; }
@@ -1452,6 +1453,10 @@ mod tests {
     fn boxes_and_bound_procedures_follow_the_plrm() {
         holds("0 0 moveto 5 6 moveto 10 20 lineto 50 50 moveto pathbbox 20 eq exch 10 eq and exch 6 eq and exch 5 eq and");
         holds("3 4 moveto pathbbox pop pop 4 eq exch 3 eq and");
+        holds("0 1 2 moveto 3 4 moveto {pop pop 1 add} {} {} {} pathforall 1 eq");
+        // A turned program gets a box around the box on the page.
+        holds("10 0 moveto 50 30 lineto 0 30 lineto 30 rotate pathbbox 25.98 sub abs .01 lt exch 58.3 sub abs .01 lt and \
+            exch -25 sub abs .01 lt and exch abs .01 lt and");
         // A second bind must not see later meanings of the names inside.
         holds("/p {1 {M} 2} bind def /M /add load def /p load bind 1 get dup wcheck not exch 0 get /M eq and");
     }
@@ -1462,6 +1467,12 @@ mod tests {
             holds(&format!("/{name} load dup xcheck exch type /operatortype ne and"));
         }
         holds("/f {add} bind def /add {pop pop 7} def 1 2 f 3 eq");
+    }
+    #[test]
+    fn right_angles_are_exact() {
+        holds("90 cos 0 eq 180 sin 0 eq and -270 cos 0 eq and 720 cos 1 eq and -90 sin -1 eq and");
+        holds("90 matrix rotate aload pop pop pop 0 eq 4 1 roll pop pop 0 eq and");
+        holds("{0 0 atan} stopped $error /errorname get /undefinedresult eq and {clear true} if");
     }
     #[test]
     fn templates_match_whole_names() {

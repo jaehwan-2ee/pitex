@@ -58,7 +58,7 @@ pub(super) fn is_supported_filter(name: &str) -> bool {
     )
 }
 pub(super) fn decode(input: &[u8], name: &str) -> Result<(Vec<u8>, usize), String> {
-    decode_parameters(input, name, &BTreeMap::new())
+    decode_parameters(input, name, &Entries::default())
 }
 /// The number of components of a JPEG and the colour transform that Adobe's marker names.
 fn jpeg_components(data: &[u8]) -> (u8, Option<u8>) {
@@ -83,7 +83,7 @@ fn jpeg_components(data: &[u8]) -> (u8, Option<u8>) {
 fn decode_parameters(
     input: &[u8],
     name: &str,
-    parameters: &BTreeMap<String, Value>,
+    parameters: &Entries,
 ) -> Result<(Vec<u8>, usize), String> {
     let error = || format!("ioerror: {name}");
     match name {
@@ -331,7 +331,7 @@ fn decode_parameters(
 }
 fn undo_predictor(
     mut bytes: Vec<u8>,
-    parameters: &BTreeMap<String, Value>,
+    parameters: &Entries,
 ) -> Result<Vec<u8>, String> {
     let number = |key: &str, default: usize| {
         parameters
@@ -435,7 +435,7 @@ struct SourceBuffer {
     initialized: bool,
 }
 /// What a filter makes of the rest of its source, which goes on behind the data.
-fn filtered(source: &Value, name: &str, parameters: &BTreeMap<String, Value>) -> Result<Vec<u8>, String> {
+fn filtered(source: &Value, name: &str, parameters: &Entries) -> Result<Vec<u8>, String> {
     let (data, used) = match source {
         // The rest of a file can be long: it is read in place.
         Value::File(file) => {
@@ -712,7 +712,7 @@ impl Interpreter {
         }
     }
     /// Read all of the source now, through the filters of the dictionary, into a file of its own.
-    fn reusable_stream(&mut self, mut source: Value, parameters: &BTreeMap<String, Value>) -> Result<(), String> {
+    fn reusable_stream(&mut self, mut source: Value, parameters: &Entries) -> Result<(), String> {
         let list = |key: &str| match parameters.get(key) {
             Some(Value::Array(a)) => a.borrow().to_vec(),
             Some(value) => vec![value.clone()],
@@ -862,7 +862,7 @@ impl Interpreter {
         self.output += &format!("/{name} Do\nQ\n");
         Ok(())
     }
-    fn masked_image(&mut self, dict: &BTreeMap<String, Value>) -> Result<(), String> {
+    fn masked_image(&mut self, dict: &Entries) -> Result<(), String> {
         let get = |key: &str| {
             dict.get(key)
                 .ok_or_else(|| format!("undefined: Image {key}"))
@@ -1046,7 +1046,7 @@ impl Interpreter {
                     let value = dict.borrow().clone();
                     value
                 } else {
-                    BTreeMap::new()
+                    Entries::default()
                 };
                 if name == "SubFileDecode" && !parameters.contains_key("EODCount") {
                     let end = self.pop()?;

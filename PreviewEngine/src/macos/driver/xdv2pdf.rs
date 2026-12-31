@@ -1308,7 +1308,8 @@ unsafe extern "C" fn emit_glyph(
         &raw mut (*(cur as unsafe extern "C" fn(*mut conv_ctx) -> *mut target)(c)).content;
     if !(*c).in_bt {
         set_origin(c, 0., 0.);
-        if (*c).ps_has_mat || (*c).ps_has_color {
+        // A clip that text makes would end with the `Q`; then the text itself has the matrix.
+        if ((*c).ps_has_mat || (*c).ps_has_color) && !pdf_document::Document::text_clips(c) {
             pbuf_puts(o, b"q\n\0" as *const u8 as *const ::core::ffi::c_char);
             if (*c).ps_has_mat {
                 emit_num(o, (*c).ps_mat.a);
@@ -1361,12 +1362,16 @@ unsafe extern "C" fn emit_glyph(
         if (*c).in_tj {
             pbuf_puts(o, b"]TJ\n\0" as *const u8 as *const ::core::ffi::c_char);
         }
-        emit_num(o, a);
-        pbuf_puts(o, b"0 \0" as *const u8 as *const ::core::ffi::c_char);
-        emit_num(o, sl);
-        pbuf_puts(o, b"1 \0" as *const u8 as *const ::core::ffi::c_char);
-        backend_options::emit_coordinate(c,o, x);
-        backend_options::emit_coordinate(c,o, y);
+        let mut m = mat { a, b: 0., c: sl, d: 1., e: x, f: y };
+        if (*c).ps_has_mat && !(*c).ps_in_bt {
+            m = mat_mul(m, (*c).ps_mat);
+        }
+        emit_num(o, m.a);
+        emit_num(o, m.b);
+        emit_num(o, m.c);
+        emit_num(o, m.d);
+        backend_options::emit_coordinate(c,o, m.e);
+        backend_options::emit_coordinate(c,o, m.f);
         pbuf_puts(o, b"Tm[\0" as *const u8 as *const ::core::ffi::c_char);
         (*c).in_tj = true_0 != 0;
         (*c).t_a = a;
@@ -3492,8 +3497,8 @@ unsafe extern "C" fn do_special(
         }
         return;
     }
-    // Pages before the range run only for what they leave to later ones; a figure leaves nothing.
-    if !(*c).render && (special_text.starts_with("PSfile=") || special_text.starts_with("psfile=")) {
+    // Pages before the range run only for what they leave to later ones; a figure or a drawing leaves nothing.
+    if !(*c).render && ["PSfile=", "psfile=", "pst:", "\""].iter().any(|name| special_text.starts_with(name)) {
         return;
     }
     {
@@ -4799,6 +4804,7 @@ unsafe extern "C" fn interpret(
         let mut op: ::core::ffi::c_int =
             *p.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int;
         let mut sc: ::core::ffi::c_double = (*st).scale;
+        (*(*c).postscript).commands += 1;
         let h_before = (*st).r.h;
         if op < 128 as ::core::ffi::c_int
             || op >= DVI_SET1 as ::core::ffi::c_int
@@ -6474,7 +6480,7 @@ mod r14_tests {
             xdv.push(139);
             for _ in 0..10 { xdv.extend_from_slice(&0u32.to_be_bytes()); }
             xdv.extend_from_slice(&(-1i32).to_be_bytes());
-            for sp in ["background cmyk 0 0 0.2 0", "src:1 main.tex", "PSfile=\"gone.eps\"", "papersize=595bp,842bp"] {
+            for sp in ["background cmyk 0 0 0.2 0", "src:1 main.tex", "PSfile=\"gone.eps\"", "pst: gone", "papersize=595bp,842bp"] {
                 xdv.push(242);
                 xdv.extend_from_slice(&(sp.len() as u32).to_be_bytes());
                 xdv.extend_from_slice(sp.as_bytes());
@@ -6509,7 +6515,7 @@ mod r14_tests {
             let warn_text = String::from_utf8_lossy(std::slice::from_raw_parts(warn.data, warn.len));
             assert_eq!(warn_text.matches("unsupported special ignored: postscriptbox").count(), 1);
             assert!(!warn_text.contains("src:"));
-            assert!(!warn_text.contains("PostScript"), "a figure of an unrendered page ran: {warn_text}");
+            assert!(!warn_text.contains("PostScript"), "a drawing of an unrendered page ran: {warn_text}");
             assert!(!warn_text.contains("papersize"));
             pbuf_free(&raw mut pdf);
             pbuf_free(&raw mut warn);

@@ -1596,11 +1596,14 @@ mod tests {
         assert!((dimension("65536sp").unwrap() - 72. / 72.27).abs() < 1e-10);
     }
     /// What the specials write into a page whose origin is its lower left corner. Between
-    /// them, "rule" stands for a rule of TeX, 5 wide and 2 high, and "text" for a letter.
+    /// them, "rule" stands for a rule of TeX, 5 wide and 2 high, "text" for a letter and
+    /// "glyph" for one of a font.
     fn page(steps: &[(&str, f64)]) -> String {
         unsafe {
             let mut c: conv_ctx = std::mem::zeroed();
             (c.render, c.ntargets, c.page_mag, c.conv) = (true, 1, 1., 1.);
+            let mut font: pdf_font = std::mem::zeroed();
+            c.pfonts = &raw mut font;
             c.document = Box::into_raw(Box::new(Document { origin: Some([0., 0.]), ..Document::default() }));
             c.font_output = Box::into_raw(Box::new(font_output::State::default()));
             c.postscript = Box::into_raw(Box::new(crate::shared_postscript::Interpreter::new()));
@@ -1608,6 +1611,7 @@ mod tests {
             for (step, h) in steps {
                 match *step {
                     "rule" => emit_rule(c, *h, 0., 5., 2.),
+                    "glyph" => emit_glyph(c, 0, 10., 1., 0., *h, 0., b"A".as_ptr(), 1, 500.),
                     "text" if (*c).in_bt => pbuf_puts(&raw mut (*cur(c)).content, b"more\n\0".as_ptr().cast()),
                     "text" => {
                         pbuf_puts(&raw mut (*cur(c)).content, b"BT\n\0".as_ptr().cast());
@@ -1705,6 +1709,10 @@ mod tests {
         assert!(!content[content.find("re f\nQ").unwrap()..].contains('W'), "{content}");
         assert_eq!(rectangles(&content).len(), 4);
         assert!(!page(&[("x: gsave", 0.), ("PST: newpath 5 5 moveto clip", 0.), ("rule", 0.), ("x: grestore", 0.)]).contains('W'));
+        // One without a path is for the next drawing or the next clip only.
+        let empty = "PST: newpath 5 5 moveto clip";
+        assert_eq!(rectangles(&page(&[(empty, 0.), ("pst: 0 0 5 2 rectfill", 0.), ("rule", 0.), ("pst: 0 0 5 2 rectfill", 0.)])).len(), 2);
+        assert_eq!(page(&[(empty, 0.), (clip, 0.), ("pst: 0 0 5 2 rectfill", 0.)]).matches('W').count(), 0);
         // Without PostScript, only the page content is told of the box.
         assert_eq!(page(&[("x:gsave", 0.), ("rule", 0.), ("x:grestore", 0.)]).split_whitespace().collect::<Vec<_>>().join(" "), "q 0 0 5 2 re f Q");
     }
@@ -1714,6 +1722,13 @@ mod tests {
         assert!(ends(PUT));
         assert!(!ends("PST: /a 1 def"));
         assert!(!ends("PST: gsave 10 0 translate grestore"));
+    }
+    #[test]
+    fn a_clip_of_moved_text_lasts_until_the_document_ends_it() {
+        let shown = |mode: &str| page(&[(PUT, 0.), (mode, 0.), ("glyph", 10.), ("pdf:literal direct (end)", 0.)]);
+        let clip = shown("pdf:literal direct q 7 Tr");
+        assert!(clip.contains("1 0 0 1 110 50 Tm") && !clip.contains("Q\n"), "{clip}");
+        assert!(shown("pdf:literal direct q 0 Tr").contains("1 0 0 1 10 0 Tm"));
     }
     #[test]
     fn a_colour_of_pstricks_is_not_the_colour_of_text() {
