@@ -2399,13 +2399,19 @@ pub fn unmerged_args(path: &str) -> [String; 5] {
 /// reads as a deletion. A submodule's version is a commit: checkout leaves its
 /// folder alone and `add` would take the commit that is checked out there, so
 /// the chosen one is written to the index itself, by its name from the root.
+/// A deleted submodule leaves the index only: `git rm` compares its folder
+/// with our side's version, and without one it deletes all the work in there.
 pub fn resolve_conflict_steps(path: &str, ours: bool, raw: &[u8]) -> Option<Vec<Vec<String>>> {
     let stages: Vec<_> = index_entries(raw, path).collect();
     if stages.is_empty() || stages.iter().any(|entry| !matches!(entry.stage, "1" | "2" | "3")) {
         return None;
     }
     let Some(chosen) = stages.iter().find(|entry| entry.stage == if ours { "2" } else { "3" }) else {
-        return Some(vec![vec!["rm".into(), "--".into(), literal_pathspec(path)]]);
+        let mut remove = vec!["rm".to_string(), "--".into(), literal_pathspec(path)];
+        if stages.iter().any(|entry| entry.mode == SUBMODULE_MODE) {
+            remove.insert(1, "--cached".into());
+        }
+        return Some(vec![remove]);
     };
     if chosen.mode == SUBMODULE_MODE {
         return Some(vec![vec!["update-index".into(), "--cacheinfo".into(), format!("{SUBMODULE_MODE},{},{path}", chosen.oid)]]);
@@ -4125,9 +4131,11 @@ mod tests {
         let record = |id: &str| Some(vec![vec!["update-index".to_string(), "--cacheinfo".into(), format!("160000,{},{path}", id.repeat(40))]]);
         let both = entry("160000", "a", 1) + &entry("160000", "b", 2) + &entry("160000", "c", 3);
         assert_eq!((steps(true, &both), steps(false, &both)), (record("b"), record("c")));
-        let remove = Some(vec![vec!["rm".to_string(), "--".into(), literal_pathspec(path)]]);
+        let remove = Some(vec![vec!["rm".to_string(), "--cached".into(), "--".into(), literal_pathspec(path)]]);
         let they_deleted = entry("160000", "a", 1) + &entry("160000", "b", 2);
-        assert_eq!((steps(true, &they_deleted), steps(false, &they_deleted)), (record("b"), remove));
+        assert_eq!((steps(true, &they_deleted), steps(false, &they_deleted)), (record("b"), remove.clone()));
+        let we_deleted = entry("160000", "a", 1) + &entry("160000", "c", 3);
+        assert_eq!((steps(true, &we_deleted), steps(false, &we_deleted)), (remove, record("c")));
         let file_here = entry("100644", "b", 2) + &entry("160000", "c", 3);
         assert_eq!(steps(true, &file_here), Some(vec![checkout_ours_args(path).to_vec(), stage_tracked_args(path).to_vec()]));
         assert_eq!(steps(false, &file_here), record("c"));

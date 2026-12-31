@@ -7921,7 +7921,7 @@ mod tests {
 
     /// A merge (or with `rebase` a rebase of `main`) in which both sides record
     /// another commit of the submodule at `path`; its folder is at `base`.
-    /// `None` in `theirs` deletes it there.
+    /// `None` deletes it on that side.
     fn submodule_conflict(source: &TestProject, path: &str, [base, ours, theirs]: [Option<&String>; 3], rebase: bool) -> TestProject {
         let project = TestProject::new();
         project.init();
@@ -7971,17 +7971,30 @@ mod tests {
     }
 
     #[test]
-    fn accepting_the_side_that_deleted_a_submodule_keeps_work_inside() {
+    fn accepting_the_side_that_deleted_a_submodule_keeps_its_folder() {
         let (source, [base, ours, _]) = submodule_source();
-        let project = submodule_conflict(&source, "sm", [Some(&base), Some(&ours), None], false);
-        run_git(&project.0.join("sm"), ["checkout", "-q", &ours]).unwrap();
-        let new = project.0.join("sm/new.tex");
-        std::fs::write(&new, "work\n").unwrap();
-        let (error, notice) = accept(&project, "sm", false);
-        assert!(error.is_some() && notice.is_none() && new.exists());
-        std::fs::remove_file(&new).unwrap();
-        assert_eq!(accept(&project, "sm", false), (None, None));
-        assert!(!project.0.join("sm").exists());
+        for path in ["sm", "lib/참고, [a] b"] {
+            for (versions, accept_ours) in [([Some(&base), None, Some(&ours)], true), ([Some(&base), Some(&ours), None], false)] {
+                for rebase in [false, true] {
+                    let project = submodule_conflict(&source, path, versions, rebase);
+                    let folder = project.0.join(path);
+                    let exclude = run_git(&folder, ["rev-parse", "--git-path", "info/exclude"]).unwrap();
+                    std::fs::write(folder.join(exclude.trim()), "ignored.tex\n").unwrap();
+                    for file in ["one.tex", "new.tex", "ignored.tex"] {
+                        std::fs::write(folder.join(file), "work\n").unwrap();
+                    }
+                    // A rebase replays `main` on `incoming`, so the sides change places.
+                    let case = format!("{path}, ours {accept_ours}, rebase {rebase}");
+                    assert_eq!(accept(&project, path, accept_ours != rebase), (None, None), "{case}");
+                    let entry = run_git(&project.0, ["ls-files", "--stage", "--", &git_core::literal_pathspec(path)]).unwrap();
+                    assert_eq!(entry, "", "{case}");
+                    for file in ["one.tex", "new.tex", "ignored.tex"] {
+                        assert_eq!(std::fs::read_to_string(folder.join(file)).unwrap(), "work\n", "{case}: {file}");
+                    }
+                    assert_eq!(run_git(&folder, ["rev-parse", "HEAD"]).unwrap().trim(), base, "{case}");
+                }
+            }
+        }
     }
 
     /// `merge -s resolve` leaves a file and a submodule at one name.
