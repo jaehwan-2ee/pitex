@@ -3136,6 +3136,7 @@ impl Interpreter {
                             s.pushreal(p.1)?
                         }
                         s.execute(p)?;
+                        if std::mem::take(&mut s.exit) { break; }
                     }
                     Ok::<_, String>(())
                 })?;

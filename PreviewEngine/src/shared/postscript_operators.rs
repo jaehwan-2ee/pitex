@@ -1288,6 +1288,7 @@ mod tests {
             "1 1 moveto true upath 0 get /ucache eq",
             "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath 5 5 infill 11 5 infill not and -.4 5 infill not and",
             "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath {3 3 20 20 setbbox 3 3 moveto 5 0 rlineto 0 5 rlineto closepath} infill",
+            "/n 0 def newpath 0 0 moveto 1 1 lineto 2 2 lineto {pop pop} {pop pop /n n 1 add def exit} {} {} pathforall n 1 eq",
             "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath {13 13 20 20 setbbox 13 13 moveto 5 0 rlineto 0 5 rlineto closepath} infill not",
             "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath {-5 3 20 20 setbbox -5 3 moveto 25 0 rlineto 0 1 rlineto -25 0 rlineto closepath} infill",
             "newpath 0 0 moveto 10 0 lineto 5 5 instroke not 5 0.3 instroke and 5 3 instroke not and",
