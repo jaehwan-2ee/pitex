@@ -538,9 +538,18 @@ fn inverse(m: [f64; 6]) -> Result<[f64; 6], String> {
     ])
 }
 fn format_path(path: &[Segment], unit: f64) -> String {
+    // The last digits of a number with 32 bits would move a line to other pixels:
+    // 248.549995 is 248.55. Ghostscript has steps of 1/2560 point.
+    let fine = |v: f64| (v * 1e4).round() / 1e4;
     let mut s = String::new();
     for p in path {
-        match p.scaled(unit) {
+        let p = match p.scaled(unit) {
+            Segment::Move(x, y) => Segment::Move(fine(x), fine(y)),
+            Segment::Line(x, y) => Segment::Line(fine(x), fine(y)),
+            Segment::Curve(v) => Segment::Curve(v.map(fine)),
+            Segment::Close => Segment::Close,
+        };
+        match p {
             Segment::Move(x, y) => s += &format!("{x:.6} {y:.6} m\n"),
             Segment::Line(x, y) => s += &format!("{x:.6} {y:.6} l\n"),
             Segment::Curve(v) => {
@@ -1460,11 +1469,11 @@ impl Interpreter {
                     self.push_procedure(p)
                 }
                 Value::Word(name) => {
-                    let name = name.clone();
+                    let found = self.resolve(name).map_err(|error| (error, name.clone()));
                     drop(tokens);
-                    match self.resolve(&name) {
+                    match found {
                         Ok(found) => self.execute(found),
-                        Err(error) => self.handle(error, Value::Word(name)),
+                        Err((error, name)) => self.handle(error, Value::Word(name)),
                     }
                 }
                 other => {
@@ -2554,13 +2563,13 @@ impl Interpreter {
             }
             "for" => {
                 let p = self.pop()?;
-                let limit = single(self.num()?);
+                let limit = self.num()?;
                 let step = self.pop()?;
                 let first = self.pop()?;
                 let real = step.is_real() || first.is_real();
                 let next = |n: f64| if real { Value::real(n) } else { Value::Number(n) };
                 let (step, mut x) = (step.number()?, next(first.number()?));
-                let step = if real { single(step) } else { step };
+                let (step, limit) = if real { (single(step), single(limit)) } else { (step, limit) };
                 if step == 0. {
                     return Err("rangecheck: zero loop increment".into());
                 }
@@ -3493,6 +3502,11 @@ mod tests {
         }
         let (out, _) = figure("1 0 scale 0 0 moveto 9 9 lineto stroke 30 rotate 0 0 moveto 9 9 lineto stroke");
         assert!(!out.contains(" cm\n") && !out.contains("NaN"), "{out}");
+    }
+    #[test]
+    fn positions_do_not_show_the_end_of_single_precision() {
+        let (out, _) = figure("248.55 1 mul 205.6149 1 mul moveto 0.3 0 rlineto stroke");
+        assert!(out.contains("248.550000 205.614900 m\n248.850000 205.614900 l"), "{out}");
     }
     #[test]
     fn a_negative_line_width_counts_without_its_sign() {

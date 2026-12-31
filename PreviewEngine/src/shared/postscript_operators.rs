@@ -1236,6 +1236,7 @@ mod tests {
             "0 1 -.1 0 {pop 1 add} for 10 eq",
             "0 /x 0 def {x 1 ge {exit} if /x x .1 add def 1 add} loop 10 eq",
             ".1 .2 add .3 eq .1 3 mul .3 eq and 1 3 div 3 mul 1 eq and .7 .1 add .8 lt not and",
+            "0 16777217 1 16777217 {add} for 16777217 eq",
             "16777217. 16777216 eq 16777217 16777216 eq not and",
         ] {
             holds(program);
