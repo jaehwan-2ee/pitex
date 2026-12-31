@@ -127,6 +127,13 @@ pub unsafe fn glyph_width(c: *mut conv_ctx, p: *mut pdf_font, glyph: i32) -> f64
     }
     native_advance((*p).nf, glyph) as f64 * 1000. / (*(*p).nf).units_per_em as f64
 }
+/// How far links reach above and below the baseline of text, for a size of 1. xdvipdfmx takes it from the font.
+pub unsafe fn extent(p: &pdf_font) -> (f64, f64) {
+    if !p.native || !p.tfm.is_null() {
+        return (0.8, 0.2);
+    }
+    ((*p.nf).ascent / 1000., -(*p.nf).descent / 1000.)
+}
 /// Writes the characters of a font of the font map, by the names of its encoding. False for other fonts.
 pub unsafe fn encoded_unicode(c: *mut conv_ctx, p: *mut pdf_font, object: i32) -> bool {
     let Some(glyphs) = (*(*c).font_output).encoded.get(&(*p).obj) else {

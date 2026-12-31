@@ -184,7 +184,7 @@ fn own_font() -> Files {
         (b"cmap", [words(&[0, 1, 3, 10]), longs(&[12]), words(&[12, 0]), longs(&[28, 0, 1, 65, 65, 1])].concat()),
         (b"glyf", glyph.repeat(2)),
         (b"head", [longs(&[0x10000, 0x10000, 0, 0x5F0F3CF5]), words(&[0, 1000]), vec![0; 16], words(&[0, 0, 500, 500, 0, 8, 2, 1, 0])].concat()),
-        (b"hhea", [longs(&[0x10000]), words(&[800, -200, 0, 600, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, 3])].concat()),
+        (b"hhea", [longs(&[0x10000]), words(&[900, -300, 0, 600, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, 3])].concat()),
         (b"hmtx", words(&[600, 0, 600, 0, 600, 0])),
         (b"loca", longs(&[0, 0, end, 2 * end])),
         (b"maxp", [longs(&[0x10000]), words(&[3, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])].concat()),
@@ -249,6 +249,16 @@ fn text_that_clips_is_one_text_object() {
     for mode in ["4", "5", "7"] {
         assert_eq!(objects(mode), (1, behind, 2), "{mode} Tr");
     }
+}
+
+#[test]
+fn a_link_of_xetex_is_as_high_as_its_font() {
+    let glyph = [&[254, 0, 1, 0, 65], &(1i32 << 18).to_be_bytes()[..], &[0, 1], &[0; 8], &[0, 1]].concat();
+    let native = [&[252, 0, 0, 0, 1], &655360u32.to_be_bytes()[..], &[0, 0, 7], b"own.ttf", &0u32.to_be_bytes(), &[172]].concat();
+    let (pdf, _) = written(1000, &[vec![native, special("pdf:bann <</Type/Annot/Subtype/Link>>"), glyph, special("pdf:eann")]], own_font());
+    let rect = pdf.split_once("/Rect [").unwrap().1.split_once(']').unwrap().0.split(' ').map(|n| n.parse::<f64>().unwrap()).collect::<Vec<_>>();
+    // 0.9 above and 0.3 below the baseline, for 10pt.
+    assert!((rect[3] - rect[1] - 12. * 72. / 72.27).abs() < 0.01, "{rect:?}");
 }
 
 /// A Type 1 font whose own order gives code 1 to the glyph `first`.

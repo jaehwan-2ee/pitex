@@ -1240,7 +1240,8 @@ unsafe extern "C" fn emit_glyph(
     mut width_units: ::core::ffi::c_double,
 ) {
     font_output::before_glyph(c,x,y,size,width_units/1000.*size*a);
-    pdf_document::Document::touch(c,x,y,width_units / 1000. * size * a,size*0.8,size*0.2);
+    let (height, depth) = font_output::extent(&*(*c).pfonts.offset(pf as isize));
+    pdf_document::Document::touch(c,x,y,width_units / 1000. * size * a,size*height,size*depth);
     let mut o: *mut pbuf = &raw mut (*(cur
         as unsafe extern "C" fn(*mut conv_ctx) -> *mut target)(c))
         .content;
