@@ -5104,6 +5104,8 @@ mod tests {
             assert_eq!(biber(sorting, &["*", "c", "a"]), "abcBd", "{sorting}");
             assert_eq!(biber(sorting, &["d", "*", "b"]), "dabcB", "{sorting}");
             assert_eq!(biber(sorting, &["d", "c", "*"]), "dcabB", "{sorting}");
+            // Behind a reference section the document goes on in a second node.
+            assert_eq!(biber(sorting, &["*", "c", r#"d</bcf:citekey></bcf:section><bcf:section number="0"><bcf:citekey order="4">a</bcf:citekey><bcf:citekey order="5">*"#]), "cdabB", "{sorting}");
         }
     }
 

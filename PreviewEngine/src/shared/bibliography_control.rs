@@ -1672,13 +1672,19 @@ pub(super) fn sort(
                 &list.section
             }
     }) {
+        let mut star = None;
         for cite in section.children("citekey").filter(|cite| cite.attr("type") != "set") {
             let order = cite.attr("order").parse::<usize>().unwrap_or(0);
             let internal = cite.attr("intorder").parse::<usize>().unwrap_or(0);
-            emitted_order
-                .entry(cite.text.trim().to_string())
-                .or_insert((order, internal));
+            if cite.text.trim() == "*" {
+                star.get_or_insert((order, internal));
+            } else {
+                emitted_order.entry(cite.text.trim().to_string()).or_insert((order, internal));
+            }
         }
+        // Behind another section the document goes on in a node of its own,
+        // whose star replaces the one in front.
+        emitted_order.extend(star.map(|place| ("*".to_string(), place)));
     }
     let star = emitted_order.get("*").map(|(order, _)| *order);
     let last_cited = emitted_order.values().map(|(order, _)| *order).max().unwrap_or(0);
