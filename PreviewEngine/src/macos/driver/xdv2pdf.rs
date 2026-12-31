@@ -1308,7 +1308,8 @@ unsafe extern "C" fn emit_glyph(
         &raw mut (*(cur as unsafe extern "C" fn(*mut conv_ctx) -> *mut target)(c)).content;
     if !(*c).in_bt {
         set_origin(c, 0., 0.);
-        if (*c).ps_has_mat || (*c).ps_has_color {
+        // A clip that text makes would end with the `Q`; then the text itself has the matrix.
+        if ((*c).ps_has_mat || (*c).ps_has_color) && !pdf_document::Document::text_clips(c) {
             pbuf_puts(o, b"q\n\0" as *const u8 as *const ::core::ffi::c_char);
             if (*c).ps_has_mat {
                 emit_num(o, (*c).ps_mat.a);
@@ -1361,12 +1362,16 @@ unsafe extern "C" fn emit_glyph(
         if (*c).in_tj {
             pbuf_puts(o, b"]TJ\n\0" as *const u8 as *const ::core::ffi::c_char);
         }
-        emit_num(o, a);
-        pbuf_puts(o, b"0 \0" as *const u8 as *const ::core::ffi::c_char);
-        emit_num(o, sl);
-        pbuf_puts(o, b"1 \0" as *const u8 as *const ::core::ffi::c_char);
-        backend_options::emit_coordinate(c,o, x);
-        backend_options::emit_coordinate(c,o, y);
+        let mut m = mat { a, b: 0., c: sl, d: 1., e: x, f: y };
+        if (*c).ps_has_mat && !(*c).ps_in_bt {
+            m = mat_mul(m, (*c).ps_mat);
+        }
+        emit_num(o, m.a);
+        emit_num(o, m.b);
+        emit_num(o, m.c);
+        emit_num(o, m.d);
+        backend_options::emit_coordinate(c,o, m.e);
+        backend_options::emit_coordinate(c,o, m.f);
         pbuf_puts(o, b"Tm[\0" as *const u8 as *const ::core::ffi::c_char);
         (*c).in_tj = true_0 != 0;
         (*c).t_a = a;
