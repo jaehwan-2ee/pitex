@@ -1790,7 +1790,6 @@ impl AppState {
 
     fn detach_vim_mode(&self) {
         if let Some((im, ctrl)) = self.vim_im.borrow_mut().take() {
-            ctrl.set_im_context(None::<&gtk4::IMContext>);
             im.set_client_widget(None::<&gtk4::Widget>);
             if let Some(editor) = &self.editor {
                 editor.view().remove_controller(&ctrl);
@@ -1866,11 +1865,12 @@ impl AppState {
                 _ => false,
             }
         });
-        let ctrl = gtk4::EventControllerKey::new();
-        ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        view.add_controller(ctrl.clone());
-        ctrl.set_im_context(Some(&im));
-        im.set_client_widget(Some(view));
+        let ctrl = crate::vim::attach(view, &im, || {
+            with_app_state_mut(|st| {
+                *st.vim_status.borrow_mut() = "NORMAL".to_owned();
+                st.refresh_footer();
+            });
+        });
         *self.vim_status.borrow_mut() = "NORMAL".to_owned();
         *self.vim_im.borrow_mut() = Some((im, ctrl));
     }
@@ -11346,8 +11346,7 @@ pub(crate) fn key_controllers(view: &impl IsA<gtk4::Widget>) -> impl Iterator<It
 /// Vim is on and waits for a command. Its NORMAL, VISUAL and REPLACE modes
 /// draw the overwrite caret, INSERT does not.
 fn vim_takes_keys(view: &sourceview5::View) -> bool {
-    view.overwrites()
-        && key_controllers(view).any(|keys| keys.im_context().is_some_and(|im| im.is::<sourceview5::VimIMContext>()))
+    view.overwrites() && crate::vim::is_attached(view)
 }
 
 /// Offers the key press to the input method composing in `view`. False when it
@@ -17153,7 +17152,7 @@ for line in sys.stdin:
 /// ordinary parallel run that need GTK or that context must not start on
 /// threads of their own (R16L-06).
 #[cfg(test)]
-fn on_shared_gtk_thread(test: impl FnOnce() + Send + 'static) {
+pub(crate) fn on_shared_gtk_thread(test: impl FnOnce() + Send + 'static) {
     type Job = Box<dyn FnOnce() + Send>;
     static JOBS: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
     let jobs = JOBS.get_or_init(|| {
@@ -22591,6 +22590,10 @@ mod vim_mode_tests {
     #[test]
     #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
     fn vim_im_context_attaches_executes_write_and_detaches_cleanly() {
+        on_shared_gtk_thread(attach_execute_write_and_detach);
+    }
+
+    fn attach_execute_write_and_detach() {
         let root = std::env::temp_dir().join(format!("pitex-vim-test-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let main = root.join("main.tex");

@@ -48,6 +48,7 @@ pub mod terminal;
 pub mod turn_state;
 pub mod turn_view;
 pub mod update;
+mod vim;
 mod window_ipc;
 pub mod workspace_ops;
 pub mod workspace_tree;
