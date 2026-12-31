@@ -698,6 +698,7 @@
 "git.resolve_theirs" = "\U76F8\U624B\U5074\U3092\U63A1\U7528";
 "git.replace_confirm" = "'%1$@' は Git が競合を書き込んだ後に変更されているため、手作業でマージした部分が含まれている可能性があります。ファイル全体が置き換えられます。現在のテキストのコピーは %2$@ に保管されます。";
 "git.replaced_copy" = "'%1$@' の以前のテキストを %2$@ にコピーしました。";
+"git.submodule_update" = "サブモジュール '%@' の採用したバージョンを記録しましたが、フォルダには別のコミットがチェックアウトされたままです。'git submodule update' を実行してフォルダを更新してください。";
 "git.conflict.banner" = "\U30DE\U30FC\U30B8\U7AF6\U5408 (%@)";
 "git.conflict.accept_current" = "\U73FE\U5728\U3092\U63A1\U7528";
 "git.conflict.accept_incoming" = "\U53D7\U4FE1\U3092\U63A1\U7528";

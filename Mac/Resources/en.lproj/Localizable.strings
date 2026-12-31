@@ -697,6 +697,7 @@
 "git.resolve_theirs" = "Accept Theirs";
 "git.replace_confirm" = "'%1$@' has changed since Git wrote its conflicts, so it may hold parts you merged by hand. The whole file will be replaced. A copy of its current text is kept in %2$@.";
 "git.replaced_copy" = "The earlier text of '%1$@' was copied to %2$@.";
+"git.submodule_update" = "The accepted version of the submodule '%@' is recorded, but its folder still has another commit checked out. Run 'git submodule update' to update the folder.";
 "git.conflict.banner" = "Merge conflict (%@)";
 "git.conflict.accept_current" = "Accept Current";
 "git.conflict.accept_incoming" = "Accept Incoming";

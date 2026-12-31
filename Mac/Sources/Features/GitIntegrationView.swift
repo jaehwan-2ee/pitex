@@ -635,6 +635,10 @@ extension WorkspaceModel {
             case let .run(steps, copy):
                 let error = await GitRunner.runSteps(steps, rollback: nil, in: root, remote: remoteSync)
                 if error == nil, let copy { await self?.noteReplacedCopy(of: change.path, at: copy) }
+                if error == nil, GitSupport.recordsSubmodule(steps),
+                   await GitRunner.run(GitSupport.submoduleDiffersArgs(change.path), in: root, remote: remoteSync).code == 1 {
+                    await self?.noteSubmoduleToUpdate(change.path)
+                }
                 return error
             }
         }
@@ -647,6 +651,12 @@ extension WorkspaceModel {
     private func noteReplacedCopy(of path: String, at copy: URL) {
         if !Task.isCancelled {
             workspaceOperationNotice = String(format: String(localized: "git.replaced_copy"), path, copy.path)
+        }
+    }
+
+    private func noteSubmoduleToUpdate(_ path: String) {
+        if !Task.isCancelled {
+            workspaceOperationNotice = String(format: String(localized: "git.submodule_update"), path)
         }
     }
 

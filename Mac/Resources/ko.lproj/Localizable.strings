@@ -698,6 +698,7 @@
 "git.resolve_theirs" = "\UC0C1\UB300 \UBC84\UC804 \UC218\UB77D";
 "git.replace_confirm" = "Git이 충돌을 표시한 뒤로 '%1$@' 파일이 변경되어 직접 병합한 부분이 있을 수 있습니다. 파일 전체가 바뀝니다. 현재 내용의 사본은 %2$@에 보관됩니다.";
 "git.replaced_copy" = "'%1$@'의 이전 내용을 %2$@에 복사했습니다.";
+"git.submodule_update" = "서브모듈 '%@'의 수락한 버전을 기록했지만, 폴더에는 아직 다른 커밋이 체크아웃되어 있습니다. 'git submodule update'를 실행해 폴더를 업데이트하세요.";
 "git.conflict.banner" = "\UBCD1\UD569 \UCDA9\UB3CC (%@)";
 "git.conflict.accept_current" = "\UD604\UC7AC \UBCC0\UACBD \UC0AC\UD56D \UC218\UB77D";
 "git.conflict.accept_incoming" = "\UC218\UC2E0 \UBCC0\UACBD \UC0AC\UD56D \UC218\UB77D";
