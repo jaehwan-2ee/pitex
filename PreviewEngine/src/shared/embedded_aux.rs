@@ -832,18 +832,6 @@ fn prepare_uncached(main: &str, mut load: impl FnMut(&str) -> Option<String>) ->
             }
         }
     }
-    if package_used(&combined, "microtype") {
-        if let Some(original) = result.files.get(main).cloned().or_else(|| load(main)) {
-            // Install the driver adapter only when the real engine primitives
-            // are present. Native paragraph line breaking applies expansion.
-            // The pdfLaTeX personality (no \XeTeXversion) keeps microtype's pdftex driver;
-            // the hook is dropped as an argument so its unbalanced \ifMT@expansion is never scanned.
-            let hook = r"\long\def\PitexKeep#1{#1}\long\def\PitexDrop#1{}\ifdefined\XeTeXversion\let\PitexMicrotype\PitexKeep\else\let\PitexMicrotype\PitexDrop\fi\PitexMicrotype{\ifdefined\PitexFontExpansion\AddToHook{package/microtype/after}{\expandafter\def\csname MT@setup@expansion\endcsname{\csname ifMT@expansion\endcsname\global\PitexFontExpansion=2 \global\PitexFontStretch=20 \global\PitexFontShrink=20 \global\PitexFontStep=1 \ifcsname MT@stretch\endcsname\ifnum\csname MT@stretch\endcsname>-1 \global\PitexFontStretch=\csname MT@stretch\endcsname\relax\fi\fi\ifcsname MT@shrink\endcsname\ifnum\csname MT@shrink\endcsname>-1 \global\PitexFontShrink=\csname MT@shrink\endcsname\relax\fi\fi\ifcsname MT@step\endcsname\ifnum\csname MT@step\endcsname>0 \global\PitexFontStep=\csname MT@step\endcsname\relax\fi\fi\fi}}\fi}";
-            result
-                .files
-                .insert(main.to_string(), format!("{hook}{original}"));
-        }
-    }
     result
 }
 
@@ -4276,21 +4264,22 @@ mod tests {
             "localstyle.sty" => Some(local.into()),
             _ => None,
         });
-        assert!(prepared.files["main.tex"].contains("ifdefined\\PitexFontExpansion"));
+        // microtype itself says that XeTeX cannot expand fonts.
+        assert!(!prepared.files.contains_key("main.tex"));
         assert!(prepared.files["localstyle.sty"].contains("fvextra,xcolor,float"));
     }
     #[test]
     fn local_documentclass_loadclass_package_traversal() {
         let source = r"\documentclass{outer}";
         let outer = r"\ProvidesClass{outer}\LoadClass{inner}";
-        let inner = r"\ProvidesClass{inner}\RequirePackage{babel,microtype,xcolor}";
+        let inner = r"\ProvidesClass{inner}\RequirePackage{babel,minted,xcolor}";
         let prepared = prepare("main.tex", |path| match path {
             "main.tex" => Some(source.into()),
             "outer.cls" => Some(outer.into()),
             "inner.cls" => Some(inner.into()),
             _ => None,
         });
-        assert!(prepared.files["main.tex"].contains("ifdefined\\PitexFontExpansion"));
+        assert!(prepared.files["inner.cls"].contains("fvextra,xcolor,float"));
     }
     #[test]
     fn dotted_input_name_resolves_tex_in_collect_sources() {

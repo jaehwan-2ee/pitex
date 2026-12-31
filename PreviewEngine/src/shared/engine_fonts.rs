@@ -27,7 +27,7 @@ static mut DEFINITIONS: Vec<i32> = Vec::new();
 pub unsafe fn pending_definitions() -> Vec<i32> {
     std::mem::take(&mut DEFINITIONS)
 }
-unsafe fn request_definition(font: i32) {
+pub unsafe fn request_definition(font: i32) {
     if font > 0 && !DEFINITIONS.contains(&font) {
         DEFINITIONS.push(font);
     }
@@ -432,7 +432,7 @@ pub fn accepts_prefix(command: i32, code: i32) -> bool {
 }
 pub unsafe fn define_font_copy(code: i32, global: bool) {
     tex::get_r_token();
-    let control = state::cur_cs;
+        let control = state::cur_cs;
     tex::scan_optional_equals();
     tex::scan_font_ident();
     let source = state::cur_val;
@@ -451,6 +451,13 @@ pub unsafe fn define_font_copy(code: i32, global: bool) {
     } else {
         tex::eq_define(control, tex::SET_FONT as u16, target);
     }
+    name_font(control, target);
+}
+// The entry that \the\font shows, as new_font makes it.
+unsafe fn name_font(control: i32, font: i32) {
+    let identifier = (tex::FONT_ID_BASE + font) as isize;
+    *state::eqtb.offset(identifier) = *state::eqtb.offset(control as isize);
+    (*state::hash.offset(identifier)).s1 = tex::font_identifier(control);
 }
 pub unsafe fn extension(code: i32) {
     match code {
@@ -622,4 +629,100 @@ pub fn dimension_text(value: i32) -> String {
     }
     result.push_str("pt");
     result
+}
+
+/// TeX's memory, for tests of the engine: no format and one font, whose number is 1.
+#[cfg(test)]
+pub mod engine_memory {
+    use super::*;
+    static MEMORY: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    unsafe fn zeroed<T>(count: usize) -> *mut T {
+        libc::calloc(count, std::mem::size_of::<T>()).cast()
+    }
+    /// The engine keeps its state in statics, so one test at a time has it.
+    pub fn lock() -> std::sync::MutexGuard<'static, bool> {
+        let mut ready = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
+        if !*ready {
+            unsafe { prepare() };
+            *ready = true;
+        }
+        ready
+    }
+    unsafe fn prepare() {
+        state::mem = zeroed(tex::MEM_TOP as usize + 1);
+        (state::rover, state::lo_mem_max) = (20, 1_000_020);
+        (*state::mem.offset(20)).b32 = state::b32x2_le_t { s0: 1_000_000, s1: tex::MAX_HALFWORD };
+        (*state::mem.offset(21)).b32 = state::b32x2_le_t { s0: 20, s1: 20 };
+        (state::avail, state::mem_end, state::hi_mem_min) = (tex::TEX_NULL, tex::MEM_TOP, 4_000_000);
+        state::eqtb = zeroed(tex::EQTB_SIZE as usize + 1);
+        state::hash = zeroed(tex::EQTB_SIZE as usize + 1);
+        state::eqtb_top = tex::EQTB_SIZE;
+        (state::pool_size, state::max_strings) = (100_000, tex::TOO_BIG_CHAR + 1000);
+        state::str_pool = zeroed(100_000);
+        state::str_start = zeroed(1001);
+        state::str_ptr = tex::TOO_BIG_CHAR;
+        state::font_info = zeroed(1000);
+        state::font_area = zeroed(3);
+        state::font_mapping = zeroed(3);
+        state::font_bc = zeroed(3);
+        state::font_ec = zeroed(3);
+        state::font_bchar = zeroed(3);
+        state::bchar_label = zeroed(3);
+        for table in [&raw mut state::char_base, &raw mut state::width_base, &raw mut state::height_base, &raw mut state::depth_base,
+            &raw mut state::italic_base, &raw mut state::lig_kern_base, &raw mut state::kern_base] {
+            *table = zeroed(3);
+        }
+    }
+    pub unsafe fn string(text: &str) -> i32 {
+        for unit in text.encode_utf16() {
+            *state::str_pool.offset(state::pool_ptr as isize) = unit;
+            state::pool_ptr += 1;
+        }
+        crate::xetex_engine_xetex_stringpool::make_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_font_has_the_name_that_defines_it() {
+        let _memory = engine_memory::lock();
+        unsafe {
+            let base = tex::FONT_ID_BASE as isize;
+            let (original, copy) = (tex::HASH_BASE + 10, tex::HASH_BASE + 11);
+            for (font, control, name) in [(1, original, "original"), (2, copy, "copy")] {
+                (*state::hash.offset(control as isize)).s1 = engine_memory::string(name);
+                (*state::eqtb.offset(control as isize)).b32.s1 = font;
+                name_font(control, font);
+            }
+            for (font, control) in [(1, original), (2, copy)] {
+                assert_eq!((*state::hash.offset(base + font)).s1, (*state::hash.offset(control as isize)).s1);
+                assert_eq!((*state::eqtb.offset(base + font)).b32.s1, font as i32);
+            }
+        }
+    }
+
+    #[test]
+    fn each_parameter_is_found_by_its_name() {
+        let _memory = engine_memory::lock();
+        unsafe {
+            state::prim_used = tex::PRIM_SIZE;
+            let names = crate::backend_definitions::PARAMETERS.iter().chain(crate::pdf_definitions::PARAMETERS).map(|parameter| parameter.name);
+            let names = names.collect::<std::collections::BTreeSet<_>>();
+            assert!(names.len() > 20);
+            for (value, name) in names.iter().enumerate() {
+                let primitive = tex::prim_lookup(engine_memory::string(name));
+                let entry = state::eqtb.offset((tex::PRIM_EQTB_BASE + primitive) as isize);
+                (*entry).b16.s1 = if value % 2 == 0 { tex::ASSIGN_INT } else { tex::ASSIGN_DIMEN } as u16;
+                (*entry).b32.s1 = tex::INT_BASE + 200 + value as i32;
+                (*state::eqtb.offset((*entry).b32.s1 as isize)).b32.s1 = 1000 + value as i32;
+            }
+            for (value, name) in names.iter().enumerate() {
+                assert_eq!(parameter(std::ffi::CString::new(*name).unwrap().as_bytes_with_nul()), 1000 + value as i32, "{name}");
+            }
+            assert_eq!(parameter(b"nosuchparameter\0"), 0);
+        }
+    }
 }
