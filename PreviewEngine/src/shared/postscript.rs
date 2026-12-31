@@ -693,6 +693,8 @@ pub struct Interpreter {
     y: f64,
     alphas: Vec<(String, f64, f64)>,
     headers: std::collections::BTreeSet<String>,
+    /// The dictionaries that are open on a new page: a header may leave its own open.
+    open_dicts: Vec<Dict>,
     random: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
     /// Outlines of the fonts that programs define, by the address of their glyphs.
@@ -721,9 +723,10 @@ impl Interpreter {
         let system = Rc::new(RefCell::new(BTreeMap::new()));
         let user = Rc::new(RefCell::new(BTreeMap::new()));
         let global = Rc::new(RefCell::new(BTreeMap::new()));
+        let dicts = vec![system.clone(), global.clone(), user.clone()];
         let mut s = Self {
             stack: vec![],
-            dicts: vec![system.clone(), global.clone(), user.clone()],
+            dicts: dicts.clone(),
             system,
             user,
             graphics: Graphics::default(),
@@ -745,6 +748,7 @@ impl Interpreter {
             y: 0.,
             alphas: vec![],
             headers: Default::default(),
+            open_dicts: dicts,
             random: 1,
             fonts: BTreeMap::new(),
             embedded: BTreeMap::new(),
@@ -835,7 +839,7 @@ impl Interpreter {
         self.graphics = Graphics::default();
         self.saved.clear();
         self.stack.clear();
-        self.dicts.truncate(3);
+        self.dicts.clone_from(&self.open_dicts);
     }
     pub fn recognizes(s: &str) -> bool {
         s.starts_with("header=")
@@ -884,6 +888,7 @@ impl Interpreter {
                 self.dicts.truncate(dicts);
                 return Err(e);
             }
+            self.open_dicts.extend(self.dicts.iter().skip(dicts).cloned());
             return Ok(Some(std::mem::take(&mut self.output)));
         }
         let prior_graphics = self.graphics.clone();
@@ -896,6 +901,8 @@ impl Interpreter {
             || s.starts_with("PSfile=")
             || s.starts_with("psfile=");
         self.dvi_global = s.starts_with("PST:");
+        // For xdvipdfmx, a drawing has the definitions of headers and `PST:`, not of other drawings.
+        let job = isolated.then(|| self.vm.save(&self.graphics, &self.saved, true));
         if isolated {
             self.graphics = prior_graphics.clone();
             self.graphics.matrix = multiply(prior_graphics.matrix, [1., 0., 0., 1., x, y]);
@@ -906,6 +913,7 @@ impl Interpreter {
             self.graphics.path.push(Segment::Move(origin.0, origin.1));
             self.graphics.point = Some(origin);
             self.graphics.start = Some(origin);
+            self.saved.push(self.graphics.clone());
         } else {
             self.graphics.point = Some(transform(self.graphics.matrix, x, y));
         }
@@ -919,6 +927,9 @@ impl Interpreter {
             };
             self.execute_loaded(code.as_bytes(), &mut load)
         };
+        if let Some((_, saved)) = job.and_then(|job| self.vm.restore(job, &[]).ok()) {
+            self.saved = saved;
+        }
         if isolated {
             self.graphics = prior_graphics;
             self.saved.truncate(prior_saved);
@@ -2886,13 +2897,14 @@ impl Interpreter {
             "currentpacking" => self.stack.push(Value::Bool(self.vm.packing)),
             "packedarray" => {let n=self.num()? as usize;if n>self.stack.len(){return Err("stackunderflow".into());}let mut array:Array=self.stack.split_off(self.stack.len()-n).into();array.packed=true;array.access=Access::ReadOnly;self.stack.push(Value::Array(array));},
             "rand" => {
-                self.random = self
-                    .random
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1);
-                self.pushnum(((self.random >> 32) & 0x7fffffff) as f64)?
+                // The numbers of Ghostscript.
+                self.random = self.random * 16807 % 0x7fffffff;
+                self.pushnum(self.random as f64)?
             }
-            "srand" => self.random = self.num()? as u64,
+            "srand" => {
+                let seed = self.num()? as i32 as i64;
+                self.random = if seed < 1 { 1 - seed % 0x7ffffffe } else { seed.min(0x7ffffffe) } as u64;
+            }
             "rrand" => self.pushnum(self.random as f64)?,
             "realtime" | "usertime" => self.pushnum(
                 std::time::SystemTime::now()
@@ -3063,6 +3075,32 @@ mod tests {
         assert!(i.output.is_empty());
         // The page after it is as if the special had not been there.
         assert!(i.stack.is_empty() && i.saved.is_empty() && i.dicts.len() == 3);
+    }
+    fn drawn(i: &mut Interpreter, special: &str) -> String {
+        i.special(special, 0., 0., |_| None).unwrap().unwrap()
+    }
+    #[test]
+    fn a_drawing_sees_headers_and_globals_but_no_other_drawing() {
+        let mut i = Interpreter::new();
+        i.special("header=a.pro", 0., 0., |_| Some(b"/one 1 def /table 9 dict def table begin /two 2 def".to_vec())).unwrap();
+        drawn(&mut i, "PST: /three 3 def");
+        for page in 0..2 {
+            drawn(&mut i, "pst: /own 4 def /three 5 def globaldict /shared 6 put 7 dict begin");
+            let content = drawn(&mut i, "pst: one two moveto three /own where {pop 1}{0} ifelse lineto \
+                /shared where {pop 1}{0} ifelse currentdict /two known {7}{0} ifelse lineto stroke");
+            assert!(content.contains("1.000000 2.000000 m\n3.000000 0.000000 l\n0.000000 7.000000 l\n"), "page {page}: {content}");
+            // Without its `end`, which the next page makes good.
+            drawn(&mut i, "PST: 7 dict begin");
+            i.begin_page();
+        }
+    }
+    #[test]
+    fn random_numbers_are_those_of_ghostscript() {
+        let mut i = Interpreter::new();
+        i.budget = 1000;
+        i.execute_bytes(b"rand rand 5 srand rand 0 srand rand -3 srand rrand -2147483648 srand rrand").unwrap();
+        let numbers = i.stack.iter().map(|v| v.number().unwrap()).collect::<Vec<_>>();
+        assert_eq!(numbers, [16807., 282475249., 84035., 16807., 4., 3.]);
     }
     /// How a program ends that has all the steps and time of a special.
     fn error(program: &str) -> String {
