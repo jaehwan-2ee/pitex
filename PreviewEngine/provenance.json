@@ -544,7 +544,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/driver/sprotocol.rs",
-   "sha256": "a2ecae5a44aa609807add85706f7668dbe7590ea56914f2863036b38d9b3f4df",
+   "sha256": "777519a24746d12acc88c7c464c828803c64054417ad87ddcada5987bc05d65e",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/sprotocol.c",
@@ -1153,7 +1153,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/driver/sprotocol.rs",
-   "sha256": "12f2b866f88e49a2c1eb7941181d3647fc303145acfa54929c31e1a8e2f21fda",
+   "sha256": "9a8439e7c7804cc693d59a0b9e3e4f83bcfc09400fd855c08a7737e7e42dd44b",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/sprotocol.c",
