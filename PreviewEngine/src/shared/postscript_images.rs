@@ -95,7 +95,7 @@ fn decode_parameters(
                     consumed = i + 1;
                     break;
                 }
-                if b.is_ascii_whitespace() {
+                if b.is_ascii_whitespace() || *b == 0 {
                     continue;
                 }
                 digits.push((*b as char).to_digit(16).ok_or_else(error)? as u8);
@@ -115,14 +115,12 @@ fn decode_parameters(
             while i < input.len() {
                 let b = input[i];
                 i += 1;
-                if b.is_ascii_whitespace() {
+                if b.is_ascii_whitespace() || b == 0 {
                     continue;
                 }
                 if b == b'~' {
-                    if input.get(i) != Some(&b'>') {
-                        return Err(error());
-                    }
-                    i += 1;
+                    i += input[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+                    i += usize::from(input.get(i) == Some(&b'>'));
                     break;
                 }
                 if b == b'z' && group.is_empty() {
@@ -166,13 +164,11 @@ fn decode_parameters(
                     break;
                 }
                 if n < 128 {
-                    let count = n as usize + 1;
-                    out.extend_from_slice(input.get(i..i + count).ok_or_else(error)?);
+                    let count = (n as usize + 1).min(input.len() - i);
+                    out.extend_from_slice(&input[i..i + count]);
                     i += count;
-                } else {
-                    out.extend(
-                        std::iter::repeat(*input.get(i).ok_or_else(error)?).take(257 - n as usize),
-                    );
+                } else if let Some(byte) = input.get(i) {
+                    out.extend(std::iter::repeat(*byte).take(257 - n as usize));
                     i += 1;
                 }
                 if out.len() > 128 * 1024 * 1024 {
@@ -197,7 +193,8 @@ fn decode_parameters(
                 let mut used = input.len() as libc::c_ulong;
                 let result =
                     unsafe { uncompress2(out.as_mut_ptr(), &mut count, input.as_ptr(), &mut used) };
-                if result == 0 {
+                // Data that end early have given something and are used up.
+                if result == 0 || result == -3 && count > 0 && used as usize == input.len() {
                     out.truncate(count as usize);
                     return Ok((out, used as usize));
                 }
@@ -504,20 +501,34 @@ struct Image {
     interpolate: bool,
 }
 impl Interpreter {
+    /// The next bytes of a source; fewer when its data end. A source without any data is an error.
     fn image_row(&mut self, source: &mut SourceBuffer, length: usize) -> Result<Vec<u8>, String> {
-        if let Value::File(_) = &source.value {
-            return self.image_source(&source.value, length);
+        let row = self.source_bytes(source, length)?;
+        if row.is_empty() && !source.initialized {
+            return Err("ioerror: image source without data".into());
         }
-        if let Value::String(data) = &source.value {
-            if !source.initialized {
-                data.read()?;
-                source.pending = data.borrow().to_vec();
-                source.initialized = true;
-            }
+        source.initialized = true;
+        Ok(row)
+    }
+    fn source_bytes(&mut self, source: &mut SourceBuffer, length: usize) -> Result<Vec<u8>, String> {
+        if let Value::File(file) = &source.value {
+            self.vm.read(&source.value)?;
+            self.materialize_file(file)?;
+            let mut file = file.borrow_mut();
+            let end = file.1.saturating_add(length).min(file.0.len());
+            let result = file.0[file.1..end].to_vec();
+            file.1 = end;
+            return Ok(result);
         }
         while source.pending.len() < length {
-            if matches!(source.value, Value::String(_)) {
-                return Err("ioerror: image source exhausted".into());
+            if let Value::String(data) = &source.value {
+                // A string that is too short begins again.
+                data.read()?;
+                if data.borrow().is_empty() {
+                    break;
+                }
+                source.pending.extend(data.borrow().iter());
+                continue;
             }
             self.execute(source.value.clone())?;
             let value = self.pop()?;
@@ -526,15 +537,14 @@ impl Interpreter {
             };
             data.read()?;
             if data.borrow().is_empty() {
-                return Err("ioerror: empty image source".into());
+                break;
             }
             source.pending.extend(data.borrow().iter());
         }
-        Ok(source.pending.drain(..length).collect())
+        Ok(source.pending.drain(..length.min(source.pending.len())).collect())
     }
-    /// The samples. When the data ends early, the image keeps the rows that
-    /// are complete, and the error comes with them.
-    fn image_samples(&mut self, image: &mut Image, components: usize) -> Result<(Vec<u8>, Result<(), String>), String> {
+    /// The samples. When the data end early, the image keeps the rows that are complete.
+    fn image_samples(&mut self, image: &mut Image, components: usize) -> Result<Vec<u8>, String> {
         let (row, length) = dimensions(image.width, image.height, image.bits, components)?;
         if image.sources.len() != 1 && image.sources.len() != components {
             return Err("rangecheck: image sources".into());
@@ -550,37 +560,33 @@ impl Interpreter {
             })
             .collect::<Vec<_>>();
         let mut result = vec![0; length];
+        let part = if sources.len() == 1 { row } else { (image.width * image.bits + 7) / 8 };
         for y in 0..image.height {
-            let read = (|| {
-                if sources.len() == 1 {
-                    let bytes = self.image_row(&mut sources[0], row)?;
-                    result[y * row..(y + 1) * row].copy_from_slice(&bytes);
-                } else {
-                    let plane_row = (image.width * image.bits + 7) / 8;
-                    for (c, source) in sources.iter_mut().enumerate() {
-                        let plane = self.image_row(source, plane_row)?;
-                        for x in 0..image.width {
-                            store_sample(
-                                &mut result,
-                                y * row * 8 + (x * components + c) * image.bits,
-                                image.bits,
-                                sample(&plane, x * image.bits, image.bits),
-                            );
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = read {
-                if y == 0 {
-                    return Err(error);
-                }
+            let mut planes = Vec::new();
+            for source in &mut sources {
+                planes.push(self.image_row(source, part)?);
+            }
+            if planes.iter().any(|plane| plane.len() < part) {
                 image.height = y;
                 result.truncate(y * row);
-                return Ok((result, Err(error)));
+                break;
+            }
+            if let [bytes] = &planes[..] {
+                result[y * row..(y + 1) * row].copy_from_slice(bytes);
+                continue;
+            }
+            for (c, plane) in planes.iter().enumerate() {
+                for x in 0..image.width {
+                    store_sample(
+                        &mut result,
+                        y * row * 8 + (x * components + c) * image.bits,
+                        image.bits,
+                        sample(plane, x * image.bits, image.bits),
+                    );
+                }
             }
         }
-        Ok((result, Ok(())))
+        Ok(result)
     }
     fn image_dictionary(&self, value: &Value, mask: bool) -> Result<Image, String> {
         let Value::Dict(dict) = value else {
@@ -734,44 +740,6 @@ impl Interpreter {
         self.stack.push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
         Ok(())
     }
-    fn image_source(&mut self, value: &Value, length: usize) -> Result<Vec<u8>, String> {
-        if let Value::File(file) = value {
-            self.vm.read(value)?;
-            self.materialize_file(file)?;
-            let mut file = file.borrow_mut();
-            let end = file.1.checked_add(length).ok_or("limitcheck: image")?;
-            let result = file
-                .0
-                .get(file.1..end)
-                .ok_or("ioerror: image source exhausted")?
-                .to_vec();
-            file.1 = end;
-            return Ok(result);
-        }
-        if let Value::String(data) = value {
-            data.read()?;
-            let data = data.borrow();
-            return data
-                .get(..length)
-                .map(<[u8]>::to_vec)
-                .ok_or("ioerror: image source exhausted".into());
-        }
-        let mut out = Vec::new();
-        while out.len() < length {
-            self.execute(value.clone())?;
-            let result = self.pop()?;
-            if !matches!(result, Value::String(_)) {
-                return Err("typecheck: procedure image source must return a string".into());
-            }
-            let data = bytes(&result)?;
-            if data.is_empty() {
-                return Err("ioerror: empty image source".into());
-            }
-            out.extend(data);
-        }
-        out.truncate(length);
-        Ok(out)
-    }
     fn emit_image(
         &mut self,
         width: usize,
@@ -794,8 +762,11 @@ impl Interpreter {
             decode: decode_values.clone(),
             interpolate,
         };
-        let (data, end) = self.image_samples(&mut image, components)?;
+        let data = self.image_samples(&mut image, components)?;
         let height = image.height;
+        if height == 0 {
+            return Ok(());
+        }
         let (data, bits) = normalize_12(data, width, height, components, bits);
         let placement = self.image_placement(&image)?;
         if mask.is_some() && self.graphics.color.is_empty() {
@@ -839,7 +810,7 @@ impl Interpreter {
             self.output.push(HEX[byte as usize & 15] as char);
         }
         self.output += ">\nEI\nQ\n";
-        end
+        Ok(())
     }
     fn named_image(
         &mut self,
@@ -907,9 +878,11 @@ impl Interpreter {
         if kind == 4 {
             let mut image =
                 self.image_dictionary(&Value::Dict(Rc::new(RefCell::new(dict.clone()))), false)?;
-            let (data, end) = self.image_samples(&mut image, self.graphics.image_components)?;
-            end?;
+            let data = self.image_samples(&mut image, self.graphics.image_components)?;
             let keys = color::numbers(get("MaskColor")?)?;
+            if image.height == 0 {
+                return Ok(());
+            }
             return self.named_image(&image, data, None, Some(keys));
         }
         let mut image = self.image_dictionary(get("DataDict")?, false)?;
@@ -935,6 +908,8 @@ impl Interpreter {
             return Err("typecheck: mask placement does not align with image".into());
         }
         let (mut color, mut masked) = (vec![0; color_length], vec![0; mask_length]);
+        // The rows of the image and of the mask that are complete.
+        let (mut rows, mut mask_rows) = (image.height, mask.height);
         match interleave {
             1 => {
                 if image.sources.len() != 1
@@ -952,7 +927,9 @@ impl Interpreter {
                     initialized: false,
                 };
                 let data = self.image_row(&mut source, length)?;
-                for y in 0..image.height {
+                rows = data.len() / row;
+                mask_rows = rows;
+                for y in 0..rows {
                     for x in 0..image.width {
                         let bit = y * row * 8 + x * (components + 1) * image.bits;
                         let value = sample(&data, bit, image.bits);
@@ -981,30 +958,37 @@ impl Interpreter {
                     initialized: false,
                 };
                 let blocks = image.height.min(mask.height);
-                let image_rows = image.height / blocks;
-                let mask_rows = mask.height / blocks;
+                let (mask_part, part) = (mask_length / blocks, color_length / blocks);
                 for block in 0..blocks {
-                    let bytes = self.image_row(&mut source, mask_rows * mask_row)?;
-                    masked[block * mask_rows * mask_row..(block + 1) * mask_rows * mask_row]
-                        .copy_from_slice(&bytes);
-                    let bytes = self.image_row(&mut source, image_rows * color_row)?;
-                    color[block * image_rows * color_row..(block + 1) * image_rows * color_row]
-                        .copy_from_slice(&bytes);
+                    let bytes = self.image_row(&mut source, mask_part + part)?;
+                    if bytes.len() < mask_part + part {
+                        rows = image.height / blocks * block;
+                        mask_rows = mask.height / blocks * block;
+                        break;
+                    }
+                    let (mask, image) = bytes.split_at(mask_part);
+                    masked[block * mask_part..(block + 1) * mask_part].copy_from_slice(mask);
+                    color[block * part..(block + 1) * part].copy_from_slice(image);
                 }
             }
             3 => {
                 if mask.bits != 1 || mask.sources.len() != 1 {
                     return Err("typecheck: separate mask".into());
                 }
-                let (data, end) = self.image_samples(&mut mask, 1)?;
-                end?;
-                masked = data;
-                let (data, end) = self.image_samples(&mut image, components)?;
-                end?;
-                color = data;
+                let (height, mask_height) = (image.height, mask.height);
+                let data = self.image_samples(&mut mask, 1)?;
+                masked[..data.len()].copy_from_slice(&data);
+                let data = self.image_samples(&mut image, components)?;
+                color[..data.len()].copy_from_slice(&data);
+                rows = std::mem::replace(&mut image.height, height);
+                mask_rows = std::mem::replace(&mut mask.height, mask_height);
             }
             _ => return Err("rangecheck: InterleaveType".into()),
         }
+        // Where data are missing, the mask hides the image.
+        let shown = mask_rows.min(rows * mask.height / image.height);
+        let hidden = if mask.decode.as_ref().is_some_and(|d| d.first() == Some(&1.)) { 0 } else { 0xFF };
+        masked[shown * mask_row..].fill(hidden);
         mask.bits = 1;
         self.named_image(&image, color, Some((mask, masked)), None)
     }
@@ -1506,15 +1490,54 @@ mod regression_tests {
     }
     #[test]
     fn cut_off_image_data_gives_the_rows_there_are() {
-        let mut i = Interpreter::new();
-        let error = i.special("pst: 3 3 scale 2 3 8 [2 0 0 -3 0 3] <00408010> image", 0., 0., |_| None).unwrap_err();
-        assert!(error.contains("ioerror"), "{error}");
-        let out = i.take_partial();
-        assert!(out.contains("/W 2 /H 2 ") && out.contains("ID\n00408010>\nEI\nQ\n"), "{out}");
+        let run = |program: &str| {
+            let mut i = Interpreter::new();
+            let result = i.special(&format!("pst: 3 3 scale {program} 0 0 1 1 rectfill"), 0., 0., |_| None);
+            (result.map(Option::unwrap), i)
+        };
+        let end = "3.000000 3.000000 l";
+        for (program, shown) in [
+            ("2 3 8 [2 0 0 -3 0 3] (0040801020>) /ASCIIHexDecode filter image", "/W 2 /H 2 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n00408010>"),
+            ("/f (0040801020>) /ASCIIHexDecode filter def 2 3 8 [2 0 0 -3 0 3] {f 3 string readstring pop} image", "/H 2 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n00408010>"),
+            ("16 3 false [16 0 0 -3 0 3] (FF0080FF10>) /ASCIIHexDecode filter imagemask", "/W 16 /H 2 /BPC 1 /F /ASCIIHexDecode /IM true /D [0 1] ID\nFF0080FF>"),
+            ("1 3 8 [1 0 0 -3 0 3] (102030405060>) /ASCIIHexDecode filter (1121>) /ASCIIHexDecode filter (122232>) /ASCIIHexDecode filter true 3 colorimage", "/W 1 /H 2 /BPC 8 /F /ASCIIHexDecode /CS /DeviceRGB /D [0 1 0 1 0 1] ID\n101112202122>"),
+            // The filter itself has too little.
+            ("2 3 8 [2 0 0 -3 0 3] (07004080) /ASCIIHexDecode filter /RunLengthDecode filter image", "/H 1 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n0040>"),
+            ("2 3 8 [2 0 0 -3 0 3] (78016370106850) /ASCIIHexDecode filter /FlateDecode filter image", "/H 2 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n00401080>"),
+            // A string begins again.
+            ("2 3 8 [2 0 0 -3 0 3] <00408010> image", "/H 3 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n004080100040>"),
+        ] {
+            let out = run(program).0.unwrap();
+            assert!(out.contains(shown) && out.contains(end), "{program}: {out}");
+        }
+        // The rows stay where they were.
+        let out = run("2 3 8 [2 0 0 -3 0 3] (0040801020>) /ASCIIHexDecode filter image").0.unwrap();
         assert!(out.contains("3.000000 0.000000 0.000000 2.000000 0.000000 1.000000 cm"), "{out}");
-        // Nothing of an image whose first row is missing.
-        assert!(i.special("pst: 2 3 8 [2 0 0 -3 0 3] <00> image", 0., 0., |_| None).is_err());
-        assert_eq!(i.take_partial(), "");
+        // Not one row: no image, but the program goes on.
+        let out = run("2 3 8 [2 0 0 -3 0 3] (40>) /ASCIIHexDecode filter image").0.unwrap();
+        assert!(!out.contains("BI ") && out.contains(end), "{out}");
+        for nothing in ["()", "() /ASCIIHexDecode filter", "{()}"] {
+            let (result, mut i) = run(&format!("2 3 8 [2 0 0 -3 0 3] {nothing} image"));
+            assert!(result.unwrap_err().contains("ioerror"), "{nothing}");
+            assert_eq!(i.take_partial(), "");
+        }
+    }
+    #[test]
+    fn a_masked_image_with_cut_off_data_ends_early() {
+        let image = |kind: u8, bits: u8, data: &str, mask: &str| {
+            let program = format!(
+                "pst: /DeviceGray setcolorspace << /ImageType 3 /InterleaveType {kind} \
+                /DataDict << /ImageType 1 /Width 2 /Height 3 /BitsPerComponent 8 /ImageMatrix [2 0 0 3 0 0] /Decode [0 1] /DataSource {data} >> \
+                /MaskDict << /ImageType 1 /Width 2 /Height 3 /BitsPerComponent {bits} /ImageMatrix [2 0 0 3 0 0] /Decode [{mask} >> >> image"
+            );
+            let mut i = Interpreter::new();
+            i.special(&program, 0., 0., |_| None).unwrap();
+            i.shadings.last().unwrap().objects.iter().map(|object| object.data.clone().unwrap()).collect::<Vec<_>>()
+        };
+        // Below the last whole row the mask lets nothing through.
+        assert_eq!(image(1, 8, "(00100120 013001>) /ASCIIHexDecode filter", "0 1]"), [vec![0x40, 0xFF, 0xFF], vec![0x10, 0x20, 0, 0, 0, 0]]);
+        assert_eq!(image(2, 1, "(001020 00304050>) /ASCIIHexDecode filter", "1 0]"), [vec![0, 0, 0], vec![0x10, 0x20, 0x30, 0x40, 0, 0]]);
+        assert_eq!(image(3, 1, "(102030>) /ASCIIHexDecode filter", "0 1] /DataSource <00>"), [vec![0, 0xFF, 0xFF], vec![0x10, 0x20, 0, 0, 0, 0]]);
     }
     #[test]
     fn sub_file_and_reusable_streams_read_what_they_should() {
