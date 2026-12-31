@@ -232,6 +232,15 @@ public enum RemoteSyncRules {
     }
 }
 
+extension FileManager.DirectoryEnumerator {
+    /// Leaves out the contents of `entry`, which `nextObject()` just returned, if it is a folder.
+    /// On Darwin `skipDescendants()` after a file or a link, which is never entered, leaves out
+    /// the contents of the folder that is listed next instead (R21D-01).
+    public func skipDescendants(of entry: URL) {
+        if (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true { skipDescendants() }
+    }
+}
+
 /// Pure pull decisions over three hash maps (path → SHA-256): the remote
 /// folder, the manifest (both sides at the last sync) and the local mirror.
 /// Push needs no plan here: the device decides per file at the moment of
@@ -2673,13 +2682,10 @@ public actor RemoteSync {
         let rootPath = root.standardizedFileURL.path
         while let url = enumerator.nextObject() as? URL {
             if RemoteSyncRules.isExcluded(name: url.lastPathComponent) {
-                enumerator.skipDescendants()
+                enumerator.skipDescendants(of: url)
                 continue
             }
-            guard let stamp = try? FileStamp.of(url), stamp.isRegularFile else {
-                if Self.entryType(url) == S_IFLNK { enumerator.skipDescendants() }
-                continue
-            }
+            guard let stamp = try? FileStamp.of(url), stamp.isRegularFile else { continue }
             guard stamp.size < Int64(RemoteSyncRules.maximumFileSize) else { continue }
             let path = devicePath(for: String(url.standardizedFileURL.path.dropFirst(rootPath.count + 1)))
             guard RemoteSyncRules.isSafeRelativePath(path),

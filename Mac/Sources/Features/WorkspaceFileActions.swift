@@ -2355,7 +2355,7 @@ extension WorkspaceModel {
               ) else { return false }
         while let child = enumerator.nextObject() as? URL {
             if RemoteSyncRules.isExcluded(name: child.lastPathComponent) {
-                enumerator.skipDescendants()
+                enumerator.skipDescendants(of: child)
                 continue
             }
             if (try? child.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
@@ -2391,13 +2391,12 @@ extension WorkspaceModel {
         ) {
             while let child = enumerator.nextObject() as? URL {
                 if RemoteSyncRules.isExcluded(name: child.lastPathComponent) {
-                    enumerator.skipDescendants()
+                    enumerator.skipDescendants(of: child)
                     continue
                 }
                 let vals = try? child.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey])
                 if vals?.isSymbolicLink == true {
                     skippedSymlinks.append(child.lastPathComponent)
-                    enumerator.skipDescendants()
                     continue
                 }
                 guard let rel = try? Self.relativePath(for: child, root: root).rawValue,
