@@ -2251,47 +2251,53 @@ fn clone_related(all: &mut BTreeMap<String, Entry>, cited: &mut Vec<String>, see
         let sets = cited.iter().filter(move |key| document_sets.contains_key(key.as_str()) == own).filter_map(|key| all.get(key));
         sets.filter(|entry| entry.kind == "set").flat_map(|set| comma_list(field(set, "entryset"))).map(String::from)
     };
-    let starts = members(true).chain(cited.iter().cloned()).chain(members(true)).chain(members(false)).collect::<Vec<_>>();
+    // Biber takes the members of the document's own sets first, and again among
+    // all the cited entries, to which they belong.
+    let (own, other) = (members(true).collect::<Vec<_>>(), members(false).collect::<Vec<_>>());
+    cited.extend(own.iter().filter(|key| seen.insert(key.to_string())).cloned());
     let mut copied = BTreeSet::new();
     // shortcut: a long chain of related entries needs the square of its length in
     // copies of copies. When their text fills this, an entry names the first copy.
     let mut room = 16 << 20;
-    for key in &starts {
-        let mut stack = open(all, key).into_iter().collect::<Vec<_>>();
-        while let Some(entry) = stack.last_mut() {
-            let Some(source) = entry.related.next() else {
-                let entry = stack.pop().expect("the loop just read it");
-                all.get_mut(&entry.key).expect("the entry was opened").fields.insert("related".into(), entry.copies.join(","));
-                cited.extend(entry.copies.into_iter().filter(|copy| seen.insert(copy.clone())));
-                continue;
-            };
-            let copy = md5(&source);
-            if copied.contains(&source) {
-                entry.copies.push(copy);
-                continue;
-            }
-            let mut clone = all[&source].clone();
-            if clone.fields.contains_key("clonesourcekey") {
-                let size = 256 + clone.fields.values().map(String::len).sum::<usize>();
-                if size > room {
-                    entry.copies.push(source);
+    for stage in 0..3 {
+        let starts = [&own, &*cited, &other][stage].clone();
+        for key in &starts {
+            let mut stack = open(all, key).into_iter().collect::<Vec<_>>();
+            while let Some(entry) = stack.last_mut() {
+                let Some(source) = entry.related.next() else {
+                    let entry = stack.pop().expect("the loop just read it");
+                    all.get_mut(&entry.key).expect("the entry was opened").fields.insert("related".into(), entry.copies.join(","));
+                    cited.extend(entry.copies.into_iter().filter(|copy| seen.insert(copy.clone())));
+                    continue;
+                };
+                let copy = md5(&source);
+                if copied.contains(&source) {
+                    entry.copies.push(copy);
                     continue;
                 }
-                room -= size;
+                let mut clone = all[&source].clone();
+                if clone.fields.contains_key("clonesourcekey") {
+                    let size = 256 + clone.fields.values().map(String::len).sum::<usize>();
+                    if size > room {
+                        entry.copies.push(source);
+                        continue;
+                    }
+                    room -= size;
+                }
+                // The options that come last win.
+                let options = match &entry.options {
+                    Some(options) if seen.contains(&source) => format!("{options},skipbib,skipbiblist"),
+                    Some(options) => options.clone(),
+                    None => format!("{DATA_ONLY},{}", field(&clone, "options")),
+                };
+                clone.fields.insert("options".into(), options);
+                clone.fields.insert("clonesourcekey".into(), source.clone());
+                clone.key.clone_from(&copy);
+                entry.copies.push(copy.clone());
+                all.insert(copy.clone(), clone);
+                copied.insert(source);
+                stack.extend(open(all, &copy));
             }
-            // The options that come last win.
-            let options = match &entry.options {
-                Some(options) if seen.contains(&source) => format!("{options},skipbib,skipbiblist"),
-                Some(options) => options.clone(),
-                None => format!("{DATA_ONLY},{}", field(&clone, "options")),
-            };
-            clone.fields.insert("options".into(), options);
-            clone.fields.insert("clonesourcekey".into(), source.clone());
-            clone.key.clone_from(&copy);
-            entry.copies.push(copy.clone());
-            all.insert(copy.clone(), clone);
-            copied.insert(source);
-            stack.extend(open(all, &copy));
         }
     }
 }
@@ -5862,12 +5868,13 @@ mod tests {
         // Copies are made for cited entries only. An entry that stands in the
         // list itself is never listed twice, whatever relatedoptions says.
         let cite = |keys: &[&str]| {
-            let cites = keys.iter().map(|key| format!("<bcf:citekey>{key}</bcf:citekey>")).collect::<String>();
+            let cites = keys.iter().map(|key| if *key == "own" { r#"<bcf:citekey type="set" members="b">own</bcf:citekey>"#.into() } else { format!("<bcf:citekey>{key}</bcf:citekey>") }).collect::<String>();
             let scope = r#"<bcf:optionscope type="ENTRY"><bcf:option datatype="boolean" backendout="1">skipbib</bcf:option><bcf:option datatype="boolean" backendout="1">skiplab</bcf:option></bcf:optionscope>"#;
             biber_section(scope, &cites, "", bib).files["main.bbl"].clone()
         };
         assert!(cite(&["d"]).contains(&format!("\\entry{{{copy_b}}}{{book}}{{skiplab=true}}")), "{}", cite(&["d"]));
         assert!(cite(&["d", "b"]).contains(&format!("\\entry{{{copy_b}}}{{book}}{{skipbib=true,skiplab=true}}")), "{}", cite(&["d", "b"]));
+        assert!(cite(&["own", "d"]).contains(&format!("\\entry{{{copy_b}}}{{book}}{{skipbib=true,skiplab=true")), "{}", cite(&["own", "d"]));
         assert_eq!(cite(&["c"]).matches("\\entry{").count(), 1);
     }
 
