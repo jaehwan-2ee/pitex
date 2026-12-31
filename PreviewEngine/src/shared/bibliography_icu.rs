@@ -13,6 +13,8 @@ mod native {
         fn col_close(collator: *mut c_void);
         #[link_name = concat!("ucol_setAttribute_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
         fn col_attribute(collator: *mut c_void, attribute: i32, value: i32, status: *mut i32);
+        #[link_name = concat!("ucol_setReorderCodes_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
+        fn col_reorder(collator: *mut c_void, codes: *const i32, length: i32, status: *mut i32);
         #[link_name = concat!("ucol_getSortKey_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
         fn col_key(
             collator: *const c_void,
@@ -217,6 +219,9 @@ mod native {
                 col_attribute(collator, 4, 17, &mut status);
                 col_attribute(collator, 2, if upper { 25 } else { 24 }, &mut status);
                 col_attribute(collator, 5, if case { 2 } else { 1 }, &mut status);
+                // UCOL_REORDER_CODE_NONE=103. ICU puts the script of the language
+                // first, Biber the Latin letters.
+                col_reorder(collator, &103, 1, &mut status);
             }
             check(status)?;
             Ok(result)
@@ -669,6 +674,10 @@ mod native {
             assert_eq!(english.key("Alpha"), english.key("alpha"));
             let swedish = Collator::new("sv_SE", true, true).unwrap();
             assert!(swedish.key("Z") < swedish.key("Å"));
+            for (locale, letter) in [("zh@collation=pinyin", "大"), ("ru_RU", "Б")] {
+                let collator = Collator::new(locale, true, true).unwrap();
+                assert!(collator.key("Z") < collator.key(letter), "{locale}");
+            }
             let upper = Collator::new("en_US", true, true).unwrap();
             let lower = Collator::new("en_US", true, false).unwrap();
             assert!(upper.key("Alpha") < upper.key("alpha"));
