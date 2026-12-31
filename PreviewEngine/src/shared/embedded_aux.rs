@@ -1150,7 +1150,7 @@ impl<'a> BibParser<'a> {
                 break;
             };
             if open != b'{' && open != b'(' {
-                self.advance_char();
+                // No entry, such as an e-mail address. The next one can start here.
                 continue;
             }
             let close = if open == b'{' { b'}' } else { b')' };
@@ -5048,7 +5048,7 @@ mod tests {
             p.files["main.bbl"].lines().filter_map(|line| line.split(' ').next()).collect::<String>()
         };
         assert_eq!(bibtex(r"\citation{*}\citation{c}\citation{a}"), "abcd");
-        assert_eq!(bibtex(r"\citation{d}\citation{*}\citation{B}\citation{*}"), "dabc");
+        assert_eq!(bibtex(r"\citation{d}\citation{*}\citation{B}\citation{*}"), "daBc");
         assert_eq!(bibtex(r"\citation{c,a}\citation{*}"), "cabd");
         assert_eq!(bibtex(r"\citation{*}\citation{C}\citation{c}"), "abCd");
 
@@ -5820,6 +5820,12 @@ mod tests {
         assert_eq!(p.warnings, ["Undefined BibTeX string 'sept'"]);
         let p = biber_section("", "<bcf:citekey>a</bcf:citekey>", "", bib);
         assert_eq!(p.warnings, ["Undefined BibTeX string 'sept'", "Undefined BibTeX string 'uncited'"]);
+    }
+
+    #[test]
+    fn an_address_in_front_of_an_entry_does_not_hide_it() {
+        let (entries, _) = parse_bib("% Mail: me@example.org\n% ---\n@article{a, title={A}} @ @book{b, title={B}} @@misc{c, title={C}}");
+        assert_eq!(entries.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
     }
 
     #[test]
