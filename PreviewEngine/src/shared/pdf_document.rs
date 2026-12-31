@@ -35,7 +35,8 @@ pub struct Document {
     names: BTreeMap<String, String>,
     name_trees: BTreeMap<String, BTreeMap<Vec<u8>, (String, String)>>,
     ctm: [f64; 6],
-    graphics_stack: Vec<([f64; 6], f64, f64)>,
+    graphics_stack: Vec<([f64; 6], f64, f64, i32)>,
+    text_mode: i32,
     outlines: Vec<Outline>,
     /// Set while the specials between the last page and the postamble run.
     pub after_last_page: bool,
@@ -234,6 +235,7 @@ impl Document {
         let doc = &mut *(*c).document;
         doc.ctm = [1., 0., 0., 1., 0., 0.];
         doc.graphics_stack.clear();
+        doc.text_mode = 0;
         doc.tpic.reset();
         pdf_threads::Threads::page(c);
     }
@@ -246,12 +248,13 @@ impl Document {
     pub unsafe fn save(c: *mut conv_ctx) {
         let doc = &mut *(*c).document;
         let t = cur(c);
-        doc.graphics_stack.push((doc.ctm, (*t).literal_x, (*t).literal_y));
+        doc.graphics_stack.push((doc.ctm, (*t).literal_x, (*t).literal_y, doc.text_mode));
     }
     pub unsafe fn restore(c: *mut conv_ctx) {
         let doc = &mut *(*c).document;
-        if let Some((matrix, lx, ly)) = doc.graphics_stack.pop() {
+        if let Some((matrix, lx, ly, mode)) = doc.graphics_stack.pop() {
             doc.ctm = matrix;
+            doc.text_mode = mode;
             let t = cur(c);
             (*t).literal_x = lx;
             (*t).literal_y = ly;
@@ -290,6 +293,11 @@ impl Document {
             points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
         ]
     }
+    /// Does the text go into the clip path (`4 Tr` to `7 Tr`)? The clip is what one text object holds, and the
+    /// graphics state around it must stay, so nothing may end the object between two words.
+    pub unsafe fn text_clips(c: *mut conv_ctx) -> bool {
+        (*c).document.as_ref().is_some_and(|document| document.text_mode >= 4)
+    }
     pub unsafe fn track_raw(c: *mut conv_ctx, raw: *const ::core::ffi::c_char, len: usize) {
         let mut p = raw;
         let end = raw.add(len);
@@ -313,6 +321,7 @@ impl Document {
                 match word.as_str() {
                     "q" => Self::save(c),
                     "Q" => Self::restore(c),
+                    "Tr" => (*(*c).document).text_mode = operands.last().map_or(0, |mode| *mode as i32),
                     "cm" if operands.len() == 6 => {
                         Self::concat(c, operands[..].try_into().unwrap())
                     }

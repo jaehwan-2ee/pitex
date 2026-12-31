@@ -217,6 +217,27 @@ fn a_truetype_font_of_the_font_map_is_embedded_with_the_widths_of_tex() {
     assert!(warnings.contains("gone.ttf"), "{warnings}");
 }
 
+#[test]
+fn text_that_clips_is_one_text_object() {
+    // A word with its characters, as XeTeX writes it, and a word space of pdfTeX.
+    let word = [&[254, 0, 1, 0, 65], &(1i32 << 18).to_be_bytes()[..], &[0, 1], &[0; 8], &[0, 1]].concat();
+    let page = |mode: &str| vec![
+        font(0, "own"), special(&format!("pdf:code q {mode} Tr")), word.clone(), special("pitex:fake-space"), word.clone(),
+        special("pdf:code 0 0 9 9 re f Q"), word.clone(), special("pitex:fake-space"), word.clone(),
+    ];
+    let objects = |mode: &str| {
+        let (pdf, _) = written(1000, &[page(mode)], own_font());
+        let (clipped, behind) = pdf.split_once(&format!("{mode} Tr")).unwrap().1.split_once("0 0 9 9 re f").unwrap();
+        let count = |text: &str| text.split_whitespace().filter(|word| *word == "ET").count();
+        (count(clipped), count(behind.split("endstream").next().unwrap()), pdf.matches("/ActualText").count())
+    };
+    let (plain, behind, spans) = objects("0");
+    assert!(plain > 1 && spans == 4, "the words and the space are copied one by one");
+    for mode in ["4", "5", "7"] {
+        assert_eq!(objects(mode), (1, behind, 2), "{mode} Tr");
+    }
+}
+
 /// A Type 1 font whose own order gives code 1 to the glyph `first`.
 fn type1(first: &str) -> [Vec<u8>; 3] {
     let crypt = |data: &[u8], mut key: u16| -> Vec<u8> {

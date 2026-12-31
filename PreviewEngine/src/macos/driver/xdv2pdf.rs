@@ -4975,8 +4975,8 @@ unsafe extern "C" fn interpret(
                 2 as ::core::ffi::c_int,
             ) as ::core::ffi::c_int;
             let mut actual_text: bool = text_len != 0
-                && (*c).render as ::core::ffi::c_int != 0
-                && !(*st).font.is_null()
+                && (*c).render as ::core::ffi::c_int != 0 && !(*st).font.is_null()
+                && !pdf_document::Document::text_clips(c)
                 && (*(*st).font).kind as ::core::ffi::c_uint
                     == FS_NATIVE as ::core::ffi::c_int as ::core::ffi::c_uint;
             if actual_text {

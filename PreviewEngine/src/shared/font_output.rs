@@ -297,7 +297,7 @@ unsafe fn ensure_space_font(c: *mut conv_ctx) -> i32 {
     object
 }
 pub unsafe fn fake_space(c: *mut conv_ctx, x: f64, y: f64) {
-    if !(*c).render {
+    if !(*c).render || pdf_document::Document::text_clips(c) {
         return;
     }
     let fallback = (*(*c).font_output).fallback.clone();
