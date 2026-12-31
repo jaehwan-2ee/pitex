@@ -4,6 +4,8 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 #[path = "postscript_fonts.rs"]
 mod fonts;
+#[path = "postscript_composite.rs"]
+mod composite;
 #[path = "postscript_images.rs"]
 mod images;
 #[path = "postscript_operators.rs"]
@@ -132,6 +134,8 @@ const EPS_PIXELS: f64 = 10.;
 /// The procedures of PSTricks by which xdvipdfmx moves and turns TeX's text. It takes
 /// from other `PST:` specials what they define and draw, not their coordinates.
 const MOVES_TEXT: [&str; 4] = ["PutBegin", "PutEnd", "RotBegin", "RotEnd"];
+/// TeX has no larger lengths.
+const PAGE_SIDES: std::ops::Range<f64> = f64::MIN_POSITIVE..16_000.;
 const PRODUCT: &[u8] = b"Pitex embedded PostScript";
 const OTHER_KEY: char = '\u{1}';
 /// One special may run this long and this many steps, whichever ends first.
@@ -431,6 +435,8 @@ struct Graphics {
     transfer: Vec<Value>,
     /// The operators that select the transfer functions and the blend mode.
     states: [String; 2],
+    /// How many quarters of a turn setpagedevice asked for.
+    orientation: usize,
 }
 impl std::fmt::Debug for Graphics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -466,6 +472,7 @@ impl Default for Graphics {
             null: false,
             transfer: vec![],
             states: Default::default(),
+            orientation: 0,
         }
     }
 }
@@ -481,49 +488,124 @@ impl Graphics {
         std::mem::size_of::<Self>() + segments * std::mem::size_of::<Segment>() + self.dash.len() * 8
     }
 }
-/// The first box comment of a file. epstopdf, which pdfLaTeX runs, reads only
-/// %%BoundingBox.
-fn bounding_box(text: &str, epstopdf: bool) -> Vec<f64> {
-    // Files from older Mac programs end their lines with CR alone.
-    text.split(['\n', '\r'])
-        .filter_map(|l| {
-            l.strip_prefix("%%BoundingBox:")
-                .or_else(|| l.strip_prefix("%%HiResBoundingBox:").filter(|_| !epstopdf))
-        })
-        .filter_map(|l| {
-            l.split_whitespace()
-                .map(str::parse::<f64>)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()
-        })
-        .find(|a| a.len() == 4)
-        .unwrap_or(vec![0., 0., 100., 100.])
+/// The PostScript of a figure file. An EPS file for DOS has it between a header and
+/// a preview picture.
+fn postscript_part(bytes: &[u8]) -> &[u8] {
+    let [0xc5, 0xd0, 0xd3, 0xc6, a, b, c, d, e, f, g, h, ..] = bytes else {
+        return bytes;
+    };
+    let start = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+    let length = u32::from_le_bytes([*e, *f, *g, *h]) as usize;
+    bytes.get(start..start.saturating_add(length)).unwrap_or(bytes)
 }
-/// The page size of an EPS file whose program calls setpagedevice, which wins
-/// over its %%BoundingBox when epstopdf converts the file. Both TeX, for the size
-/// of the figure, and the drawing take the box from here. The program runs only
-/// up to its first mark, without fonts, so the answer depends on nothing else.
+/// The program without what a printer driver puts before it: a ^D or the job
+/// commands of a printer.
+fn without_job_commands(bytes: &[u8]) -> &[u8] {
+    let head = &bytes[..bytes.len().min(2048)];
+    match head.windows(2).position(|w| w == b"%!") {
+        Some(at) if head.starts_with(b"\x1b%-12345X") || !head[..at].iter().any(|b| b"\r\n".contains(b)) => &bytes[at..],
+        _ => bytes,
+    }
+}
+/// The box behind the name of a box comment. What follows the four numbers does
+/// not count: some programs write a second box there.
+fn box_numbers(text: &str) -> Option<[f64; 4]> {
+    let number = |c: char| c.is_ascii_digit() || "+-.eE".contains(c);
+    let mut words = text.split_whitespace();
+    let mut corners = [0.; 4];
+    for corner in &mut corners {
+        let word = words.next()?;
+        *corner = word[..word.find(|c| !number(c)).unwrap_or(word.len())].parse().ok()?;
+    }
+    Some(corners)
+}
+/// The part of its own coordinates that a figure starts with as its page.
+/// epstopdf, which pdfLaTeX runs, takes the box from the header of the file, or
+/// from behind it if the header says so. xdvipdfmx runs Ghostscript with -dEPSCrop,
+/// which looks further, but only in files that say they are EPS, prefers
+/// %%HiResBoundingBox and does not follow (atend). Neither is the box that TeX
+/// itself reads for XeLaTeX: the first one anywhere in the file.
+fn first_page(program: &[u8], epstopdf: bool) -> [f64; 4] {
+    let text = String::from_utf8_lossy(program);
+    // Files from older Mac programs end their lines with CR alone.
+    let mut lines = text.split(['\n', '\r']);
+    if epstopdf {
+        let mut found = None;
+        let header = lines.next().is_some_and(|l| l.starts_with('%'));
+        while header && found.is_none() {
+            let Some(line) = lines.next() else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if !line.starts_with('%') || line.starts_with("%%EndComments") {
+                break;
+            }
+            let Some(values) = line.strip_prefix("%%BoundingBox:") else { continue };
+            found = box_numbers(values);
+            if values.trim_start().starts_with("(atend)") {
+                found = lines.find_map(|l| box_numbers(l.strip_prefix("%%BoundingBox:")?));
+                break;
+            }
+        }
+        return found.unwrap_or_else(|| {
+            let [width, height] = default_paper();
+            [0., 0., width, height]
+        });
+    }
+    let mut found = None;
+    if program.starts_with(b"%!PS-Adobe-") && program[..program.len().min(23)].windows(4).any(|w| w == b"EPSF") {
+        // A box at the end comes when the page is out.
+        let ends = ["%%EndComments", "%%BeginProlog", "%%BeginSetup", "%%BoundingBox: (atend)", "%%Trailer"];
+        for line in lines.map(str::trim_start).take_while(|l| !ends.iter().any(|end| l.starts_with(end))) {
+            if let Some(corners) = line.strip_prefix("%%HiResBoundingBox:").and_then(box_numbers) {
+                return corners;
+            }
+            found = found.or_else(|| box_numbers(line.strip_prefix("%%BoundingBox:")?));
+        }
+    }
+    // xdvipdfmx asks for a page of A0.
+    found.unwrap_or([0., 0., 2384., 3370.])
+}
+/// The paper of Ghostscript where nothing else gives a page: Debian and its
+/// relatives set it up here, everywhere else it is Letter.
+fn default_paper() -> [f64; 2] {
+    let setup = std::fs::read_to_string("/etc/papersize").unwrap_or_default();
+    let name = setup.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("letter");
+    operators::PAPERS.iter().find(|(paper, _)| *paper == name).map_or([612., 792.], |(_, size)| *size)
+}
+/// The size of the page on which a figure is drawn: the one it starts with unless
+/// the program calls setpagedevice, which wins. The program runs only up to its
+/// first mark, without fonts, so the answer depends on nothing else.
 /// shortcut: a page size set after the first mark is ignored; run the whole
 /// program when a real file does that.
-pub fn eps_page_size(bytes: &[u8]) -> Option<(f64, f64)> {
+fn page_size(program: &[u8], first: [f64; 4], epstopdf: bool) -> (f64, f64) {
+    let start = (first[2] - first[0], first[3] - first[1]);
     // Without showpage the page ends after epstopdf's own grestore, which brings
     // the first page size back.
-    let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
+    let has = |word: &[u8]| program.windows(word.len()).any(|w| w == word);
     let sets_page = has(b"setpage") || operators::PAPERS.iter().any(|(name, _)| has(name.as_bytes()));
-    if !sets_page || !has(b"showpage") {
-        return None;
+    if !sets_page || epstopdf && !has(b"showpage") {
+        return start;
     }
-    let bbox = bounding_box(&String::from_utf8_lossy(bytes), true);
     let mut probe = Interpreter::new();
     // These steps take a fraction of a second, so TeX and the drawing find the same
     // size. The time is for steps that take long, such as copies of huge strings.
     probe.budget = 2_000_000;
     probe.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
     probe.probing = true;
-    probe.new_page = Some((Graphics::default(), (bbox[2] - bbox[0], bbox[3] - bbox[1])));
+    probe.new_page = Some((Graphics::default(), start));
     // An error ends the probe like a mark does; the drawing reports it.
-    let _ = probe.execute_loaded(bytes, &mut |_| None);
-    probe.graphics.page_size
+    let _ = probe.execute_loaded(program, &mut |_| None);
+    let (width, height) = probe.graphics.page_size.unwrap_or(start);
+    if probe.graphics.orientation % 2 == 1 { (height, width) } else { (width, height) }
+}
+/// The size of the PDF that epstopdf makes of an EPS file, which is the size of the
+/// figure in pdfLaTeX; None when it makes none. The drawing takes the page from the
+/// same functions.
+pub fn eps_page_size(bytes: &[u8]) -> Option<(f64, f64)> {
+    let program = without_job_commands(postscript_part(bytes));
+    let (width, height) = page_size(program, first_page(program, true), true);
+    [width, height].iter().all(|side| PAGE_SIDES.contains(side)).then_some((width, height))
 }
 fn transform(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
@@ -748,6 +830,8 @@ pub struct Interpreter {
     closed_at: Option<usize>,
     /// Width a Type 3 glyph procedure gave to setcachedevice or setcharwidth.
     glyph_width: (f64, f64),
+    /// The font of the string while cshow makes a font in it the current one.
+    root_font: Option<Dict>,
     /// Collects the shapes of Type 3 glyphs for charpath.
     glyph_path: Option<Vec<Segment>>,
     depth: usize,
@@ -762,6 +846,10 @@ pub struct Interpreter {
     open_dicts: Vec<Dict>,
     random: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
+    /// Fonts without a file.
+    missing_fonts: std::collections::BTreeSet<String>,
+    /// Those that text was set in Courier for, and whether that is reported.
+    unlike_fonts: BTreeMap<String, bool>,
     /// Outlines of the fonts that programs define, by the address of their glyphs.
     embedded: BTreeMap<usize, fonts::Embedded>,
     dvi_global: bool,
@@ -809,6 +897,7 @@ impl Interpreter {
             handling: false,
             closed_at: None,
             glyph_width: (0., 0.),
+            root_font: None,
             glyph_path: None,
             depth: 0,
             held: 0,
@@ -820,6 +909,8 @@ impl Interpreter {
             open_dicts: dicts,
             random: 1,
             fonts: BTreeMap::new(),
+            missing_fonts: Default::default(),
+            unlike_fonts: BTreeMap::new(),
             embedded: BTreeMap::new(),
             dvi_global: false,
             only_figures: true,
@@ -856,20 +947,32 @@ impl Interpreter {
         for name in ["statusdict", "$error", operators::RESOURCES, operators::INTERNAL] {
             s.system.borrow_mut().insert(name.into(), Value::Dict(Default::default()));
         }
+        // Files for a printer have job commands around the program and in it.
+        for (name, program) in [("\u{4}", &b""[..]), ("\u{1b}", b""), ("@PJL", b"currentfile 1024 string readline pop pop")] {
+            let program = Reader { bytes: program, pos: 0, one: false }.values(None).unwrap();
+            s.system.borrow_mut().insert(name.into(), Value::Proc(program.into()));
+        }
+        if let Some(Value::Dict(resources)) = s.system.borrow().get(operators::RESOURCES) {
+            resources.borrow_mut().insert("ProcSet".into(), composite::procsets());
+        }
         s.system.borrow_mut().extend([
             ("systemdict".into(), Value::Dict(s.system.clone())),
             ("userdict".into(), Value::Dict(s.user.clone())),
             ("globaldict".into(), Value::Dict(s.global.clone())),
             ("languagelevel".into(), Value::Number(3.)),
             ("revision".into(), Value::Number(1000.)),
-            ("version".into(), Value::String(b"1.0".to_vec().into())),
+            // Programs of Adobe and Microsoft use what they expect from this version of
+            // PostScript; it is that of Ghostscript.
+            ("version".into(), Value::String(b"3010".to_vec().into())),
             ("product".into(), Value::String(PRODUCT.to_vec().into())),
         ]);
         if let Some(Value::Dict(status)) = s.system.borrow().get("statusdict") {
             status.borrow_mut().insert("product".into(), Value::String(PRODUCT.to_vec().into()));
             status.borrow_mut().insert("processcolors".into(), Value::Number(4.));
-            // width height shift orientation; dvips asks for its paper with it.
-            let program = b"pop pop 2 array astore << exch /PageSize exch >> setpagedevice";
+            // width height shift orientation; dvips asks for its paper with it. In
+            // Ghostscript 1 is the orientation of the page as it comes.
+            let program = b"exch pop 3 1 roll 2 index 2 mod 1 ne {exch} if 2 array astore exch 1 xor \
+                << 3 1 roll /Orientation exch /PageSize 4 -1 roll >> setpagedevice";
             let program = Reader { bytes: program, pos: 0, one: false }.values(None).unwrap();
             status.borrow_mut().insert("setpageparams".into(), Value::Proc(program.into()));
         }
@@ -1042,6 +1145,7 @@ impl Interpreter {
             };
             self.execute_loaded(code.as_bytes(), &mut load)
         };
+        let result = result.and_then(|()| if isolated { self.report_missing_fonts() } else { Ok(()) });
         if let Some((_, saved)) = job.and_then(|job| self.vm.restore(job, &[]).ok()) {
             self.saved = saved;
         }
@@ -1131,7 +1235,6 @@ impl Interpreter {
         y: f64,
         load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
-        let text = String::from_utf8_lossy(bytes);
         let mut opts = BTreeMap::new();
         for word in args.split_whitespace() {
             if let Some((k, v)) = word.split_once('=') {
@@ -1141,24 +1244,15 @@ impl Interpreter {
             }
         }
         let epstopdf = args.split_whitespace().any(|w| w == "epstopdf");
-        let mut bbox = bounding_box(&text, epstopdf);
-        if let Some((width, height)) = epstopdf.then(|| eps_page_size(bytes)).flatten() {
-            bbox = vec![0., 0., width, height];
-        }
-        // Like xdvipdfmx, which converts with Ghostscript's -dEPSCrop, the
-        // given box is relative to the lower left of the file's BoundingBox.
-        // Ghostscript does not see a box at the end of the file; epstopdf, which
-        // pdfLaTeX runs (its specials say so), does.
-        let at_end = !epstopdf
-            && text
-                .split(['\n', '\r'])
-                .find_map(|l| l.strip_prefix("%%BoundingBox:"))
-                .is_some_and(|l| l.trim() == "(atend)");
-        let (left, bottom) = if at_end { (0., 0.) } else { (bbox[0], bbox[1]) };
-        let l = left + opts.get("llx").copied().unwrap_or(0.);
-        let b = bottom + opts.get("lly").copied().unwrap_or(0.);
-        let r = left + opts.get("urx").copied().unwrap_or(bbox[2] - bbox[0]);
-        let t = bottom + opts.get("ury").copied().unwrap_or(bbox[3] - bbox[1]);
+        let bytes = postscript_part(bytes);
+        let program = without_job_commands(bytes);
+        let first = first_page(if epstopdf { program } else { bytes }, epstopdf);
+        let (width, height) = page_size(program, first, epstopdf);
+        // The box that the special gives is relative to the lower left of the page.
+        let l = opts.get("llx").copied().unwrap_or(0.);
+        let b = opts.get("lly").copied().unwrap_or(0.);
+        let r = opts.get("urx").copied().unwrap_or(width);
+        let t = opts.get("ury").copied().unwrap_or(height);
         if r <= l || t <= b {
             return Err("rangecheck: EPS bounding box".into());
         }
@@ -1185,53 +1279,37 @@ impl Interpreter {
         let m = multiply(rot, [sx, 0., 0., sy, -l * sx, -b * sy]);
         // Many programs round positions and line widths to device pixels, so
         // the figure sees a device with the 720 dpi of Ghostscript's PDF output.
-        self.graphics.matrix = m.map(|v| v * EPS_PIXELS);
+        let m = m.map(|v| v * EPS_PIXELS);
+        self.graphics.matrix = multiply(m, [1., 0., 0., 1., -first[0], -first[1]]);
         self.graphics.path.clear();
         self.graphics.point = None;
-        if args.split_whitespace().any(|w| w == "clip") {
-            let p = vec![
-                Segment::Move(
-                    transform(self.graphics.matrix, l, b).0,
-                    transform(self.graphics.matrix, l, b).1,
-                ),
-                Segment::Line(
-                    transform(self.graphics.matrix, r, b).0,
-                    transform(self.graphics.matrix, r, b).1,
-                ),
-                Segment::Line(
-                    transform(self.graphics.matrix, r, t).0,
-                    transform(self.graphics.matrix, r, t).1,
-                ),
-                Segment::Line(
-                    transform(self.graphics.matrix, l, t).0,
-                    transform(self.graphics.matrix, l, t).1,
-                ),
-                Segment::Close,
-            ];
-            self.graphics.clips.push((p, false));
-        }
-        let m = self.graphics.matrix;
+        // Nothing outside of its page gets into the PDF that TeX includes.
+        let clip = args.split_whitespace().any(|w| w == "clip");
+        let (left, bottom) = if clip { (l.max(0.), b.max(0.)) } else { (0., 0.) };
+        let (right, top) = if clip { (r.min(width), t.min(height)) } else { (width, height) };
+        let corner = |x: f64, y: f64| transform(m, x.max(left), y.max(bottom));
+        let corners = [corner(left, bottom), corner(right, bottom), corner(right, top), corner(left, top)];
+        let mut path = vec![Segment::Move(corners[0].0, corners[0].1)];
+        path.extend(corners[1..].iter().map(|p| Segment::Line(p.0, p.1)));
+        path.push(Segment::Close);
+        self.graphics.clips.push((path, false));
         self.page = Page {
-            matrix: m,
+            matrix: self.graphics.matrix,
             clips: self.graphics.clips.clone(),
-            corners: [(l, b), (r, b), (r, t), (l, t)].map(|(x, y)| transform(m, x, y)),
+            corners,
             unit: 1. / EPS_PIXELS,
             figure: true,
             done: false,
             patterns: false,
         };
-        if epstopdf {
-            // A new page has its origin where the box has its lower left corner.
-            let mut page = self.graphics.clone();
-            page.matrix = multiply(m, [1., 0., 0., 1., left, bottom]);
-            page.start = None;
-            self.new_page = Some((page, (bbox[2] - bbox[0], bbox[3] - bbox[1])));
-        }
+        // A new page has its origin where the first one has its lower left corner.
+        let page = Graphics { matrix: m, start: None, ..self.graphics.clone() };
+        self.new_page = Some((page, (first[2] - first[0], first[3] - first[1])));
         // Each figure is a job of its own: neither its definitions nor an
         // unmatched save or grestore reaches the text and the next figure.
         let job = self.vm.save(&self.graphics, &self.saved, true);
         self.saved.push(self.graphics.clone());
-        let result = self.execute_loaded(bytes, load);
+        let result = self.execute_loaded(program, load);
         if self.fatal && self.output.len() > MAX_PARTIAL {
             // Up to the end of an operator's `q ... Q`.
             let kept = &self.output.as_bytes()[..MAX_PARTIAL];
@@ -1249,7 +1327,7 @@ impl Interpreter {
         if page.patterns {
             return Err("pattern fills are left out".into());
         }
-        Ok(())
+        self.report_missing_fonts()
     }
     fn execute_loaded(
         &mut self,
@@ -1257,15 +1335,6 @@ impl Interpreter {
         load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
         let bytes = &*fonts::strip_pfb(bytes);
-        // An EPS file for DOS has the program between a header and a preview picture.
-        let bytes = match bytes {
-            [0xc5, 0xd0, 0xd3, 0xc6, a, b, c, d, e, f, g, h, ..] => {
-                let start = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
-                let length = u32::from_le_bytes([*e, *f, *g, *h]) as usize;
-                bytes.get(start..start.saturating_add(length)).unwrap_or(bytes)
-            }
-            _ => bytes,
-        };
         let file:File = Rc::new(RefCell::new((bytes.to_vec(), 0))).into();
         self.vm.set_space(&Value::File(file.clone()),false);
         let dyn_load: &mut dyn FnMut(&str) -> Option<Vec<u8>> = load;
@@ -1337,65 +1406,31 @@ impl Interpreter {
         let Some(loader_ptr) = self.loader else {
             return Ok(false);
         };
-        let aliases: &[&str] = match name {
-            "Times-Roman" => &["utmr8a.pfb", "NimbusRoman-Regular.otf"],
-            "Times-Bold" => &["utmb8a.pfb", "NimbusRoman-Bold.otf"],
-            "Times-Italic" => &["utmri8a.pfb", "NimbusRoman-Italic.otf"],
-            "Times-BoldItalic" => &["utmbi8a.pfb", "NimbusRoman-BoldItalic.otf"],
-            "Helvetica" => &["uhvr8a.pfb", "NimbusSans-Regular.otf"],
-            "Helvetica-Bold" => &["uhvb8a.pfb", "NimbusSans-Bold.otf"],
-            "Helvetica-Oblique" => &["uhvro8a.pfb", "NimbusSans-Italic.otf"],
-            "Helvetica-BoldOblique" => &["uhvbo8a.pfb", "NimbusSans-BoldItalic.otf"],
-            "Courier" => &["ucrr8a.pfb", "NimbusMonoPS-Regular.otf"],
-            "Courier-Bold" => &["ucrb8a.pfb", "NimbusMonoPS-Bold.otf"],
-            "Courier-Oblique" => &["ucrro8a.pfb", "NimbusMonoPS-Italic.otf"],
-            "Courier-BoldOblique" => &["ucrbo8a.pfb", "NimbusMonoPS-BoldItalic.otf"],
-            "Symbol" => &["usyr.pfb", "StandardSymbolsPS.otf"],
-            "ZapfDingbats" => &["uzdr.pfb", "D050000L.otf"],
-            _ => &[],
-        };
         let load = |candidate: &str| unsafe { (*loader_ptr)(candidate) };
+        let standard = fonts::STANDARD.iter().find(|font| font.name == name);
         let mut data = load(name);
-        for alias in aliases {
-            if data.is_none() {
-                data = load(alias);
-            }
+        if let Some(font) = standard {
+            data = data.or_else(|| load(&format!("{}.pfb", font.texlive))).or_else(|| load(&format!("{}.otf", font.urw)));
         }
         for ext in ["pfb", "pfa", "otf", "ttf"] {
             if data.is_none() {
                 data = load(&format!("{name}.{ext}"));
             }
         }
-        if let (None, Some(urw)) = (&data, aliases.last()) {
+        if let (None, Some(font)) = (&data, standard) {
             // Ghostscript always has the standard fonts, TeX does not: look where
             // Linux and macOS keep theirs, then take the clones and the Latin
             // Modern of a small TeX Live. All but the last have the same widths.
-            let base = name.split('-').next().unwrap_or(name);
-            let (gyre, modern) = match name {
-                "Times-Roman" => ("qtmr", "lmroman10-regular"),
-                "Times-Bold" => ("qtmb", "lmroman10-bold"),
-                "Times-Italic" => ("qtmri", "lmroman10-italic"),
-                "Times-BoldItalic" => ("qtmbi", "lmroman10-bolditalic"),
-                "Helvetica" => ("qhvr", "lmsans10-regular"),
-                "Helvetica-Bold" => ("qhvb", "lmsans10-bold"),
-                "Helvetica-Oblique" => ("qhvri", "lmsans10-oblique"),
-                "Helvetica-BoldOblique" => ("qhvbi", "lmsans10-boldoblique"),
-                "Courier" => ("qcrr", "lmmono10-regular"),
-                "Courier-Bold" => ("qcrb", "lmmonolt10-bold"),
-                "Courier-Oblique" => ("qcrri", "lmmonolt10-oblique"),
-                "Courier-BoldOblique" => ("qcrbi", "lmmonolt10-boldoblique"),
-                _ => return Ok(false),
-            };
-            data = [
-                format!("/usr/share/fonts/opentype/urw-base35/{urw}"),
-                format!("/usr/share/fonts/urw-base35/{urw}"),
-                format!("/usr/share/fonts/gsfonts/{urw}"),
-                format!("/System/Library/Fonts/{base}.ttc"),
-                format!("{gyre}.pfb"),
-                format!("{modern}.otf"),
-            ]
-            .iter()
-            .find_map(|file| load(file));
+            let mut files = ["opentype/urw-base35", "urw-base35", "gsfonts"].map(|folder| format!("/usr/share/fonts/{folder}/{}.otf", font.urw)).to_vec();
+            if !font.gyre.is_empty() {
+                let base = name.split('-').next().unwrap_or(name);
+                // The Helvetica of macOS has no narrow faces.
+                if !name.contains("Narrow") {
+                    files.push(format!("/System/Library/Fonts/{base}.ttc"));
+                }
+                files.extend([format!("{}.pfb", font.gyre), format!("{}.otf", font.modern)]);
+            }
+            data = files.iter().find_map(|file| load(file));
         }
         if let Some(data) = data {
             self.fonts.insert(name.into(), Rc::new(fonts::Font::named(data, name)?));
@@ -1404,16 +1439,29 @@ impl Interpreter {
             Ok(false)
         }
     }
-    fn resolve_font(&mut self, name: &str) -> Result<String, String> {
+    /// The font that stands for this name, and whether it is one like it.
+    fn resolve_font(&mut self, name: &str) -> Result<(String, bool), String> {
         // Text ends a probe, and no font is needed until then.
-        if self.probing || self.load_font_by_name(name)? {
-            return Ok(name.into());
+        if self.probing || !self.missing_fonts.contains(name) && self.load_font_by_name(name)? {
+            return Ok((name.into(), true));
+        }
+        self.missing_fonts.insert(name.into());
+        if let Some(alike) = fonts::substitute(name) {
+            if self.load_font_by_name(alike)? {
+                return Ok((alike.into(), true));
+            }
         }
         // Per Adobe PLRM §5.1 / Ghostscript, substitute Courier when an unknown font is requested.
         if name != "Courier" && self.load_font_by_name("Courier")? {
-            return Ok("Courier".into());
+            return Ok(("Courier".into(), false));
         }
         Err(format!("invalidfont: installed font {name} is unavailable"))
+    }
+    /// Once for each font that nothing like it stands for.
+    fn report_missing_fonts(&mut self) -> Result<(), String> {
+        let missing = self.unlike_fonts.iter_mut().filter(|(_, reported)| !**reported);
+        let names = missing.map(|(name, reported)| { *reported = true; name.as_str() }).collect::<Vec<_>>();
+        if names.is_empty() { Ok(()) } else { Err(format!("font not found, Courier stands for it: {}", names.join(", "))) }
     }
     fn execute_bytes(&mut self, b: &[u8]) -> Result<(), String> {
         let mut reader = Reader { bytes: b, pos: 0, one: true };
@@ -1725,9 +1773,24 @@ impl Interpreter {
         self.vm.touch(&Value::Array(a.clone()));a.write()?;if a.borrow().len()<6{return Err("rangecheck: matrix destination".into());}
         a.borrow_mut()[..6].clone_from_slice(&m.map(Value::exact));Ok(())
     }
+    /// Text moves the current point away from the end of the path: a line behind it
+    /// starts a new part.
+    fn continue_path(&mut self) {
+        let end = match self.graphics.path.last() {
+            Some(Segment::Move(x, y) | Segment::Line(x, y)) => Some((*x, *y)),
+            Some(Segment::Curve(a)) => Some((a[4], a[5])),
+            Some(Segment::Close) => self.graphics.start,
+            None => return,
+        };
+        if let Some(point) = self.graphics.point.filter(|_| end != self.graphics.point) {
+            self.graphics.path.push(Segment::Move(point.0, point.1));
+            self.graphics.start = Some(point);
+        }
+    }
     fn move_to(&mut self, x: f64, y: f64, line: bool) {
         let (x, y) = transform(self.graphics.matrix, x, y);
         if line {
+            self.continue_path();
             self.graphics.path.push(Segment::Line(x, y))
         } else {
             self.graphics.path.push(Segment::Move(x, y));
@@ -1743,6 +1806,7 @@ impl Interpreter {
         let p = transform(self.graphics.matrix, a[0], a[1]);
         let q = transform(self.graphics.matrix, a[2], a[3]);
         let r = transform(self.graphics.matrix, a[4], a[5]);
+        self.continue_path();
         self.graphics
             .path
             .push(Segment::Curve([p.0, p.1, q.0, q.1, r.0, r.1]));
@@ -1991,13 +2055,17 @@ impl Interpreter {
                         return Ok(());
                     }
                 }
-                let resolved = self.resolve_font(&name)?;
+                let (resolved, alike) = self.resolve_font(&name)?;
                 // A probe for the page size has no fonts.
                 let font = self.fonts.get(&resolved).cloned();
                 let units = font.as_ref().map_or(1000., |font| font.units);
                 let mut dict = font.map_or_else(BTreeMap::new, |font| font.entries());
                 dict.insert(fonts::INSTALLED.into(), Value::Name(resolved.as_str().into()));
-                dict.insert("FontName".into(), Value::Name(resolved.as_str().into()));
+                // Programs see by the name whether they got another font.
+                dict.insert("FontName".into(), if alike { Value::Name(name.clone()) } else { Value::Name(resolved.as_str().into()) });
+                if !alike {
+                    dict.insert(fonts::UNLIKE.into(), Value::Name(name));
+                }
                 dict.insert("FontType".into(), Value::Number(1.));
                 dict.insert(
                     "FontMatrix".into(),
@@ -2091,8 +2159,9 @@ impl Interpreter {
                 };
                 bytes.read()?;
                 let codes = bytes.borrow().to_vec();
+                let characters = self.characters(&codes)?;
                 let mut width = (0., 0.);
-                for w in self.widths(&codes)? {
+                for w in self.widths(&characters)? {
                     width.0 += w.0;
                     width.1 += w.1;
                 }
@@ -2115,16 +2184,16 @@ impl Interpreter {
                     (0., 0.)
                 };
                 let space = if op == "widthshow" || op == "awidthshow" {
-                    let code = self.num()? as u8;
+                    let code = self.num()? as u32;
                     let a = self.pair()?;
                     Some((code, a[0], a[1]))
                 } else {
                     None
                 };
                 let codes = bytes.borrow().to_vec();
-                let glyphs = codes.iter().copied().map(fonts::Glyph::Code).collect::<Vec<_>>();
-                self.text(&glyphs, path_only, &|i, width| {
-                    let space = space.filter(|s| s.0 == codes[i]).map_or((0., 0.), |s| (s.1, s.2));
+                let characters = self.characters(&codes)?;
+                self.text(&characters, path_only, &|i, width| {
+                    let space = space.filter(|s| s.0 == characters[i].code).map_or((0., 0.), |s| (s.1, s.2));
                     (width.0 + extra.0 + space.0, width.1 + extra.1 + space.1)
                 })?;
             }
@@ -3147,7 +3216,7 @@ impl Interpreter {
             "erasepage" => self.output.clear(),
             "setpagedevice" => {
                 let request = self.pop()?;
-                if let Some((page, _)) = &self.new_page {
+                if let Some((page, first)) = &self.new_page {
                     let Value::Dict(request) = request else {
                         return Err("typecheck: setpagedevice".into());
                     };
@@ -3157,17 +3226,31 @@ impl Interpreter {
                             return Err("typecheck: PageSize".into());
                         };
                         page_size = match &size.borrow()[..] {
-                            // TeX has no larger lengths.
                             [Value::Number(w) | Value::Real(w), Value::Number(h) | Value::Real(h)]
-                                if [w, h].iter().all(|n| **n > 0. && **n < 16_000.) =>
+                                if [w, h].iter().all(|side| PAGE_SIDES.contains(side)) =>
                             {
                                 Some((*w, *h))
                             }
                             _ => return Err("rangecheck: PageSize".into()),
                         };
                     }
+                    let orientation = match request.borrow().get("Orientation") {
+                        None => self.graphics.orientation,
+                        Some(Value::Null) => 0,
+                        Some(Value::Number(n)) => [0., 1., 2., 3.].iter().position(|turn| turn == n).ok_or("rangecheck: Orientation")?,
+                        _ => return Err("typecheck: Orientation".into()),
+                    };
+                    let (width, height) = page_size.unwrap_or(*first);
+                    let turned = match orientation {
+                        0 => [1., 0., 0., 1., 0., 0.],
+                        1 => [0., 1., -1., 0., height, 0.],
+                        2 => [-1., 0., 0., -1., width, height],
+                        _ => [0., -1., 1., 0., 0., width],
+                    };
                     self.graphics = Graphics {
+                        matrix: multiply(page.matrix, turned),
                         page_size,
+                        orientation,
                         font: self.graphics.font.take(),
                         ..page.clone()
                     };
@@ -3470,7 +3553,7 @@ mod tests {
     fn slow_steps_do_not_hold_up_the_search_for_the_page_size() {
         let start = std::time::Instant::now();
         let slow = b"%!\n/s 1000000 string def 1000000 {s 1000000 string copy pop} repeat << /PageSize [50 50] >> setpagedevice showpage";
-        assert_eq!(eps_page_size(slow), None);
+        assert_ne!(eps_page_size(slow), Some((50., 50.)));
         assert!(start.elapsed() < MAX_TIME);
     }
     #[test]
@@ -3504,6 +3587,8 @@ mod tests {
             currentpagedevice k known { currentpagedevice k get 0 get v 0 get ne \
             { << k v >> setpagedevice } if } if } forall";
         let set = Some((400., 200.));
+        let turned = Some((200., 400.));
+        let size_of_box = Some((360., 262.));
         for (program, size) in [
             (page.into(), set),
             (format!("/s {{ {page} }} def s"), set),
@@ -3514,25 +3599,34 @@ mod tests {
             ("/f {letter} bind def f".into(), Some((612., 792.))),
             ("/f {letter} bind def /setpagedevice {pop} def f".into(), None),
             ("statusdict /setpageparams known {statusdict begin 400 200 0 1 setpageparams end} if".into(), set),
-            ("% letter".into(), None),
-            ("/letter {} def letter".into(), None),
+            ("statusdict begin 400 200 0 0 setpageparams end".into(), set),
+            ("% letter".into(), size_of_box),
+            ("/letter {} def letter".into(), size_of_box),
             // ps2eps switches setpagedevice off.
-            ("userdict /setpagedevice /pop load put letter statusdict begin 400 200 0 1 setpageparams end".into(), None),
+            ("userdict /setpagedevice /pop load put letter statusdict begin 400 200 0 1 setpageparams end".into(), size_of_box),
             (format!("<< /PageSize [30 40] >> setpagedevice {page}"), set),
             (format!("/F /Helvetica findfont 9 scalefont def {page}"), set),
             (changed.into(), set),
-            (changed.replace("400 200", "360 262"), None),
-            (format!("/s {{ {page} }} def"), None),
-            (format!("false {{ {page} }} if"), None),
-            (format!("% {page}"), None),
-            (format!("save {page} restore"), None),
-            ("<< /Policies << /PageSize 3 >> >> setpagedevice".into(), None),
-            ("<< /PageSize [0 200] >> setpagedevice".into(), None),
-            ("<< /PageSize [1e300 200] >> setpagedevice".into(), None),
-            ("<< /PageSize [400] >> setpagedevice".into(), None),
-            ("<< /PageSize null >> setpagedevice".into(), None),
-            ("setpagedevice".into(), None),
-            (format!("{{}} loop {page}"), None),
+            (changed.replace("400 200", "360 262"), size_of_box),
+            (format!("/s {{ {page} }} def"), size_of_box),
+            (format!("false {{ {page} }} if"), size_of_box),
+            (format!("% {page}"), size_of_box),
+            (format!("save {page} restore"), size_of_box),
+            ("<< /Policies << /PageSize 3 >> >> setpagedevice".into(), size_of_box),
+            ("<< /PageSize [0 200] >> setpagedevice".into(), size_of_box),
+            ("<< /PageSize [1e300 200] >> setpagedevice".into(), size_of_box),
+            ("<< /PageSize [400] >> setpagedevice".into(), size_of_box),
+            ("<< /PageSize null >> setpagedevice".into(), size_of_box),
+            ("setpagedevice".into(), size_of_box),
+            (format!("{{}} loop {page}"), size_of_box),
+            (format!("{page} << /Orientation 0 >> setpagedevice"), set),
+            (format!("{page} << /Orientation 1 >> setpagedevice"), turned),
+            (format!("{page} << /Orientation 2 >> setpagedevice"), set),
+            (format!("<< /Orientation 3 >> setpagedevice {page}"), turned),
+            (format!("{page} << /Orientation 1 >> setpagedevice initgraphics"), turned),
+            (format!("{page} << /Orientation 1 >> setpagedevice << /Orientation null >> setpagedevice"), set),
+            ("<< /Orientation 1 >> setpagedevice".into(), Some((262., 360.))),
+            (format!("{page} << /Orientation 4 >> setpagedevice"), set),
         ] {
             let eps = format!("%!PS-Adobe-3.0\n%%BoundingBox: 50 40 410 302\n{program}\n0 0 5 5 rectfill showpage\n");
             assert_eq!(eps_page_size(eps.as_bytes()), size, "{program}");
@@ -3540,13 +3634,64 @@ mod tests {
         // Only the first page is included, and only showpage ends a page in time.
         for program in [format!("showpage {page}"), format!("{page} 0 0 5 5 rectfill")] {
             let eps = format!("%!PS\n%%BoundingBox: 0 0 9 9\n{program}\n");
-            assert_eq!(eps_page_size(eps.as_bytes()), None, "{program}");
+            assert_eq!(eps_page_size(eps.as_bytes()), Some((9., 9.)), "{program}");
+        }
+    }
+    /// The pages are those of the PDF files that epstopdf and xdvipdfmx (Ghostscript
+    /// 10.02) make.
+    #[test]
+    fn the_first_page_of_a_figure_follows_the_rules_of_the_converter() {
+        let sheet = |[width, height]: [f64; 2]| [0., 0., width, height];
+        let (paper, a0) = (sheet(default_paper()), [0., 0., 2384., 3370.]);
+        let (eps, end) = ("%!PS-Adobe-3.0 EPSF-3.0\n", "%%EndComments\nshowpage\n");
+        let (one, two) = ([10., 20., 210., 80.], [1., 2., 3., 4.]);
+        let (first, second) = ("%%BoundingBox: 10 20 210 80", "%%BoundingBox: 1 2 3 4");
+        let exact = "%%HiResBoundingBox: 1 2 3 4";
+        for (file, epstopdf, xdvipdfmx) in [
+            (format!("{eps}{first}\n{end}"), one, one),
+            (format!("{eps}{first}\n{end}").replace('\n', "\r"), one, one),
+            (format!("{eps}{first}\r\n{end}"), one, one),
+            // Acrobat writes a second box into the same line.
+            (format!("{eps}{first} 0 0 612 792\n{end}"), one, one),
+            (format!("{eps}{first}pt\n{end}"), one, one),
+            (format!("{eps}%%BoundingBox: 1 2 3\n{first}\n{end}"), one, one),
+            (format!("{eps}\n{first}\n{second}\n{end}"), one, one),
+            (format!("{eps}{end}{first}\n"), paper, a0),
+            (format!("{eps}/a 1 def\n{first}\n{end}"), paper, one),
+            (format!("{eps}{end}"), paper, a0),
+            (format!("{eps}{exact}\n{first}\n{end}"), one, two),
+            (format!("{eps}{first}\n{exact}\n{end}"), one, two),
+            (format!("{eps}{first}\n{end}{exact}\n"), one, one),
+            (format!("{eps}%%BoundingBox: (atend)\n{end}{first}\n{second}\n"), one, a0),
+            (format!("{eps}%%BoundingBox: (atend)\nshowpage\n{first}\n"), one, a0),
+            (format!("{eps}%%BoundingBox: (atend)\n{end}"), paper, a0),
+            (format!("{eps}{end}%%BoundingBox: (atend)\n{first}\n"), paper, a0),
+            (format!("%!PS-Adobe-2.0\n{first}\n{end}"), one, a0),
+            (format!("save\n{first}\n{end}"), paper, a0),
+        ] {
+            assert_eq!(first_page(file.as_bytes(), true), epstopdf, "{file}");
+            assert_eq!(first_page(file.as_bytes(), false), xdvipdfmx, "{file}");
+        }
+        // Without a page there is no PDF.
+        for file in ["%%BoundingBox: 0 0 0 0", "%%BoundingBox: 9 9 1 1", "%%BoundingBox: 0 0 20000 20000"] {
+            assert_eq!(eps_page_size(format!("{eps}{file}\n{end}").as_bytes()), None, "{file}");
+        }
+    }
+    #[test]
+    fn what_a_printer_driver_puts_before_a_figure_is_left_out() {
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 90 50\n%%EndComments\n0 0 5 5 rectfill showpage\n".to_vec();
+        let dos = [&[0xc5, 0xd0, 0xd3, 0xc6, 30, 0, 0, 0, eps.len() as u8, 0, 0, 0][..], &[0; 18], &eps, b"picture"].concat();
+        for file in [eps.clone(), [b"\x04", &eps[..]].concat(), [b"\x1b%-12345X@PJL JOB\n@PJL ENTER LANGUAGE = POSTSCRIPT\n", &eps[..]].concat(), dos,
+            eps.iter().map(|b| *b as char).collect::<String>().replace("Comments\n", "Comments\n\x1b%-12345X@PJL SET X\n@PJL SET (\n\x04%!PS\n").into_bytes()] {
+            assert_eq!(eps_page_size(&file), Some((90., 50.)));
+            let drawn = Interpreter::new().special("PSfile=\"f\" clip epstopdf", 0., 0., |_| Some(file.clone()));
+            assert!(drawn.unwrap().unwrap().contains("5.000000 5.000000 l"));
         }
     }
     #[test]
     fn epstopdf_draws_on_the_page_that_the_program_sets() {
         let draw = |setup: &str, args: &str| {
-            let eps = format!("%!PS-Adobe-3.0\n%%HiResBoundingBox: 50.4 40.4 409.6 301.6\n%%BoundingBox: 50 40 410 302\n{setup}\n85 65 20 50 rectfill showpage\n");
+            let eps = format!("%!PS-Adobe-3.0 EPSF-3.0\n%%HiResBoundingBox: 50.4 40.4 409.6 301.6\n%%BoundingBox: 50 40 410 302\n{setup}\n85 65 20 50 rectfill showpage\n");
             Interpreter::new()
                 .special(&format!("PSfile=\"g.eps\" {args}"), 10., 20., |_| Some(eps.clone().into_bytes()))
                 .unwrap()
@@ -3576,8 +3721,16 @@ mod tests {
         });
         assert!(drawn[0].contains("45.000000 45.000000 m"), "{}", drawn[0]);
         assert!(drawn[1].contains("95.000000 85.000000 m"), "{}", drawn[1]);
-        // xdvipdfmx crops to the box comment.
-        assert_eq!(draw("<< /PageSize [400 200] >> setpagedevice", "clip"), draw("", "clip"));
+        // The same with xdvipdfmx, whose special gives the size that TeX read.
+        let drawn = draw("%%EndComments\n<< /PageSize [400 200] >> setpagedevice", "llx=0 lly=0 urx=360 ury=262");
+        assert!(drawn.contains(&clipped(400., 200.)), "{drawn}");
+        assert!(drawn.contains("95.000000 85.000000 m"), "{drawn}");
+        // The rectangle 85 65 20 50 on the turned page, from Ghostscript's matrices.
+        for (orientation, page, corner) in [(1, (200., 400.), "145.000000 105.000000 m"), (2, (400., 200.), "325.000000 155.000000 m"), (3, (200., 400.), "75.000000 335.000000 m")] {
+            let drawn = draw(&format!("<< /PageSize [400 200] >> setpagedevice << /Orientation {orientation} >> setpagedevice"), "clip epstopdf");
+            assert!(drawn.contains(&clipped(page.0, page.1)), "{drawn}");
+            assert!(drawn.contains(corner), "{drawn}");
+        }
     }
     /// The drawing of a figure with a box of 100 by 100, and the warning.
     fn figure(program: &str) -> (String, Option<String>) {
@@ -3742,7 +3895,7 @@ mod tests {
             ("Helvetica-Oblique", vec![helvetica, courier], 300, 500),
             ("Helvetica-BoldOblique", vec![helvetica], 100, 500), // no such face: the first
             ("Courier-Bold", vec![helvetica, courier], 200, 600),
-            ("Unknown", vec![helvetica, courier], 100, 600),
+            ("Unknown-Bold", vec![helvetica, courier], 200, 500),
             // What TeX and Ghostscript have comes first.
             ("Helvetica", vec![helvetica, ("uhvr8a.pfb", &["x", "Helvetica"])], 200, 500),
             ("Helvetica", vec![helvetica, ("/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf", &["x", "Helvetica"])], 200, 500),
@@ -3758,6 +3911,52 @@ mod tests {
         for font in ["Helvetica", "Symbol"] {
             assert!(show(font, &[]).unwrap_err().contains("invalidfont"), "{font}");
         }
+    }
+    #[test]
+    fn a_font_that_is_only_named_is_set_in_the_standard_font_of_its_kind() {
+        for (font, file) in [
+            ("Palatino-Roman", "uplr8a.pfb"),
+            ("Palatino-Roman", "P052-Roman.otf"),
+            ("Palatino-Italic", "/System/Library/Fonts/Palatino.ttc"),
+            ("NewCenturySchlbk-Bold", "/usr/share/fonts/opentype/urw-base35/C059-Bold.otf"),
+            ("Bookman-Light", "ubkl8a.pfb"),
+            ("AvantGarde-DemiOblique", "lmsans10-boldoblique.otf"),
+            ("Helvetica-Narrow-Bold", "qhvcb.pfb"),
+            ("ArialMT", "uhvr8a.pfb"),
+            ("Arial,BoldItalic", "uhvbo8a.pfb"),
+            ("ArialNarrow", "uhvr8ac.pfb"),
+            ("TimesNewRomanPSMT", "utmr8a.pfb"),
+            ("TimesNewRoman,Bold", "utmb8a.pfb"),
+            ("CourierNewPS-ItalicMT", "ucrro8a.pfb"),
+            ("Verdana-Bold", "uhvb8a.pfb"),
+            ("SomeSerif", "utmr8a.pfb"),
+            ("NimbusRomNo9L-MediItal", "utmbi8a.pfb"),
+            ("Ownfont", "Ownfont.ttf"),
+        ] {
+            let program = format!("pst: 0 0 moveto /{font} findfont dup /FontName get /{font} ne {{fail}} if 1000 scalefont setfont (A) show");
+            let load = |name: &str| (name == file).then(|| collection(&["Any"]));
+            let drawn = Interpreter::new().special(&program, 0., 0., load);
+            assert!(drawn.as_ref().is_ok_and(|out| out.as_ref().is_some_and(|out| out.contains("100.000000 100.000000 l"))), "{font}: {drawn:?}");
+        }
+    }
+    #[test]
+    fn courier_for_another_kind_of_font_is_reported_once() {
+        let mut i = Interpreter::new();
+        let mut show = |font: &str| {
+            let eps = format!("%!PS\n%%BoundingBox: 0 0 100 100\n%%EndComments\n0 0 moveto /{font} findfont 1000 scalefont setfont (A) show showpage\n");
+            let drawn = i.special("PSfile=\"f\" epstopdf", 0., 0., |name| match name {
+                "f" => Some(eps.clone().into_bytes()),
+                "ucrr8a.pfb" => Some(collection(&["Courier"])),
+                _ => None,
+            });
+            drawn.map(|out| out.unwrap()).map_err(|error| (error, i.take_partial()))
+        };
+        // Naming a font is not using it: gnuplot names a Japanese one in every file.
+        assert!(show("Ryumin-Light-H findfont pop /Courier").unwrap().contains("100.000000 100.000000 l"));
+        let (warning, drawn) = show("Tahoma").unwrap_err();
+        assert!(warning.contains("Tahoma") && drawn.contains("100.000000 100.000000 l"), "{warning}");
+        assert!(show("Tahoma").is_ok());
+        assert!(show("Wingdings").unwrap_err().0.contains(": Wingdings"));
     }
     #[test]
     fn bounded_execution() {
