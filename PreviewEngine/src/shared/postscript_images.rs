@@ -1130,20 +1130,16 @@ impl Interpreter {
                         while length < target.len() && *at < data.len() {
                             let b = data[*at];
                             *at += 1;
-                            if b.is_ascii_whitespace() {
+                            // Everything else, such as a % before each line, is skipped.
+                            let Some(digit) = (b as char).to_digit(16).map(|d| d as u8) else {
                                 continue;
-                            }
-                            let digit = (b as char).to_digit(16).ok_or("ioerror: readhexstring")? as u8;
+                            };
                             if let Some(high) = high.take() {
                                 target[length] = high * 16 + digit;
                                 length += 1;
                             } else {
                                 high = Some(digit);
                             }
-                        }
-                        if let Some(high) = high {
-                            target[length] = high * 16;
-                            length += 1;
                         }
                     }
                 }
@@ -1505,6 +1501,24 @@ mod regression_tests {
             let out = run(&program.replace("MARK", mark));
             assert!(out.contains("16.000000 18.000000 l"), "{program}: {out}");
         }
+    }
+    #[test]
+    fn hex_strings_skip_what_is_no_digit() {
+        let run = |program: &str| {
+            let mut i = Interpreter::new();
+            i.special("PSfile=\"f\"", 0., 0., |_| Some(program.as_bytes().to_vec())).map(Option::unwrap)
+        };
+        for program in [
+            // Digits of one byte may stand on two lines.
+            "/s 3 string def currentfile s readhexstring\n%41 4\n%2zz43 pop (ABC) eq {7 8 9 10 rectfill} if",
+            // The end of the data ends the string; half a byte does not count.
+            "/f (%41 42 4) 0 () /SubFileDecode filter def f 9 string readhexstring not {(AB) eq {7 8 9 10 rectfill} if} if",
+        ] {
+            let out = run(program).unwrap();
+            assert!(out.contains("16.000000 18.000000 l"), "{program}: {out}");
+        }
+        // The filter for the same digits is strict.
+        assert!(run("(41zz42>) /ASCIIHexDecode filter 9 string readstring").unwrap_err().contains("ioerror"));
     }
     #[test]
     fn a_long_end_mark_is_refused() {
