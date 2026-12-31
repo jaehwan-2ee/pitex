@@ -1709,6 +1709,10 @@ mod tests {
         assert!(!content[content.find("re f\nQ").unwrap()..].contains('W'), "{content}");
         assert_eq!(rectangles(&content).len(), 4);
         assert!(!page(&[("x: gsave", 0.), ("PST: newpath 5 5 moveto clip", 0.), ("rule", 0.), ("x: grestore", 0.)]).contains('W'));
+        // One without a path is for the next drawing or the next clip only.
+        let empty = "PST: newpath 5 5 moveto clip";
+        assert_eq!(rectangles(&page(&[(empty, 0.), ("pst: 0 0 5 2 rectfill", 0.), ("rule", 0.), ("pst: 0 0 5 2 rectfill", 0.)])).len(), 2);
+        assert_eq!(page(&[(empty, 0.), (clip, 0.), ("pst: 0 0 5 2 rectfill", 0.)]).matches('W').count(), 0);
         // Without PostScript, only the page content is told of the box.
         assert_eq!(page(&[("x:gsave", 0.), ("rule", 0.), ("x:grestore", 0.)]).split_whitespace().collect::<Vec<_>>().join(" "), "q 0 0 5 2 re f Q");
     }

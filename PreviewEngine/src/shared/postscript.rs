@@ -907,6 +907,11 @@ pub struct Interpreter {
     /// The last `pst:` special, as a command, and the random number it left: those that
     /// follow each other at once are one job.
     drawing: (u64, u64),
+    /// xdvipdfmx cuts nothing by a clip without a path, which `pscharclip` sets, but
+    /// keeps it for the next special that has to do with Ghostscript.
+    empty_clip: bool,
+    /// The last drawing that such a clip hid, as a command.
+    hidden: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
     /// Fonts without a file.
     missing_fonts: std::collections::BTreeSet<String>,
@@ -978,6 +983,8 @@ impl Interpreter {
             random: 1,
             commands: 0,
             drawing: (0, 1),
+            empty_clip: false,
+            hidden: 0,
             fonts: BTreeMap::new(),
             missing_fonts: Default::default(),
             unlike_fonts: BTreeMap::new(),
@@ -1109,16 +1116,12 @@ impl Interpreter {
     pub fn clips(&self) -> usize {
         self.graphics.clips.len()
     }
-    /// The clips after the first `known` ones as page content. xdvipdfmx cuts no text by
-    /// a clip without a path, which `pscharclip` sets.
+    /// The clips after the first `known` ones as page content.
     pub fn clips_behind(&self, known: usize, m: [f64; 6]) -> String {
         let unit = self.page.unit;
         let m = multiply(m, [unit, 0., 0., unit, 0., 0.]);
         let mut content = String::new();
         for (path, even) in self.graphics.clips.iter().skip(known) {
-            if !path.iter().any(|segment| matches!(segment, Segment::Line(..) | Segment::Curve(_))) {
-                continue;
-            }
             let path = path.iter().map(|segment| segment.transformed(m)).collect::<Vec<_>>();
             content += &format_path(&path, 1.);
             content += if *even { "W* n\n" } else { "W n\n" };
@@ -1132,6 +1135,7 @@ impl Interpreter {
         }
         self.graphics = Graphics::default();
         self.random = 1;
+        self.empty_clip = false;
         self.page_save = Some((self.vm.save(&self.graphics, &[], true), self.state));
         self.saved = vec![self.graphics.clone()];
         self.stack.clear();
@@ -1203,6 +1207,7 @@ impl Interpreter {
         let prior_dicts = self.dicts.clone();
         let prior_stack = self.stack.len();
         let prior_random = self.random;
+        let prior_clips = self.graphics.clips.len();
         let isolated = s.starts_with("pst:")
             || s.starts_with('"')
             || s.starts_with("PSfile=")
@@ -1271,6 +1276,20 @@ impl Interpreter {
             self.stack.truncate(prior_stack);
         } else if self.dvi_global && !MOVES_TEXT.iter().any(|name| s.contains(name)) {
             self.graphics.matrix = prior_graphics.matrix;
+        }
+        if self.dvi_global {
+            let has_area = |path: &[Segment]| path.iter().any(|segment| matches!(segment, Segment::Line(..) | Segment::Curve(_)));
+            if let Some((path, _)) = self.graphics.clips.get(prior_clips) {
+                // It takes the next clip along, or hides the next drawing.
+                let empty = !has_area(path);
+                if empty || self.empty_clip {
+                    self.graphics.clips.truncate(prior_clips);
+                }
+                self.empty_clip = empty;
+            }
+        } else if s.starts_with("pst:") && (self.empty_clip || self.hidden > 0 && self.hidden + 1 == self.commands) {
+            self.output.clear();
+            (self.empty_clip, self.hidden) = (false, self.commands);
         }
         self.new_page = None;
         if let Err(e) = result {
