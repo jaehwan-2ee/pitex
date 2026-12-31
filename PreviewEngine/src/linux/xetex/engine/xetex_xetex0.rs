@@ -24686,15 +24686,21 @@ unsafe fn pitex_use_ximage() {
     pitex_append_node(node);
 }
 
+/// The level of the next outline item, where `open` has how many items those above it still expect.
+fn pitex_outline_level(open: &mut Vec<i32>, count: i32) -> usize {
+    while open.last() == Some(&0) { open.pop(); }
+    let level = open.len() + 1;
+    // A count is that of the items directly below, not of those further down.
+    if let Some(remaining) = open.last_mut() { *remaining -= 1; }
+    if count != 0 { open.push(count.saturating_abs()); }
+    level
+}
 unsafe fn pitex_outline() {
     let attr = if scan_keyword(b"attr\0".as_ptr().cast()) { pitex_scan_pdf_text() } else { String::new() };
     let action = pitex_pdf_action();
     let count = if scan_keyword(b"count\0".as_ptr().cast()) { scan_int(); cur_val } else { 0 };
     let title = pitex_scan_pdf_text();
-    while PITEX_PDF_OUTLINE_COUNTS.last() == Some(&0) { PITEX_PDF_OUTLINE_COUNTS.pop(); }
-    let level = PITEX_PDF_OUTLINE_COUNTS.len() + 1;
-    for remaining in PITEX_PDF_OUTLINE_COUNTS.iter_mut() { *remaining -= 1; }
-    if count != 0 { PITEX_PDF_OUTLINE_COUNTS.push(count.saturating_abs()); }
+    let level = pitex_outline_level(&mut PITEX_PDF_OUTLINE_COUNTS, count);
     // A negative count closes the item; the writer takes dvipdfmx's [-] marker.
     let closed = if count < 0 { "[-] " } else { "" };
     pitex_append_global_special(&format!("pdf:outline {}{} << /Title {} /Count {} {} /A {} >>", closed, level, pitex_pdf_print_str(&title), count, attr, action));
@@ -28757,3 +28763,14 @@ pub const EMPTY_STRING: ::core::ffi::c_long = 65536 as ::core::ffi::c_long
 pub const EOF: ::core::ffi::c_int = -(1 as ::core::ffi::c_int);
 pub const true_0: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
 pub const false_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+
+#[cfg(test)]
+mod outline_tests {
+    #[test]
+    fn an_item_with_items_below_it_counts_once_for_the_item_above() {
+        let mut open = Vec::new();
+        // A section with three subsections, the first of which has two items, and the next section.
+        let levels = [3, -2, 0, 0, 0, 0, 1, 0, 0].map(|count| super::pitex_outline_level(&mut open, count));
+        assert_eq!(levels, [1, 2, 3, 3, 2, 2, 1, 2, 1]);
+    }
+}

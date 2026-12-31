@@ -112,6 +112,19 @@ fn colours_deeper_than_the_stack_are_written_whole() {
 }
 
 #[test]
+fn a_form_has_colours_of_its_own() {
+    let stack = |action: &str| special(&format!("pdfcolorstack 0 {action}"));
+    let rule = || vec![137, 0, 1, 0, 0, 0, 1, 0, 0];
+    let first = vec![stack("push (1 0 0 rg)")];
+    let form = [special("pdf:bxobj @f width 9pt height 9pt depth 0pt"), stack("push (0 1 0 rg)"), stack("pop"), rule(), stack("push (0 0 1 rg)"), special("pdf:exobj")];
+    let second = vec![form.concat(), special("pdf:uxobj @f"), stack("current"), rule()];
+    let (pdf, _) = written(1000, &[first, second], Files::new());
+    let colours = |stream: &str| stream.lines().filter(|line| line.ends_with(" rg") || line.ends_with(" G")).map(str::to_owned).collect::<Vec<_>>();
+    let streams = pdf.split("stream\n").map(colours).filter(|colours| !colours.is_empty()).collect::<Vec<_>>();
+    assert!(streams.contains(&vec!["0 1 0 rg".into(), "0 g 0 G".into(), "0 0 1 rg".into()]), "the form: {streams:?}");
+    assert!(streams.contains(&vec!["1 0 0 rg".into(), "1 0 0 rg".into()]), "the page behind it: {streams:?}");
+}
+#[test]
 fn a_colour_pair_paints_areas_and_lines() {
     for (spec, ops) in [
         ("[0 1 0] [1 0 0]", Some("0 1 0 rg 1 0 0 RG")),
@@ -151,6 +164,17 @@ fn the_configured_paper_is_the_one_of_xdvipdfmx() {
 }
 
 #[test]
+fn a_papersize_stays_and_a_later_pagesize_is_of_its_page() {
+    let pagesize = |width| special(&format!("pdf:pagesize width {width}bp height 90bp"));
+    let papersize = |width| special(&format!("papersize={width}bp,90bp"));
+    let widths = |pages: &[Vec<Vec<u8>>]| {
+        let (pdf, _) = written(1000, pages, Files::new());
+        pdf.split("/MediaBox").skip(1).map(|text| text.split_whitespace().nth(2).unwrap().parse::<f64>().unwrap() as i32).collect::<Vec<_>>()
+    };
+    assert_eq!(widths(&[vec![pagesize(50)], vec![], vec![papersize(60)], vec![], vec![pagesize(70)], vec![]]), [50, 50, 60, 60, 70, 60]);
+}
+
+#[test]
 fn magnification_scales_raw_operators_and_boxes_too() {
     let page = || vec![
         special("pdf:literal 1 2 30 40 re f"),
@@ -181,7 +205,7 @@ fn own_font() -> Files {
         (b"cmap", [words(&[0, 1, 3, 10]), longs(&[12]), words(&[12, 0]), longs(&[28, 0, 1, 65, 65, 1])].concat()),
         (b"glyf", glyph.repeat(2)),
         (b"head", [longs(&[0x10000, 0x10000, 0, 0x5F0F3CF5]), words(&[0, 1000]), vec![0; 16], words(&[0, 0, 500, 500, 0, 8, 2, 1, 0])].concat()),
-        (b"hhea", [longs(&[0x10000]), words(&[800, -200, 0, 600, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, 3])].concat()),
+        (b"hhea", [longs(&[0x10000]), words(&[900, -300, 0, 600, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, 3])].concat()),
         (b"hmtx", words(&[600, 0, 600, 0, 600, 0])),
         (b"loca", longs(&[0, 0, end, 2 * end])),
         (b"maxp", [longs(&[0x10000]), words(&[3, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])].concat()),
@@ -246,6 +270,16 @@ fn text_that_clips_is_one_text_object() {
     for mode in ["4", "5", "7"] {
         assert_eq!(objects(mode), (1, behind, 2), "{mode} Tr");
     }
+}
+
+#[test]
+fn a_link_of_xetex_is_as_high_as_its_font() {
+    let glyph = [&[254, 0, 1, 0, 65], &(1i32 << 18).to_be_bytes()[..], &[0, 1], &[0; 8], &[0, 1]].concat();
+    let native = [&[252, 0, 0, 0, 1], &655360u32.to_be_bytes()[..], &[0, 0, 7], b"own.ttf", &0u32.to_be_bytes(), &[172]].concat();
+    let (pdf, _) = written(1000, &[vec![native, special("pdf:bann <</Type/Annot/Subtype/Link>>"), glyph, special("pdf:eann")]], own_font());
+    let rect = pdf.split_once("/Rect [").unwrap().1.split_once(']').unwrap().0.split(' ').map(|n| n.parse::<f64>().unwrap()).collect::<Vec<_>>();
+    // 0.9 above and 0.3 below the baseline, for 10pt.
+    assert!((rect[3] - rect[1] - 12. * 72. / 72.27).abs() < 0.01, "{rect:?}");
 }
 
 /// A Type 1 font whose own order gives code 1 to the glyph `first`.
