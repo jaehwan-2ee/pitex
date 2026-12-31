@@ -1247,6 +1247,10 @@ unsafe fn project_file_in_other_case(
 }
 /// True when a file that TeX asked for and did not find is there now.
 unsafe fn missing_file_appeared(self_0: *mut tex_engine, e: *mut fileentry_t) -> bool {
+    if (*e).seen == INT_MAX && (*e).saved.level == FILE_READ && !(*e).fs_data.is_null() {
+        // It came between two places of one run: TeX missed it at the first and read it at the second.
+        return (*e).edit_data.is_null();
+    }
     if (*e).seen != INT_MAX || (*e).fs_stat.st_ino != 0 || !entry_data(e).is_null() {
         return false;
     }
@@ -2990,6 +2994,14 @@ mod disk_change_tests {
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), -1);
             std::fs::write(&file, "one two").unwrap();
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 0);
+            // TeX can read it before the next scan, behind the place where it was missing.
+            entry.saved.level = FILE_READ;
+            entry.fs_data = tbuf_read_file(path.as_ptr());
+            stat(path.as_ptr(), &raw mut entry.fs_stat);
+            assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 0);
+            tbuf_drop(entry.fs_data);
+            entry.fs_data = ::core::ptr::null_mut();
+            entry.saved.level = FILE_NONE;
             // A font that the engine opens itself was there all along.
             stat(path.as_ptr(), &raw mut entry.fs_stat);
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), -1);
