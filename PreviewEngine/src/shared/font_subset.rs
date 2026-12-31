@@ -65,6 +65,7 @@ extern "C" {
     fn FT_New_Memory_Face(library: FtHandle, data: *const u8, length: ::core::ffi::c_long, index: ::core::ffi::c_long, face: *mut FtHandle) -> i32;
     fn FT_Select_Charmap(face: FtHandle, encoding: u32) -> i32;
     fn FT_Get_Char_Index(face: FtHandle, code: ::core::ffi::c_ulong) -> u32;
+    fn FT_Get_Name_Index(face: FtHandle, name: *const ::core::ffi::c_char) -> u32;
     fn FT_Get_Glyph_Name(face: FtHandle, glyph: u32, name: *mut ::core::ffi::c_char, size: u32) -> i32;
 }
 /// Calls `read` with a font program as FreeType opens it.
@@ -93,6 +94,39 @@ pub unsafe fn program_encoding(program: &[u8]) -> Option<Vec<Option<String>>> {
                 })
                 .collect()
         })
+    })
+}
+/// The glyph of each code of a TrueType or OpenType program: by the names of an encoding file, else in
+/// the order of the font. A name that the font lacks can still say which character it is.
+pub unsafe fn encoded_glyphs(sfnt: &[u8], names: Option<&enc_vector>, options: &backend_options::Options) -> Option<[u16; 256]> {
+    with_face(sfnt, |face| {
+        let unicode = FT_Select_Charmap(face, u32::from_be_bytes(*b"unic")) == 0;
+        let by_character = |character: u32| if unicode { FT_Get_Char_Index(face, character as _) } else { 0 };
+        let by_name = |name: *mut ::core::ffi::c_char| {
+            if name.is_null() {
+                return 0;
+            }
+            let glyph = FT_Get_Name_Index(face, name);
+            if glyph != 0 {
+                return glyph;
+            }
+            let name = std::ffi::CStr::from_ptr(name).to_string_lossy();
+            if let Some(glyph) = name.strip_prefix("index").and_then(|n| n.parse().ok()) {
+                return glyph;
+            }
+            // Fonts name these glyphs f_i or uniFB01 too.
+            if let Some(ligature) = ["ff", "fi", "fl", "ffi", "ffl"].iter().position(|n| *n == name) {
+                return by_character(0xFB00 + ligature as u32);
+            }
+            backend_options::glyph_unicode(&name, options)
+                .filter(|hex| hex.len() == 4)
+                .and_then(|hex| u32::from_str_radix(&hex, 16).ok())
+                .map_or(0, by_character)
+        };
+        Some(std::array::from_fn(|code| match names {
+            Some(names) => by_name(names.glyph[code]) as u16,
+            None => by_character(code as u32) as u16,
+        }))
     })
 }
 

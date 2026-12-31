@@ -161,6 +161,62 @@ fn magnification_scales_raw_operators_and_boxes_too() {
     assert_eq!(size(&pdf), (100., 50.));
 }
 
+/// A TrueType font of two squares, `A` (glyph 1) and `odd` (glyph 2), and the metrics that TeX has for the codes 65 and 66.
+fn own_font() -> Files {
+    let words = |v: &[i32]| v.iter().flat_map(|n| (*n as u16).to_be_bytes()).collect::<Vec<u8>>();
+    let longs = |v: &[u32]| v.iter().flat_map(|n| n.to_be_bytes()).collect::<Vec<u8>>();
+    let glyph = [words(&[1, 0, 0, 500, 500, 3, 0]), vec![1; 4], words(&[0, 500, 0, -500, 0, 0, 500, 0])].concat();
+    let end = glyph.len() as u32;
+    let tables = [
+        (b"cmap", [words(&[0, 1, 3, 10]), longs(&[12]), words(&[12, 0]), longs(&[28, 0, 1, 65, 65, 1])].concat()),
+        (b"glyf", glyph.repeat(2)),
+        (b"head", [longs(&[0x10000, 0x10000, 0, 0x5F0F3CF5]), words(&[0, 1000]), vec![0; 16], words(&[0, 0, 500, 500, 0, 8, 2, 1, 0])].concat()),
+        (b"hhea", [longs(&[0x10000]), words(&[800, -200, 0, 600, 0, 0, 500, 1, 0, 0, 0, 0, 0, 0, 0, 3])].concat()),
+        (b"hmtx", words(&[600, 0, 600, 0, 600, 0])),
+        (b"loca", longs(&[0, 0, end, 2 * end])),
+        (b"maxp", [longs(&[0x10000]), words(&[3, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])].concat()),
+        (b"name", [words(&[0, 1, 18, 1, 0, 0, 6, 3, 0]), b"Own".to_vec()].concat()),
+        (b"post", [longs(&[0x20000]), vec![0; 28], words(&[3, 0, 36, 258]), b"\x03odd".to_vec()].concat()),
+    ];
+    let mut font = [longs(&[0x10000]), words(&[tables.len() as i32, 0, 0, 0])].concat();
+    let mut at = (font.len() + 16 * tables.len()) as u32;
+    for (tag, data) in &tables {
+        font.extend([tag.to_vec(), longs(&[0, at, data.len() as u32])].concat());
+        at += data.len().next_multiple_of(4) as u32;
+    }
+    for (_, mut data) in tables {
+        data.resize(data.len().next_multiple_of(4), 0);
+        font.extend(data);
+    }
+    // The widths are 0, 0.25 and 0.5 of the size.
+    let metrics = [
+        words(&[16, 2, 65, 66, 3, 1, 1, 1, 0, 0, 0, 0]), longs(&[0, 10 << 20, 1 << 24, 2 << 24, 0, 1 << 18, 1 << 19, 0, 0, 0]),
+    ].concat();
+    Files::from([
+        ("own.ttf", font),
+        ("own", metrics.clone()),
+        ("other", metrics),
+        ("own.enc", format!("/Own [{} /A /odd {}] def", "/.notdef ".repeat(65), "/.notdef ".repeat(189)).into_bytes()),
+        ("pdftex.map", b"own Own <own.enc <own.ttf\nother Other <own.enc <gone.ttf\n".to_vec()),
+    ])
+}
+
+#[test]
+fn a_truetype_font_of_the_font_map_is_embedded_with_the_widths_of_tex() {
+    let (pdf, warnings) = written(1000, &[vec![font(0, "own"), vec![65, 66]]], own_font());
+    assert!(pdf.contains("/FontFile2 "), "{pdf}");
+    let content = pdf.split_once("BT").unwrap().1.split_once("ET").unwrap().0;
+    assert!(content.contains("<0001") && content.contains("0002"), "{content}");
+    let widths = pdf.split_once("/W").unwrap().1.split_once("]]").unwrap().0;
+    assert!(widths.contains("250") && widths.contains("500") && !widths.contains("600"), "{widths}");
+    assert!(pdf.contains("<0001><0041>"), "the text can be copied: {pdf}");
+    assert_eq!(warnings, "");
+    // A font file that is not there leaves out its glyphs, and says so.
+    let (pdf, warnings) = written(1000, &[vec![font(1, "other"), vec![65]]], own_font());
+    assert!(pdf.contains("%%EOF") && !pdf.contains("/FontFile"), "{pdf}");
+    assert!(warnings.contains("gone.ttf"), "{warnings}");
+}
+
 /// A Type 1 font whose own order gives code 1 to the glyph `first`.
 fn type1(first: &str) -> [Vec<u8>; 3] {
     let crypt = |data: &[u8], mut key: u16| -> Vec<u8> {

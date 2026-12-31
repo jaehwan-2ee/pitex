@@ -1474,6 +1474,9 @@ unsafe extern "C" fn setup_tfm_slot(mut c: *mut conv_ctx, mut s: *mut font_slot)
         return;
     }
     (*s).map = m;
+    if font_output::setup_encoded(c, s) {
+        return;
+    }
     (*s).t1 = font_type1((*(*c).w).fonts, (*m).fontfile, (*c).warnings);
     if !(*(*s).t1).ok || !(*(*s).tfm).ok {
         if !(*m).encfile.is_null() {
@@ -1488,6 +1491,14 @@ unsafe extern "C" fn setup_tfm_slot(mut c: *mut conv_ctx, mut s: *mut font_slot)
                 (*s).name,
                 b"TFM not found: %s\0" as *const u8 as *const ::core::ffi::c_char,
                 (*s).name,
+            );
+        } else {
+            warn_once(
+                c,
+                (*m).fontfile,
+                b"font file %s of the font map cannot be used (glyphs omitted)\0" as *const u8
+                    as *const ::core::ffi::c_char,
+                (*m).fontfile,
             );
         }
         return;
@@ -1628,6 +1639,7 @@ unsafe extern "C" fn draw_char(
         return;
     }
     match (*s).kind as ::core::ffi::c_uint {
+        1 => font_output::draw_encoded(c, s, code as usize, h, v),
         2 | 4 => {
             if (*s).kind == FS_BITMAP && !bitmap_fonts::exists(c,s,code) { return; }
             if !(*(*s).tfm).exists[code as usize] {
@@ -5385,8 +5397,7 @@ unsafe extern "C" fn write_native_font(mut c: *mut conv_ctx, mut p: *mut pdf_fon
             {
                 pbuf_real(
                     o,
-                    native_advance(f, k) as ::core::ffi::c_double * 1000.0f64
-                        / (*f).units_per_em as ::core::ffi::c_double,
+                    font_output::glyph_width(c, p, k),
                 );
                 pbuf_putc(o, ' ' as i32);
                 k += 1;
@@ -5398,7 +5409,7 @@ unsafe extern "C" fn write_native_font(mut c: *mut conv_ctx, mut p: *mut pdf_fon
     }
     pbuf_puts(o, b"]>>\0" as *const u8 as *const ::core::ffi::c_char);
     pdfw_end((*c).pw);
-    if tu>0 {
+    if tu>0 && !font_output::encoded_unicode(c,p,tu) {
     let mut cmap: pbuf = pbuf {
         data: ::core::ptr::null_mut::<::core::ffi::c_uchar>(),
         len: 0,
