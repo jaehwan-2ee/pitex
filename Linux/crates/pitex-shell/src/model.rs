@@ -620,6 +620,9 @@ pub enum WorkspaceMessage {
     },
     /// Where a confirmed Accept Ours/Theirs kept the text it replaced.
     GitReplacedKept(PathBuf),
+    /// Accept Ours/Theirs recorded a submodule's commit; its folder still
+    /// holds the files it had.
+    GitSubmoduleChosen(String),
     /// `suggestCommitMessage()` — the one-shot `pi --print` run returned a
     /// drafted message (Ok) or an error string for the panel's error line.
     GitSuggestFinished {
@@ -996,6 +999,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::GitOpFinished { .. } => write!(f, "GitOpFinished"),
             Self::GitResolveConfirm { .. } => write!(f, "GitResolveConfirm"),
             Self::GitReplacedKept(path) => write!(f, "GitReplacedKept({path:?})"),
+            Self::GitSubmoduleChosen(path) => write!(f, "GitSubmoduleChosen({path:?})"),
             Self::GitSuggestFinished { .. } => write!(f, "GitSuggestFinished"),
             Self::GitLatexdiffFinished { .. } => write!(f, "GitLatexdiffFinished"),
             Self::GitDiffLoaded { .. } => write!(f, "GitDiffLoaded"),

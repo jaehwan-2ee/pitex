@@ -9768,6 +9768,9 @@ impl AppState {
             WorkspaceMessage::GitReplacedKept(path) => {
                 self.toast(&tr1(self.language, "git.resolve_copy_kept", &path.display().to_string()));
             }
+            WorkspaceMessage::GitSubmoduleChosen(path) => {
+                self.toast(&tr1(self.language, "git.resolve_submodule", &path));
+            }
             WorkspaceMessage::GitSuggestFinished { context, result } => {
                 if context != self.model.git_context() { return; }
                 let started = self.git_suggest_started_message.borrow_mut().take();
@@ -22432,6 +22435,8 @@ mod git_panel_tests {
             let copy = copies().remove(0);
             assert_eq!(std::fs::read_to_string(&copy).unwrap(), newer);
             assert_eq!(LAST_TOAST.take(), tr1(lang, "git.resolve_copy_kept", &copy.display().to_string()));
+            state.borrow_mut().dispatch(WorkspaceMessage::GitSubmoduleChosen("lib".into()));
+            assert_eq!(LAST_TOAST.take(), tr1(lang, "git.resolve_submodule", "lib"));
             #[cfg(unix)]
             assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept_folder).unwrap().permissions()) & 0o777, 0o700);
             let left = document_session_core::Orphans::find(&crate::buffer_recovery::recovery_base(), None);
