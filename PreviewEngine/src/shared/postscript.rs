@@ -106,7 +106,7 @@ impl Value {
 }
 
 const MAX_PS_DEPTH: usize = 256;
-/// Device pixels per point inside an EPS figure.
+/// Device pixels per point.
 const EPS_PIXELS: f64 = 10.;
 /// The procedures of PSTricks by which xdvipdfmx moves and turns TeX's text. It takes
 /// from other `PST:` specials what they define and draw, not their coordinates.
@@ -400,7 +400,7 @@ impl std::fmt::Debug for Graphics {
 impl Default for Graphics {
     fn default() -> Self {
         Self {
-            matrix: [1., 0., 0., 1., 0., 0.],
+            matrix: [EPS_PIXELS, 0., 0., EPS_PIXELS, 0., 0.],
             path: vec![],
             point: None,
             start: None,
@@ -630,6 +630,8 @@ struct Page {
     corners: [(f64, f64); 4],
     /// Points of the PDF page per unit of the matrix.
     unit: f64,
+    /// The page of a figure, not the one that TeX's text is on.
+    figure: bool,
     /// showpage ended the page of a figure.
     done: bool,
     /// Something was painted with a pattern, which the preview leaves out.
@@ -638,10 +640,11 @@ struct Page {
 impl Default for Page {
     fn default() -> Self {
         Self {
-            matrix: [1., 0., 0., 1., 0., 0.],
+            matrix: Graphics::default().matrix,
             clips: vec![],
-            corners: [(0., 0.), (612., 0.), (612., 792.), (0., 792.)],
-            unit: 1.,
+            corners: [(0., 0.), (612., 0.), (612., 792.), (0., 792.)].map(|(x, y)| (x * EPS_PIXELS, y * EPS_PIXELS)),
+            unit: 1. / EPS_PIXELS,
+            figure: false,
             done: false,
             patterns: false,
         }
@@ -1080,11 +1083,6 @@ impl Interpreter {
         self.graphics.matrix = m.map(|v| v * EPS_PIXELS);
         self.graphics.path.clear();
         self.graphics.point = None;
-        for (path, _) in &mut self.graphics.clips {
-            for segment in path {
-                *segment = segment.scaled(EPS_PIXELS);
-            }
-        }
         if args.split_whitespace().any(|w| w == "clip") {
             let p = vec![
                 Segment::Move(
@@ -1113,6 +1111,7 @@ impl Interpreter {
             clips: self.graphics.clips.clone(),
             corners: [(l, b), (r, b), (r, t), (l, t)].map(|(x, y)| transform(m, x, y)),
             unit: 1. / EPS_PIXELS,
+            figure: true,
             done: false,
             patterns: false,
         };
@@ -2925,7 +2924,7 @@ impl Interpreter {
             }
             "showpage" if self.probing => self.output.push('\n'),
             // TeX includes the first page only, and what follows is on the next one.
-            "showpage" if self.page.unit != 1. => {
+            "showpage" if self.page.figure => {
                 self.page.done = true;
                 return Err("end of the page".into());
             }
@@ -3032,7 +3031,7 @@ impl Interpreter {
                 }
                 // shortcut: a figure's tiles are left out, which shows more than one
                 // solid colour over everything; run PaintProc when real figures need it.
-                if self.page.unit != 1. {
+                if self.page.figure {
                     self.graphics.color.clear();
                     self.graphics.pattern = Some(pattern);
                 }
@@ -3114,6 +3113,11 @@ mod tests {
         assert!(i.take_partial().contains("6.000000 6.000000 l"));
         drawn(&mut i, "PST: 5 7 translate /PutBegin {} def");
         assert_eq!(i.text_matrix(), [1., 0., 0., 1., 5., 7.]);
+    }
+    #[test]
+    fn a_drawing_on_the_page_rounds_to_fine_device_pixels() {
+        let content = drawn(&mut Interpreter::new(), "pst: 1.26 0 dtransform exch round exch idtransform moveto 9 9 lineto stroke");
+        assert!(content.contains("1.300000 0.000000 m"), "{content}");
     }
     #[test]
     fn random_numbers_are_those_of_ghostscript() {
