@@ -5245,9 +5245,6 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
-    /// The .bbl and the warnings for `bib` with the control file biblatex
-    /// writes for authoryear. `options` replace the global ones, `extra` adds
-    /// elements. The expected values below come from Biber 2.19.
     /// The fields of a data model for the names it declares, as biblatex writes them.
     fn data_model() -> String {
         [
@@ -5268,6 +5265,9 @@ mod tests {
         .flat_map(|(kind, names)| names.split(' ').map(move |name| format!("<bcf:field {kind}>{name}</bcf:field>")))
         .collect()
     }
+    /// The .bbl and the warnings for `bib` with the control file biblatex
+    /// writes for authoryear. `options` replace the global ones, `extra` adds
+    /// elements. The expected values below come from Biber 2.19.
     #[cfg(pitex_native_icu)]
     fn biber(options: &[(&str, &str)], extra: &str, bib: &str) -> (String, Vec<String>) {
         let mut values = BTreeMap::from([

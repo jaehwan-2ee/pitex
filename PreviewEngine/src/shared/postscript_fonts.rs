@@ -434,16 +434,13 @@ pub(super) const STANDARD: [Standard; 35] = [
     standard("Symbol", "usyr", "StandardSymbolsPS", "", ""),
     standard("ZapfDingbats", "uzdr", "D050000L", "", ""),
 ];
-/// The styles that Ghostscript finds in the name of a font.
-const STYLES: &[(&str, usize)] = &[
-    ("It", ITALIC), ("Oblique", ITALIC), ("Black", BOLD), ("Bd", BOLD), ("Bold", BOLD), ("bold", BOLD), ("Demi", BOLD),
-    ("Heavy", BOLD), ("L-Medi", BOLD), ("Cn", NARROW), ("Cond", NARROW), ("Narrow", NARROW),
-    // Families that it shows in bold only.
-    ("Geneva", BOLD), ("Monaco", BOLD), ("GillSans", BOLD),
+/// How far a style is from the plain face of its family, and what names of fonts say
+/// for it. Ghostscript shows the last three families in bold only.
+const STYLES: [(usize, &str); 3] = [
+    (1, "Oblique It"),
+    (2, "Bold bold Bd Demi L-Medi Heavy Black Geneva GillSans Monaco"),
+    (4, "Narrow Cond Cn"),
 ];
-const ITALIC: usize = 1;
-const BOLD: usize = 2;
-const NARROW: usize = 4;
 /// The first face of each standard family, and parts of the names of fonts that look
 /// like it. The first that fits counts, so words that say little stand at the end.
 const FAMILIES: &[(&str, &str)] = &[
@@ -465,8 +462,9 @@ const CHANCERY: &str = "ZapfChancery-MediumItalic";
 /// speaks of, else Times or Helvetica in the style it speaks of, as Ghostscript
 /// chooses. None if there is neither.
 pub(super) fn substitute(name: &str) -> Option<&'static str> {
-    let style = STYLES.iter().filter(|(word, _)| name.contains(word)).fold(0, |all, (_, style)| all | style);
-    let known = FAMILIES.iter().find(|(_, words)| words.split(' ').any(|word| name.contains(word)));
+    let says = |words: &str| words.split(' ').any(|word| name.contains(word));
+    let style = STYLES.iter().filter(|(_, words)| says(words)).map(|(style, _)| style).sum::<usize>();
+    let known = FAMILIES.iter().find(|(_, words)| says(words));
     let family = match known {
         Some((face, _)) => Some(*face),
         _ if name.contains("Serif") && !name.contains("Sans") => Some("Times-Roman"),
@@ -652,7 +650,7 @@ fn with_glyphs(data: &[u8], directory: &Value, metrics: usize) -> Option<Vec<u8>
     let (mut outlines, mut places, mut widths) = (Vec::new(), vec![0; 4], Vec::new());
     for index in 0..count {
         let glyph = if let Some(Value::String(glyph)) = glyphs.get(&index) { glyph.borrow().to_vec() } else { vec![] };
-        let (head, outline) = glyph.split_at((2 * metrics).min(glyph.len()));
+        let (head, outline) = glyph.split_at(metrics.saturating_mul(2).min(glyph.len()));
         widths.extend((0..4).map(|i| head.get(i).copied().unwrap_or(0)));
         outlines.extend(outline);
         outlines.resize(outlines.len().next_multiple_of(4), 0);

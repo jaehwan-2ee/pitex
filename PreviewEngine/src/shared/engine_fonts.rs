@@ -432,7 +432,7 @@ pub fn accepts_prefix(command: i32, code: i32) -> bool {
 }
 pub unsafe fn define_font_copy(code: i32, global: bool) {
     tex::get_r_token();
-        let control = state::cur_cs;
+    let control = state::cur_cs;
     tex::scan_optional_equals();
     tex::scan_font_ident();
     let source = state::cur_val;

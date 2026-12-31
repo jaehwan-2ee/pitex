@@ -2799,6 +2799,7 @@ unsafe extern "C" fn old_color_push(mut c: *mut conv_ctx, mut ops: *mut ::core::
     if ops.is_null() {
         return;
     }
+    set_colorstack_ops(c, ops);
     if (*c).old_depth < 64 as ::core::ffi::c_int {
         let fresh15 = (*c).old_depth;
         (*c).old_depth = (*c).old_depth + 1;
@@ -2806,7 +2807,6 @@ unsafe extern "C" fn old_color_push(mut c: *mut conv_ctx, mut ops: *mut ::core::
     } else {
         free(ops as *mut ::core::ffi::c_void);
     }
-    set_colorstack_ops(c, ops);
 }
 unsafe extern "C" fn old_color_pop(mut c: *mut conv_ctx) {
     if (*c).old_depth > 0 as ::core::ffi::c_int {

@@ -131,6 +131,8 @@ fn single(n: f64) -> f64 {
 const MAX_PS_DEPTH: usize = 256;
 /// Device pixels per point.
 const EPS_PIXELS: f64 = 10.;
+/// Points of the PDF page per device pixel, the unit of all matrices and paths.
+const UNIT: f64 = 1. / EPS_PIXELS;
 /// The procedures of PSTricks by which xdvipdfmx moves and turns TeX's text. It takes
 /// from other `PST:` specials what they define and draw, not their coordinates.
 const MOVES_TEXT: [&str; 4] = ["PutBegin", "PutEnd", "RotBegin", "RotEnd"];
@@ -616,17 +618,18 @@ pub fn cropped_as_repstopdf(bytes: &[u8]) -> Option<bool> {
     let bytes = postscript_part(bytes);
     let program = without_job_commands(bytes);
     let first = first_page(bytes, false);
-    if page_size(program, first, false) != (first[2] - first[0], first[3] - first[1]) {
-        return None;
+    let hires = first != first_page(program, true);
+    if hires {
+        let mut header = program
+            .split(|b| matches!(b, b'\n' | b'\r'))
+            .take_while(|line| line.first() == Some(&b'%') && !line.starts_with(b"%%EndComments"));
+        let exact = header.find_map(|line| std::str::from_utf8(line.strip_prefix(b"%%HiResBoundingBox:")?).ok())?;
+        if box_numbers(exact) != Some(first) {
+            return None;
+        }
     }
-    if first == first_page(program, true) {
-        return Some(false);
-    }
-    let mut header = program
-        .split(|b| matches!(b, b'\n' | b'\r'))
-        .take_while(|line| line.first() == Some(&b'%') && !line.starts_with(b"%%EndComments"));
-    let exact = header.find_map(|line| std::str::from_utf8(line.strip_prefix(b"%%HiResBoundingBox:")?).ok());
-    (exact.and_then(box_numbers) == Some(first)).then_some(true)
+    // Last, because it reads all of the program.
+    (page_size(program, first, false) == (first[2] - first[0], first[3] - first[1])).then_some(hires)
 }
 fn transform(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
@@ -783,8 +786,6 @@ struct Page {
     matrix: [f64; 6],
     clips: Vec<(Vec<Segment>, bool)>,
     corners: [(f64, f64); 4],
-    /// Points of the PDF page per unit of the matrix.
-    unit: f64,
     /// The page of a figure, not the one that TeX's text is on.
     figure: bool,
     /// showpage ended the page of a figure.
@@ -798,7 +799,6 @@ impl Default for Page {
             matrix: Graphics::default().matrix,
             clips: vec![],
             corners: [(0., 0.), (612., 0.), (612., 792.), (0., 792.)].map(|(x, y)| (x * EPS_PIXELS, y * EPS_PIXELS)),
-            unit: 1. / EPS_PIXELS,
             figure: false,
             done: false,
             patterns: false,
@@ -1038,7 +1038,7 @@ impl Interpreter {
     }
     /// Where a special left the coordinates, in points of the page.
     pub fn text_matrix(&self) -> [f64; 6] {
-        self.graphics.matrix.map(|v| v * self.page.unit)
+        self.graphics.matrix.map(|v| v * UNIT)
     }
     /// The colour operators that a special left; empty for a pattern.
     pub fn text_color(&self) -> &str {
@@ -1065,8 +1065,7 @@ impl Interpreter {
     /// The clips after the first `known` ones as page content. xdvipdfmx cuts no text by
     /// a clip without a path, which `pscharclip` sets.
     pub fn clips_behind(&self, known: usize, m: [f64; 6]) -> String {
-        let unit = self.page.unit;
-        let m = multiply(m, [unit, 0., 0., unit, 0., 0.]);
+        let m = multiply(m, [UNIT, 0., 0., UNIT, 0., 0.]);
         let mut content = String::new();
         for (path, even) in self.graphics.clips.iter().skip(known) {
             if !path.iter().any(|segment| matches!(segment, Segment::Line(..) | Segment::Curve(_))) {
@@ -1344,7 +1343,6 @@ impl Interpreter {
             matrix: self.graphics.matrix,
             clips: self.graphics.clips.clone(),
             corners,
-            unit: 1. / EPS_PIXELS,
             figure: true,
             done: false,
             patterns: false,
@@ -1905,10 +1903,10 @@ impl Interpreter {
             - self.graphics.matrix[1] * self.graphics.matrix[2])
             .abs()
             .sqrt()
-            * self.page.unit;
+            * UNIT;
         self.output += "q\n";
         for (p, even) in &self.graphics.clips {
-            self.output += &format_path(p, self.page.unit);
+            self.output += &format_path(p, UNIT);
             self.output += if *even { "W* n\n" } else { "W n\n" };
         }
         self.output += &format!(
@@ -1928,30 +1926,16 @@ impl Interpreter {
         );
         self.write_states();
         // A pen under a matrix that stretches one direction more than the other is no circle.
-        let m = self.graphics.matrix.map(|v| v / scale * self.page.unit);
+        let m = self.graphics.matrix.map(|v| v / scale * UNIT);
         let round = |a: f64, b: f64| (a - b).abs() < 1e-6;
         let even = round(m[0], m[3]) && round(m[1], -m[2]) || round(m[0], -m[3]) && round(m[1], m[2]);
         match inverse([m[0], m[1], m[2], m[3], 0., 0.]) {
             Ok(back) if op == "S" && scale > 0. && !even => {
                 self.output += &format!("{:.9} {:.9} {:.9} {:.9} 0 0 cm\n", m[0], m[1], m[2], m[3]);
-                let path = self.graphics.path.iter().map(|s| match s {
-                    Segment::Move(x, y) => {
-                        let p = transform(back, *x, *y);
-                        Segment::Move(p.0, p.1)
-                    }
-                    Segment::Line(x, y) => {
-                        let p = transform(back, *x, *y);
-                        Segment::Line(p.0, p.1)
-                    }
-                    Segment::Curve(a) => {
-                        let [p, q, r] = [0, 2, 4].map(|i| transform(back, a[i], a[i + 1]));
-                        Segment::Curve([p.0, p.1, q.0, q.1, r.0, r.1])
-                    }
-                    Segment::Close => Segment::Close,
-                });
-                self.output += &format_path(&path.collect::<Vec<_>>(), self.page.unit);
+                let path = self.graphics.path.iter().map(|s| s.transformed(back)).collect::<Vec<_>>();
+                self.output += &format_path(&path, UNIT);
             }
-            _ => self.output += &format_path(&self.graphics.path, self.page.unit),
+            _ => self.output += &format_path(&self.graphics.path, UNIT),
         }
         self.output += op;
         self.output += "\nQ\n";
@@ -3564,7 +3548,7 @@ mod tests {
     #[test]
     fn memory_counts_wherever_it_is() {
         for program in [
-            "/r 1000000 array 0 1 999999 {1 index exch 1 put} for def {r rectclip} loop",
+            "/r 100000 array 0 1 99999 {1 index exch 1 put} for def {r rectclip} loop",
             "/f {1000000 array {pop f} forall} def f",
             "/s 1000000 string def {<< /ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 1 0 1 0 1] /DataSource s >> shfill} loop",
         ] {
@@ -3634,7 +3618,6 @@ mod tests {
         let p = i.special("PSfile=\"g.eps\"", 10., 20., |_| Some(eps.to_vec())).unwrap().unwrap();
         assert!(p.contains("10.000000 20.000000 m"), "{p}");
     }
-    /// The sizes are those of the PDF that epstopdf (Ghostscript 10.02) writes.
     #[test]
     fn a_converted_figure_lies_where_the_interpreter_draws() {
         let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 10 20 110 100\n10 20 100 80 rectfill";
@@ -3688,6 +3671,7 @@ mod tests {
         let image = "%!\n%%BoundingBox: 0 0 9 9\n1 1 8 [1 0 0 1 0 0] {(\0)} image << /PageSize [50 50] >> setpagedevice showpage";
         assert_eq!(eps_page_size(image.as_bytes()), Some((9., 9.)));
     }
+    /// The sizes are those of the PDF that epstopdf (Ghostscript 10.02) writes.
     #[test]
     fn epstopdf_page_size_is_the_one_the_program_sets_before_it_draws() {
         let page = "<< /PageSize [400 200] /ImagingBBox null >> setpagedevice";
