@@ -2268,6 +2268,8 @@ fn clone_related(all: &mut BTreeMap<String, Entry>, cited: &mut Vec<String>, see
                 clone.fields.insert("options".into(), options);
                 clone.fields.insert("clonesourcekey".into(), source.clone());
                 clone.key.clone_from(&copy);
+                // Biber's copy no longer says that a date is open.
+                clone.fields.retain(|name, _| !name.ends_with("dateunknown"));
                 entry.copies.push(copy.clone());
                 all.insert(copy.clone(), clone);
                 copied.insert(source);
@@ -2323,6 +2325,7 @@ fn inherit_biblatex_fields(
     let marks = model.date_fields.iter().flat_map(|date| DATE_MARKS.map(|mark| format!("{}{mark}", date.strip_suffix("date").unwrap_or(date)))).collect::<BTreeSet<_>>();
     let mut done = BTreeSet::new();
     let mut xdata = Xdata { model, marks: &marks, resolved: BTreeSet::new(), room: 2 << 20, warnings };
+    let mut chains = Vec::new();
     for key in cited {
         let mut chain = Vec::new();
         let mut next = Some(key.clone());
@@ -2331,6 +2334,10 @@ fn inherit_biblatex_fields(
             next = all.get(&key).and_then(|entry| entry.fields.get("crossref")).cloned();
             chain.push(key);
         }
+        chains.push(chain);
+    }
+    // No xdata entry gives away what it inherits itself.
+    for chain in chains {
         for key in chain.into_iter().rev() {
             let Some(parent) = all.get(&key).and_then(|entry| all.get(field(entry, "crossref"))).cloned() else { continue };
             let child = all.get_mut(&key).expect("the entry was just read");
@@ -2391,7 +2398,7 @@ impl Xdata<'_> {
             let fields = all[source].fields.clone();
             let entry = all.get_mut(key).expect("the entry was just read");
             entry.fields.extend(fields.into_iter().filter(|(name, _)| {
-                !["ids", "xdata"].contains(&name.as_str()) && annotated_field(name).is_none() && !self.marks.contains(name)
+                !["ids", "options", "xdata"].contains(&name.as_str()) && annotated_field(name).is_none() && !self.marks.contains(name) && !name.ends_with("dateunknown")
             }));
         }
     }
@@ -3424,7 +3431,8 @@ fn biblatex_bbl(
                 stable_hash(&init)
             ));
         }
-        if !label_prefix.is_empty() && field(e, "labelprefix").is_empty() {
+        // An entry with a shorthand shows that alone.
+        if !label_prefix.is_empty() && field(e, "labelprefix").is_empty() && (set || field(e, "shorthand").is_empty()) {
             s.push_str(&format!("\\field{{labelprefix}}{{{label_prefix}}}\n"));
         }
         for (key, value) in &e.fields {
@@ -6069,6 +6077,15 @@ mod tests {
         for (warning, reference) in p.warnings.iter().zip(missing) {
             assert!(warning.contains(&format!("names '{reference}'")), "{warning}");
         }
+        // An xdata entry keeps its options, the mark of an open date and what it inherits to itself.
+        let bib = "@xdata{x, options={useprefix}, date={2004/}, crossref={p}, author={Ann Abel}} @book{a, title={A}, shorthand={S}, publisher={Own}, xdata={x}, related={o}} @book{p, publisher={Parent}, title={P}} @book{o, title={O}, date={2004/}}";
+        let lists = r#"<bcf:datalist section="0" name="nty/X/global/global" type="entry" sortingtemplatename="nty" labelprefix="X"/>"#;
+        let bbl = biber_section("", r#"<bcf:citekey order="1">*</bcf:citekey>"#, lists, bib).files["main.bbl"].clone();
+        let first = entry_text(&bbl, "a");
+        assert!(first.contains("\\list{publisher}{1}{{Own}}") && first.contains("{endyear}{}"), "{first}");
+        assert!(!first.contains("useprefix") && !first.contains("dateunknown") && !first.contains("labelprefix"), "{first}");
+        assert!(entry_text(&bbl, "p").contains("{labelprefix}{X}") && entry_text(&bbl, "o").contains("dateunknown"), "{bbl}");
+        assert!(!entry_text(&bbl, &md5("o")).contains("dateunknown"), "{bbl}");
         // Lists that double at every level stay small.
         let mut bib = String::from("@book{a, author={xdata=x40-author}} @xdata{x0, author={Ann Abel}}");
         for i in 0..40 {
