@@ -163,6 +163,8 @@ const MAX_STACK: usize = 350_000;
 /// Bytes one special may keep alive in PostScript objects, and bytes of page content it may write.
 const MAX_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
+/// No font file has a longer name; one that a program made is not kept.
+const MAX_FONT_NAME: usize = 255;
 /// What a page keeps of a figure that hit a limit. Every edit writes and packs it again.
 const MAX_PARTIAL: usize = 32 * 1024 * 1024;
 
@@ -1680,7 +1682,9 @@ impl Interpreter {
         if self.probing || !self.missing_fonts.contains(name) && self.load_font_by_name(name)? {
             return Ok((name.into(), true));
         }
-        self.missing_fonts.insert(name.into());
+        if name.len() <= MAX_FONT_NAME {
+            self.missing_fonts.insert(name.into());
+        }
         if let Some(alike) = fonts::substitute(name) {
             if self.load_font_by_name(alike)? {
                 return Ok((alike.into(), true));
@@ -2293,7 +2297,7 @@ impl Interpreter {
                 dict.insert(fonts::INSTALLED.into(), Value::Name(resolved.as_str().into()));
                 // Programs see by the name whether they got another font.
                 dict.insert("FontName".into(), if alike { Value::Name(name.clone()) } else { Value::Name(resolved.as_str().into()) });
-                if !alike {
+                if !alike && name.len() <= MAX_FONT_NAME {
                     dict.insert(fonts::UNLIKE.into(), Value::Name(name));
                 }
                 dict.insert("FontType".into(), Value::Number(1.));
@@ -4356,6 +4360,9 @@ mod tests {
         assert!(warning.contains("Tahoma") && drawn.contains("100.000000 100.000000 l"), "{warning}");
         assert!(show("Tahoma").is_ok());
         assert!(show("Wingdings").unwrap_err().0.contains(": Wingdings"));
+        // A program can make names of a megabyte, a new one each time.
+        assert!(show(&"x".repeat(1000)).unwrap().contains("100.000000 100.000000 l"));
+        assert!(i.missing_fonts.iter().chain(i.unlike_fonts.keys()).all(|name| name.len() < 1000));
     }
     #[test]
     fn bounded_execution() {
