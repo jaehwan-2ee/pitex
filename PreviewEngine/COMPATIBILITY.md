@@ -4,7 +4,7 @@ This record describes the native Unix helpers in this source checkout.
 
 The helpers combine a checkpointed XeTeX core with Pitex's own XDV-to-PDF writer.
 They render inside the helper processes.
-Installed `xelatex`, `pdflatex`, `xdvipdfmx`, Ghostscript, Biber, BibTeX and Pygments are test references, not rendering fallbacks.
+Installed `xelatex`, `pdflatex`, `xdvipdfmx`, Biber, BibTeX and Pygments are test references, not rendering fallbacks. Where `repstopdf` and Ghostscript are installed, the preview uses them to convert EPS figures.
 Manual **Build** still uses the project's compiler configuration to produce the final PDF.
 
 The initial comparison used XeTeX 0.999995 and pdfTeX 1.40.25 from TeX Live 2023.
@@ -71,7 +71,7 @@ These native behaviors differ from pdfLaTeX and are outside the tested levels:
 | `pdffilemoddate` | `FORCE_SOURCE_DATE` is ignored; the file's own time is reported |
 | `pdftrailerid` | Without `\pdftrailerid`, no `/ID` is written; pdfTeX derives one from the time and file name |
 | `pdfdecimaldigits` | Applies to text coordinates; page boxes are written with up to six decimal places |
-| `pdfxform` | SyncTeX records the text of a form as pdfTeX does, without the `f` record at the place of use, so a click inside a form leads to the line that places it |
+| `pdfxform` | SyncTeX records the text of a form as pdfTeX does, without the `f` record at the place of use, so a click inside a form leads to the line that places it. Forms and pages have colour stacks of their own, as in pdfTeX |
 | `pdfadjustspacing`, `pdffontexpand` | Expansion can choose different paragraph breaks (see below) |
 
 ## pdfLaTeX personality
@@ -82,7 +82,7 @@ LaTeX then decodes UTF-8 with inputenc, uses OT1/T1 TFM fonts, and packages load
 pdfLaTeX converts an EPS figure by running `epstopdf`. The preview uses the `-eps-converted-to.pdf` of the last build unless the EPS is newer. Otherwise it draws the EPS with its own PostScript interpreter at once, has the restricted `repstopdf` convert the figure in the background, and shows the result when it is there. The converted figures are kept by content in the preview's cache folder (at most 1,000 files and 512 MB). Without `repstopdf` or Ghostscript (BasicTeX for macOS has no Ghostscript), and where the conversion fails, the interpreter's picture and its warning stay. XeLaTeX documents use the converted figure where `repstopdf` makes the same page as `xdvipdfmx`.
 The figure has the size of the page that `epstopdf` makes: the `%%BoundingBox` of the header, or the page size and `/Orientation` that the EPS sets with `setpagedevice` before its first mark, or without both the paper of `/etc/papersize`, else Letter. In the XeLaTeX format TeX reads the size itself, and the drawing is cropped as `xdvipdfmx` does it with Ghostscript's `-dEPSCrop`, where `%%HiResBoundingBox` wins.
 The interpreter sets EPS text in one of the 35 standard PostScript fonts that the file does not embed in the URW copy of TeX Live, then in the system's copy (`urw-base35` on Linux, `/System/Library/Fonts` on macOS), then in TeX Gyre, then in Latin Modern; Symbol and Zapf Dingbats have only the URW copies. Other fonts that are not installed are replaced by the family and the style in their name, as in Ghostscript; where nothing fits, Courier is used with a warning.
-A paper name in the EPS (`letter`, `a4`), which `dvips` writes, sets the page size like `setpagedevice`. Only the first page of the file is shown. Tiling patterns are left out by the interpreter, with a warning.
+A paper name in the EPS (`letter`, `a4`), which `dvips` writes, sets the page size like `setpagedevice`. Only the first page of the file is shown. The interpreter leaves tiling patterns out and ends a figure at an image of more than 128 MiB, both with a warning.
 Hyphenation patterns are the UTF-8 ones a Unicode engine loads, so non-ASCII hyphenation can differ from pdfLaTeX's 8-bit patterns.
 The core remains XeTeX; fontspec and other XeTeX-only packages stop with their usual "requires XeTeX or LuaTeX" error, as under pdfLaTeX.
 
@@ -106,11 +106,11 @@ The core remains XeTeX; fontspec and other XeTeX-only packages stop with their u
 | Bitmap fonts | Runtime PK loading and PDF Type 3 glyphs, with configured mode/resolution and font controls; a missing PK font is made with `mktexpk`, as pdfTeX does | Bitmap font tests |
 | OpenType math | MATH constants, glyph kerns, variants and assemblies through the Rust implementation | Three XeLaTeX metric comparisons and unit tests |
 | Font layout and discovery | HarfBuzz/Graphite layout, metric caches, font-name matching, collection indices and Type1 metrics | Layout and discovery tests |
-| PostScript/PSTricks | Stack execution, error handlers of the program, paths, user paths, stroke outlines, curves, clipping, transforms, forms, opacity, transfer functions and blend modes, composite fonts, font outlines, images and shading types 1–7. PSTricks in XeLaTeX follows xdvipdfmx: each drawing sees the headers and `PST:` definitions only, `\rput`, `\uput` and node labels move text, figures and scaled or turned boxes, and `psclip` cuts text | PostScript raster comparisons |
+| PostScript/PSTricks | Stack execution, error handlers of the program, paths, user paths, stroke outlines, curves, clipping, transforms, forms, opacity, transfer functions and blend modes, composite fonts, font outlines, images and shading types 1–7. PSTricks in XeLaTeX follows xdvipdfmx: each drawing sees the headers and `PST:` definitions only, `\rput`, `\uput` and node labels move text, figures and scaled or turned boxes, and `psclip` cuts text. Neighbouring `pst:` drawings share one job with default graphics and random numbers of its own, and `opacity` is ignored in them, as in xdvipdfmx. A drawing may take 10 seconds; what is finished by then, or before a PostScript error, is shown | PostScript raster comparisons |
 | PostScript images and color | Image types 1/3/4, masks, planar sources, stream filters (`CCITTFaxDecode`, and `DCTDecode` with Adobe's colour marker, included), Indexed/CIE spaces and Separation/DeviceN tint transforms | Image/color raster comparisons |
-| PostScript VM | Shared composite values, executable strings and files, 32-bit real numbers, save/restore, local/global allocation, access attributes and file objects | Unit tests and two unsaved generations |
+| PostScript VM | Shared composite values, executable strings and files, 32-bit real numbers, binary tokens (without binary object sequences), save/restore, local/global allocation, access attributes and file objects | Unit tests and two unsaved generations |
 | Bibliography data | In-process AUX/BCF handling and virtual BBL generation from current database contents, in the encoding of the document | Auxiliary tests |
-| BibTeX styles | Original stack interpreter runs installed `.bst` programs | Eight stock/custom style comparisons |
+| BibTeX styles | Original stack interpreter runs installed `.bst` programs; as in BibTeX, a mistake in a style is a warning and the rest of the style still runs | Eight stock/custom style comparisons |
 | Minted inputs | In-process lexers produce virtual block, inline and included-code inputs | Auxiliary tests |
 | Compatibility diagnostics | Unsupported PDF/PostScript/service operations appear in publication warnings and the app | Helper and application tests |
 
@@ -127,7 +127,7 @@ Expanded glyph advances are kerns after each glyph, and the PDF writer scales th
 Vertical-font support does not establish pTeX/upTeX paragraph-layout equivalence.
 Font discovery depends on the user's installed fonts and platform libraries.
 TeX fonts whose map line names a TrueType or OpenType file are embedded with the glyphs of the encoding file and the widths of the TFM.
-An XeLaTeX document that sets no paper size gets the one of `dvipdfmx.cfg`, as with `xdvipdfmx`.
+An XeLaTeX document that sets no paper size gets the one of `dvipdfmx.cfg`, as with `xdvipdfmx`. A `papersize` special counts for its page and those behind it, a `pdf:pagesize` on a later page for that page only.
 
 `pdfinclusioncopyfonts` preserves source fonts when copying is enabled.
 When copying is disabled, compatible unmodified mapped Type1 programs can replace embedded source programs.
@@ -152,11 +152,11 @@ Fonts and package prologs come from the user's TeX installation.
 
 BibLaTeX formats generated BBL data in TeX.
 The services read virtual AUX/BCF control data, expanded resource paths and citation keys, including multiple reference sections.
-They process supported sorting, labels, related entries, sets, annotations, inheritance and field/type/regular-expression sourcemaps internally. Databases are read in their declared encoding; an entry with a character that the encoding of the document lacks is written with TeX commands.
+They process supported sorting, labels, related entries, sets, annotations, inheritance and field/type/regular-expression sourcemaps internally. Databases are read in their declared encoding; an entry with a character that the encoding of the document lacks is written with TeX commands. A set leaves out members that are sets themselves; TeX stops at such a document. `\DeclareSortTranslit` is not applied.
 ICU implements supported Perl-style lookaround, numbered/named captures and backreferences.
 Sourcemaps normalize Unicode for Biber-compatible matching and BBL output.
 Locale collation consumes emitted BCF locale, case, name and sorting controls.
-Executable Perl, recursive or conditional patterns, branch resets and unsupported control options produce warnings.
+Executable Perl, recursive or conditional patterns, branch resets and unsupported control options produce warnings, and so do references to fields that no xdata entry has.
 Prepared project BBL files remain authoritative.
 The embedded highlighter uses its own palette and lexers.
 Arbitrary Pygments plugins and themes are outside that implementation.

@@ -122,8 +122,8 @@ and immediately when it is rejected as stale.
     from the previous finished pass (possibly stale). Show it — long
     documents must not wait for the full pass.
   - `complete:true`: the pass finished and auxiliary files converged (or the
-    rerun budget was used). A second one for the same `generation` can
-    follow: `mktexpk` makes a missing bitmap font and `repstopdf` converts
+    rerun budget was used). More of them for the same `generation` can
+    follow: `mktexpk` makes missing bitmap fonts and `repstopdf` converts new
     EPS figures beside the session, and the finished pages are then written
     again with them.
   - `warnings`, when present, contains both PDF conversion diagnostics and
