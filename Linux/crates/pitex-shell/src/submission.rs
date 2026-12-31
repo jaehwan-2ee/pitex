@@ -3025,18 +3025,20 @@ fn named_fonts(source: &str, decl_lines: &[String]) -> NamedFonts {
             None => String::new(),
         };
         let font = strip_outer_braces(&font_arg);
+        // `[file]`, as in `\font`.
+        let font = font.strip_prefix('[').and_then(|name| name.strip_suffix(']')).unwrap_or(&font);
         // fontspec takes the extension off the name: `*` stands for the rest,
         // and the other shapes have it too.
         let (base_name, own_ext) = match font.rsplit_once('.') {
             Some((base, ext)) if FONT_EXTS.iter().any(|known| ext.eq_ignore_ascii_case(known)) => (base, Some(ext)),
-            _ => (font.as_str(), None),
+            _ => (font, None),
         };
         if path_opt.is_none() && ext_opt.is_none() {
             ext_opt = own_ext.map(str::to_string);
         }
         let mut names = Vec::new();
         if !has_upright && !font.is_empty() {
-            names.push(font.clone());
+            names.push(font.to_string());
         }
         for v in variants {
             let expanded = v.replace('*', base_name);

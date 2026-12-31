@@ -3869,6 +3869,7 @@ fn export_ships_the_fonts_named_by_their_file() {
         ),
         ("\\defaultfontfeatures{Extension=.otf}\n\\newfontfamily\\x{Paper-Bold}", &["Paper-Bold.otf"]),
         ("\\fontspec{fonts/Sub.ttf}", &["fonts/Sub.ttf"]),
+        ("\\setmainfont{[Paper-Regular.otf]}", &["Paper-Regular.otf"]),
         // LuaTeX looks for the file by this name too.
         ("\\setmainfont{Paper-Regular}", &["Paper-Regular.otf"]),
         ("\\setCJKmainfont{Songti.ttc}\\setCJKfamilyfont{hei}{Paper-Bold.otf}", &["Paper-Bold.otf", "Songti.ttc"]),

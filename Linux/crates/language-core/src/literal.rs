@@ -464,7 +464,7 @@ impl TexCommentScan {
                             }
                             continue;
                         }
-                        if let Some(literal) = self.literal(name) {
+                        if let Some(literal) = self.literal(name).filter(|_| !is_defined(line, p)) {
                             if let Some(end) = self.read_argument(line, p, name_end, literal, printed) {
                                 p = end;
                                 continue;
@@ -482,6 +482,19 @@ impl TexCommentScan {
         }
         None
     }
+}
+
+/// Whether a definition stands before the command at `line[p]`, as in
+/// `\renewcommand\index[1]{…}`: the group behind it is then the new meaning,
+/// where a `%` starts a comment.
+fn is_defined(line: &str, p: usize) -> bool {
+    let before = line[..p].trim_end_matches([' ', '\t', '*']);
+    before.rfind('\\').is_some_and(|at| {
+        matches!(
+            &before[at + 1..],
+            "def" | "gdef" | "edef" | "xdef" | "newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand"
+        )
+    })
 }
 
 /// The command that `\DeclareUrlCommand\name{…}` or `\DeclareUrlCommand{\name}{…}`
@@ -802,6 +815,20 @@ mod tests {
         for (name, live) in [("a", true), ("b", true), ("c", true), ("d", false)] {
             assert_eq!(blank.contains(&format!("\\ref{{{name}}}")), live, "{name}: {blank:?}");
         }
+    }
+
+    #[test]
+    fn the_new_meaning_of_a_literal_command_has_ordinary_comments() {
+        for text in [
+            "\\renewcommand\\index[1]{% note",
+            "\\providecommand*\\glossary{a % note",
+            "\\DeclareRobustCommand \\hyperref{\n a % note",
+            "\\long\\def\\index{\\relax % note",
+            "\\DeclareUrlCommand\\link{}\n\\def\\link#1{#1% note",
+        ] {
+            assert_eq!(comments(text), ["% note"], "{text:?}");
+        }
+        assert_eq!(comments("\\def\\a{x}\\index{80% rule} % note"), ["% note"]);
     }
 
     #[test]
