@@ -23520,16 +23520,15 @@ unsafe fn pitex_read_file(name:&str,format:ttbc_file_format)->Option<Vec<u8>> {
 // Raster image objects expose a zero box; their bit depth is read from the
 // actual PNG/JPEG source header, independently of output codec policy.
 unsafe fn pitex_image_metadata(path:&str,is_pdf:bool,page:i32,box_number:i32)->([i32;4],i32) {
-    let Some(data)=pitex_read_file(path,TTBC_FILE_FORMAT_PICT) else {return ([0;4],0)};
     if is_pdf {
-        let doc=crate::shared_pdfread::pr_open(data.as_ptr(),data.len());
-        if doc.is_null(){return ([0;4],0);}
-        let page=crate::shared_pdfread::pr_normalize_page(doc,page);
-        let mut info:crate::shared_pdfread::pr_page_info=std::mem::zeroed();
-        let valid=crate::shared_pdfread::pr_page(doc,page-1,box_number,&mut info);
-        let bbox=if valid{info.box_0.map(|bp|(bp*72.27/72.*65536.).round() as i32)}else{[0;4]};
-        crate::shared_pdfread::pr_close(doc);return (bbox,0);
+        let Ok(name)=std::ffi::CString::new(pitex_text_bytes(path)) else {return ([0;4],0)};
+        let handle=ttstub_input_open(name.as_ptr(),TTBC_FILE_FORMAT_PICT,0);
+        if handle.is_null(){return ([0;4],0);}
+        let found=crate::xetex_engine_xetex_pic::pages_of_opened_pdf(handle as *mut _).page_box(page,box_number);
+        ttstub_input_close(handle);
+        return (found.map_or([0;4],|(bbox,_)|bbox.map(|bp|(bp*72.27/72.*65536.).round() as i32)),0);
     }
+    let Some(data)=pitex_read_file(path,TTBC_FILE_FORMAT_PICT) else {return ([0;4],0)};
     let mut depth=0;
     if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.len()>=29 && &data[12..16]==b"IHDR" {
         depth=data[24] as i32;

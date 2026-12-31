@@ -20,6 +20,12 @@ mod publish_dedup;
 mod mktexpk;
 #[path = "../shared/epstopdf.rs"]
 mod epstopdf;
+#[cfg(test)]
+#[path = "../shared/pdf_pages.rs"]
+mod pdf_pages;
+#[cfg(test)]
+#[path = "../shared/open_inputs.rs"]
+mod open_inputs;
 
 #[path = "../shared/pdf_definitions.rs"]
 mod pdf_definitions;

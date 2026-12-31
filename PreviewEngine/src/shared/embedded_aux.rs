@@ -210,7 +210,12 @@ impl PageProgress {
         *self = Self { pages: 0, at_ms: now_ms };
     }
 
-    /// Milliseconds since the page count last grew.
+    /// Time that the driver itself used, such as to convert figures.
+    pub fn leave_out(&mut self, work_ms: i64) {
+        self.at_ms += work_ms;
+    }
+
+    /// Milliseconds of TeX since the page count last grew.
     pub fn stalled_ms(&mut self, pages: i32, now_ms: i64) -> i64 {
         if pages > self.pages {
             *self = Self { pages, at_ms: now_ms };
@@ -4637,6 +4642,22 @@ mod tests {
             check_generation_budget(0, stalled, 110, 20_000, 30_000, 5_000),
             Some(GenerationBudgetExceeded::NoNewPage)
         );
+    }
+
+    #[test]
+    fn a_conversion_of_figures_is_no_stall_and_a_loop_behind_it_is() {
+        let mut progress = PageProgress::new();
+        progress.restart(0);
+        let verdict = |progress: &mut PageProgress, now| {
+            let stalled = progress.stalled_ms(3, now);
+            check_generation_budget(0, stalled, 3, 20_000, 30_000, 5_000)
+        };
+        assert_eq!(verdict(&mut progress, 1_000), None);
+        progress.leave_out(40_000);
+        assert_eq!(verdict(&mut progress, 41_500), None);
+        progress.leave_out(40_000);
+        assert_eq!(verdict(&mut progress, 111_000), None);
+        assert_eq!(verdict(&mut progress, 111_001), Some(GenerationBudgetExceeded::NoNewPage));
     }
 
     #[test]

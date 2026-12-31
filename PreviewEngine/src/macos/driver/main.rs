@@ -1613,6 +1613,8 @@ unsafe extern "C" fn publish(
         &raw mut pdf,
         &raw mut warnings,
     );
+    // TeX waited for this conversion, which can take longer than TeX may stall.
+    page_progress.leave_out((now_ms() - t0) as i64);
     if warnings.len != 0 {
         fprintf(
             __stderrp,

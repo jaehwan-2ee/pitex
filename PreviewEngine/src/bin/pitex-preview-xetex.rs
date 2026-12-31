@@ -6,6 +6,10 @@ extern crate c2rust_bitfields;
 
 #[path = "../shared/postscript.rs"]
 mod shared_postscript;
+#[path = "../shared/pdf_pages.rs"]
+mod pdf_pages;
+#[path = "../shared/open_inputs.rs"]
+mod open_inputs;
 #[path = "../shared/engine_strings.rs"]
 mod engine_strings;
 #[path = "../shared/backend_definitions.rs"]

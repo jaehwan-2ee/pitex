@@ -261,6 +261,7 @@ pub unsafe extern "C" fn texpresso_fork_with_channel(
         abort();
     }
     let mut child: pid_t = 0;
+    let input_offsets = crate::open_inputs::offsets();
     child = fork() as pid_t;
     if child == -(1 as ::core::ffi::c_int) {
         perror(
@@ -329,6 +330,7 @@ pub unsafe extern "C" fn texpresso_fork_with_channel(
             perror(b"waitpid\0" as *const u8 as *const ::core::ffi::c_char);
             return 1 as pid_t;
         }
+        crate::open_inputs::restore(&input_offsets);
         let mut answer: [::core::ffi::c_char; 4] = [0; 4];
         let mut recvd: ::core::ffi::c_int = 0;
         loop {
