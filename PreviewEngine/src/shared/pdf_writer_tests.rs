@@ -124,6 +124,23 @@ fn a_colour_pair_paints_areas_and_lines() {
 }
 
 #[test]
+fn the_configured_paper_is_the_one_of_xdvipdfmx() {
+    let paper = |files: &[(&str, &str)]| {
+        let (width, height) = configured_paper(&|name| files.iter().find(|(n, _)| *n == name).map(|(_, text)| text.to_string()));
+        (width.round(), height.round())
+    };
+    let main = |text| paper(&[("dvipdfmx.cfg", text), ("paper.cfg", "p letter\n")]);
+    assert_eq!(paper(&[]), (595., 842.));
+    assert_eq!(main("% p legal\nz 9\np letter % US\n"), (612., 792.));
+    assert_eq!(main("p a4\ni paper.cfg\n"), (612., 792.));
+    assert_eq!(main("i paper.cfg\np a5\nl\n"), (595., 420.));
+    assert_eq!(main("p 100.4pt,50.8mm"), (100., 144.));
+    assert_eq!(main("p \"5in, 7in\""), (360., 504.));
+    assert_eq!(main("p nonsense\np -1,5\np a99\np\n"), (595., 842.));
+    assert_eq!(main("i dvipdfmx.cfg\ni gone.cfg\np b5"), (499., 709.));
+}
+
+#[test]
 fn magnification_scales_raw_operators_and_boxes_too() {
     let page = || vec![
         special("pdf:literal 1 2 30 40 re f"),

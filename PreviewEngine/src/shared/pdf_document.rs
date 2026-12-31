@@ -1805,6 +1805,87 @@ const DVIPS_NAMED_COLORS: &[(&str, [f64; 4])] = &[
     ("White", [0.0, 0.0, 0.0, 0.0]),
 ];
 
+/// The paper of a document that names none, as xdvipdfmx reads it from `dvipdfmx.cfg`: `p letter` or
+/// `p 8.5in,11in`, `l` for landscape, `i FILE` for more settings.
+pub fn default_paper() -> (f64, f64) {
+    static PAPER: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    *PAPER.get_or_init(|| {
+        configured_paper(&|name| unsafe {
+            use crate::xetex_common_texlive_provider::{texlive_file_path, texlive_user_file};
+            use std::io::Read;
+            let name = std::ffi::CString::new(name).ok()?;
+            let path = texlive_user_file(&name, Some("other text files")).or_else(|| {
+                let path = texlive_file_path(name.as_ptr(), std::ptr::null_mut());
+                (!path.is_null()).then(|| std::ffi::CStr::from_ptr(path).to_owned())
+            })?;
+            // The document's folder may hold such a file too, of any size.
+            let mut text = Vec::new();
+            std::fs::File::open(path.to_str().ok()?).ok()?.take(1 << 20).read_to_end(&mut text).ok()?;
+            Some(String::from_utf8_lossy(&text).into_owned())
+        })
+    })
+}
+fn configured_paper(read: &dyn Fn(&str) -> Option<String>) -> (f64, f64) {
+    let (mut paper, mut landscape, mut files) = (paper_size("a4").unwrap(), false, 0);
+    // The settings still to read, the next one last.
+    let mut lines = vec!["i dvipdfmx.cfg".to_string()];
+    while let Some(line) = lines.pop() {
+        let line = line.trim();
+        let (option, value) = line.split_once(|b: char| b.is_ascii_whitespace()).unwrap_or((line, ""));
+        let value = value.trim();
+        let value = match value.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next(),
+            None => value.split_ascii_whitespace().next(),
+        }
+        .unwrap_or_default();
+        match option {
+            "p" => paper = paper_size(value).unwrap_or(paper),
+            "l" => landscape = true,
+            // A file may include itself.
+            "i" if files < 16 => {
+                files += 1;
+                lines.extend(read(value).unwrap_or_default().lines().rev().map(str::to_owned));
+            }
+            _ => {}
+        }
+    }
+    if landscape { (paper.1, paper.0) } else { paper }
+}
+fn paper_size(name: &str) -> Option<(f64, f64)> {
+    let name = name.to_ascii_lowercase();
+    // ISO sizes: each is half of the one before, in whole millimetres.
+    let first = match name.as_bytes().first()? {
+        b'a' => (841, 1189),
+        b'b' => (1000, 1414),
+        b'c' => (917, 1297),
+        _ => (0, 0),
+    };
+    if let Some(step) = name.get(1..).and_then(|step| step.parse::<u32>().ok()).filter(|step| first.0 > 0 && *step <= 10) {
+        let (width, height) = (0..step).fold(first, |(width, height), _| (height / 2, width));
+        return Some((width as f64 * 72. / 25.4, height as f64 * 72. / 25.4));
+    }
+    let known = match name.as_str() {
+        "letter" | "note" => (612., 792.),
+        "legal" => (612., 1008.),
+        "executive" => (522., 756.),
+        "halfletter" | "statement" => (396., 612.),
+        "halfexecutive" => (378., 522.),
+        "tabloid" | "11x17" => (792., 1224.),
+        "ledger" => (1224., 792.),
+        "folio" | "flsa" | "flse" => (612., 936.),
+        "quarto" => (610., 780.),
+        "10x14" => (720., 1008.),
+        "dl" => (311.81, 623.62),
+        "comm10" => (297., 684.),
+        "monarch" => (279., 540.),
+        _ => {
+            let (width, height) = name.split_once(',')?;
+            let length = |text: &str| read_dimension(text.trim()).map(|(length, _)| length).filter(|length| *length > 0.);
+            (length(width)?, length(height)?)
+        }
+    };
+    Some(known)
+}
 /// Operators of a colour of a `color` special. `spot` names a colour space, which must be one of this
 /// page or form: an unknown space would hide what is painted with it, so the current colour stays then.
 pub unsafe fn color_ops(c: *mut conv_ctx, start: *const ::core::ffi::c_char, end: *const ::core::ffi::c_char) -> *mut ::core::ffi::c_char {

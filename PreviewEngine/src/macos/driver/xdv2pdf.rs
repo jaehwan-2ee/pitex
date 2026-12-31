@@ -5842,8 +5842,7 @@ pub unsafe extern "C" fn xdv2pdf_write(
     let mut page_objs: *mut ::core::ffi::c_int = ::core::ptr::null_mut::<::core::ffi::c_int>();
     let mut npages: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     let mut cappages: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    (*c).default_w = 595.2756;
-    (*c).default_h = 841.8898;
+    ((*c).default_w, (*c).default_h) = pdf_document::default_paper();
     let mut r: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while r < nranges {
         let mut rg: *const xdv_range = ranges.offset(r as isize) as *const xdv_range;
@@ -5928,7 +5927,12 @@ pub unsafe extern "C" fn xdv2pdf_write(
                 (*c).this_page = if render { (*(*c).document).pages[npages as usize] } else {0};
                 (*c).expansion = 1.;
 
+                let default_size = ((*c).default_w, (*c).default_h);
                 page_size_prescan(c, pb, pe);
+                // Only the first page sets the size of the others too.
+                if pg > 0 as ::core::ffi::c_int {
+                    ((*c).default_w, (*c).default_h) = default_size;
+                }
                 reset_page_state(c);
                 font_output::new_page(c);
                 memset(
