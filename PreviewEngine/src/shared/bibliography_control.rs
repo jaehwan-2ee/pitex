@@ -1337,14 +1337,14 @@ pub(super) fn labels(
 /// What the options singletitle, uniquetitle, uniquebaretitle and uniquework
 /// compare, where they are on and the entry has it.
 fn work_keys(entry: &Entry, label: &Label, root: &Xml) -> [Option<(&'static str, String)>; 4] {
-    let on = |option: &'static str, key: Option<String>| Some((option, key.filter(|_| flag(root, option, entry, false))?));
-    let hash = |name: &String| list_hash(&super::name_list(super::field(entry, name)), "full", None, entry, root);
-    let title = label.title.as_ref().map(|title| super::field(entry, title).to_string());
+    let on = |option: &'static str, key: &dyn Fn() -> Option<String>| Some((option, flag(root, option, entry, false).then(key)??));
+    let names = || Some(list_hash(&super::name_list(super::field(entry, label.name.as_ref()?)), "full", None, entry, root));
+    let title = || label.title.as_ref().map(|title| super::field(entry, title).to_string());
     [
-        on("singletitle", label.name.as_ref().map(hash)),
-        on("uniquetitle", title.clone()),
-        on("uniquebaretitle", title.clone().filter(|_| label.name.is_none())),
-        on("uniquework", label.name.as_ref().map(hash).zip(title).map(|(name, title)| name + &title)),
+        on("singletitle", &names),
+        on("uniquetitle", &title),
+        on("uniquebaretitle", &|| title().filter(|_| label.name.is_none())),
+        on("uniquework", &|| Some(names()? + &title()?)),
     ]
 }
 /// The names a label shows, in the form it shows them.
@@ -1496,13 +1496,13 @@ fn sort_text(text: &str) -> String {
 /// Text without what \DeclareNosort leaves out of the order. Undeclared, that
 /// is the article of a name such as al-Khalili and an ayn.
 fn without_nosort(text: &str, field: &str, root: &Xml) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
     let is_name = is_name_field(root, field);
     let Some(rules) = root.child("nosorts") else {
         return if is_name { super::without_article(text, u8::is_ascii_alphabetic) } else { text.into() };
     };
-    if text.is_empty() {
-        return String::new();
-    }
     let mut text = text.to_string();
     for rule in rules.children("nosort") {
         let set = root.children("datafieldset").find(|set| set.attr("name") == rule.attr("field"));
@@ -1765,8 +1765,8 @@ pub(super) fn sort(
                     }
                     let candidate = if item.attr("literal") == "1" {
                         field.into()
-                    } else if is_name_field(root, field) {
-                        if super::field(entry, field).is_empty() || !flag(root, &format!("use{field}"), entry, true) {
+                    } else if !super::field(entry, field).is_empty() && is_name_field(root, field) {
+                        if !flag(root, &format!("use{field}"), entry, true) {
                             String::new()
                         } else {
                             sort_names(entry, field, root, list, label, &widths)
