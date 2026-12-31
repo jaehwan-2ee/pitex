@@ -154,6 +154,17 @@ fn the_configured_paper_is_the_one_of_xdvipdfmx() {
 }
 
 #[test]
+fn a_papersize_stays_and_a_later_pagesize_is_of_its_page() {
+    let pagesize = |width| special(&format!("pdf:pagesize width {width}bp height 90bp"));
+    let papersize = |width| special(&format!("papersize={width}bp,90bp"));
+    let widths = |pages: &[Vec<Vec<u8>>]| {
+        let (pdf, _) = written(1000, pages, Files::new());
+        pdf.split("/MediaBox").skip(1).map(|text| text.split_whitespace().nth(2).unwrap().parse::<f64>().unwrap() as i32).collect::<Vec<_>>()
+    };
+    assert_eq!(widths(&[vec![pagesize(50)], vec![], vec![papersize(60)], vec![], vec![pagesize(70)], vec![]]), [50, 50, 60, 60, 70, 60]);
+}
+
+#[test]
 fn magnification_scales_raw_operators_and_boxes_too() {
     let page = || vec![
         special("pdf:literal 1 2 30 40 re f"),

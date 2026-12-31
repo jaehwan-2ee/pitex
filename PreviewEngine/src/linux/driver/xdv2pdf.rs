@@ -2354,6 +2354,7 @@ unsafe extern "C" fn page_size_prescan(
     mut c: *mut conv_ctx,
     mut p: *const ::core::ffi::c_uchar,
     mut end: *const ::core::ffi::c_uchar,
+    first: bool,
 ) {
     let mut w: ::core::ffi::c_double = (*c).default_w;
     let mut h: ::core::ffi::c_double = (*c).default_h;
@@ -2461,8 +2462,11 @@ unsafe extern "C" fn page_size_prescan(
                     {
                         w = pw_0;
                         h = ph_0;
-                        (*c).default_w = w;
-                        (*c).default_h = h;
+                        // Unlike papersize, only the one of the first page counts for the pages behind it.
+                        if first {
+                            (*c).default_w = w;
+                            (*c).default_h = h;
+                        }
                     }
                 }
             }
@@ -4519,12 +4523,12 @@ unsafe extern "C" fn do_special(
                 (*t).saved_render = (*c).render;
                 (*c).render = true_0 != 0;
                 push_offset(c, cx, cy);
+                pdf_document::Document::begin_form_colors(c);
             } else if cl
                 == (::core::mem::size_of::<[::core::ffi::c_char; 6]>() as usize)
                     .wrapping_sub(1 as usize)
                 && strncmp(
                     cmd,
-                pdf_document::Document::begin_form_colors(c);
                     b"exobj\0" as *const u8 as *const ::core::ffi::c_char,
                     cl,
                 ) == 0
@@ -4545,12 +4549,12 @@ unsafe extern "C" fn do_special(
                     emit_Q(c);
                 }
                 pop_offset(c);
+                pdf_document::Document::end_form_colors(c);
                 let primitive_form = std::ffi::CStr::from_ptr((*target_form(c,cur(c))).name).to_bytes().starts_with(b"@pitexform");
                 let raw_extra = String::from_utf8_lossy(std::slice::from_raw_parts(arg.cast::<u8>(),end.offset_from(arg) as usize));
                 let extra_text = if primitive_form { pdf_document::pdftex_references(&raw_extra) } else { raw_extra.into_owned() };
                 let mut extra: *mut ::core::ffi::c_char = subst_names(
                     c,
-                pdf_document::Document::end_form_colors(c);
                     extra_text.as_ptr().cast(),
                     extra_text.len(),
                     cx,
@@ -6037,9 +6041,9 @@ pub unsafe extern "C" fn xdv2pdf_write(
     >();
     let mut npages: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     let mut cappages: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    ((*c).default_w, (*c).default_h) = pdf_document::default_paper();
     let mut r: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while r < nranges {
+        ((*c).default_w, (*c).default_h) = pdf_document::default_paper();
         let mut rg: *const xdv_range = ranges.offset(r as isize) as *const xdv_range;
         let mut num: uint32_t = 0;
         let mut den: uint32_t = 0;
@@ -6126,12 +6130,7 @@ pub unsafe extern "C" fn xdv2pdf_write(
                 (*c).this_page = if render { (*(*c).document).pages[npages as usize] } else {0};
                 (*c).expansion = 1.;
 
-                let default_size = ((*c).default_w, (*c).default_h);
-                page_size_prescan(c, pb, pe);
-                // Only the first page sets the size of the others too.
-                if pg > 0 as ::core::ffi::c_int {
-                    ((*c).default_w, (*c).default_h) = default_size;
-                }
+                page_size_prescan(c, pb, pe, pg == 0 as ::core::ffi::c_int);
                 reset_page_state(c);
                 font_output::new_page(c);
                 memset(
