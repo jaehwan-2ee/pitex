@@ -108,6 +108,8 @@ impl Value {
 const MAX_PS_DEPTH: usize = 256;
 /// Device pixels per point inside an EPS figure.
 const EPS_PIXELS: f64 = 10.;
+/// TeX has no larger lengths.
+const PAGE_SIDES: std::ops::Range<f64> = f64::MIN_POSITIVE..16_000.;
 const PRODUCT: &[u8] = b"Pitex embedded PostScript";
 const OTHER_KEY: char = '\u{1}';
 /// One special may run this long and this many steps, whichever ends first.
@@ -388,6 +390,8 @@ struct Graphics {
     pattern: Option<Dict>,
     /// The page size that setpagedevice asked for.
     page_size: Option<(f64, f64)>,
+    /// How many quarters of a turn setpagedevice asked for.
+    orientation: usize,
 }
 impl std::fmt::Debug for Graphics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -420,6 +424,7 @@ impl Default for Graphics {
             color_values: vec![0.],
             pattern: None,
             page_size: None,
+            orientation: 0,
         }
     }
 }
@@ -435,49 +440,123 @@ impl Graphics {
         std::mem::size_of::<Self>() + segments * std::mem::size_of::<Segment>() + self.dash.len() * 8
     }
 }
-/// The first box comment of a file. epstopdf, which pdfLaTeX runs, reads only
-/// %%BoundingBox.
-fn bounding_box(text: &str, epstopdf: bool) -> Vec<f64> {
-    // Files from older Mac programs end their lines with CR alone.
-    text.split(['\n', '\r'])
-        .filter_map(|l| {
-            l.strip_prefix("%%BoundingBox:")
-                .or_else(|| l.strip_prefix("%%HiResBoundingBox:").filter(|_| !epstopdf))
-        })
-        .filter_map(|l| {
-            l.split_whitespace()
-                .map(str::parse::<f64>)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()
-        })
-        .find(|a| a.len() == 4)
-        .unwrap_or(vec![0., 0., 100., 100.])
+/// The PostScript of a figure file. An EPS file for DOS has it between a header and
+/// a preview picture.
+fn postscript_part(bytes: &[u8]) -> &[u8] {
+    let [0xc5, 0xd0, 0xd3, 0xc6, a, b, c, d, e, f, g, h, ..] = bytes else {
+        return bytes;
+    };
+    let start = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+    let length = u32::from_le_bytes([*e, *f, *g, *h]) as usize;
+    bytes.get(start..start.saturating_add(length)).unwrap_or(bytes)
 }
-/// The page size of an EPS file whose program calls setpagedevice, which wins
-/// over its %%BoundingBox when epstopdf converts the file. Both TeX, for the size
-/// of the figure, and the drawing take the box from here. The program runs only
-/// up to its first mark, without fonts, so the answer depends on nothing else.
+/// The program without what a printer driver puts before it: a ^D or the job
+/// commands of a printer.
+fn without_job_commands(bytes: &[u8]) -> &[u8] {
+    let head = &bytes[..bytes.len().min(2048)];
+    match head.windows(2).position(|w| w == b"%!") {
+        Some(at) if head.starts_with(b"\x1b%-12345X") || !head[..at].iter().any(|b| b"\r\n".contains(b)) => &bytes[at..],
+        _ => bytes,
+    }
+}
+/// The box behind the name of a box comment. What follows the four numbers does
+/// not count: some programs write a second box there.
+fn box_numbers(text: &str) -> Option<[f64; 4]> {
+    let number = |c: char| c.is_ascii_digit() || "+-.eE".contains(c);
+    let mut words = text.split_whitespace();
+    let mut corners = [0.; 4];
+    for corner in &mut corners {
+        let word = words.next()?;
+        *corner = word[..word.find(|c| !number(c)).unwrap_or(word.len())].parse().ok()?;
+    }
+    Some(corners)
+}
+/// The part of its own coordinates that a figure starts with as its page.
+/// epstopdf, which pdfLaTeX runs, takes the box from the header of the file, or
+/// from behind it if the header says so. xdvipdfmx runs Ghostscript with -dEPSCrop,
+/// which looks further, but only in files that say they are EPS, prefers
+/// %%HiResBoundingBox and does not follow (atend). Neither is the box that TeX
+/// itself reads for XeLaTeX: the first one anywhere in the file.
+fn first_page(program: &[u8], epstopdf: bool) -> [f64; 4] {
+    let text = String::from_utf8_lossy(program);
+    // Files from older Mac programs end their lines with CR alone.
+    let mut lines = text.split(['\n', '\r']);
+    if epstopdf {
+        let mut found = None;
+        let header = lines.next().is_some_and(|l| l.starts_with('%'));
+        while let (true, None, Some(line)) = (header, found, lines.next()) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if !line.starts_with('%') || line.starts_with("%%EndComments") {
+                break;
+            }
+            let Some(values) = line.strip_prefix("%%BoundingBox:") else { continue };
+            found = box_numbers(values);
+            if values.trim_start().starts_with("(atend)") {
+                found = lines.find_map(|l| box_numbers(l.strip_prefix("%%BoundingBox:")?));
+                break;
+            }
+        }
+        return found.unwrap_or_else(|| {
+            let [width, height] = default_paper();
+            [0., 0., width, height]
+        });
+    }
+    let mut found = None;
+    if program.starts_with(b"%!PS-Adobe-") && program[..program.len().min(23)].windows(4).any(|w| w == b"EPSF") {
+        // A box at the end comes when the page is out.
+        let ends = ["%%EndComments", "%%BeginProlog", "%%BeginSetup", "%%BoundingBox: (atend)", "%%Trailer"];
+        for line in lines.map(str::trim_start).take_while(|l| !ends.iter().any(|end| l.starts_with(end))) {
+            if let Some(corners) = line.strip_prefix("%%HiResBoundingBox:").and_then(box_numbers) {
+                return corners;
+            }
+            found = found.or_else(|| box_numbers(line.strip_prefix("%%BoundingBox:")?));
+        }
+    }
+    // xdvipdfmx asks for a page of A0.
+    found.unwrap_or([0., 0., 2384., 3370.])
+}
+/// The paper of Ghostscript where nothing else gives a page: Debian and its
+/// relatives set it up here, everywhere else it is Letter.
+fn default_paper() -> [f64; 2] {
+    let setup = std::fs::read_to_string("/etc/papersize").unwrap_or_default();
+    let name = setup.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("letter");
+    operators::PAPERS.iter().find(|(paper, _)| *paper == name).map_or([612., 792.], |(_, size)| *size)
+}
+/// The size of the page on which a figure is drawn: the one it starts with unless
+/// the program calls setpagedevice, which wins. The program runs only up to its
+/// first mark, without fonts, so the answer depends on nothing else.
 /// shortcut: a page size set after the first mark is ignored; run the whole
 /// program when a real file does that.
-pub fn eps_page_size(bytes: &[u8]) -> Option<(f64, f64)> {
+fn page_size(program: &[u8], first: [f64; 4], epstopdf: bool) -> (f64, f64) {
+    let start = (first[2] - first[0], first[3] - first[1]);
     // Without showpage the page ends after epstopdf's own grestore, which brings
     // the first page size back.
-    let has = |word: &[u8]| bytes.windows(word.len()).any(|w| w == word);
+    let has = |word: &[u8]| program.windows(word.len()).any(|w| w == word);
     let sets_page = has(b"setpage") || operators::PAPERS.iter().any(|(name, _)| has(name.as_bytes()));
-    if !sets_page || !has(b"showpage") {
-        return None;
+    if !sets_page || epstopdf && !has(b"showpage") {
+        return start;
     }
-    let bbox = bounding_box(&String::from_utf8_lossy(bytes), true);
     let mut probe = Interpreter::new();
     // These steps take a fraction of a second, so TeX and the drawing find the same
     // size. The time is for steps that take long, such as copies of huge strings.
     probe.budget = 2_000_000;
     probe.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
     probe.probing = true;
-    probe.new_page = Some((Graphics::default(), (bbox[2] - bbox[0], bbox[3] - bbox[1])));
+    probe.new_page = Some((Graphics::default(), start));
     // An error ends the probe like a mark does; the drawing reports it.
-    let _ = probe.execute_loaded(bytes, &mut |_| None);
-    probe.graphics.page_size
+    let _ = probe.execute_loaded(program, &mut |_| None);
+    let (width, height) = probe.graphics.page_size.unwrap_or(start);
+    if probe.graphics.orientation % 2 == 1 { (height, width) } else { (width, height) }
+}
+/// The size of the PDF that epstopdf makes of an EPS file, which is the size of the
+/// figure in pdfLaTeX; None when it makes none. The drawing takes the page from the
+/// same functions.
+pub fn eps_page_size(bytes: &[u8]) -> Option<(f64, f64)> {
+    let program = without_job_commands(postscript_part(bytes));
+    let (width, height) = page_size(program, first_page(program, true), true);
+    [width, height].iter().all(|side| PAGE_SIDES.contains(side)).then_some((width, height))
 }
 fn transform(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
@@ -791,8 +870,10 @@ impl Interpreter {
         if let Some(Value::Dict(status)) = s.system.borrow().get("statusdict") {
             status.borrow_mut().insert("product".into(), Value::String(PRODUCT.to_vec().into()));
             status.borrow_mut().insert("processcolors".into(), Value::Number(4.));
-            // width height shift orientation; dvips asks for its paper with it.
-            let program = b"pop pop 2 array astore << exch /PageSize exch >> setpagedevice";
+            // width height shift orientation; dvips asks for its paper with it. In
+            // Ghostscript 1 is the orientation of the page as it comes.
+            let program = b"exch pop 3 1 roll 2 index 2 mod 1 ne {exch} if 2 array astore exch 1 xor \
+                << 3 1 roll /Orientation exch /PageSize 4 -1 roll >> setpagedevice";
             let program = Reader { bytes: program, pos: 0, one: false }.values(None).unwrap();
             status.borrow_mut().insert("setpageparams".into(), Value::Proc(program.into()));
         }
@@ -1004,7 +1085,6 @@ impl Interpreter {
         y: f64,
         load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
-        let text = String::from_utf8_lossy(bytes);
         let mut opts = BTreeMap::new();
         for word in args.split_whitespace() {
             if let Some((k, v)) = word.split_once('=') {
@@ -1014,24 +1094,15 @@ impl Interpreter {
             }
         }
         let epstopdf = args.split_whitespace().any(|w| w == "epstopdf");
-        let mut bbox = bounding_box(&text, epstopdf);
-        if let Some((width, height)) = epstopdf.then(|| eps_page_size(bytes)).flatten() {
-            bbox = vec![0., 0., width, height];
-        }
-        // Like xdvipdfmx, which converts with Ghostscript's -dEPSCrop, the
-        // given box is relative to the lower left of the file's BoundingBox.
-        // Ghostscript does not see a box at the end of the file; epstopdf, which
-        // pdfLaTeX runs (its specials say so), does.
-        let at_end = !epstopdf
-            && text
-                .split(['\n', '\r'])
-                .find_map(|l| l.strip_prefix("%%BoundingBox:"))
-                .is_some_and(|l| l.trim() == "(atend)");
-        let (left, bottom) = if at_end { (0., 0.) } else { (bbox[0], bbox[1]) };
-        let l = left + opts.get("llx").copied().unwrap_or(0.);
-        let b = bottom + opts.get("lly").copied().unwrap_or(0.);
-        let r = left + opts.get("urx").copied().unwrap_or(bbox[2] - bbox[0]);
-        let t = bottom + opts.get("ury").copied().unwrap_or(bbox[3] - bbox[1]);
+        let bytes = postscript_part(bytes);
+        let program = without_job_commands(bytes);
+        let first = first_page(if epstopdf { program } else { bytes }, epstopdf);
+        let (width, height) = page_size(program, first, epstopdf);
+        // The box that the special gives is relative to the lower left of the page.
+        let l = opts.get("llx").copied().unwrap_or(0.);
+        let b = opts.get("lly").copied().unwrap_or(0.);
+        let r = opts.get("urx").copied().unwrap_or(width);
+        let t = opts.get("ury").copied().unwrap_or(height);
         if r <= l || t <= b {
             return Err("rangecheck: EPS bounding box".into());
         }
@@ -1058,7 +1129,8 @@ impl Interpreter {
         let m = multiply(rot, [sx, 0., 0., sy, -l * sx, -b * sy]);
         // Many programs round positions and line widths to device pixels, so
         // the figure sees a device with the 720 dpi of Ghostscript's PDF output.
-        self.graphics.matrix = m.map(|v| v * EPS_PIXELS);
+        let m = m.map(|v| v * EPS_PIXELS);
+        self.graphics.matrix = multiply(m, [1., 0., 0., 1., -first[0], -first[1]]);
         self.graphics.path.clear();
         self.graphics.point = None;
         for (path, _) in &mut self.graphics.clips {
@@ -1066,49 +1138,32 @@ impl Interpreter {
                 *segment = segment.scaled(EPS_PIXELS);
             }
         }
-        if args.split_whitespace().any(|w| w == "clip") {
-            let p = vec![
-                Segment::Move(
-                    transform(self.graphics.matrix, l, b).0,
-                    transform(self.graphics.matrix, l, b).1,
-                ),
-                Segment::Line(
-                    transform(self.graphics.matrix, r, b).0,
-                    transform(self.graphics.matrix, r, b).1,
-                ),
-                Segment::Line(
-                    transform(self.graphics.matrix, r, t).0,
-                    transform(self.graphics.matrix, r, t).1,
-                ),
-                Segment::Line(
-                    transform(self.graphics.matrix, l, t).0,
-                    transform(self.graphics.matrix, l, t).1,
-                ),
-                Segment::Close,
-            ];
-            self.graphics.clips.push((p, false));
-        }
-        let m = self.graphics.matrix;
+        // Nothing outside of its page gets into the PDF that TeX includes.
+        let clip = args.split_whitespace().any(|w| w == "clip");
+        let (left, bottom) = if clip { (l.max(0.), b.max(0.)) } else { (0., 0.) };
+        let (right, top) = if clip { (r.min(width), t.min(height)) } else { (width, height) };
+        let corner = |x: f64, y: f64| transform(m, x.max(left), y.max(bottom));
+        let corners = [corner(left, bottom), corner(right, bottom), corner(right, top), corner(left, top)];
+        let mut path = vec![Segment::Move(corners[0].0, corners[0].1)];
+        path.extend(corners[1..].iter().map(|p| Segment::Line(p.0, p.1)));
+        path.push(Segment::Close);
+        self.graphics.clips.push((path, false));
         self.page = Page {
-            matrix: m,
+            matrix: self.graphics.matrix,
             clips: self.graphics.clips.clone(),
-            corners: [(l, b), (r, b), (r, t), (l, t)].map(|(x, y)| transform(m, x, y)),
+            corners,
             unit: 1. / EPS_PIXELS,
             done: false,
             patterns: false,
         };
-        if epstopdf {
-            // A new page has its origin where the box has its lower left corner.
-            let mut page = self.graphics.clone();
-            page.matrix = multiply(m, [1., 0., 0., 1., left, bottom]);
-            page.start = None;
-            self.new_page = Some((page, (bbox[2] - bbox[0], bbox[3] - bbox[1])));
-        }
+        // A new page has its origin where the first one has its lower left corner.
+        let page = Graphics { matrix: m, start: None, ..self.graphics.clone() };
+        self.new_page = Some((page, (first[2] - first[0], first[3] - first[1])));
         // Each figure is a job of its own: neither its definitions nor an
         // unmatched save or grestore reaches the text and the next figure.
         let job = self.vm.save(&self.graphics, &self.saved, true);
         self.saved.push(self.graphics.clone());
-        let result = self.execute_loaded(bytes, load);
+        let result = self.execute_loaded(program, load);
         if self.fatal && self.output.len() > MAX_PARTIAL {
             // Up to the end of an operator's `q ... Q`.
             let kept = &self.output.as_bytes()[..MAX_PARTIAL];
@@ -1134,15 +1189,6 @@ impl Interpreter {
         load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
         let bytes = &*fonts::strip_pfb(bytes);
-        // An EPS file for DOS has the program between a header and a preview picture.
-        let bytes = match bytes {
-            [0xc5, 0xd0, 0xd3, 0xc6, a, b, c, d, e, f, g, h, ..] => {
-                let start = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
-                let length = u32::from_le_bytes([*e, *f, *g, *h]) as usize;
-                bytes.get(start..start.saturating_add(length)).unwrap_or(bytes)
-            }
-            _ => bytes,
-        };
         let file:File = Rc::new(RefCell::new((bytes.to_vec(), 0))).into();
         self.vm.set_space(&Value::File(file.clone()),false);
         let dyn_load: &mut dyn FnMut(&str) -> Option<Vec<u8>> = load;
@@ -2913,7 +2959,7 @@ impl Interpreter {
             "erasepage" => self.output.clear(),
             "setpagedevice" => {
                 let request = self.pop()?;
-                if let Some((page, _)) = &self.new_page {
+                if let Some((page, first)) = &self.new_page {
                     let Value::Dict(request) = request else {
                         return Err("typecheck: setpagedevice".into());
                     };
@@ -2923,17 +2969,31 @@ impl Interpreter {
                             return Err("typecheck: PageSize".into());
                         };
                         page_size = match &size.borrow()[..] {
-                            // TeX has no larger lengths.
                             [Value::Number(w), Value::Number(h)]
-                                if [w, h].iter().all(|n| **n > 0. && **n < 16_000.) =>
+                                if [w, h].iter().all(|side| PAGE_SIDES.contains(side)) =>
                             {
                                 Some((*w, *h))
                             }
                             _ => return Err("rangecheck: PageSize".into()),
                         };
                     }
+                    let orientation = match request.borrow().get("Orientation") {
+                        None => self.graphics.orientation,
+                        Some(Value::Null) => 0,
+                        Some(Value::Number(n)) => [0., 1., 2., 3.].iter().position(|turn| turn == n).ok_or("rangecheck: Orientation")?,
+                        _ => return Err("typecheck: Orientation".into()),
+                    };
+                    let (width, height) = page_size.unwrap_or(*first);
+                    let turned = match orientation {
+                        0 => [1., 0., 0., 1., 0., 0.],
+                        1 => [0., 1., -1., 0., height, 0.],
+                        2 => [-1., 0., 0., -1., width, height],
+                        _ => [0., -1., 1., 0., 0., width],
+                    };
                     self.graphics = Graphics {
+                        matrix: multiply(page.matrix, turned),
                         page_size,
+                        orientation,
                         font: self.graphics.font.take(),
                         ..page.clone()
                     };
@@ -3154,7 +3214,7 @@ mod tests {
     fn slow_steps_do_not_hold_up_the_search_for_the_page_size() {
         let start = std::time::Instant::now();
         let slow = b"%!\n/s 1000000 string def 1000000 {s 1000000 string copy pop} repeat << /PageSize [50 50] >> setpagedevice showpage";
-        assert_eq!(eps_page_size(slow), None);
+        assert_ne!(eps_page_size(slow), Some((50., 50.)));
         assert!(start.elapsed() < MAX_TIME);
     }
     #[test]
@@ -3188,6 +3248,8 @@ mod tests {
             currentpagedevice k known { currentpagedevice k get 0 get v 0 get ne \
             { << k v >> setpagedevice } if } if } forall";
         let set = Some((400., 200.));
+        let turned = Some((200., 400.));
+        let size_of_box = Some((360., 262.));
         for (program, size) in [
             (page.into(), set),
             (format!("/s {{ {page} }} def s"), set),
@@ -3196,25 +3258,34 @@ mod tests {
             ("letter".into(), Some((612., 792.))),
             ("/a4 where {pop a4} if".into(), Some((595., 842.))),
             ("statusdict /setpageparams known {statusdict begin 400 200 0 1 setpageparams end} if".into(), set),
-            ("% letter".into(), None),
-            ("/letter {} def letter".into(), None),
+            ("statusdict begin 400 200 0 0 setpageparams end".into(), set),
+            ("% letter".into(), size_of_box),
+            ("/letter {} def letter".into(), size_of_box),
             // ps2eps switches setpagedevice off.
-            ("userdict /setpagedevice /pop load put letter statusdict begin 400 200 0 1 setpageparams end".into(), None),
+            ("userdict /setpagedevice /pop load put letter statusdict begin 400 200 0 1 setpageparams end".into(), size_of_box),
             (format!("<< /PageSize [30 40] >> setpagedevice {page}"), set),
             (format!("/F /Helvetica findfont 9 scalefont def {page}"), set),
             (changed.into(), set),
-            (changed.replace("400 200", "360 262"), None),
-            (format!("/s {{ {page} }} def"), None),
-            (format!("false {{ {page} }} if"), None),
-            (format!("% {page}"), None),
-            (format!("save {page} restore"), None),
-            ("<< /Policies << /PageSize 3 >> >> setpagedevice".into(), None),
-            ("<< /PageSize [0 200] >> setpagedevice".into(), None),
-            ("<< /PageSize [1e300 200] >> setpagedevice".into(), None),
-            ("<< /PageSize [400] >> setpagedevice".into(), None),
-            ("<< /PageSize null >> setpagedevice".into(), None),
-            ("setpagedevice".into(), None),
-            (format!("{{}} loop {page}"), None),
+            (changed.replace("400 200", "360 262"), size_of_box),
+            (format!("/s {{ {page} }} def"), size_of_box),
+            (format!("false {{ {page} }} if"), size_of_box),
+            (format!("% {page}"), size_of_box),
+            (format!("save {page} restore"), size_of_box),
+            ("<< /Policies << /PageSize 3 >> >> setpagedevice".into(), size_of_box),
+            ("<< /PageSize [0 200] >> setpagedevice".into(), size_of_box),
+            ("<< /PageSize [1e300 200] >> setpagedevice".into(), size_of_box),
+            ("<< /PageSize [400] >> setpagedevice".into(), size_of_box),
+            ("<< /PageSize null >> setpagedevice".into(), size_of_box),
+            ("setpagedevice".into(), size_of_box),
+            (format!("{{}} loop {page}"), size_of_box),
+            (format!("{page} << /Orientation 0 >> setpagedevice"), set),
+            (format!("{page} << /Orientation 1 >> setpagedevice"), turned),
+            (format!("{page} << /Orientation 2 >> setpagedevice"), set),
+            (format!("<< /Orientation 3 >> setpagedevice {page}"), turned),
+            (format!("{page} << /Orientation 1 >> setpagedevice initgraphics"), turned),
+            (format!("{page} << /Orientation 1 >> setpagedevice << /Orientation null >> setpagedevice"), set),
+            ("<< /Orientation 1 >> setpagedevice".into(), Some((262., 360.))),
+            (format!("{page} << /Orientation 4 >> setpagedevice"), set),
         ] {
             let eps = format!("%!PS-Adobe-3.0\n%%BoundingBox: 50 40 410 302\n{program}\n0 0 5 5 rectfill showpage\n");
             assert_eq!(eps_page_size(eps.as_bytes()), size, "{program}");
@@ -3222,13 +3293,63 @@ mod tests {
         // Only the first page is included, and only showpage ends a page in time.
         for program in [format!("showpage {page}"), format!("{page} 0 0 5 5 rectfill")] {
             let eps = format!("%!PS\n%%BoundingBox: 0 0 9 9\n{program}\n");
-            assert_eq!(eps_page_size(eps.as_bytes()), None, "{program}");
+            assert_eq!(eps_page_size(eps.as_bytes()), Some((9., 9.)), "{program}");
+        }
+    }
+    /// The pages are those of the PDF files that epstopdf and xdvipdfmx (Ghostscript
+    /// 10.02) make.
+    #[test]
+    fn the_first_page_of_a_figure_follows_the_rules_of_the_converter() {
+        let sheet = |[width, height]: [f64; 2]| [0., 0., width, height];
+        let (paper, a0) = (sheet(default_paper()), [0., 0., 2384., 3370.]);
+        let (eps, end) = ("%!PS-Adobe-3.0 EPSF-3.0\n", "%%EndComments\nshowpage\n");
+        let (one, two) = ([10., 20., 210., 80.], [1., 2., 3., 4.]);
+        let (first, second) = ("%%BoundingBox: 10 20 210 80", "%%BoundingBox: 1 2 3 4");
+        let exact = "%%HiResBoundingBox: 1 2 3 4";
+        for (file, epstopdf, xdvipdfmx) in [
+            (format!("{eps}{first}\n{end}"), one, one),
+            (format!("{eps}{first}\n{end}").replace('\n', "\r"), one, one),
+            (format!("{eps}{first}\r\n{end}"), one, one),
+            // Acrobat writes a second box into the same line.
+            (format!("{eps}{first} 0 0 612 792\n{end}"), one, one),
+            (format!("{eps}{first}pt\n{end}"), one, one),
+            (format!("{eps}%%BoundingBox: 1 2 3\n{first}\n{end}"), one, one),
+            (format!("{eps}\n{first}\n{second}\n{end}"), one, one),
+            (format!("{eps}{end}{first}\n"), paper, a0),
+            (format!("{eps}/a 1 def\n{first}\n{end}"), paper, one),
+            (format!("{eps}{end}"), paper, a0),
+            (format!("{eps}{exact}\n{first}\n{end}"), one, two),
+            (format!("{eps}{first}\n{exact}\n{end}"), one, two),
+            (format!("{eps}{first}\n{end}{exact}\n"), one, one),
+            (format!("{eps}%%BoundingBox: (atend)\n{end}{first}\n{second}\n"), one, a0),
+            (format!("{eps}%%BoundingBox: (atend)\nshowpage\n{first}\n"), one, a0),
+            (format!("{eps}%%BoundingBox: (atend)\n{end}"), paper, a0),
+            (format!("{eps}{end}%%BoundingBox: (atend)\n{first}\n"), paper, a0),
+            (format!("%!PS-Adobe-2.0\n{first}\n{end}"), one, a0),
+            (format!("save\n{first}\n{end}"), paper, a0),
+        ] {
+            assert_eq!(first_page(file.as_bytes(), true), epstopdf, "{file}");
+            assert_eq!(first_page(file.as_bytes(), false), xdvipdfmx, "{file}");
+        }
+        // Without a page there is no PDF.
+        for file in ["%%BoundingBox: 0 0 0 0", "%%BoundingBox: 9 9 1 1", "%%BoundingBox: 0 0 20000 20000"] {
+            assert_eq!(eps_page_size(format!("{eps}{file}\n{end}").as_bytes()), None, "{file}");
+        }
+    }
+    #[test]
+    fn what_a_printer_driver_puts_before_a_figure_is_left_out() {
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 90 50\n%%EndComments\n0 0 5 5 rectfill showpage\n".to_vec();
+        let dos = [&[0xc5, 0xd0, 0xd3, 0xc6, 30, 0, 0, 0, eps.len() as u8, 0, 0, 0][..], &[0; 18], &eps, b"picture"].concat();
+        for file in [eps.clone(), [b"\x04", &eps[..]].concat(), [b"\x1b%-12345X@PJL JOB\n@PJL ENTER LANGUAGE = POSTSCRIPT\n", &eps[..]].concat(), dos] {
+            assert_eq!(eps_page_size(&file), Some((90., 50.)));
+            let drawn = Interpreter::new().special("PSfile=\"f\" clip epstopdf", 0., 0., |_| Some(file.clone()));
+            assert!(drawn.unwrap().unwrap().contains("5.000000 5.000000 l"));
         }
     }
     #[test]
     fn epstopdf_draws_on_the_page_that_the_program_sets() {
         let draw = |setup: &str, args: &str| {
-            let eps = format!("%!PS-Adobe-3.0\n%%HiResBoundingBox: 50.4 40.4 409.6 301.6\n%%BoundingBox: 50 40 410 302\n{setup}\n85 65 20 50 rectfill showpage\n");
+            let eps = format!("%!PS-Adobe-3.0 EPSF-3.0\n%%HiResBoundingBox: 50.4 40.4 409.6 301.6\n%%BoundingBox: 50 40 410 302\n{setup}\n85 65 20 50 rectfill showpage\n");
             Interpreter::new()
                 .special(&format!("PSfile=\"g.eps\" {args}"), 10., 20., |_| Some(eps.clone().into_bytes()))
                 .unwrap()
@@ -3258,8 +3379,16 @@ mod tests {
         });
         assert!(drawn[0].contains("45.000000 45.000000 m"), "{}", drawn[0]);
         assert!(drawn[1].contains("95.000000 85.000000 m"), "{}", drawn[1]);
-        // xdvipdfmx crops to the box comment.
-        assert_eq!(draw("<< /PageSize [400 200] >> setpagedevice", "clip"), draw("", "clip"));
+        // The same with xdvipdfmx, whose special gives the size that TeX read.
+        let drawn = draw("%%EndComments\n<< /PageSize [400 200] >> setpagedevice", "llx=0 lly=0 urx=360 ury=262");
+        assert!(drawn.contains(&clipped(400., 200.)), "{drawn}");
+        assert!(drawn.contains("95.000000 85.000000 m"), "{drawn}");
+        // The rectangle 85 65 20 50 on the turned page, from Ghostscript's matrices.
+        for (orientation, page, corner) in [(1, (200., 400.), "145.000000 105.000000 m"), (2, (400., 200.), "325.000000 155.000000 m"), (3, (200., 400.), "75.000000 335.000000 m")] {
+            let drawn = draw(&format!("<< /PageSize [400 200] >> setpagedevice << /Orientation {orientation} >> setpagedevice"), "clip epstopdf");
+            assert!(drawn.contains(&clipped(page.0, page.1)), "{drawn}");
+            assert!(drawn.contains(corner), "{drawn}");
+        }
     }
     /// The drawing of a figure with a box of 100 by 100, and the warning.
     fn figure(program: &str) -> (String, Option<String>) {

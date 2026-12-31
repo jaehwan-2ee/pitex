@@ -473,6 +473,8 @@ impl Interpreter {
                     matrix: self.page.matrix,
                     clips: self.page.clips.clone(),
                     font: self.graphics.font.take(),
+                    page_size: self.graphics.page_size,
+                    orientation: self.graphics.orientation,
                     ..Graphics::default()
                 };
             }
