@@ -123,8 +123,9 @@ and immediately when it is rejected as stale.
     documents must not wait for the full pass.
   - `complete:true`: the pass finished and auxiliary files converged (or the
     rerun budget was used). A second one for the same `generation` can
-    follow: `mktexpk` makes a missing bitmap font beside the session, and
-    the finished pages are then written again with it.
+    follow: `mktexpk` makes a missing bitmap font and `repstopdf` converts
+    EPS figures beside the session, and the finished pages are then written
+    again with them.
   - `warnings`, when present, contains both PDF conversion diagnostics and
     in-process service limitations associated with this snapshot. A zero
     `errors` count alone does not prove that every requested output feature
@@ -153,7 +154,9 @@ and immediately when it is rejected as stale.
     releasing only stops receiving publications.
 - `{"event":"failed","generation":7,"code":"no_pages|crashed|stuck",
   "errors":1,"message":"...","log_tail":"..."}` — nothing publishable; keep
-  the last good preview and show the message.
+  the last good preview and show the message. `stuck`: TeX sent nothing for 20 seconds or
+  shipped no new page for 30 seconds; the time that the helper takes to convert
+  figures does not count.
 - `{"event":"draft","generation":7}` — `\\pdfdraftmode` disabled PDF output
   for this generation. Keep the displayed PDF, show the draft warning and
   disable SyncTeX. An `idle` event cannot bind the old PDF to draft sources;

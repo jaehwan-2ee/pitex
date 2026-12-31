@@ -1,6 +1,8 @@
-//! What TeX asks about a PDF figure: the number of its pages and their boxes. One
-//! figure command asks several times, and a document can include every page of a
-//! file, so the answers are kept as long as the file has the same size and time.
+// Original Pitex reader for the pages of PDF figures.
+// Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
+// What TeX asks about a PDF figure: the number of its pages and their boxes. One
+// figure command asks several times, and a document can include every page of a
+// file, so the answers are kept as long as the file has the same size and time.
 
 use crate::shared_pdfread::{pr_close, pr_open, pr_page, pr_page_count, pr_page_info};
 use std::sync::{Arc, Mutex};
