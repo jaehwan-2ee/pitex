@@ -1254,8 +1254,9 @@ fn parse_bib_with_macros(
         "December",
     ];
     let mut strings = BTreeMap::new();
-    for m in months {
-        strings.insert(m[..3].to_lowercase(), m.into());
+    for (index, m) in months.iter().enumerate() {
+        let value = if biber { (index + 1).to_string() } else { m.to_string() };
+        strings.insert(m[..3].to_lowercase(), value);
     }
     strings.extend(style_macros.clone());
     let mut parser = BibParser {
@@ -1762,6 +1763,14 @@ fn bibliography(
             // Biber takes an empty field, also one a map emptied, as absent,
             // and drops malformed date fields before crossref inheritance.
             entry.fields.retain(|_, value| !value.is_empty());
+            // It knows a month by its first three letters: Sept., July--August.
+            if let Some(month) = entry.fields.get_mut("month") {
+                let start = month.get(..3).unwrap_or("").to_lowercase();
+                let names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+                if let Some(index) = names.iter().position(|name| *name == start) {
+                    *month = (index + 1).to_string();
+                }
+            }
             drop_invalid_dates(entry);
         }
     }
@@ -3137,31 +3146,7 @@ fn biblatex_bbl(
                     s.push_str(&format!("\\true{{{target}}}\n"));
                 }
             } else {
-                let numeric_month = if target == "month" {
-                    [
-                        "January",
-                        "February",
-                        "March",
-                        "April",
-                        "May",
-                        "June",
-                        "July",
-                        "August",
-                        "September",
-                        "October",
-                        "November",
-                        "December",
-                    ]
-                    .iter()
-                    .position(|month| month.eq_ignore_ascii_case(value))
-                    .map(|index| (index + 1).to_string())
-                } else {
-                    None
-                };
-                s.push_str(&format!(
-                    "\\field{{{target}}}{{{}}}\n",
-                    numeric_month.as_deref().unwrap_or(value)
-                ));
+                s.push_str(&format!("\\field{{{target}}}{{{value}}}\n"));
             }
         }
         if !field(e, "keywords").is_empty() {
@@ -4695,6 +4680,28 @@ mod tests {
         assert!(searched_in_tex_tree("biblatex.sty"));
         assert!(!searched_in_tex_tree("main.aux"));
         assert!(!searched_in_tex_tree("chapter.tex"));
+    }
+
+    #[test]
+    fn biblatex_months_are_known_by_three_letters() {
+        for (month, expected) in [
+            ("jul", "7"), ("{jul}", "7"), ("{July--August}", "7"), ("{SEPT.}", "9"), ("{mayor}", "5"), ("{ Dec 3}", "12"),
+            ("{7}", "7"), ("{07}", "07"), ("{3 July}", "3 July"), ("{{July}}", "{July}"), ("{märz}", "märz"),
+            ("{ma}", "ma"), ("{Spring}", "Spring"), ("jul # \"/\" # aug", "7/8"), ("\"15~\" # jan", "15~1"),
+        ] {
+            let bib = format!("@article{{a, title={{A}}, month={month}, note={{July}}}}");
+            let bbl = biber_section("", "<bcf:citekey order=\"1\">a</bcf:citekey>", "", &bib).files["main.bbl"].clone();
+            assert!(bbl.contains(&format!("\\field{{month}}{{{expected}}}")), "{month}: {bbl}");
+            assert!(bbl.contains("\\field{note}{July}"), "{month}: {bbl}");
+            let bst = "ENTRY {month} {} {} FUNCTION {out} { month write$ newline$ } READ ITERATE {out}";
+            let bibtex = prepare_from_controls("main.tex", |path| match path {
+                "main.aux" => Some("\\citation{a}\\bibdata{refs}\\bibstyle{month}".into()),
+                "refs.bib" => Some("@article{a, month={jul}}".into()),
+                "month.bst" => Some(bst.into()),
+                _ => None,
+            });
+            assert_eq!(bibtex.files["main.bbl"], "jul\n");
+        }
     }
 
     #[test]
