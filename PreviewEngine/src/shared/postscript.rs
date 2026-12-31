@@ -388,6 +388,8 @@ struct Graphics {
     pattern: Option<Dict>,
     /// The page size that setpagedevice asked for.
     page_size: Option<(f64, f64)>,
+    /// nulldevice: nothing is drawn, whatever the clip is.
+    null: bool,
 }
 impl std::fmt::Debug for Graphics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -420,6 +422,7 @@ impl Default for Graphics {
             color_values: vec![0.],
             pattern: None,
             page_size: None,
+            null: false,
         }
     }
 }
@@ -1628,11 +1631,25 @@ impl Interpreter {
             .push(Segment::Curve([p.0, p.1, q.0, q.1, r.0, r.1]));
         self.graphics.point = Some(r);
     }
+    /// Is there no place to draw on? A clip path without an area lets nothing through.
+    fn hidden(&self) -> bool {
+        self.graphics.null
+            || self.graphics.clips.iter().any(|(path, _)| {
+                let b = operators::bounds(operators::points(path));
+                b[0] >= b[2] || b[1] >= b[3]
+            })
+    }
     fn paint(&mut self, op: &str) {
         if let Some(shape) = &mut self.glyph_path {
             if op != "S" {
                 shape.append(&mut self.graphics.path);
             }
+            self.graphics.path.clear();
+            self.graphics.point = None;
+            self.graphics.start = None;
+            return;
+        }
+        if self.hidden() {
             self.graphics.path.clear();
             self.graphics.point = None;
             self.graphics.start = None;
@@ -2739,6 +2756,9 @@ impl Interpreter {
                 } else {
                     self.paint(if op == "rectfill" { "f" } else { "S" })
                 }
+                if op == "rectclip" {
+                    return self.operator("newpath");
+                }
                 self.graphics.path = old;
                 self.graphics.point = point;
                 self.graphics.start = start;
@@ -3068,8 +3088,15 @@ impl Interpreter {
                     self.graphics.pattern = Some(pattern);
                 }
             }
-            "shfill" => self.shade()?,
-            _ if images::recognizes(op) => self.image_operator(op)?,
+            _ if op == "shfill" || images::recognizes(op) => {
+                // An image reads its data even where nothing of it shows.
+                let drawn = self.output.len();
+                let result = if op == "shfill" { self.shade() } else { self.image_operator(op) };
+                if self.hidden() {
+                    self.output.truncate(drawn);
+                }
+                result?
+            }
             _ => self.other_operator(op)?,
         }
         Ok(())
@@ -3330,6 +3357,24 @@ mod tests {
         assert_eq!(figure(&format!("{page} 50 50 9 9 rectfill nosuchoperator")), first);
         assert_eq!(figure(&format!("{{{page}}} stopped {{50 50 9 9 rectfill}} if")), first);
         assert_eq!(figure(&format!("/showpage {{}} def {page} 9 9 rectfill")).0.matches("Q\n").count(), 1);
+    }
+    #[test]
+    fn an_empty_clip_hides_what_is_drawn_until_it_is_gone() {
+        let mark = "0 0 9 9 rectfill";
+        let shown = figure(mark);
+        let image = "2 1 8 [2 0 0 1 0 0] currentfile /ASCIIHexDecode filter image\n4080>\n";
+        let shade = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 9 0] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >> shfill";
+        for clip in ["newpath clip", "newpath eoclip", "newpath 5 5 moveto clip", "[] rectclip", "5 5 0 20 rectclip", "newpath clip 0 0 50 50 rectclip", "nulldevice", "nulldevice initclip"] {
+            for drawing in ["0 0 30 30 rectfill", "0 0 moveto 9 9 lineto stroke", image, shade] {
+                assert_eq!(figure(&format!("gsave {clip} {drawing} grestore {mark}")), shown, "{clip} {drawing}");
+            }
+        }
+        assert_eq!(figure(&format!("newpath clip 0 0 30 30 rectfill initclip {mark}")), shown);
+        assert_eq!(figure(&format!("clipsave newpath clip 0 0 30 30 rectfill cliprestore {mark}")), shown);
+        assert_eq!(figure(&format!("save newpath clip 0 0 30 30 rectfill restore {mark}")), shown);
+        assert!(figure("5 5 moveto 0 0 9 9 rectclip currentpoint").1.unwrap().contains("nocurrentpoint"));
+        // Its outline is a point.
+        assert_eq!(figure(&format!("gsave newpath clip clippath pathbbox 3 -1 roll eq 3 1 roll eq and grestore {{{mark}}} if")), shown);
     }
     #[test]
     fn a_negative_line_width_counts_without_its_sign() {

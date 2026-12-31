@@ -43,7 +43,7 @@ const OPERATORS: &str = "currentscreen currentcolorscreen currenthalftone curren
     dictstack cleardictstack internaldict status flushfile eexec currenthsbcolor initgraphics \
     initmatrix gstate currentgstate setgstate clippath clipsave cliprestore reversepath uappend ufill ueofill ustroke \
     setcachedevice setcachedevice2 setcharwidth glyphshow xshow yshow xyshow kshow cshow rootfont \
-    identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
+    nulldevice identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
     OPERATORS
         .split_whitespace()
@@ -125,12 +125,12 @@ fn reversed(path: &[Segment]) -> Vec<Segment> {
     }
     out
 }
-fn bounds(points: impl Iterator<Item = (f64, f64)>) -> [f64; 4] {
+pub(super) fn bounds(points: impl Iterator<Item = (f64, f64)>) -> [f64; 4] {
     points.fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
         [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]
     })
 }
-fn points(path: &[Segment]) -> impl Iterator<Item = (f64, f64)> + '_ {
+pub(super) fn points(path: &[Segment]) -> impl Iterator<Item = (f64, f64)> + '_ {
     path.iter().flat_map(|s| match s {
         Segment::Move(x, y) | Segment::Line(x, y) => vec![(*x, *y)],
         Segment::Curve(a) => a.chunks(2).map(|p| (p[0], p[1])).collect(),
@@ -172,11 +172,12 @@ impl Interpreter {
                 common[i + 2] = common[i + 2].min(b[i + 2]);
             }
         }
-        if let Some(path) = inner {
+        if let Some(path) = inner.filter(|path| !path.is_empty()) {
             return path.clone();
         }
+        // Ghostscript has a point in a corner of the page for an empty clip.
         if common[0] > common[2] || common[1] > common[3] {
-            return vec![];
+            return vec![Segment::Move(page[3].0, page[3].1)];
         }
         let corners = if self.graphics.clips.is_empty() {
             page
@@ -462,6 +463,10 @@ impl Interpreter {
                 let array = self.array()?;
                 self.set_array_matrix(&array, [1., 0., 0., 1., 0., 0.])?;
                 self.stack.push(Value::Array(array));
+            }
+            "nulldevice" => {
+                self.graphics.null = true;
+                self.graphics.matrix = [1., 0., 0., 1., 0., 0.];
             }
             "initmatrix" => self.graphics.matrix = self.page.matrix,
             "initgraphics" => {
