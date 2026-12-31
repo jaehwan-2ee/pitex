@@ -3649,12 +3649,18 @@ impl RemoteSync {
         lock(&self.reported_conflicts).clone()
     }
 
+    /// `accept_reported_conflict` with what the last operation reported.
+    pub fn accept_local_conflict(&self, path: &str) -> Result<Vec<String>, SshError> {
+        let seen = self.reported_conflicts().remove(path);
+        self.accept_reported_conflict(path, seen)
+    }
+
     /// Keeps the local draft and accepts `seen`, the state of the device that
     /// the user decided on (from `reported_conflicts`), as the baseline for the
     /// next explicit Save: a device edit made since still conflicts instead of
     /// being replaced. The device is asked only when that state is not known.
     /// Conflict resolution in the editor must not upload source files by itself.
-    pub fn accept_local_conflict(&self, path: &str, seen: Option<RemoteFileState>) -> Result<Vec<String>, SshError> {
+    pub fn accept_reported_conflict(&self, path: &str, seen: Option<RemoteFileState>) -> Result<Vec<String>, SshError> {
         let unsupported = !RemoteSyncRules::is_safe_relative_path(path) || RemoteSyncRules::is_excluded_path(path);
         #[cfg(windows)]
         let unsupported = unsupported || !RemoteSyncRules::is_supported_local_path(path);

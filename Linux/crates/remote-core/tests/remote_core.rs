@@ -1831,7 +1831,7 @@ fn pull_keeps_a_local_file_it_cannot_hash() {
 /// "Keep mine" on the conflict as it was last reported.
 #[cfg(unix)]
 fn keep_mine(sync: &RemoteSync, path: &str) -> Vec<String> {
-    sync.accept_local_conflict(path, sync.reported_conflicts().get(path).cloned()).unwrap()
+    sync.accept_local_conflict(path).unwrap()
 }
 
 /// A mirror whose `main.tex` was changed here and on the device.
@@ -1935,13 +1935,13 @@ fn keep_mine_that_waited_for_a_pull_leaves_its_news_open() {
     let seen = sync.reported_conflicts().remove("main.tex");
     write(&theirs, "theirs, written later\n");
     sync.pull().unwrap();
-    assert_eq!(sync.accept_local_conflict("main.tex", seen.clone()).unwrap(), ["main.tex"]);
+    assert_eq!(sync.accept_reported_conflict("main.tex", seen.clone()).unwrap(), ["main.tex"]);
     assert_eq!(sync.push().unwrap().conflicts, ["main.tex"]);
     assert_eq!(read(&theirs).as_deref(), Some("theirs, written later\n"));
 
     assert!(sync.resolve("main.tex", false).unwrap().is_empty());
     write(&mine, "mine, on top of theirs\n");
-    assert!(sync.accept_local_conflict("main.tex", seen).unwrap().is_empty());
+    assert!(sync.accept_reported_conflict("main.tex", seen).unwrap().is_empty());
     assert_eq!(sync.push().unwrap().uploaded, ["main.tex"], "the settled baseline stands");
 }
 
@@ -2002,7 +2002,7 @@ fn keep_mine_reaches_the_device_only_for_an_unknown_state() {
     let away = directory.join("away");
     std::fs::rename(directory.join("remote"), &away).unwrap();
     for unknown in [None, Some(RemoteFileState::Unavailable)] {
-        assert!(sync.accept_local_conflict("main.tex", unknown).is_err());
+        assert!(sync.accept_reported_conflict("main.tex", unknown).is_err());
         assert_eq!(sync.reported_conflicts().len(), 1, "a failed answer keeps the conflict");
     }
     assert!(keep_mine(&sync, "main.tex").is_empty());
@@ -2012,7 +2012,7 @@ fn keep_mine_reaches_the_device_only_for_an_unknown_state() {
     assert_eq!(read(&theirs).as_deref(), Some("mine\n"));
 
     write(&theirs, "theirs again\n");
-    assert!(sync.accept_local_conflict("main.tex", None).unwrap().is_empty());
+    assert!(sync.accept_reported_conflict("main.tex", None).unwrap().is_empty());
     assert_eq!(sync.pull().unwrap().downloaded, Vec::<String>::new(), "the device's text is the baseline");
 }
 
@@ -2229,7 +2229,7 @@ fn live_conflict_acceptance_waits_for_explicit_save_and_verifies_remote_bytes() 
     assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some(draft));
     let expected = HashMap::from([("main.tex".to_string(), sha(draft))]);
     for path in ["../escape.tex", ".git/config", ".pitex-live/main.tex"] {
-        assert!(sync.accept_local_conflict(path, None).is_err(), "an excluded or escaping source must not be accepted");
+        assert!(sync.accept_local_conflict(path).is_err(), "an excluded or escaping source must not be accepted");
         assert!(sync.verify_uploaded(&HashMap::from([(path.to_string(), sha(draft))])).is_err(), "an excluded or escaping source must not be verified");
     }
     assert!(sync.verify_uploaded(&expected).is_err(), "an unpublished draft must fail verification");

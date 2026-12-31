@@ -5147,7 +5147,7 @@ impl WorkspaceModel {
                     root,
                     keep_local,
                     result: if keep_local {
-                        sync.accept_local_conflict(&path, seen)
+                        sync.accept_reported_conflict(&path, seen)
                     } else {
                         sync.resolve(&path, false)
                     }.map_err(|e| e.to_string()),

@@ -300,7 +300,7 @@ fn an_import_that_collides_on_the_device_reports_the_conflict() {
     );
     // Keep Mine settles it; the next upload of that file then replaces theirs.
     assert_eq!(
-        fx.sync().accept_local_conflict("chapter.tex", shown.get("chapter.tex").cloned()).unwrap(),
+        fx.sync().accept_local_conflict("chapter.tex").unwrap(),
         Vec::<String>::new()
     );
     assert_eq!(fx.device("chapter.tex"), "their chapter\n");
