@@ -199,7 +199,7 @@ impl Vm {
         }
         for token in body {
             self.steps += 1;
-            if self.steps > 5_000_000 {
+            if self.steps > 5_000_000 + 20_000 * self.rows.len() {
                 return Err("Bibliography style instruction limit exceeded".into());
             }
             match token {
@@ -1120,6 +1120,15 @@ mod tests {
         let style = format!("{head}FUNCTION {{f}} {{ cite$ \"a\" = {{ \"left\" }} {{ write$ \"|\" write$ }} if$ }} READ ITERATE {{f}}");
         assert_eq!(render(&style, &[entry("a"), entry("b")]).unwrap().0, "|");
         assert_eq!(format_name("Ann Abel", i64::MIN, "{ll}-").unwrap(), "-");
+    }
+
+    #[test]
+    fn a_long_list_may_take_longer_than_a_short_one() {
+        let program = "ENTRY {} {} {} INTEGERS {i} FUNCTION {f} { #3000 'i := { i #0 > } { i #1 - 'i := } while$ } READ ITERATE {f}";
+        let entry = Entry { kind: "book".into(), key: "k".into(), fields: BTreeMap::new() };
+        assert!(render(program, &vec![entry.clone(); 300]).is_ok());
+        let endless = program.replace("i #1 -", "i");
+        assert!(render(&endless, &[entry]).unwrap_err().contains("limit"));
     }
 
     #[test]
