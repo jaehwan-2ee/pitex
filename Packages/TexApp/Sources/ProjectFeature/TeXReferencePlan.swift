@@ -86,7 +86,7 @@ public struct TeXReferencePlan: Sendable {
             let places = stillNaming.map { place in
                 "\(place.file) (\(place.lines.count == 1 ? "line" : "lines") \(list(place.lines.map(String.init), limit: 5)))"
             }
-            notices.append("Check these places, which may still use the old name and were not changed: \(list(places, limit: 5)).")
+            notices.append("Check these places, which may still use the old name or path and were not changed: \(list(places, limit: 5)).")
         }
         if !unreadable.isEmpty {
             notices.append("Could not read non-UTF-8 files to update references: \(unreadable.joined(separator: ", ")).")

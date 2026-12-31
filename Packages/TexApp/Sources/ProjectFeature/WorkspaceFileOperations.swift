@@ -410,6 +410,9 @@ public enum TeXReferenceUpdater {
         "plotone", "plottwo", "plotfiddle", "epsfbox", "epsffile", "epsfig", "psfig", "pgfimage", "pgfdeclareimage",
     ]
 
+    /// Commands that print or log their argument, with every `\text…`: a file's name there is only a word.
+    private static let printingCommands: Set<String> = ["emph", "url", "nolinkurl", "path", "index", "ProvidesFile", "ProvidesExplFile"]
+
     private static let verbatimEnvironments: Set<String> = TeXSourceScan.verbatimEnvironments
 
     private static let graphicspathRegex = try? NSRegularExpression(
@@ -1138,8 +1141,19 @@ public enum TeXReferenceUpdater {
         }
         func isInMovedFolder(_ path: String) -> Bool { WorkspacePathRules.isPath(path, coveredBy: movedFolders, caseInsensitive: caseInsensitive) }
         func afterMoves(_ path: String) -> String { moves.reduce(path) { moved($0, by: $1, folding: caseInsensitive) ?? $0 } }
+        let readings = Array(ownerMap.values.joined()) + guessedMap.values.joined()
+        /// Whether a folder that names start from is another one after the moves: then a name
+        /// can lose a file that stays where it is, so every file of the project is looked for.
+        let basesMove = Set(readings.map(\.root)).contains { root in
+            let dirs = baseDirsThroughMoves(rootFile: root, rootDir: buildRootDirectory)
+            return dirs[0] != dirs[moves.count]
+        } || readings.contains { $0.imports.contains { importFolders($0)[moves.count] != $0.folder } }
+        var wantedNames = Set(movedFiles.keys).union(movedFolders.map { folded(WorkspacePathRules.lastPathComponent(of: $0)) })
+        if basesMove {
+            for path in figureStems.union(dirsByStep[0]) { wantedNames.insert(WorkspacePathRules.lastPathComponent(of: path)) }
+        }
         let wanted = TeXNameScan.Wanted(
-            names: Set(movedFiles.keys).union(movedFolders.map { folded(WorkspacePathRules.lastPathComponent(of: $0)) }),
+            names: wantedNames,
             folders: Set(movedFiles.values.joined().map { folded(WorkspacePathRules.lastPathComponent(of: WorkspacePathRules.parentDirectory(of: $0.old))) }),
             caseInsensitive: caseInsensitive
         )
@@ -1161,7 +1175,33 @@ public enum TeXReferenceUpdater {
         }
         addCallers(to: &fileCommands)
         addCallers(to: &completing)
-        typealias Base = (before: String, after: String)
+        /// The project's own macros that hand their parameters only to commands that `accepts` takes, or to such macros.
+        func macros(handingOnlyTo accepts: (String) -> Bool) -> Set<String> {
+            let handed = Dictionary(grouping: calls, by: \.macro)
+            var found: Set<String> = []
+            while case let more = handed.filter({ macro, calls in
+                !found.contains(macro) && calls.allSatisfy { accepts($0.command) || found.contains($0.command) }
+            }), !more.isEmpty {
+                found.formUnion(more.keys)
+            }
+            return found
+        }
+        /// Whether `command` takes a key, not a file: `\label{sec/intro}`.
+        func takesKey(_ command: String) -> Bool {
+            command != "href" && command.hasSuffix("ref") || command.contains("label") || command.contains("cite")
+        }
+        func prints(_ command: String) -> Bool { command.hasPrefix("text") || printingCommands.contains(command) }
+        /// The project's own macros that only print: `\newcommand{\code}[1]{\texttt{#1}}`.
+        let printing = macros { prints($0) || takesKey($0) }.subtracting(fileCommands)
+        /// Commands that look for their figure in no `\graphicspath` folder; `\epsfbox` does with the epsfig package,
+        /// and the project may define its own.
+        var unlisted: Set<String> = ["pgfimage", "pgfdeclareimage"]
+        if !stripped.values.contains(where: { $0.contains("epsfig") }) { unlisted.formUnion(["epsfbox", "epsffile"]) }
+        unlisted.subtract(calls.map(\.macro))
+        unlisted.formUnion(macros(handingOnlyTo: unlisted.contains))
+        let folderMacros = scans.values.reduce(into: Set<String>()) { $0.formUnion($1.folderMacros) }
+        /// `isListed` is a `\graphicspath` folder: only a figure is read from it.
+        typealias Base = (before: String, after: String, isListed: Bool)
         /// The file that `name` reads from the first of `folders` that has one, with the extensions TeX adds.
         func fileNamed(_ name: String, in folders: [String], before step: Int) -> String? {
             for folder in folders {
@@ -1178,8 +1218,7 @@ public enum TeXReferenceUpdater {
         func isLeftBehind(_ name: TeXNameScan.Name, readers: [[Base]], isEdited: Bool) -> Bool {
             let command = name.command ?? ""
             let isKnown = isEdited && commands[command] != nil
-            // A key, not a file: `\label{sec/intro}`.
-            guard command == "href" || !command.hasSuffix("ref"), !command.contains("label"), !command.contains("cite") else { return false }
+            guard !takesKey(command) else { return false }
             let isAbsolute = name.text.hasPrefix("/")
             guard name.followsMacro || !isAbsolute else { return false }
             let parts = folded(name.text).split(separator: "/").map(String.init).filter { $0 != "." && $0 != ".." }
@@ -1243,12 +1282,66 @@ public enum TeXReferenceUpdater {
                 return !(isInMovedFolder(folder) && endsWithName(file.new))
             }
         }
+        /// Whether the main document (or an import) left the file or folder that `name` read, which may have stayed, and
+        /// finds none now: each name starts from another folder. Only an argument counts, as any file of the project may
+        /// be named here.
+        /// shortcut: the TeX tree is not asked. A name that the project has a file for is listed even when TeX has its own
+        /// (`example-image`): the paper read the project's, and TeX may not have one. Ask kpsewhich if that is a nuisance.
+        func isCutOff(_ name: TeXNameScan.Name, readers: [[Base]], isEdited: Bool) -> Bool {
+            let command = name.precedingCommand ?? name.command ?? ""
+            guard !name.text.hasPrefix("/"), !takesKey(command), !prints(command), !printing.contains(command) else { return false }
+            if name.followsMacro {
+                // `\epsfbox img/a.png`; in `\figs a.png` the macro names a folder.
+                guard name.precedingCommand != nil, fileCommands.contains(command) else { return false }
+            } else {
+                guard name.isInGroup, name.isWhole || name.precedesMacro || command == "special" else { return false }
+            }
+            let readers = unlisted.contains(command) ? readers.map { $0.filter { !$0.isListed } } : readers
+            // A folder: `img/`, `img/#1`, or the whole text of a macro.
+            var folder: String?
+            if name.text.hasSuffix("/") || name.precedesMacro {
+                folder = name.text.lastIndex(of: "/").map { String(name.text[..<$0]) }
+            } else if TeXNameScan.definitions.contains(command),
+                      name.text.contains("/") || name.definedMacro.map(folderMacros.contains) != false {
+                // `\newcommand{\figs}{img}` is a folder once `\figs/a.png` uses it, `\appendixname{Appendix}` a word.
+                folder = name.text
+            }
+            if let folder {
+                for bases in readers {
+                    func isFolder(from side: KeyPath<Base, String>, before step: Int) -> Bool {
+                        bases.contains { resolve(folder, relativeTo: $0[keyPath: side]).map { !$0.isEmpty && dirsByStep[step].contains(folded($0)) } == true }
+                    }
+                    if isFolder(from: \.before, before: 0), !isFolder(from: \.after, before: moves.count) { return true }
+                }
+            }
+            // The plan decides about the commands it knows, and another place names the folder for `completing`.
+            guard !name.precedesMacro, !(isEdited && commands[command] != nil), !completing.contains(command) else { return false }
+            func isFigure(_ path: String) -> Bool { TeXLookupOrder.xeTeXGraphicExtensions.contains((path as NSString).pathExtension) }
+            var isFound = false
+            for (index, bases) in readers.enumerated() {
+                // As in `isLeftBehind`, the folders around the text count only for what no paper finds.
+                if !isEdited, isFound, index == readers.count - 1 { break }
+                func file(in side: KeyPath<Base, String>, before step: Int) -> String? {
+                    if let own = fileNamed(name.text, in: bases.filter { !$0.isListed }.map { $0[keyPath: side] }, before: step) { return own }
+                    return fileNamed(name.text, in: bases.filter(\.isListed).map { $0[keyPath: side] }, before: step).flatMap { isFigure($0) ? $0 : nil }
+                }
+                guard let read = file(in: \.before, before: 0) else { continue }
+                isFound = true
+                // `\mathbf{a}` is no `a.png`.
+                guard name.text.contains("/") || folded(WorkspacePathRules.lastPathComponent(of: read)) == folded(name.text)
+                    || fileCommands.contains(command) else { return false }
+                // `\plotone{model}` read `model.pdf`, not the `model.tex` of the new folder.
+                guard let now = file(in: \.after, before: moves.count), isFigure(now) == isFigure(read) else { return true }
+            }
+            return false
+        }
         func linesStillNaming(_ file: String, edits: [TeXReferenceEdit] = [], readers: [[Base]], isEdited: Bool) -> [Int] {
             guard let scan = scans[file] else { return [] }
             var lines: [Int] = []
+            let haveMoved = readers.contains { $0.contains { $0.before != $0.after } }
             let edited = Set(edits.lazy.flatMap { $0.utf16Location..<$0.utf16Location + max($0.utf16Length, 1) })
             for name in scan.names where lines.last != name.line && !edited.contains(name.utf16Offset)
-                && isLeftBehind(name, readers: readers, isEdited: isEdited) {
+                && (isLeftBehind(name, readers: readers, isEdited: isEdited) || haveMoved && isCutOff(name, readers: readers, isEdited: isEdited)) {
                 lines.append(name.line)
             }
             return lines
@@ -1259,7 +1352,7 @@ public enum TeXReferenceUpdater {
             (lists[root] ?? []).joined().compactMap { entry in
                 guard let before = resolve(entry, relativeTo: mainDirs[0]),
                       let after = resolve(rewriteDirectory(entry, baseDirs: mainDirs) ?? entry, relativeTo: mainDirs[moves.count]) else { return nil }
-                return (before, after)
+                return (before, after, true)
             }
         }
 
@@ -1449,7 +1542,7 @@ public enum TeXReferenceUpdater {
             var searched: [[Base]] = []
             if scans[filePath]?.names.isEmpty == false {
                 for reader in readers {
-                    let bases: [Base] = (reader.importFolders + [reader.mainDirs]).map { (before: $0[0], after: $0[moves.count]) }
+                    let bases: [Base] = (reader.importFolders + [reader.mainDirs]).map { ($0[0], $0[moves.count], false) }
                     searched.append(bases + listedFolders(reader.root, mainDirs: reader.mainDirs))
                 }
             }
@@ -1478,15 +1571,15 @@ public enum TeXReferenceUpdater {
         // Any paper may read these: each looks in its own folder and its `\graphicspath`.
         let papers = Set(lists.keys).union([buildSourcePath]).map { root -> [Base] in
             let mainDirs = baseDirsThroughMoves(rootFile: root, rootDir: buildRootDirectory)
-            return [(mainDirs[0], mainDirs[moves.count])] + listedFolders(root, mainDirs: mainDirs)
+            return [(mainDirs[0], mainDirs[moves.count], false)] + listedFolders(root, mainDirs: mainDirs)
         }
         for filePath in otherTexts.keys.sorted() where files[filePath] == nil && !isDisplaced(filePath, by: moves, caseInsensitive: caseInsensitive) {
             // What no paper finds there may come from `\import`: the file's own folder and those above it.
             let now = moves.reduce(filePath) { moved($0, by: $1, folding: false) ?? $0 }
-            var bases: [Base] = [(WorkspacePathRules.parentDirectory(of: filePath), WorkspacePathRules.parentDirectory(of: now))]
+            var bases: [Base] = [(WorkspacePathRules.parentDirectory(of: filePath), WorkspacePathRules.parentDirectory(of: now), false)]
             while let folder = bases.last?.before, !folder.isEmpty {
                 let above = WorkspacePathRules.parentDirectory(of: folder)
-                bases.append((above, afterMoves(above)))
+                bases.append((above, afterMoves(above), false))
             }
             let named = linesStillNaming(filePath, readers: papers + [bases], isEdited: false)
             if !named.isEmpty { stillNaming.append((now, named)) }
