@@ -2758,9 +2758,9 @@ fn takes_a_word(command: &str) -> bool {
 /// Scans `.tex` files for references to any moved/renamed file or directory and
 /// produces updated file texts without touching comments or verbatim blocks.
 /// A file's names are read from the folder of each main document (one that
-/// has or reads a `\documentclass`, and that no other reads) that reads it, and changed only
-/// where every such main reads the moved file through them and gets the
-/// same new text. A file no main reads is read from `build_root_dir`.
+/// has or reads a `\documentclass` or `\documentstyle`, and that no other
+/// reads) that reads it, and changed only where every such main reads the
+/// moved file through them and gets the same new text. A file no main reads is read from `build_root_dir`.
 /// Either way the file's own folder comes last.
 /// `tex_files` hold the paths after the move. Names are looked up as they were
 /// before it, and rewritten where they would read another file after it.
@@ -3027,14 +3027,19 @@ pub fn plan_reference_updates(
             .collect()
     };
 
-    // The mains (files with `\documentclass`, in a preamble file they read or
-    // their own) that read each file, itself included. A main another main
-    // reads is one of its chapters (subfiles, standalone) or that preamble: a
-    // file's names are read from the folders of the other mains that read it.
+    // The mains (files with `\documentclass`, or the `\documentstyle` of old
+    // papers, in a preamble file they read or their own) that read each file,
+    // itself included. A main another main reads is one of its chapters
+    // (subfiles, standalone) or that preamble: a file's names are read from the
+    // folders of the other mains that read it.
     let has_class: Vec<bool> = tex_files
         .iter()
         .zip(&excluded_per_file)
-        .map(|((_, text), excluded)| text.match_indices("\\documentclass").any(|(at, _)| !is_excluded(at, excluded)))
+        .map(|((_, text), excluded)| {
+            ["\\documentclass", "\\documentstyle"]
+                .iter()
+                .any(|command| text.match_indices(command).any(|(at, _)| !is_excluded(at, excluded)))
+        })
         .collect();
     // Whether subfiles changes a paper's `\graphicspath`, which it does only
     // when graphicx is already loaded.
@@ -4873,6 +4878,53 @@ mod tests {
             updates[0].updated_text,
             "\\documentclass{article}\n\\input{setup/commands}\n\\includegraphics{figures/brand}\n"
         );
+    }
+
+    /// Old papers start with `\documentstyle`: a move plans the same updates
+    /// as with `\documentclass`.
+    #[test]
+    fn a_documentstyle_marks_a_main_file_as_a_documentclass_does() {
+        let dir = TempDir::new("ref-documentstyle");
+        let root = dir.0.canonicalize().unwrap();
+        let body = "\\begin{document}\\include{one}\\input{parts/two}\\end{document}\n";
+        write(&root.join("src/main.tex"), "main");
+        write(&root.join("one.tex"), "one");
+        write(&root.join("parts/two.tex"), "two");
+        let moves = [(root.join("main.tex"), root.join("src/main.tex"))];
+        // The build folder is asked for after the move: it is the new one.
+        let plan = |main: String, setup: String| {
+            let files = [
+                (root.join("src/main.tex"), main),
+                (root.join("setup.tex"), setup),
+                (root.join("one.tex"), "Words.\n".to_string()),
+                (root.join("parts/two.tex"), "\\input{one}\n".to_string()),
+            ];
+            plan_reference_updates(&moves, &root.join("src"), &files)
+        };
+        for class in ["\\documentclass{article}\n", "\\documentclass[12pt]{article}\n"] {
+            let style = class.replace("documentclass", "documentstyle");
+            let expected = plan(format!("{class}{body}"), String::new());
+            assert_eq!(expected.updates.len(), 2, "{expected:?}");
+            let got = plan(format!("{style}{body}"), String::new());
+            assert!(got.updates[0].updated_text.contains("\\include{../one}\\input{../parts/two}"), "{got:?}");
+            let text = |plan: &ReferenceUpdatePlan| format!("{plan:?}").replace("documentstyle", "documentclass");
+            assert_eq!(text(&got), text(&expected));
+            // In a preamble file the main reads.
+            let expected = plan(format!("\\input{{setup}}\n{body}"), class.to_string());
+            assert_eq!(expected.updates.len(), 2, "{expected:?}");
+            assert_eq!(text(&plan(format!("\\input{{setup}}\n{body}"), style)), text(&expected));
+        }
+        // Printed or commented out, the word marks nothing.
+        let unmarked = plan(body.to_string(), String::new());
+        for text in [
+            "% \\documentstyle{article}\n",
+            "\\begin{verbatim}\n\\documentstyle{article}\n\\end{verbatim}\n",
+            "\\verb|\\documentstyle{article}|\n",
+        ] {
+            let got = plan(format!("{text}{body}"), String::new());
+            assert_eq!(got.updates.len(), unmarked.updates.len(), "{text}: {got:?}");
+            assert!(got.updates.iter().all(|update| update.file != root.join("src/main.tex")), "{text}: {got:?}");
+        }
     }
 
     /// LX-15: each figure reads the `\graphicspath` in force before it, so a
