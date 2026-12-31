@@ -8,11 +8,11 @@ use super::*;
 pub(super) const RESOURCES: &str = ".resources";
 pub(super) const INTERNAL: &str = ".internaldict";
 
-/// Operators that set something a preview does not have (halftones, transfer
-/// functions, caches, job parameters) or write to the terminal, and how many operands they take.
+/// Operators that set something a preview does not have (halftones, caches, job
+/// parameters) or write to the terminal, and how many operands they take.
 const IGNORED: &[(&str, usize)] = &[
-    ("setscreen", 3), ("setcolorscreen", 12), ("sethalftone", 1), ("settransfer", 1),
-    ("setcolortransfer", 4), ("setblackgeneration", 1), ("setundercolorremoval", 1),
+    ("setscreen", 3), ("setcolorscreen", 12), ("sethalftone", 1),
+    ("setblackgeneration", 1), ("setundercolorremoval", 1),
     ("setcolorrendering", 1), ("setoverprint", 1), ("setstrokeadjust", 1), ("setsmoothness", 1),
     ("setsystemparams", 1), ("setuserparams", 1), ("setcachelimit", 1), ("vmreclaim", 1),
     ("setvmthreshold", 1), ("setbbox", 4), ("setobjectformat", 1), ("ucache", 0), ("=", 1),
@@ -43,7 +43,7 @@ const OPERATORS: &str = "currentscreen currentcolorscreen currenthalftone curren
     dictstack cleardictstack internaldict status flushfile eexec currenthsbcolor initgraphics \
     initmatrix gstate currentgstate setgstate clippath clipsave cliprestore reversepath uappend ufill ueofill ustroke \
     setcachedevice setcachedevice2 setcharwidth glyphshow xshow yshow xyshow kshow cshow rootfont \
-    nulldevice identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
+    settransfer setcolortransfer .setblendmode nulldevice identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
     OPERATORS
         .split_whitespace()
@@ -264,11 +264,35 @@ impl Interpreter {
                     ("SpotFunction".into(), spot),
                 ])))));
             }
-            "currenttransfer" | "currentblackgeneration" | "currentundercolorremoval" => self.stack.push(procedure(b"")?),
-            "currentcolortransfer" => {
-                for _ in 0..4 {
-                    self.stack.push(procedure(b"")?);
+            "currentblackgeneration" | "currentundercolorremoval" => self.stack.push(procedure(b"")?),
+            "settransfer" => {
+                let procedure = self.pop()?;
+                self.set_transfer(vec![procedure])?;
+            }
+            "setcolortransfer" => {
+                let at = self.stack.len().checked_sub(4).ok_or("stackunderflow")?;
+                let procedures = self.stack.split_off(at);
+                self.set_transfer(procedures)?;
+            }
+            "currenttransfer" | "currentcolortransfer" => {
+                let count = if op == "currenttransfer" { 1 } else { 4 };
+                let none = procedure(b"")?;
+                let known = self.graphics.transfer.iter().cycle().take(4).skip(4 - count);
+                self.stack.extend(known.cloned());
+                if self.graphics.transfer.is_empty() {
+                    self.stack.extend(vec![none; count]);
                 }
+            }
+            ".setblendmode" => {
+                let mode = self.pop()?.name()?;
+                self.graphics.states[1] = match mode.as_str() {
+                    "Normal" | "Compatible" => String::new(),
+                    "Multiply" | "Screen" | "Overlay" | "Darken" | "Lighten" | "ColorDodge" | "ColorBurn" | "HardLight"
+                    | "SoftLight" | "Difference" | "Exclusion" | "Hue" | "Saturation" | "Color" | "Luminosity" => {
+                        self.state(&format!("/BM /{mode}"), vec![])
+                    }
+                    _ => return Err("rangecheck: blend mode".into()),
+                };
             }
             "currentcolorrendering" => self.stack.push(Value::Dict(Rc::new(RefCell::new(BTreeMap::from([(
                 "ColorRenderingType".into(),
@@ -474,6 +498,8 @@ impl Interpreter {
                     matrix: self.page.matrix,
                     clips: self.page.clips.clone(),
                     font: self.graphics.font.take(),
+                    transfer: std::mem::take(&mut self.graphics.transfer),
+                    states: [std::mem::take(&mut self.graphics.states[0]), String::new()],
                     ..Graphics::default()
                 };
             }
@@ -847,6 +873,8 @@ mod tests {
             "currentcolorscreen setcolorscreen",
             "currenthalftone sethalftone",
             "currenttransfer settransfer",
+            "{1 exch sub} settransfer currenttransfer length 3 eq not {stop} if",
+            "{1} {2} {3} {4} setcolortransfer currenttransfer 0 get 4 eq not {stop} if currentcolortransfer 4 {pop} repeat",
             "currentcolortransfer setcolortransfer",
             "currentblackgeneration setblackgeneration",
             "currentundercolorremoval setundercolorremoval",

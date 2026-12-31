@@ -1,7 +1,7 @@
 // Original Pitex PostScript/PDF shading bridge, from the Adobe PLRM and ISO 32000.
 // Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Object {
     pub dictionary: String,
     pub data: Option<Vec<u8>>,
@@ -261,25 +261,7 @@ impl Interpreter {
             root,
         });
         self.output += "q\n";
-        if self.graphics.fill_alpha != 1. || self.graphics.stroke_alpha != 1. {
-            let key = self
-                .alphas
-                .iter()
-                .find(|(_, f, s)| {
-                    *f == self.graphics.fill_alpha && *s == self.graphics.stroke_alpha
-                })
-                .map(|(n, _, _)| n.clone())
-                .unwrap_or_else(|| {
-                    let key = format!("PSTalpha{}", self.alphas.len());
-                    self.alphas.push((
-                        key.clone(),
-                        self.graphics.fill_alpha,
-                        self.graphics.stroke_alpha,
-                    ));
-                    key
-                });
-            self.output += &format!("/{key} gs\n");
-        }
+        self.write_states();
         for (path, even) in &self.graphics.clips {
             self.output += &format_path(path, self.page.unit);
             self.output += if *even { "W* n\n" } else { "W n\n" };

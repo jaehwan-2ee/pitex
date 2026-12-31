@@ -43,7 +43,7 @@ pub unsafe fn resources(c: *mut conv_ctx) {
                 .insert(shading.name.clone(), object);
             object
         };
-        let category=if shading.name.starts_with("PSTimage"){CAT_XOBJECT}else if shading.name.starts_with("PSTcolor"){CAT_COLORSPACE}else{CAT_SHADING};
+        let category=if shading.name.starts_with("PSTimage"){CAT_XOBJECT}else if shading.name.starts_with("PSTcolor"){CAT_COLORSPACE}else if shading.name.starts_with("PSTstate"){CAT_EXTGSTATE}else{CAT_SHADING};
         let key = std::ffi::CString::new(shading.name).unwrap();
         let reference = format!("{object} 0 R");
         kv_set(

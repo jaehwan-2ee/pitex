@@ -586,25 +586,7 @@ impl Interpreter {
             self.output += &format_path(path, self.page.unit);
             self.output += if *even { "W* n\n" } else { "W n\n" };
         }
-        if self.graphics.fill_alpha != 1. || self.graphics.stroke_alpha != 1. {
-            let key = self
-                .alphas
-                .iter()
-                .find(|(_, a, b)| {
-                    *a == self.graphics.fill_alpha && *b == self.graphics.stroke_alpha
-                })
-                .map(|(key, _, _)| key.clone())
-                .unwrap_or_else(|| {
-                    let key = format!("PSTalpha{}", self.alphas.len());
-                    self.alphas.push((
-                        key.clone(),
-                        self.graphics.fill_alpha,
-                        self.graphics.stroke_alpha,
-                    ));
-                    key
-                });
-            self.output += &format!("/{key} gs\n");
-        }
+        self.write_states();
         let unit = self.page.unit;
         self.output += &format!(
             "{}\n{} cm\n",

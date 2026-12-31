@@ -213,6 +213,49 @@ impl Interpreter {
         self.stack = previous;
         result
     }
+    /// The operator that selects an entry of the graphics state; equal ones share a resource.
+    pub(super) fn state(&mut self, entry: &str, mut objects: Vec<shading::Object>) -> String {
+        objects.push(shading::Object { dictionary: format!("/Type /ExtGState {entry}"), data: None });
+        let known = self.shadings.iter().find(|s| s.name.starts_with("PSTstate") && s.objects == objects);
+        let name = known.map(|s| s.name.clone()).unwrap_or_else(|| {
+            let (name, root) = (format!("PSTstate{}", self.shadings.len()), objects.len() - 1);
+            self.add_shading(shading::Shading { name: name.clone(), objects, root });
+            name
+        });
+        format!("/{name} gs\n")
+    }
+    /// settransfer (one procedure) and setcolortransfer (red, green, blue, gray). As in
+    /// Ghostscript's PDF files, whoever paints the page applies the functions to its colours.
+    pub(super) fn set_transfer(&mut self, procedures: Vec<Value>) -> Result<(), String> {
+        let (mut entries, mut objects) = (Vec::new(), Vec::new());
+        for procedure in &procedures {
+            let mut data: Vec<u8> = (0..=255).collect();
+            if !matches!(procedure, Value::Proc(p) if p.borrow().is_empty()) {
+                for sample in &mut data {
+                    let value = self.color_call(procedure, &[*sample as f64 / 255.], 1)?[0];
+                    *sample = (value.clamp(0., 1.) * 255.).round() as u8;
+                }
+            }
+            if data.iter().enumerate().all(|(i, sample)| i == *sample as usize) {
+                entries.push("/Identity".into());
+                continue;
+            }
+            entries.push(format!("@@{}@@", objects.len()));
+            objects.push(shading::Object {
+                dictionary: "/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [256] /BitsPerSample 8".into(),
+                data: Some(data),
+            });
+        }
+        if objects.is_empty() {
+            self.graphics.transfer.clear();
+            self.graphics.states[0].clear();
+            return Ok(());
+        }
+        let entry = if entries.len() == 1 { entries.remove(0) } else { format!("[{}]", entries.join(" ")) };
+        self.graphics.states[0] = self.state(&format!("/TR {entry}"), objects);
+        self.graphics.transfer = procedures;
+        Ok(())
+    }
     pub(super) fn color_space(&mut self, value: &Value) -> Result<Space, String> {
         self.color_space_depth(value, 0)
     }

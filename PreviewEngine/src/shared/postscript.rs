@@ -390,6 +390,10 @@ struct Graphics {
     page_size: Option<(f64, f64)>,
     /// nulldevice: nothing is drawn, whatever the clip is.
     null: bool,
+    /// The procedures of settransfer or setcolortransfer unless they change nothing.
+    transfer: Vec<Value>,
+    /// The operators that select the transfer functions and the blend mode.
+    states: [String; 2],
 }
 impl std::fmt::Debug for Graphics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -423,6 +427,8 @@ impl Default for Graphics {
             pattern: None,
             page_size: None,
             null: false,
+            transfer: vec![],
+            states: Default::default(),
         }
     }
 }
@@ -1690,6 +1696,17 @@ impl Interpreter {
                 .join(" "),
             self.graphics.phase * scale
         );
+        self.write_states();
+        self.output += &format_path(&self.graphics.path, self.page.unit);
+        self.output += op;
+        self.output += "\nQ\n";
+        self.graphics.path.clear();
+        self.graphics.point = None;
+        self.graphics.start = None;
+    }
+    /// What the graphics state has beside the operators of `paint`: opacity,
+    /// blend mode and transfer functions.
+    fn write_states(&mut self) {
         if self.graphics.fill_alpha != 1. || self.graphics.stroke_alpha != 1. {
             let key = self
                 .alphas
@@ -1709,12 +1726,8 @@ impl Interpreter {
                 });
             self.output += &format!("/{key} gs\n");
         }
-        self.output += &format_path(&self.graphics.path, self.page.unit);
-        self.output += op;
-        self.output += "\nQ\n";
-        self.graphics.path.clear();
-        self.graphics.point = None;
-        self.graphics.start = None;
+        self.output += &self.graphics.states[0];
+        self.output += &self.graphics.states[1];
     }
     /// Fill the current path with a shading pattern.
     fn pattern_fill(&mut self, even: bool) -> Result<(), String> {
@@ -3375,6 +3388,35 @@ mod tests {
         assert!(figure("5 5 moveto 0 0 9 9 rectclip currentpoint").1.unwrap().contains("nocurrentpoint"));
         // Its outline is a point.
         assert_eq!(figure(&format!("gsave newpath clip clippath pathbbox 3 -1 roll eq 3 1 roll eq and grestore {{{mark}}} if")), shown);
+    }
+    #[test]
+    fn transfer_functions_and_blend_modes_reach_the_pdf() {
+        let run = |program: &str| {
+            let mut i = Interpreter::new();
+            let out = i.special("PSfile=\"f\"", 0., 0., |_| Some(program.as_bytes().to_vec())).unwrap().unwrap();
+            (out, i.shading_resources())
+        };
+        let draw = "0 0 9 9 rectfill";
+        let image = "2 1 8 [2 0 0 1 0 0] <4080> image";
+        let shade = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 9 0] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >> shfill";
+        for drawing in [draw, "0 0 moveto 9 9 lineto stroke", image, shade] {
+            let (out, resources) = run(&format!("{{1 exch sub}} settransfer {drawing}"));
+            assert_eq!(out.matches("/PSTstate0 gs").count(), 1, "{out}");
+            assert_eq!(resources[0].objects[1].dictionary, "/Type /ExtGState /TR @@0@@");
+            let samples = resources[0].objects[0].data.as_ref().unwrap();
+            assert!(samples.len() == 256 && (0..256).all(|i| samples[i] as usize == 255 - i));
+        }
+        let (_, resources) = run(&format!("{{}} {{pop 1}} {{1 mul}} {{pop 0}} setcolortransfer {draw}"));
+        assert_eq!(resources[0].objects[2].dictionary, "/Type /ExtGState /TR [/Identity @@0@@ /Identity @@1@@]");
+        assert!(run(&format!("{{1 exch sub}} settransfer initgraphics {draw}")).0.contains("/PSTstate0 gs"));
+        // What changes nothing leaves nothing behind.
+        for program in ["{} settransfer", "{1 mul} settransfer", "{} {} {} {} setcolortransfer", "{1 exch sub} settransfer {} settransfer",
+            "gsave {1 exch sub} settransfer grestore", "/Multiply .setblendmode /Normal .setblendmode"] {
+            assert_eq!(run(&format!("{program} {draw}")).0, run(draw).0, "{program}");
+        }
+        let (out, resources) = run(&format!("/Multiply .setblendmode {draw} initgraphics {draw} /Multiply .setblendmode {draw}"));
+        assert!(out.matches("/PSTstate0 gs").count() == 2 && resources.len() == 1, "{out}");
+        assert_eq!(resources[0].objects[0].dictionary, "/Type /ExtGState /BM /Multiply");
     }
     #[test]
     fn a_negative_line_width_counts_without_its_sign() {
