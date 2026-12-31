@@ -1933,7 +1933,9 @@ unsafe extern "C" fn vlist_out() {
                                 + (*mem.offset((p + 3 as int32_t) as isize)).b32.s1
                                     as scaled_t;
                             pic_out(p);
-                            if !crate::xetex_main_main::byte_characters {
+                            if crate::xetex_main_main::byte_characters {
+                                save_v = cur_v;
+                            } else {
                                 dvi_h = save_h;
                                 dvi_v = save_v;
                             }
@@ -3539,6 +3541,32 @@ mod form_tests {
             assert_eq!(reach(10..11), reach(11..1010));
             FORMS.clear();
             tex::PITEX_PDF_FORMS.clear();
+        }
+    }
+
+    #[test]
+    fn what_is_under_an_image_begins_below_it() {
+        let _memory = crate::engine_fonts::engine_memory::lock();
+        unsafe {
+            let image = tex::get_node(PIC_NODE_SIZE);
+            for word in 1..PIC_NODE_SIZE { (*mem.offset((image + word) as isize)).b32 = b32x2_le_t { s0: 0, s1: 0 }; }
+            (*mem.offset(image as isize)).b16.s1 = WHATSIT_NODE as uint16_t;
+            (*mem.offset(image as isize)).b16.s0 = PIC_NODE as uint16_t;
+            (*mem.offset((image + 2) as isize)).b32.s1 = 5;
+            (*mem.offset((image + 3) as isize)).b32.s1 = 70;
+            let rule = tex::new_rule();
+            for (part, value) in (1..).zip([9, 0, 9]) { (*mem.offset((rule + part) as isize)).b32.s1 = value; }
+            (*mem.offset(image as isize)).b32.s1 = rule;
+            let page = tex::new_null_box();
+            (*mem.offset(page as isize)).b16.s1 = VLIST_NODE as uint16_t;
+            (*mem.offset((page + 5) as isize)).b32.s1 = image;
+            begin_part();
+            crate::xetex_main_main::byte_characters = true;
+            page_out(page);
+            crate::xetex_main_main::byte_characters = false;
+            assert_eq!(dvi_v, 70 + 5 + 9);
+            end_part();
+            flush_node_list(page);
         }
     }
 }
