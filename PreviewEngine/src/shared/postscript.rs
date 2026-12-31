@@ -583,7 +583,10 @@ fn page_size(program: &[u8], first: [f64; 4], epstopdf: bool) -> (f64, f64) {
     // Without showpage the page ends after epstopdf's own grestore, which brings
     // the first page size back.
     let has = |word: &[u8]| program.windows(word.len()).any(|w| w == word);
-    let sets_page = has(b"setpage") || operators::PAPERS.iter().any(|(name, _)| has(name.as_bytes()));
+    // Image data in hexadecimal is full of a4, which is no word there.
+    let sets_page = has(b"setpage") || program
+        .split(|b| !b.is_ascii_alphanumeric())
+        .any(|word| operators::PAPERS.iter().any(|(name, _)| name.as_bytes() == word));
     if !sets_page || epstopdf && !has(b"showpage") {
         return start;
     }
@@ -606,6 +609,24 @@ pub fn eps_page_size(bytes: &[u8]) -> Option<(f64, f64)> {
     let program = without_job_commands(postscript_part(bytes));
     let (width, height) = page_size(program, first_page(program, true), true);
     [width, height].iter().all(|side| PAGE_SIDES.contains(side)).then_some((width, height))
+}
+/// Whether xdvipdfmx shows a file as repstopdf converts it, and if so, whether that
+/// must take the %%HiResBoundingBox.
+pub fn cropped_as_repstopdf(bytes: &[u8]) -> Option<bool> {
+    let bytes = postscript_part(bytes);
+    let program = without_job_commands(bytes);
+    let first = first_page(bytes, false);
+    if page_size(program, first, false) != (first[2] - first[0], first[3] - first[1]) {
+        return None;
+    }
+    if first == first_page(program, true) {
+        return Some(false);
+    }
+    let mut header = program
+        .split(|b| matches!(b, b'\n' | b'\r'))
+        .take_while(|line| line.first() == Some(&b'%') && !line.starts_with(b"%%EndComments"));
+    let exact = header.find_map(|line| std::str::from_utf8(line.strip_prefix(b"%%HiResBoundingBox:")?).ok());
+    (exact.and_then(box_numbers) == Some(first)).then_some(true)
 }
 fn transform(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
@@ -860,6 +881,10 @@ pub struct Interpreter {
     new_page: Option<(Graphics, (f64, f64))>,
     /// Stop at the first mark: only the page size is wanted.
     probing: bool,
+    /// The PDF form that takes the place of the next figure, and its size.
+    pub form: Option<(String, f64, f64)>,
+    /// Whether such a form has come up for the figure in work, which then stops.
+    pub form_ready: Option<Box<dyn Fn() -> bool>>,
     current_file: Option<File>,
     shadings: Vec<shading::Shading>,
     /// The CIE-based colour spaces this special has selected, which take long to
@@ -916,6 +941,8 @@ impl Interpreter {
             only_figures: true,
             new_page: None,
             probing: false,
+            form: None,
+            form_ready: None,
             current_file: None,
             shadings: Vec::new(),
             spaces: Vec::new(),
@@ -1161,6 +1188,10 @@ impl Interpreter {
         }
         self.new_page = None;
         if let Err(e) = result {
+            if self.stopped_for_form() {
+                self.output.clear();
+                self.shadings.truncate(self.prior_shadings);
+            }
             // What was drawn so far stays in `output`; see `take_partial`.
             return Err(format!("embedded PostScript: {e}"));
         }
@@ -1171,6 +1202,21 @@ impl Interpreter {
     pub fn take_partial(&mut self) -> String {
         std::mem::take(&mut self.output)
     }
+    /// Whether an error may come from giving way to the form of the figure.
+    pub fn stopped_for_form(&self) -> bool {
+        self.form_ready.as_ref().is_some_and(|ready| ready())
+    }
+    /// The file of a PSfile special and the options behind it.
+    pub fn figure_file(s: &str) -> Result<(&str, &str), String> {
+        let rest = s.split_once('=').unwrap().1;
+        Ok(if let Some(rest) = rest.strip_prefix('"') {
+            let i = rest.find('"').ok_or("syntaxerror: EPS filename")?;
+            (&rest[..i], &rest[i + 1..])
+        } else {
+            let i = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (&rest[..i], &rest[i..])
+        })
+    }
     fn eps(
         &mut self,
         s: &str,
@@ -1178,14 +1224,10 @@ impl Interpreter {
         y: f64,
         load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
     ) -> Result<(), String> {
-        let rest = s.split_once('=').unwrap().1;
-        let (file, args) = if let Some(rest) = rest.strip_prefix('"') {
-            let i = rest.find('"').ok_or("syntaxerror: EPS filename")?;
-            (&rest[..i], &rest[i + 1..])
-        } else {
-            let i = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            (&rest[..i], &rest[i..])
-        };
+        let (file, args) = Self::figure_file(s)?;
+        if self.form.is_some() {
+            return self.draw_eps(&[], args, x, y, load);
+        }
         let bytes = load(file).ok_or_else(|| format!("EPS file not found: {file}"))?;
         if !self.only_figures {
             return self.draw_eps(&bytes, args, x, y, load);
@@ -1209,7 +1251,7 @@ impl Interpreter {
         }
         let start = std::time::Instant::now();
         let result = self.draw_eps(&bytes, args, x, y, load);
-        if start.elapsed() > SLOW {
+        if start.elapsed() > SLOW && !self.stopped_for_form() {
             let mut drawn = drawn();
             // The memory of one special is enough for all that are kept.
             while drawn.iter().map(|known| known.output.len()).sum::<usize>() + self.output.len() > MAX_MEMORY && !drawn.is_empty() {
@@ -1246,8 +1288,13 @@ impl Interpreter {
         let epstopdf = args.split_whitespace().any(|w| w == "epstopdf");
         let bytes = postscript_part(bytes);
         let program = without_job_commands(bytes);
-        let first = first_page(if epstopdf { program } else { bytes }, epstopdf);
-        let (width, height) = page_size(program, first, epstopdf);
+        let (first, (width, height)) = match &self.form {
+            Some((_, width, height)) => ([0., 0., *width, *height], (*width, *height)),
+            None => {
+                let first = first_page(if epstopdf { program } else { bytes }, epstopdf);
+                (first, page_size(program, first, epstopdf))
+            }
+        };
         // The box that the special gives is relative to the lower left of the page.
         let l = opts.get("llx").copied().unwrap_or(0.);
         let b = opts.get("lly").copied().unwrap_or(0.);
@@ -1302,6 +1349,11 @@ impl Interpreter {
             done: false,
             patterns: false,
         };
+        if let Some((name, ..)) = self.form.take() {
+            self.image_begin(m);
+            self.output += &format!("/{name} Do\nQ\n");
+            return Ok(());
+        }
         // A new page has its origin where the first one has its lower left corner.
         let page = Graphics { matrix: m, start: None, ..self.graphics.clone() };
         self.new_page = Some((page, (first[2] - first[0], first[3] - first[1])));
@@ -1507,6 +1559,9 @@ impl Interpreter {
     fn check_time(&mut self) -> Result<(), String> {
         if self.deadline.is_some_and(|end| std::time::Instant::now() > end) {
             return self.fatal("execution time");
+        }
+        if self.stopped_for_form() {
+            return self.fatal("the converted figure is ready");
         }
         Ok(())
     }
@@ -3581,6 +3636,59 @@ mod tests {
     }
     /// The sizes are those of the PDF that epstopdf (Ghostscript 10.02) writes.
     #[test]
+    fn a_converted_figure_lies_where_the_interpreter_draws() {
+        let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 10 20 110 100\n10 20 100 80 rectfill";
+        let numbers = |text: &str| -> Vec<f64> { text.split_whitespace().filter_map(|word| word.parse().ok()).collect() };
+        for options in [" clip epstopdf", "", " llx=5 lly=10 urx=95 ury=70 rwi=450 clip", " angle=30 rhi=1600", " hscale=50 vscale=-70 hoffset=3"] {
+            let special = format!("PSfile=\"figure\"{options}");
+            let mut i = Interpreter::new();
+            let drawn = i.special(&special, 7., 9., |_| Some(eps.into())).unwrap().unwrap();
+            let clip = drawn.split_once("W n\n").map(|(clip, _)| clip.to_string());
+            let first = drawn.split("d\n").nth(1).unwrap().lines().next().unwrap();
+            let corner = numbers(first);
+            i.form = Some(("Im1".into(), 100., 80.));
+            let placed = i.special(&special, 7., 9., |_| panic!("the file is not needed")).unwrap().unwrap();
+            assert!(placed.ends_with(" cm\n/Im1 Do\nQ\n") && i.form.is_none(), "{placed}");
+            let matrix = numbers(placed.lines().find(|line| line.ends_with(" cm")).unwrap());
+            assert!((matrix[4] - corner[0]).abs() < 1e-4 && (matrix[5] - corner[1]).abs() < 1e-4, "{options}: {drawn} {placed}");
+            assert_eq!(placed.split_once("W n\n").map(|(clip, _)| clip.to_string()), clip, "{options}");
+        }
+    }
+    #[test]
+    fn a_figure_in_work_gives_way_to_its_form() {
+        let mut i = Interpreter::new();
+        let start = std::time::Instant::now();
+        i.form_ready = Some(Box::new(move || start.elapsed().as_millis() > 200));
+        let program = b"0 0 5 5 rectfill {1 pop} loop";
+        assert!(i.special("PSfile=\"in work\"", 0., 0., |_| Some(program.to_vec())).is_err());
+        assert!(i.stopped_for_form() && start.elapsed() < MAX_TIME / 2);
+        assert!(i.take_partial().is_empty() && i.shading_resources().is_empty());
+        // What was cut short is not taken for the whole drawing later.
+        assert!(DRAWN.lock().unwrap().iter().all(|drawn| !drawn.key.0.contains("in work")));
+    }
+    #[test]
+    fn repstopdf_stands_in_where_the_result_is_that_of_tex() {
+        let head = "%!PS-Adobe-3.0 EPSF-3.0\n";
+        let cropped = |text: &str| cropped_as_repstopdf(text.as_bytes());
+        assert_eq!(cropped(&format!("{head}%%BoundingBox: 1 2 3 4\n%%EndComments\n")), Some(false));
+        assert_eq!(cropped(&format!("{head}%%BoundingBox: 1 2 3 4 1 2 3 4\n").replace('\n', "\r")), Some(false));
+        assert_eq!(cropped(&format!("{head}%%HiResBoundingBox: 1.5 2 3 4\n%%BoundingBox: 1 2 3 4\n")), Some(true));
+        for text in [
+            "%!PS-Adobe-3.0\n%%BoundingBox: 1 2 3 4\n".into(),
+            format!("{head}%%BoundingBox: (atend)\n%%EndComments\n%%BoundingBox: 1 2 3 4\n"),
+            format!("{head}%%EndComments\n%%BoundingBox: 1 2 3 4\n"),
+            format!("{head}%%BoundingBox: 1 2 3 4\n<< /PageSize [50 60] >> setpagedevice showpage"),
+        ] {
+            assert_eq!(cropped(&text), None, "{text}");
+        }
+    }
+    #[test]
+    fn image_data_does_not_hold_up_the_search_for_the_page_size() {
+        // An image is a mark, whatever comes behind it.
+        let image = "%!\n%%BoundingBox: 0 0 9 9\n1 1 8 [1 0 0 1 0 0] {(\0)} image << /PageSize [50 50] >> setpagedevice showpage";
+        assert_eq!(eps_page_size(image.as_bytes()), Some((9., 9.)));
+    }
+    #[test]
     fn epstopdf_page_size_is_the_one_the_program_sets_before_it_draws() {
         let page = "<< /PageSize [400 200] /ImagingBBox null >> setpagedevice";
         let changed = "<< /PageSize [400 200] >> { /v exch def /k exch def \
@@ -3597,7 +3705,7 @@ mod tests {
             ("letter".into(), Some((612., 792.))),
             ("/a4 where {pop a4} if".into(), Some((595., 842.))),
             ("/f {letter} bind def f".into(), Some((612., 792.))),
-            ("/f {letter} bind def /setpagedevice {pop} def f".into(), None),
+            ("/f {letter} bind def /setpagedevice {pop} def f".into(), size_of_box),
             ("statusdict /setpageparams known {statusdict begin 400 200 0 1 setpageparams end} if".into(), set),
             ("statusdict begin 400 200 0 0 setpageparams end".into(), set),
             ("% letter".into(), size_of_box),

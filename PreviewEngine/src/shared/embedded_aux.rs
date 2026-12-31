@@ -2332,7 +2332,7 @@ fn bibtex_bbl(entries: &[Entry], style: &str, natbib: bool) -> String {
     s
 }
 /// Biber's name hash: RFC 1321 MD5 of the UTF-8 NFC name parts concatenated without separators.
-pub(super) fn md5(text: &str) -> String {
+pub(super) fn md5(text: impl AsRef<[u8]>) -> String {
     const K: [u32; 64] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
         0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
@@ -2349,7 +2349,7 @@ pub(super) fn md5(text: &str) -> String {
         [4, 11, 16, 23],
         [6, 10, 15, 21],
     ];
-    let mut data = text.as_bytes().to_vec();
+    let mut data = text.as_ref().to_vec();
     let bits = (data.len() as u64) * 8;
     data.push(0x80);
     while data.len() % 64 != 56 {

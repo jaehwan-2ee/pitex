@@ -18,6 +18,8 @@ mod preview_diagnostics;
 mod publish_dedup;
 #[path = "../shared/mktexpk.rs"]
 mod mktexpk;
+#[path = "../shared/epstopdf.rs"]
+mod epstopdf;
 
 #[path = "../shared/pdf_definitions.rs"]
 mod pdf_definitions;

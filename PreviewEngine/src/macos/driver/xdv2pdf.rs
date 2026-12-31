@@ -3499,13 +3499,19 @@ unsafe extern "C" fn do_special(
     }
     {
         let ps_scale = if (*c).mag > 0. { (*c).mag } else { 1. };
-        let ps_result = (*(*c).postscript).special(&special_text,cx / ps_scale,cy / ps_scale,|name| {
+        postscript_pdf::figure(c,&special_text);
+        let mut special = || (*(*c).postscript).special(&special_text,cx / ps_scale,cy / ps_scale,|name| {
             let name=std::ffi::CString::new(name).ok()?;
             let b=((*(*c).w).res.load? )((*(*c).w).res.env,name.as_ptr(),RES_IMAGE);
             if b.is_null() {return None;}
             let bytes=std::slice::from_raw_parts((*b).data,(*b).len).to_vec();
             tbuf_drop(b);Some(bytes)
         });
+        let mut ps_result = special();
+        if ps_result.is_err() && (*(*c).postscript).stopped_for_form() {
+            postscript_pdf::figure(c,&special_text);
+            ps_result = special();
+        }
         // After an error the page keeps what was drawn before it.
         let ps_result = ps_result.unwrap_or_else(|error| {
             let error=std::ffi::CString::new(error.replace('\0'," ")).unwrap();
@@ -5855,6 +5861,7 @@ pub unsafe extern "C" fn xdv2pdf_write(
         reserved_pages += range.count.max(0).min((xdv_index_page_count(range.index)-range.first).max(0)) as usize;
     }
     pdf_document::Document::reserve_pages(c,reserved_pages);
+    postscript_pdf::request_figures(c,std::slice::from_raw_parts(ranges,nranges.max(0) as usize));
 
     let mut page_objs: *mut ::core::ffi::c_int = ::core::ptr::null_mut::<::core::ffi::c_int>();
     let mut npages: ::core::ffi::c_int = 0 as ::core::ffi::c_int;

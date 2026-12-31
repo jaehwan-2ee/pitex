@@ -12,6 +12,8 @@ mod embedded_aux;
 mod backend_definitions;
 #[path = "../shared/mktexpk.rs"]
 mod mktexpk;
+#[path = "../shared/epstopdf.rs"]
+mod epstopdf;
 #[path = "../shared/pdf_metadata.rs"]
 mod pdf_metadata;
 
