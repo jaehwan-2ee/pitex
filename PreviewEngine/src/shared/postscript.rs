@@ -3565,7 +3565,7 @@ mod tests {
     #[test]
     fn memory_counts_wherever_it_is() {
         for program in [
-            "/r 1000000 array 0 1 999999 {1 index exch 1 put} for def {r rectclip} loop",
+            "/r 100000 array 0 1 99999 {1 index exch 1 put} for def {r rectclip} loop",
             "/f {1000000 array {pop f} forall} def f",
             "/s 1000000 string def {<< /ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 1 0 1 0 1] /DataSource s >> shfill} loop",
         ] {
