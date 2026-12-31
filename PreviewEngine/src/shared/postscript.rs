@@ -821,21 +821,26 @@ impl Default for Page {
     }
 }
 
-/// A figure that took long to draw. Every edit writes the whole document again,
-/// so without this one slow figure would hold up each of them.
+/// A figure or a drawing that took long. Every edit writes the whole document again,
+/// so without this a slow one would hold up each of them.
 struct Drawn {
-    /// The special, a hash of the file, and what the interpreter numbers its resources by.
-    key: (String, u64, usize, Vec<(String, f64, f64)>, u64),
+    /// The special, a hash of all else that it depends on, and what the interpreter numbers its resources by.
+    key: (String, u64, usize, Vec<(String, f64, f64)>),
     at: (f64, f64),
     output: String,
     result: Result<(), String>,
     shadings: Vec<shading::Shading>,
     alphas: Vec<(String, f64, f64)>,
-    random: u64,
 }
 static DRAWN: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new(Vec::new());
-/// Figures that take less are simply drawn again.
-const SLOW: std::time::Duration = std::time::Duration::from_millis(100);
+/// What takes less is simply drawn again.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(20);
+fn hash(values: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::hash::DefaultHasher::new();
+    values.hash(&mut hasher);
+    hasher.finish()
+}
 
 pub struct Interpreter {
     stack: Vec<Value>,
@@ -880,8 +885,10 @@ pub struct Interpreter {
     headers: std::collections::BTreeSet<String>,
     /// The dictionaries that are open on a new page: a header may leave its own open.
     open_dicts: Vec<Dict>,
-    /// xdvipdfmx forgets with each page what `PST:` defined on it.
-    page_save: Option<u64>,
+    /// xdvipdfmx forgets with each page what `PST:` defined on it. With the `state` of its start.
+    page_save: Option<(u64, u64)>,
+    /// A hash of all that was done so far and that a drawing may depend on.
+    state: u64,
     random: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
     /// Fonts without a file.
@@ -950,6 +957,7 @@ impl Interpreter {
             headers: Default::default(),
             open_dicts: dicts,
             page_save: None,
+            state: 0,
             random: 1,
             fonts: BTreeMap::new(),
             missing_fonts: Default::default(),
@@ -1069,12 +1077,14 @@ impl Interpreter {
         (!self.only_figures && self.special("PST: gsave", 0., 0., |_| None).is_ok()).then_some(saved)
     }
     pub fn end_box(&mut self, saved: usize) {
+        self.state = hash((self.state, saved));
         self.saved.truncate(saved + 1);
         if self.saved.len() > saved {
             self.graphics = self.saved.pop().unwrap();
         }
     }
     pub fn transform(&mut self, m: [f64; 6]) {
+        self.state = hash((self.state, m.map(f64::to_bits)));
         self.graphics.matrix = multiply(self.graphics.matrix, m);
     }
     pub fn clips(&self) -> usize {
@@ -1097,11 +1107,13 @@ impl Interpreter {
         content
     }
     pub fn begin_page(&mut self) {
-        if let Some(save) = self.page_save.take() {
+        if let Some((save, state)) = self.page_save.take() {
             let _ = self.vm.restore(save, &[]);
+            self.state = state;
         }
         self.graphics = Graphics::default();
-        self.page_save = Some(self.vm.save(&self.graphics, &[], true));
+        self.random = 1;
+        self.page_save = Some((self.vm.save(&self.graphics, &[], true), self.state));
         self.saved = vec![self.graphics.clone()];
         self.stack.clear();
         self.dicts.clone_from(&self.open_dicts);
@@ -1150,7 +1162,8 @@ impl Interpreter {
             let result = self.execute_loaded(&data, &mut load);
             // The pages behind this one have its definitions, too.
             self.vm.forget_saves(0);
-            self.page_save = self.page_save.map(|_| self.vm.save(&self.graphics, &[], true));
+            self.state = hash((self.state, file, data));
+            self.page_save = self.page_save.map(|_| (self.vm.save(&self.graphics, &[], true), self.state));
             if let Err(e) = result {
                 self.output.clear();
                 self.stack.truncate(stack);
@@ -1165,6 +1178,7 @@ impl Interpreter {
         let prior_saves = self.vm.saves();
         let prior_dicts = self.dicts.clone();
         let prior_stack = self.stack.len();
+        let prior_random = self.random;
         let isolated = s.starts_with("pst:")
             || s.starts_with('"')
             || s.starts_with("PSfile=")
@@ -1189,6 +1203,7 @@ impl Interpreter {
         let result = if s.starts_with("PSfile=") || s.starts_with("psfile=") {
             // The page content moves and cuts a figure like the text around it.
             self.graphics.clips.clear();
+            self.random = 1;
             self.eps(s, x, y, &mut load)
         } else {
             let code = if s.starts_with('!') || s.starts_with('"') {
@@ -1196,11 +1211,23 @@ impl Interpreter {
             } else {
                 s.split_once(':').unwrap().1
             };
-            self.execute_loaded(code.as_bytes(), &mut load)
+            let state = hash((self.state, x.to_bits(), y.to_bits()));
+            if isolated {
+                self.remembered(s, state, x, y, |i| {
+                    i.execute_loaded(code.as_bytes(), &mut load)?;
+                    i.report_missing_fonts()
+                })
+            } else {
+                self.state = hash((state, s));
+                self.execute_loaded(code.as_bytes(), &mut load)
+            }
         };
-        let result = result.and_then(|()| if isolated { self.report_missing_fonts() } else { Ok(()) });
         if let Some((_, saved)) = job.and_then(|job| self.vm.restore(job, &[]).ok()) {
             self.saved = saved;
+        }
+        if isolated {
+            // Each is a job of its own that begins with the `PST:` specials of the page.
+            self.random = prior_random;
         }
         if isolated || result.is_err() {
             // TeX's text is placed by the coordinates that a special leaves.
@@ -1258,13 +1285,11 @@ impl Interpreter {
         if !self.only_figures {
             return self.draw_eps(&bytes, args, x, y, load);
         }
-        let hash = {
-            use std::hash::Hasher;
-            let mut hasher = std::hash::DefaultHasher::new();
-            hasher.write(&bytes);
-            hasher.finish()
-        };
-        let key = (s.to_string(), hash, self.shadings.len(), self.alphas.clone(), self.random);
+        self.remembered(s, hash(&bytes), x, y, |i| i.draw_eps(&bytes, args, x, y, load))
+    }
+    /// Draw, or take what the same drawing came to the last time.
+    fn remembered(&mut self, s: &str, hash: u64, x: f64, y: f64, draw: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let key = (s.to_string(), hash, self.shadings.len(), self.alphas.clone());
         let drawn = || DRAWN.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(known) = drawn().iter().find(|known| known.key == key) {
             self.output += &format!("q\n1 0 0 1 {:.6} {:.6} cm\n", x - known.at.0, y - known.at.1);
@@ -1272,11 +1297,10 @@ impl Interpreter {
             self.output += "Q\n";
             self.shadings.extend(known.shadings.iter().cloned());
             self.alphas.clone_from(&known.alphas);
-            self.random = known.random;
             return known.result.clone();
         }
         let start = std::time::Instant::now();
-        let result = self.draw_eps(&bytes, args, x, y, load);
+        let result = draw(self);
         if start.elapsed() > SLOW && !self.stopped_for_form() {
             let mut drawn = drawn();
             // The memory of one special is enough for all that are kept.
@@ -1289,7 +1313,6 @@ impl Interpreter {
                 result: result.clone(),
                 shadings: self.shadings[key.2..].to_vec(),
                 alphas: self.alphas.clone(),
-                random: self.random,
                 key,
             });
         }
@@ -3543,6 +3566,13 @@ mod tests {
         i.execute_bytes(b"rand rand 5 srand rand 0 srand rand -3 srand rrand -2147483648 srand rrand").unwrap();
         let numbers = i.stack.iter().map(|v| v.number().unwrap()).collect::<Vec<_>>();
         assert_eq!(numbers, [16807., 282475249., 84035., 16807., 4., 3.]);
+        // Each drawing is a job of its own that begins with the `PST:` specials of its page.
+        i.begin_page();
+        let mut random = || drawn(&mut i, "pst: rand 1000 mod 0 moveto 9 9 lineto stroke");
+        let first = random();
+        assert!(first.contains("807.000000 0.000000 m") && random() == first, "{first}");
+        drawn(&mut i, "PST: rand pop");
+        assert!(drawn(&mut i, "pst: rand 1000 mod 0 moveto 9 9 lineto stroke").contains("249.000000 0.000000 m"));
     }
     /// How a program ends that has all the steps and time of a special.
     fn error(program: &str) -> String {
@@ -3620,6 +3650,24 @@ mod tests {
         // Another file, or a program outside the figure that may change what it draws.
         assert!(draw("", (1., 2.), &program.replace("5 5", "6 6")).1.contains("7.000000 8.000000 l"));
         assert!(!draw("pst: 1 pop", (4., 1.), program).1.contains(" cm\n"));
+    }
+    #[test]
+    fn a_slow_drawing_is_drawn_once_for_the_same_page() {
+        let turns = if cfg!(debug_assertions) { 900_000 } else { 9_000_000 };
+        let slow = format!("pst: 1 1 {turns} {{pop}} for 0 0 size 5 rectfill");
+        let draw = |before: &str| {
+            let mut i = Interpreter::new();
+            i.begin_page();
+            drawn(&mut i, before);
+            let start = std::time::Instant::now();
+            (drawn(&mut i, &slow), start.elapsed())
+        };
+        let (first, time) = draw("PST: /size 5 def");
+        let (second, again) = draw("PST: /size 5 def");
+        assert_eq!(second, format!("q\n1 0 0 1 0.000000 0.000000 cm\n{first}Q\n"));
+        assert!(again < time / 2, "{time:?} {again:?}");
+        assert!(draw("PST: /size 6 def").0.contains("6.000000 5.000000 l"));
+        assert!(!draw("PST: /size 5 def 2 0 0 2 0 0 6 array astore concat").0.contains(" cm\n"));
     }
     #[test]
     fn little_is_kept_of_an_endless_drawing() {

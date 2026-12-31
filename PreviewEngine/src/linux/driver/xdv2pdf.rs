@@ -3560,8 +3560,8 @@ unsafe extern "C" fn do_special(
         }
         return;
     }
-    // Pages before the range run only for what they leave to later ones; a figure leaves nothing.
-    if !(*c).render && (special_text.starts_with("PSfile=") || special_text.starts_with("psfile=")) {
+    // Pages before the range run only for what they leave to later ones; a figure or a drawing leaves nothing.
+    if !(*c).render && ["PSfile=", "psfile=", "pst:", "\""].iter().any(|name| special_text.starts_with(name)) {
         return;
     }
     {
@@ -6680,7 +6680,7 @@ mod r14_tests {
             xdv.push(139);
             for _ in 0..10 { xdv.extend_from_slice(&0u32.to_be_bytes()); }
             xdv.extend_from_slice(&(-1i32).to_be_bytes());
-            for sp in ["background cmyk 0 0 0.2 0", "src:1 main.tex", "PSfile=\"gone.eps\"", "papersize=595bp,842bp"] {
+            for sp in ["background cmyk 0 0 0.2 0", "src:1 main.tex", "PSfile=\"gone.eps\"", "pst: gone", "papersize=595bp,842bp"] {
                 xdv.push(242);
                 xdv.extend_from_slice(&(sp.len() as u32).to_be_bytes());
                 xdv.extend_from_slice(sp.as_bytes());
@@ -6715,7 +6715,7 @@ mod r14_tests {
             let warn_text = String::from_utf8_lossy(std::slice::from_raw_parts(warn.data, warn.len));
             assert_eq!(warn_text.matches("unsupported special ignored: postscriptbox").count(), 1);
             assert!(!warn_text.contains("src:"));
-            assert!(!warn_text.contains("PostScript"), "a figure of an unrendered page ran: {warn_text}");
+            assert!(!warn_text.contains("PostScript"), "a drawing of an unrendered page ran: {warn_text}");
             assert!(!warn_text.contains("papersize"));
             pbuf_free(&raw mut pdf);
             pbuf_free(&raw mut warn);
