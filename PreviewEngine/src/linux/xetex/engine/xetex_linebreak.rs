@@ -3754,7 +3754,7 @@ unsafe extern "C" fn hyphenate() {
                     .s0 as int32_t;
                 if init_list == TEX_NULL as int32_t {
                     if init_lft {
-                        hu[0 as ::core::ffi::c_int as usize] = max_hyph_char;
+                        hu[0 as ::core::ffi::c_int as usize] = TOO_BIG_CHAR as int32_t;
                         init_lig = false_0 != 0;
                     }
                 }
@@ -3800,7 +3800,7 @@ unsafe extern "C" fn hyphenate() {
             3332627573434370333 => {
                 s = ha;
                 j = 0 as ::core::ffi::c_short;
-                hu[0 as ::core::ffi::c_int as usize] = max_hyph_char;
+                hu[0 as ::core::ffi::c_int as usize] = TOO_BIG_CHAR as int32_t;
                 init_lig = false_0 != 0;
                 init_list = TEX_NULL as int32_t;
             }
@@ -3896,7 +3896,7 @@ unsafe extern "C" fn hyphenate() {
                         l -= 1;
                         c = hu[l as usize] as UnicodeScalar;
                         c_loc = l;
-                        hu[l as usize] = max_hyph_char;
+                        hu[l as usize] = TOO_BIG_CHAR as int32_t;
                     }
                     while (l as ::core::ffi::c_int) < j as ::core::ffi::c_int {
                         loop {
@@ -4638,3 +4638,72 @@ pub const EJECT_PENALTY: ::core::ffi::c_int = -(10000 as ::core::ffi::c_int);
 pub const INF_BAD: ::core::ffi::c_int = 10000 as ::core::ffi::c_int;
 pub const INF_PENALTY: ::core::ffi::c_int = 10000 as ::core::ffi::c_int;
 pub const TOO_BIG_CHAR: ::core::ffi::c_int = 65536 as ::core::ffi::c_int;
+
+#[cfg(test)]
+mod margin_and_hyphen_tests {
+    use super::*;
+    use crate::xetex_engine_xetex_ini as state;
+
+    unsafe fn list(mut node: int32_t) -> Vec<int32_t> {
+        let mut nodes = Vec::new();
+        while node != TEX_NULL as int32_t {
+            nodes.push(node);
+            node = (*mem.offset(node as isize)).b32.s1;
+        }
+        nodes
+    }
+    unsafe fn character(c: u8) -> int32_t {
+        let node = get_avail();
+        (*mem.offset(node as isize)).b16.s1 = 1;
+        (*mem.offset(node as isize)).b16.s0 = c as uint16_t;
+        node
+    }
+
+    #[test]
+    fn a_divided_word_gets_only_the_ligature_that_starts_a_word() {
+        let _memory = crate::engine_fonts::engine_memory::lock();
+        unsafe {
+            // Character c has its data at 100 + c; the font's program at 500 makes X of an "a" at the start of a word.
+            *state::char_base.offset(1) = 100;
+            *state::font_ec.offset(1) = 255;
+            for c in b"abX-" { (*state::font_info.offset(100 + *c as isize)).b16.s3 = 1; }
+            *state::bchar_label.offset(1) = 500;
+            (*state::font_info.offset(500)).b16 = state::b16x4_le_t { s0: b'X' as u16, s1: 0, s2: b'a' as u16, s3: 128 };
+            *state::font_bchar.offset(1) = TOO_BIG_CHAR as _;
+            // The word is "abab" with the exception "ab-ab".
+            state::hyph_word = libc::calloc(HYPH_PRIME as usize + 1, 4).cast();
+            state::hyph_list = libc::calloc(HYPH_PRIME as usize + 1, 4).cast();
+            state::hyph_link = libc::calloc(HYPH_PRIME as usize + 1, 2).cast();
+            state::max_hyph_char = 256;
+            let word = b"abab\0";
+            let place = word[1..].iter().fold(word[0] as i32, |h, &c| (h + h + c as i32) % HYPH_PRIME) as isize;
+            *state::hyph_word.offset(place) = crate::engine_fonts::engine_memory::string("abab\0");
+            let position = get_avail();
+            (*mem.offset(position as isize)).b32.s0 = 2;
+            *state::hyph_list.offset(place) = position;
+            let glue = get_node(2);
+            (*mem.offset(glue as isize)).b16.s1 = GLUE_NODE as uint16_t;
+            let mut tail = glue;
+            for (index, &c) in word[..4].iter().enumerate() {
+                let node = character(c);
+                (*mem.offset(tail as isize)).b32.s1 = node;
+                tail = node;
+                hc[index + 1] = c as int32_t;
+                hu[index + 1] = c as int32_t;
+            }
+            (*mem.offset(tail as isize)).b32.s1 = TEX_NULL as int32_t;
+            (ha, hb, hf, hn) = (glue, tail, 1, 4);
+            (l_hyf, r_hyf, hyf_char, hyf_bchar) = (1, 1, b'-' as int32_t, TOO_BIG_CHAR as int32_t);
+            hyphenate();
+            let nodes = list(glue);
+            let hyphen = *nodes.iter().find(|&&node| !is_char_node(node) && (*mem.offset(node as isize)).b16.s1 as i32 == DISC_NODE).unwrap();
+            let next_line = list((*mem.offset((hyphen + 1) as isize)).b32.s1);
+            assert_eq!(next_line.len(), 1);
+            assert_eq!((*mem.offset(next_line[0] as isize)).b16.s1 as i32, LIGATURE_NODE);
+            assert_eq!((*mem.offset((next_line[0] + 1) as isize)).b16.s0, b'X' as u16);
+            // On one line the word stays as it is.
+            let letters = nodes.iter().filter(|&&node| is_char_node(node)).map(|&node| (*mem.offset(node as isize)).b16.s0 as u8);
+            assert_eq!(letters.collect::<Vec<_>>(), b"abab");
+        }
+    }
+}
