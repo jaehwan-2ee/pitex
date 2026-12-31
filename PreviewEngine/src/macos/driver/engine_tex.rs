@@ -2325,6 +2325,8 @@ unsafe extern "C" fn rollback_end(
     }
     return true_0 != 0;
 }
+/// Takes in one report of what TeX has read; false when there was one. The text TeX has
+/// used is known only once it waits for an answer: its next reports can be under way.
 unsafe extern "C" fn process_pending_messages(mut self_0: *mut tex_engine) -> bool {
     if (*self_0).rollback.flush != 0 {
         return 1 as ::core::ffi::c_int != 0;
@@ -2333,7 +2335,6 @@ unsafe extern "C" fn process_pending_messages(mut self_0: *mut tex_engine) -> bo
     if (*p).fd == -(1 as ::core::ffi::c_int) {
         return 1 as ::core::ffi::c_int != 0;
     }
-    let mut nothing_seen: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
     if !channel_has_pending_query((*self_0).c, (*p).fd, 10 as ::core::ffi::c_int) {
         fprintf(
             __stderrp,
@@ -2358,7 +2359,7 @@ unsafe extern "C" fn process_pending_messages(mut self_0: *mut tex_engine) -> bo
                     (*p).fd = -(1 as ::core::ffi::c_int);
                 } else {
                     answer_query(self_0, &raw mut q);
-                    nothing_seen = 0 as ::core::ffi::c_int;
+                    return false_0 != 0;
                 }
             }
             // The engine is gone.
@@ -2367,7 +2368,7 @@ unsafe extern "C" fn process_pending_messages(mut self_0: *mut tex_engine) -> bo
         }
     }
     (*self_0).rollback.flush = 1 as ::core::ffi::c_int;
-    return nothing_seen != 0;
+    return true_0 != 0;
 }
 unsafe extern "C" fn rollback_add_change(
     mut self_0: *mut tex_engine,
@@ -2379,7 +2380,7 @@ unsafe extern "C" fn rollback_add_change(
         return;
     }
     drop_fences_behind_change(self_0, e, changed);
-    if (*e).seen < changed && trace_len == (*get_process(self_0)).trace_len {
+    while (*e).seen < changed && trace_len == (*get_process(self_0)).trace_len {
         if process_pending_messages(self_0) {
             return;
         }
@@ -3203,6 +3204,22 @@ mod live_session_tests {
             assert_eq!(text(1, 0), "old text");
             assert_eq!((*(*s.eng).st.table.as_ptr().add(1)).read, ::core::ptr::null_mut());
             assert_eq!(txp_engine_get_status(s.eng), DOC_RUNNING);
+        }
+    }
+
+    #[test]
+    fn a_change_finds_all_that_tex_has_read_before_it_waits() {
+        unsafe {
+            let s = Session::new();
+            let main = s.open(c"main.tex", 0, "0123456789", 1);
+            let report = |pos| [Q_SEEN, 0, 0, pos].map(u32::to_ne_bytes).concat();
+            let waits = [Q_CLOS, 0, 0].map(u32::to_ne_bytes).concat();
+            let sent = [report(3), report(8), waits].concat();
+            assert_eq!(libc::write(s.peer, sent.as_ptr().cast(), sent.len()), sent.len() as isize);
+            txp_engine_begin_changes(s.eng);
+            txp_engine_notify_file_changes(s.eng, main, 5);
+            assert!((*main).seen < 5, "{}", (*main).seen);
+            assert!((*s.eng).rollback.trace_len < (*get_process(s.eng)).trace_len);
         }
     }
 
