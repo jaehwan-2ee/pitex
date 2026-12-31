@@ -796,6 +796,9 @@ impl Interpreter {
         for op in operators::names() {
             s.system.borrow_mut().insert(op.into(), Value::Op(op.into()));
         }
+        for name in operators::PROCEDURES.iter().copied().chain(operators::PAPERS.iter().map(|(name, _)| *name)) {
+            s.system.borrow_mut().insert(name.into(), Value::Proc(vec![Value::Op(name)].into()));
+        }
         s.system.borrow_mut().insert("errordict".into(), Value::Dict(s.errors.clone()));
         for name in ["statusdict", "$error", operators::RESOURCES, operators::INTERNAL] {
             s.system.borrow_mut().insert(name.into(), Value::Dict(Default::default()));
@@ -3286,6 +3289,8 @@ mod tests {
             (format!("{{ {page} }} stopped pop"), set),
             ("letter".into(), Some((612., 792.))),
             ("/a4 where {pop a4} if".into(), Some((595., 842.))),
+            ("/f {letter} bind def f".into(), Some((612., 792.))),
+            ("/f {letter} bind def /setpagedevice {pop} def f".into(), None),
             ("statusdict /setpageparams known {statusdict begin 400 200 0 1 setpageparams end} if".into(), set),
             ("% letter".into(), None),
             ("/letter {} def letter".into(), None),

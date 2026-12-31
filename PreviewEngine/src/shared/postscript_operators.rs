@@ -24,6 +24,9 @@ pub(super) const PAPERS: &[(&str, [f64; 2])] = &[
     ("b5", [499., 709.]), ("letter", [612., 792.]), ("lettersmall", [612., 792.]),
     ("legal", [612., 1008.]), ("ledger", [1224., 792.]), ("note", [612., 792.]), ("a4small", [595., 842.]),
 ];
+/// These, and the paper sizes, are procedures in Ghostscript, so `bind` leaves the names
+/// for the program to define, before or behind the `bind`.
+pub(super) const PROCEDURES: &[&str] = &["findfont", "findencoding", "=", "==", "stack", "pstack", "handleerror"];
 /// Entries of errordict; programs look for them and replace them.
 pub(super) const ERRORS: &str = "configurationerror dictfull dictstackoverflow dictstackunderflow \
     execstackoverflow handleerror interrupt invalidaccess invalidexit invalidfileaccess invalidfont \
@@ -845,6 +848,14 @@ mod tests {
         holds("3 4 moveto pathbbox pop pop 4 eq exch 3 eq and");
         // A second bind must not see later meanings of the names inside.
         holds("/p {1 {M} 2} bind def /M /add load def /p load bind 1 get dup wcheck not exch 0 get /M eq and");
+    }
+    #[test]
+    fn bind_leaves_names_that_are_no_operators_in_ghostscript() {
+        for name in ["a4", "b4", "note", "letter", "legal", "ledger", "findfont", "=", "stack"] {
+            holds(&format!("/f {{{name}}} bind def /{name} 7 def f 7 eq"));
+            holds(&format!("/{name} load dup xcheck exch type /operatortype ne and"));
+        }
+        holds("/f {add} bind def /add {pop pop 7} def 1 2 f 3 eq");
     }
     #[test]
     fn templates_match_whole_names() {
