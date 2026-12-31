@@ -3,7 +3,9 @@
 use super::*;
 use crate::epstopdf::{self, Figure};
 
-/// Marks the images that repstopdf made. `file` is the EPS then, and `img.data` the PDF.
+/// Marks what is known about an EPS and repstopdf, so that no page has to look through
+/// the file again. `file` is the EPS then, `warning` the key of its conversion, or null
+/// when only the interpreter can draw it, and `img.data` the PDF as soon as `pdf` is true.
 const CONVERTED: u64 = u64::MAX;
 
 unsafe fn converted(c: *mut conv_ctx, special: &str) -> Result<*mut cached_image, Option<String>> {
@@ -17,46 +19,57 @@ unsafe fn converted(c: *mut conv_ctx, special: &str) -> Result<*mut cached_image
         return Err(None);
     }
     let eps = std::slice::from_raw_parts((*data).data, (*data).len);
-    let mut known = (*(*c).w).images;
-    while !known.is_null() {
-        // Each run of TeX reads the file into new memory.
-        let file = (*known).file;
-        if (*known).config_key == CONVERTED && (file == data || eps == std::slice::from_raw_parts((*file).data, (*file).len)) {
-            (*known).file = data;
-            tbuf_drop(file);
-            return Ok(known);
-        }
-        known = (*known).next;
-    }
     let pdftex = options.split_whitespace().any(|word| word == "epstopdf");
-    let hires = if pdftex { Some(false) } else { crate::shared_postscript::cropped_as_repstopdf(eps) };
-    let result = match hires.map_or(Figure::Unavailable, |hires| epstopdf::figure(eps, hires)) {
-        Figure::Converted(pdf, (width, height), key) => {
+    let mut image = (*(*c).w).images;
+    while !image.is_null() {
+        // Each run of TeX reads the file into new memory.
+        let file = (*image).file;
+        if (*image).config_key == CONVERTED && (file == data || eps == std::slice::from_raw_parts((*file).data, (*file).len)) {
+            (*image).file = data;
+            tbuf_drop(file);
+            break;
+        }
+        image = (*image).next;
+    }
+    if image.is_null() {
+        image = calloc(1, std::mem::size_of::<cached_image>()) as *mut cached_image;
+        if image.is_null() {
+            abort();
+        }
+        (*image).file = data;
+        (*image).filename = strdup(name.as_ptr());
+        (*image).config_key = CONVERTED;
+        let hires = if pdftex { Some(false) } else { crate::shared_postscript::cropped_as_repstopdf(eps) };
+        if let Some(hires) = hires {
+            let key = std::ffi::CString::new(epstopdf::key(eps, hires)).unwrap();
+            (*image).warning = strdup(key.as_ptr());
+        }
+        (*image).next = (*(*c).w).images;
+        (*(*c).w).images = image;
+    }
+    if (*image).pdf {
+        return Ok(image);
+    }
+    if (*image).warning.is_null() {
+        return Err(None);
+    }
+    let key = std::ffi::CStr::from_ptr((*image).warning).to_str().unwrap();
+    match epstopdf::figure(eps, key) {
+        Figure::Converted(pdf, (width, height)) => {
             let suits = !pdftex || crate::shared_postscript::eps_page_size(eps)
                 .is_some_and(|(w, h)| (w - width).abs() < 0.1 && (h - height).abs() < 0.1);
-            if suits {
-                let image = calloc(1, std::mem::size_of::<cached_image>()) as *mut cached_image;
-                if image.is_null() {
-                    abort();
-                }
-                (*image).file = data;
-                (*image).filename = strdup(name.as_ptr());
-                (*image).config_key = CONVERTED;
-                pbuf_append(&raw mut (*image).img.data, pdf.as_ptr().cast(), pdf.len());
-                (*image).pdf = true;
-                (*image).doc = pr_open((*image).img.data.data, pdf.len());
-                (*image).next = (*(*c).w).images;
-                (*(*c).w).images = image;
-                return Ok(image);
+            if !suits {
+                epstopdf::reject(key);
+                return Err(None);
             }
-            epstopdf::reject(key);
-            Err(None)
+            pbuf_append(&raw mut (*image).img.data, pdf.as_ptr().cast(), pdf.len());
+            (*image).pdf = true;
+            (*image).doc = pr_open((*image).img.data.data, pdf.len());
+            Ok(image)
         }
-        Figure::Making(key) => Err(Some(key)),
+        Figure::Making => Err(Some(key.into())),
         Figure::Unavailable => Err(None),
-    };
-    tbuf_drop(data);
-    result
+    }
 }
 /// Readies the interpreter for a special: it places a converted figure as a form,
 /// and stops drawing one whose conversion is done meanwhile.

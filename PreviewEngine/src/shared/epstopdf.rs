@@ -19,6 +19,8 @@ const MAX_ADDRESS_SPACE: u64 = 4 << 30;
 const MAX_QUEUED: usize = 256 << 20;
 const MAX_CACHE_FILES: usize = 1000;
 const MAX_CACHE_BYTES: u64 = 512 << 20;
+/// The end of a key that asks for the %%HiResBoundingBox.
+const HIRES: &str = "-hires";
 /// How long finished figures wait for those still in work before the pages show them.
 const PATIENCE: Duration = Duration::from_secs(2);
 
@@ -31,7 +33,6 @@ enum State {
 struct Job {
     key: String,
     eps: Vec<u8>,
-    hires: bool,
 }
 struct Maker {
     /// The folder of the converted figures, the program and what else changes its
@@ -60,10 +61,10 @@ fn maker() -> std::sync::MutexGuard<'static, Maker> {
 }
 
 pub enum Figure {
-    /// The PDF, the size of its page, and what `reject` takes when it does not suit.
-    Converted(Vec<u8>, (f64, f64), String),
+    /// The PDF and the size of its page. `reject` is for one that does not suit.
+    Converted(Vec<u8>, (f64, f64)),
     /// In work; `made` says when it is there.
-    Making(String),
+    Making,
     /// Only the interpreter can draw it.
     Unavailable,
 }
@@ -159,12 +160,10 @@ fn run(program: &Path, eps: &[u8], hires: bool, work: &Path, limit: Duration) ->
 fn convert(folder: &Path, program: &Path, job: &Job, limit: Duration) -> bool {
     let work = folder.join(format!("{}-{}.work", job.key, std::process::id()));
     let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&work);
-    let made = run(program, &job.eps, job.hires, &work, limit).is_some()
+    let made = run(program, &job.eps, job.key.ends_with(HIRES), &work, limit).is_some()
         && std::fs::rename(work.join("figure.pdf"), folder.join(&job.key)).is_ok();
     let _ = std::fs::remove_dir_all(&work);
-    if made {
-        prune(folder, MAX_CACHE_FILES, MAX_CACHE_BYTES);
-    }
+    prune(folder, MAX_CACHE_FILES, MAX_CACHE_BYTES);
     made
 }
 
@@ -228,41 +227,46 @@ fn work(folder: PathBuf, program: PathBuf) {
     }
 }
 
-/// The PDF that repstopdf makes of a figure, with `hires` from its
-/// %%HiResBoundingBox. The first call for a new one only starts the work: the
-/// interpreter draws the figure, and `take_made` says when to write the pages
-/// again. A failure is not tried again in this session.
-pub fn figure(eps: &[u8], hires: bool) -> Figure {
-    let Some((folder, program, identity)) = maker().setup.clone() else {
+/// The name of a figure for the functions below, and of its PDF in the folder. With
+/// `hires` repstopdf takes the %%HiResBoundingBox. It reads the whole file, so keep it.
+pub fn key(eps: &[u8], hires: bool) -> String {
+    let identity = maker().setup.as_ref().map_or(String::new(), |(_, _, identity)| identity.clone());
+    let md5 = crate::embedded_aux::md5;
+    md5(format!("{identity}{} {}", eps.len(), md5(eps)).as_bytes()) + if hires { HIRES } else { "" }
+}
+
+/// The PDF that repstopdf makes of a figure. The first call for a new one only starts
+/// the work: the interpreter draws the figure, and `take_made` says when to write the
+/// pages again. A failure is not tried again in this session.
+pub fn figure(eps: &[u8], key: &str) -> Figure {
+    let mut maker = maker();
+    let Some((folder, program, _)) = maker.setup.clone() else {
         return Figure::Unavailable;
     };
-    let md5 = crate::embedded_aux::md5;
-    let key = md5(format!("{identity}{hires} {} {}", eps.len(), md5(eps)).as_bytes());
-    let mut maker = maker();
-    let state = maker.asked.get(&key).copied();
+    let state = maker.asked.get(key).copied();
     match state {
-        Some(State::Making) => return Figure::Making(key),
+        Some(State::Making) => return Figure::Making,
         Some(State::Failed) => return Figure::Unavailable,
         Some(State::Made) | None => {}
     }
-    if let Some((pdf, size)) = read(&folder.join(&key)) {
-        maker.unused.remove(&key);
-        return Figure::Converted(pdf, size, key);
+    if let Some((pdf, size)) = read(&folder.join(key)) {
+        maker.unused.remove(key);
+        return Figure::Converted(pdf, size);
     }
     if state == Some(State::Made) {
         // Gone at once: another try could go on for ever.
-        maker.asked.insert(key, State::Failed);
+        maker.asked.insert(key.into(), State::Failed);
         return Figure::Unavailable;
     }
     if maker.queue.iter().map(|job| job.eps.len()).sum::<usize>() + eps.len() > MAX_QUEUED && !maker.queue.is_empty() {
         return Figure::Unavailable;
     }
-    maker.asked.insert(key.clone(), State::Making);
-    maker.queue.push_back(Job { key: key.clone(), eps: eps.to_vec(), hires });
+    maker.asked.insert(key.into(), State::Making);
+    maker.queue.push_back(Job { key: key.into(), eps: eps.to_vec() });
     if maker.running < WORKERS && std::thread::Builder::new().spawn(move || work(folder, program)).is_ok() {
         maker.running += 1;
     }
-    Figure::Making(key)
+    Figure::Making
 }
 
 /// Whether figures can be converted at all.
@@ -276,8 +280,8 @@ pub fn made(key: &str) -> bool {
 }
 
 /// The interpreter draws this figure from now on.
-pub fn reject(key: String) {
-    maker().asked.insert(key, State::Failed);
+pub fn reject(key: &str) {
+    maker().asked.insert(key.into(), State::Failed);
 }
 
 /// Whether `take_made` can soon say yes.
@@ -419,17 +423,31 @@ mod tests {
         assert!(read(&folder.join("d")).is_none());
         assert_eq!(names(), "Running.worka");
     }
+    #[test]
+    fn a_conversion_that_fails_leaves_nothing_behind() {
+        let scratch = Scratch::new("leftovers");
+        let folder = scratch.0.join("work");
+        let killed = folder.join("Killed.work");
+        std::fs::create_dir(&killed).unwrap();
+        std::fs::write(killed.join("figure.eps"), "%!PS").unwrap();
+        std::fs::File::open(&killed).unwrap().set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
+        let job = Job { key: "key".into(), eps: b"%!PS".to_vec() };
+        assert!(!convert(&folder, &scratch.program("exit 1"), &job, Duration::from_secs(10)));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
     /// The only test of the state that a session shares.
     #[test]
     fn a_figure_is_converted_once_and_a_failure_is_not_tried_again() {
         let scratch = Scratch::new("session");
         let folder = scratch.0.join("epstopdf");
         let program = scratch.program("echo x >> ../../runs\ngrep -q good figure.eps && cp \"$good\" figure.pdf");
-        assert!(!available() && matches!(figure(b"%!PS good", false), Figure::Unavailable));
+        let figure = |eps: &[u8]| super::figure(eps, &key(eps, false));
+        assert!(!available() && matches!(figure(b"%!PS good"), Figure::Unavailable));
         maker().setup = Some((folder.clone(), program, "version 1".into()));
         let finish = |eps: &[u8]| {
-            let Figure::Making(key) = figure(eps, false) else { panic!("nothing was started") };
-            assert!(matches!(figure(eps, false), Figure::Making(_) | Figure::Converted(..) | Figure::Unavailable));
+            let key = key(eps, false);
+            assert!(matches!(figure(eps), Figure::Making), "nothing was started");
+            assert!(matches!(figure(eps), Figure::Making | Figure::Converted(..) | Figure::Unavailable));
             for _ in 0..1500 {
                 if maker().asked.get(&key) != Some(&State::Making) && maker().running == 0 {
                     return key;
@@ -442,26 +460,26 @@ mod tests {
         let key = finish(b"%!PS good");
         assert!(made(&key) && working());
         assert!(take_made() && !take_made() && !working());
-        assert!(matches!(figure(b"%!PS good", false), Figure::Converted(pdf, (100., 80.), _) if pdf == PDF.as_bytes()));
+        assert!(matches!(figure(b"%!PS good"), Figure::Converted(pdf, (100., 80.)) if pdf == PDF.as_bytes()));
         assert_eq!(runs(), 1);
         // The pages that a session writes with the figure need not be written again.
         finish(b"%!PS another good one");
-        assert!(matches!(figure(b"%!PS another good one", false), Figure::Converted(..)));
+        assert!(matches!(figure(b"%!PS another good one"), Figure::Converted(..)));
         assert!(!take_made());
         let key = finish(b"%!PS bad");
         assert!(!made(&key) && !take_made() && !working());
-        assert!(matches!(figure(b"%!PS bad", false), Figure::Unavailable));
+        assert!(matches!(figure(b"%!PS bad"), Figure::Unavailable));
         assert_eq!(runs(), 3);
         // Another session finds the first figure, but not with another Ghostscript.
         maker().asked.clear();
-        assert!(matches!(figure(b"%!PS good", false), Figure::Converted(..)));
+        assert!(matches!(figure(b"%!PS good"), Figure::Converted(..)));
         maker().setup.as_mut().unwrap().2 = "version 2".into();
         finish(b"%!PS good");
         assert_eq!(runs(), 4);
         assert!(take_made());
         // A result that disappears at once is not made again and again.
         std::fs::remove_dir_all(&folder).unwrap();
-        assert!(matches!(figure(b"%!PS good", false), Figure::Unavailable));
+        assert!(matches!(figure(b"%!PS good"), Figure::Unavailable));
         maker().setup = None;
     }
 }
