@@ -102,6 +102,19 @@ fn a_spot_colour_uses_a_space_of_the_page_only() {
 }
 
 #[test]
+fn a_form_has_colours_of_its_own() {
+    let stack = |action: &str| special(&format!("pdfcolorstack 0 {action}"));
+    let rule = || vec![137, 0, 1, 0, 0, 0, 1, 0, 0];
+    let first = vec![stack("push (1 0 0 rg)")];
+    let form = [special("pdf:bxobj @f width 9pt height 9pt depth 0pt"), stack("push (0 1 0 rg)"), stack("pop"), rule(), stack("push (0 0 1 rg)"), special("pdf:exobj")];
+    let second = vec![form.concat(), special("pdf:uxobj @f"), stack("current"), rule()];
+    let (pdf, _) = written(1000, &[first, second], Files::new());
+    let colours = |stream: &str| stream.lines().filter(|line| line.ends_with(" rg") || line.ends_with(" G")).map(str::to_owned).collect::<Vec<_>>();
+    let streams = pdf.split("stream\n").map(colours).filter(|colours| !colours.is_empty()).collect::<Vec<_>>();
+    assert!(streams.contains(&vec!["0 1 0 rg".into(), "0 g 0 G".into(), "0 0 1 rg".into()]), "the form: {streams:?}");
+    assert!(streams.contains(&vec!["1 0 0 rg".into(), "1 0 0 rg".into()]), "the page behind it: {streams:?}");
+}
+#[test]
 fn a_colour_pair_paints_areas_and_lines() {
     for (spec, ops) in [
         ("[0 1 0] [1 0 0]", Some("0 1 0 rg 1 0 0 RG")),

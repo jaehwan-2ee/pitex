@@ -27,6 +27,8 @@ pub struct Document {
     logical_pages: BTreeMap<i32,usize>,
     image_attributes: BTreeMap<usize, BTreeMap<String,String>>,
     color_stacks: Vec<PitexColorStack>,
+    /// The colours of the page, or of the form around, while a form is written.
+    outer_colors: Vec<Vec<PitexColorStack>>,
     version_request: Option<(i32,i32)>,
     page_dicts: BTreeMap<i32, BTreeMap<String, String>>,
     annotations: BTreeMap<i32, Vec<i32>>,
@@ -516,8 +518,21 @@ impl Document {
     }
     pub unsafe fn reset_colors(c:*mut conv_ctx) {
         (*(*c).document).color_stacks.clear();
+        (*(*c).document).outer_colors.clear();
         let mut main=PitexColorStack::default();main.page=true;main.direct=true;
         (*(*c).document).color_stacks.push(main);
+    }
+    /// Colours of a form begin anew, as in pdfTeX, and one that stays open ends with it.
+    pub unsafe fn begin_form_colors(c:*mut conv_ctx) {
+        let doc=&mut *(*c).document;
+        doc.outer_colors.push(doc.color_stacks.clone());
+        for stack in &mut doc.color_stacks {stack.values.clear();}
+    }
+    pub unsafe fn end_form_colors(c:*mut conv_ctx) {
+        let doc=&mut *(*c).document;
+        if let Some(outer)=doc.outer_colors.pop() {
+            doc.color_stacks.splice(..outer.len(),outer);
+        }
     }
     pub unsafe fn restore_colors(c:*mut conv_ctx) {
         let values=(*(*c).document).color_stacks.iter().filter(|stack|stack.page)

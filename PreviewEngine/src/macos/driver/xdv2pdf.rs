@@ -4387,6 +4387,7 @@ unsafe extern "C" fn do_special(
                     .wrapping_sub(1 as usize)
                 && strncmp(
                     cmd,
+                pdf_document::Document::begin_form_colors(c);
                     b"exobj\0" as *const u8 as *const ::core::ffi::c_char,
                     cl,
                 ) == 0
@@ -4412,6 +4413,7 @@ unsafe extern "C" fn do_special(
                 let extra_text = if primitive_form { pdf_document::pdftex_references(&raw_extra) } else { raw_extra.into_owned() };
                 let mut extra: *mut ::core::ffi::c_char = subst_names(
                     c,
+                pdf_document::Document::end_form_colors(c);
                     extra_text.as_ptr().cast(),
                     extra_text.len(),
                     cx,
