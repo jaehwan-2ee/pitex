@@ -27,7 +27,7 @@ pub(super) const PAPERS: &[(&str, [f64; 2])] = &[
 ];
 /// These, and the paper sizes, are procedures in Ghostscript, so `bind` leaves the names
 /// for the program to define, before or behind the `bind`.
-pub(super) const PROCEDURES: &[&str] = &["findfont", "findencoding", "=", "==", "stack", "pstack", "handleerror"];
+pub(super) const PROCEDURES: &[&str] = &["findfont", "findencoding", "=", "==", "stack", "pstack", "handleerror", "max", "min"];
 /// Entries of errordict; programs look for them and replace them.
 pub(super) const ERRORS: &str = "configurationerror dictfull dictstackoverflow dictstackunderflow \
     execstackoverflow handleerror interrupt invalidaccess invalidexit invalidfileaccess invalidfont \
@@ -47,7 +47,7 @@ const OPERATORS: &str = "currentscreen currentcolorscreen currenthalftone curren
     dictstack cleardictstack internaldict status flushfile eexec currenthsbcolor initgraphics \
     initmatrix gstate currentgstate setgstate clippath clipsave cliprestore reversepath uappend ufill ueofill ustroke \
     setcachedevice setcachedevice2 setcharwidth glyphshow xshow yshow xyshow kshow cshow rootfont \
-    arcsin arccos execform file run write writestring writehexstring serialnumber \
+    arcsin arccos max min execform file run write writestring writehexstring serialnumber \
     setucacheparams ucachestatus strokepath ustrokepath upath infill ineofill instroke inufill inueofill inustroke \
     settransfer setcolortransfer .setblendmode nulldevice composefont identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
@@ -1562,6 +1562,8 @@ mod tests {
             "mark 1 2 setucacheparams count 0 eq ucachestatus counttomark 5 eq 7 1 roll cleartomark and",
             "serialnumber type /integertype eq",
             ".5 arcsin 30 sub abs 1e-4 lt .5 arccos 60 sub abs 1e-4 lt and {2 arcsin} stopped exch pop and",
+            "5 3 max 5 eq 5 3 min 3 eq and 3 3.0 max type /realtype eq and 3 3.0 min type /integertype eq and {(a) 1 max} stopped exch pop exch pop and",
+            "/smaller {5 3 min} bind def /min {pop} def smaller 5 eq",
             "newpath 0 0 -10 0 90 arc currentpoint 10 add abs 1e-4 lt exch abs 1e-4 lt and",
             "newpath 0 0 -10 0 90 arcn 0 {pop pop} dup {pop pop pop pop pop pop 1 add} {} pathforall 3 eq",
             "newpath 10 10 moveto 20 10 20 20 -5 arct currentpoint 5 sub abs 1e-3 lt exch 20 sub abs 1e-3 lt and",
