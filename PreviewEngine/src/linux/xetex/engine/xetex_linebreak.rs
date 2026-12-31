@@ -4401,6 +4401,11 @@ unsafe extern "C" fn total_pw(mut q: int32_t, mut p: int32_t) -> scaled_t {
     }
     return char_pw(l, 0 as small_number) + char_pw(r, 1 as small_number);
 }
+/// pdfTeX looks for the character at the margin behind whatsits other than images, as native
+/// glyphs are text. XeTeX stops at any whatsit, such as a colour or a link.
+fn protrusion_skips(whatsit: i32, pdftex: bool) -> bool {
+    pdftex && !matches!(whatsit, NATIVE_WORD_NODE | NATIVE_WORD_NODE_AT | GLYPH_NODE | PIC_NODE | PDF_NODE)
+}
 unsafe extern "C" fn find_protchar_left(mut l: int32_t, mut d: bool) -> int32_t {
     let mut t: int32_t = 0;
     let mut run: bool = false;
@@ -4440,9 +4445,8 @@ unsafe extern "C" fn find_protchar_left(mut l: int32_t, mut d: bool) -> int32_t 
                         == ADJUST_NODE
                     || (*mem.offset(l as isize)).b16.s1 as ::core::ffi::c_int
                         == PENALTY_NODE
-                    // pdfTeX skips whatsits other than images; native glyphs are text.
                     || (*mem.offset(l as isize)).b16.s1 as i32 == WHATSIT_NODE
-                        && !matches!((*mem.offset(l as isize)).b16.s0 as i32, NATIVE_WORD_NODE | NATIVE_WORD_NODE_AT | GLYPH_NODE | PIC_NODE | PDF_NODE)
+                        && protrusion_skips((*mem.offset(l as isize)).b16.s0 as i32, crate::xetex_main_main::byte_characters)
                     || (*mem.offset(l as isize)).b16.s1 as ::core::ffi::c_int
                         == DISC_NODE
                         && (*mem.offset((l + 1 as int32_t) as isize)).b32.s0
@@ -4525,9 +4529,8 @@ unsafe extern "C" fn find_protchar_right(mut l: int32_t, mut r: int32_t) -> int3
                         == ADJUST_NODE
                     || (*mem.offset(r as isize)).b16.s1 as ::core::ffi::c_int
                         == PENALTY_NODE
-                    // pdfTeX skips whatsits other than images; native glyphs are text.
                     || (*mem.offset(r as isize)).b16.s1 as i32 == WHATSIT_NODE
-                        && !matches!((*mem.offset(r as isize)).b16.s0 as i32, NATIVE_WORD_NODE | NATIVE_WORD_NODE_AT | GLYPH_NODE | PIC_NODE | PDF_NODE)
+                        && protrusion_skips((*mem.offset(r as isize)).b16.s0 as i32, crate::xetex_main_main::byte_characters)
                     || (*mem.offset(r as isize)).b16.s1 as ::core::ffi::c_int
                         == DISC_NODE
                         && (*mem.offset((r + 1 as int32_t) as isize)).b32.s0
@@ -4657,6 +4660,25 @@ mod margin_and_hyphen_tests {
         (*mem.offset(node as isize)).b16.s1 = 1;
         (*mem.offset(node as isize)).b16.s0 = c as uint16_t;
         node
+    }
+
+    #[test]
+    fn only_pdftex_looks_for_the_margin_character_behind_a_whatsit() {
+        let colour = 3;
+        assert!(protrusion_skips(colour, true));
+        assert!(!protrusion_skips(colour, false));
+        for text_or_image in [NATIVE_WORD_NODE, GLYPH_NODE, PIC_NODE, PDF_NODE] {
+            assert!(!protrusion_skips(text_or_image, true));
+        }
+        let _memory = crate::engine_fonts::engine_memory::lock();
+        unsafe {
+            let special = get_node(2);
+            (*mem.offset(special as isize)).b16.s1 = WHATSIT_NODE as uint16_t;
+            (*mem.offset(special as isize)).b16.s0 = colour as uint16_t;
+            (*mem.offset(special as isize)).b32.s1 = character(b'a');
+            // The tests run as XeTeX.
+            assert_eq!(find_protchar_left(special, true), special);
+        }
     }
 
     #[test]
