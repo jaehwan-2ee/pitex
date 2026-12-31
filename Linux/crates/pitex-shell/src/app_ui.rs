@@ -1865,12 +1865,7 @@ impl AppState {
                 _ => false,
             }
         });
-        let ctrl = crate::vim::attach(view, &im, || {
-            with_app_state_mut(|st| {
-                *st.vim_status.borrow_mut() = "NORMAL".to_owned();
-                st.refresh_footer();
-            });
-        });
+        let ctrl = crate::vim::attach(view, &im);
         *self.vim_status.borrow_mut() = "NORMAL".to_owned();
         *self.vim_im.borrow_mut() = Some((im, ctrl));
     }
@@ -11508,13 +11503,17 @@ fn completion_popup_flag(view: &sourceview5::View) -> Rc<Cell<bool>> {
 /// The document's own line break (`tex_domain::line_end::line_break`), read
 /// where its first line ends.
 pub(crate) fn document_line_break(buffer: &gtk4::TextBuffer) -> &'static str {
-    let mut end = buffer.start_iter();
+    line_break_after(buffer.start_iter())
+}
+
+/// The line break that ends the line of `end`, LF for the last line.
+pub(crate) fn line_break_after(mut end: gtk4::TextIter) -> &'static str {
     if !end.ends_line() {
         end.forward_to_line_end();
     }
     let mut next = end;
     next.forward_line();
-    tex_domain::line_end::line_break(&buffer.text(&end, &next, true))
+    tex_domain::line_end::line_break(&end.slice(&next))
 }
 
 /// Gives the newline a Return key types the document's own line break.
