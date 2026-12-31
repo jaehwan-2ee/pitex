@@ -284,7 +284,7 @@ mod tests {
         let folder = scratch("hang");
         let program = script(&folder, "trap '' TERM\nsleep 600 &\necho $! > child\nwait\nwhile :; do sleep 600; done");
         let start = Instant::now();
-        assert_eq!(run(program.as_os_str(), &request("a"), &folder.join("project"), &folder, Duration::from_millis(500)), None);
+        assert_eq!(run(program.as_os_str(), &request("a"), &folder.join("project"), &folder, Duration::from_secs(3)), None);
         assert!(start.elapsed() < Duration::from_secs(10));
         let child: libc::pid_t = std::fs::read_to_string(folder.join("child")).unwrap().trim().parse().unwrap();
         // The orphan is reaped by init, which may take a moment.

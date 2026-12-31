@@ -362,7 +362,7 @@ mod tests {
         let scratch = Scratch::new("hang");
         let program = scratch.program("trap '' TERM\nsleep 600 &\necho $! > ../child\nwait\nwhile :; do sleep 600; done");
         let start = Instant::now();
-        assert_eq!(scratch.run(&program, false, Duration::from_millis(500)), None);
+        assert_eq!(scratch.run(&program, false, Duration::from_secs(3)), None);
         assert!(start.elapsed() < Duration::from_secs(20));
         let child: libc::pid_t = std::fs::read_to_string(scratch.0.join("child")).unwrap().trim().parse().unwrap();
         // The orphan is reaped by init, which may take a moment.
