@@ -2263,7 +2263,7 @@ unsafe fn prepare_embedded_auxiliary_files() {
     let new_files = prepared.files.keys().cloned().collect::<std::collections::BTreeSet<_>>();
     for old in AUX_GENERATED_FILES.difference(&new_files).cloned().collect::<Vec<_>>() {
         if let Ok(key) = std::ffi::CString::new(old.as_str()) {
-            if let Some(original) = aux_load_original(&old) {
+            if let Some(original) = aux_load_original(&old).map(|text| crate::embedded_aux::file_bytes(&text)) {
                 interpret_open(key.as_ptr(), original.as_ptr().cast(), original.len());
             } else {
                 interpret_close(key.as_ptr());
@@ -2286,11 +2286,11 @@ unsafe fn aux_load_after_pass(path: &str) -> Option<String> {
             let entry=filesystem_lookup(txp_engine_fs(engine),key.as_ptr());
             if !entry.is_null() && (*entry).seen>=0 && (*entry).saved.level==FILE_WRITE && !(*entry).saved.data.is_null() {
                 let data=(*entry).saved.data;
-                return Some(String::from_utf8_lossy(std::slice::from_raw_parts((*data).data,(*data).len)).into_owned());
+                return Some(crate::embedded_aux::bib_text(std::slice::from_raw_parts((*data).data,(*data).len)));
             }
             if !entry.is_null() && (*entry).edit_data_from_convergence && !(*entry).edit_data.is_null() {
                 let data=(*entry).edit_data;
-                return Some(String::from_utf8_lossy(std::slice::from_raw_parts((*data).data,(*data).len)).into_owned());
+                return Some(crate::embedded_aux::bib_text(std::slice::from_raw_parts((*data).data,(*data).len)));
             }
         }
         // Only actual outputs from this embedded session are authoritative;
@@ -2302,11 +2302,11 @@ unsafe fn aux_load_after_pass(path: &str) -> Option<String> {
             let entry=filesystem_lookup(txp_engine_fs(engine),key.as_ptr());
             if !entry.is_null() && (*entry).seen>=0 && (*entry).saved.level==FILE_WRITE && !(*entry).saved.data.is_null() {
                 let data=(*entry).saved.data;
-                return Some(String::from_utf8_lossy(std::slice::from_raw_parts((*data).data,(*data).len)).into_owned());
+                return Some(crate::embedded_aux::bib_text(std::slice::from_raw_parts((*data).data,(*data).len)));
             }
             if !entry.is_null() && (*entry).edit_data_from_convergence && !(*entry).edit_data.is_null() {
                 let data=(*entry).edit_data;
-                return Some(String::from_utf8_lossy(std::slice::from_raw_parts((*data).data,(*data).len)).into_owned());
+                return Some(crate::embedded_aux::bib_text(std::slice::from_raw_parts((*data).data,(*data).len)));
             }
         }
     }

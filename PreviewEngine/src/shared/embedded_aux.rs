@@ -257,11 +257,12 @@ pub fn searched_in_tex_tree(path: &str) -> bool {
         || path.ends_with(".bib")
 }
 
-/// BibTeX copies .bib bytes to the .bbl as they are. A byte that is not UTF-8
-/// passes through the bibliography as this private character plus the byte.
+/// BibTeX copies .bib bytes to the .bbl as they are, and TeX decodes the bytes of
+/// a .bbl itself. A byte that is not UTF-8 passes through the bibliography as
+/// this private character plus the byte.
 const RAW_BYTE: u32 = 0x10_FF00;
 
-fn bib_text(bytes: &[u8]) -> String {
+pub fn bib_text(bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
@@ -314,7 +315,7 @@ pub fn read_regular_file_bounded(
     }
     if path
         .extension()
-        .is_some_and(|extension| extension == "bib" || extension == "bst")
+        .is_some_and(|extension| ["bib", "bst", "bbl"].iter().any(|name| extension == *name))
     {
         return Some(bib_text(&buf));
     }
@@ -5633,17 +5634,19 @@ mod tests {
     }
 
     #[test]
-    fn read_regular_file_bounded_decodes_non_utf8_bst() {
+    fn bibliography_files_that_are_not_utf8_keep_their_bytes() {
         let dir = std::env::temp_dir().join(format!(
             "pitex-bst-latin1-{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
-        let bst = dir.join("latin1.bst");
         let raw = b"% caf\xe9\nENTRY {} {} {}\n";
-        std::fs::write(&bst, raw).unwrap();
-        let text = read_regular_file_bounded(&bst, 0, 1024).expect("decode latin1 bst");
-        assert_eq!(text, bib_text(raw));
+        for name in ["latin1.bst", "latin1.bib", "latin1.bbl"] {
+            let file = dir.join(name);
+            std::fs::write(&file, raw).unwrap();
+            let text = read_regular_file_bounded(&file, 0, 1024).expect("decode latin1 text");
+            assert_eq!(file_bytes(&text), raw, "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
