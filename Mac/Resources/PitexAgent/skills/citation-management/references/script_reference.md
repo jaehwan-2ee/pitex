@@ -15,6 +15,15 @@ lookups when the file already exists. The scripts that produce BibTeX accept
 `--append` to add their entries to the end of an existing `.bib` file. Only
 `format_bibtex.py --in-place` replaces a file.
 
+BibTeX entries are written under keys that are free in the file. A work that is
+there already is not added again: one with the same DOI and title, or without a
+DOI a copy of the entry. Any other entry whose key is taken gets a letter (`a`,
+`b`, ...). With `--output`, each script prints `Cite KEY: title` to stderr for
+every entry: use that key in `\cite`, not one you expect. `Shared DOI` means that
+an entry with this DOI is there too, but its title or chapter differs or its key
+cites another entry: compare them, one may be wrong or a duplicate.
+JSON output is not checked against any file.
+
 ## Tools and Scripts
 
 ### search_openalex.py

@@ -22,6 +22,7 @@ from _common import (  # noqa: E402
     citation_key,
     escape_tex_text,
     format_pages,
+    new_entries,
     protect_title,
     render_entry,
     write_output,
@@ -734,8 +735,10 @@ def main():
     bibtex_entries = [record['bibtex'] for record in records]
 
     # Format output
+    written = bibtex_entries
     if args.format == 'bibtex':
-        output = '\n\n'.join(bibtex_entries) + '\n'
+        written = new_entries(bibtex_entries, args.output)
+        output = '\n\n'.join(written) + '\n'
     else:  # json
         output = json.dumps({
             'count': len(records),
@@ -745,7 +748,7 @@ def main():
     # Write output
     if args.output:
         write_output(args.output, output, append=args.append)
-        print(f"\nSuccessfully wrote {len(records)} entries to {args.output}", file=sys.stderr)
+        print(f"\nSuccessfully wrote {len(written)} entries to {args.output}", file=sys.stderr)
     else:
         print(output)
     

@@ -20,6 +20,7 @@ import unicodedata
 from collections import OrderedDict
 from html.entities import html5
 from typing import AbstractSet, Dict, List, Optional
+from urllib.parse import unquote
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
@@ -88,13 +89,16 @@ def _text(entry: Dict, field: str) -> str:
 
 def _bare_doi(doi: str) -> str:
     """The DOI without its URL prefix."""
-    return re.sub(r'https?://(?:dx\.)?doi\.org/|doi:', '', doi).strip()
+    return re.sub(r'https?://(?:dx\.)?doi\.org/|doi:', '', doi, flags=re.IGNORECASE).strip()
 
 
 def _doi(entry: Dict) -> str:
-    """The DOI to compare; empty when a macro in it is unknown."""
-    doi = _bare_doi(_text(entry, 'doi')).lower()
-    return '' if '\0' in doi else doi
+    """The DOI to compare, however it is written; empty when a macro in it is unknown."""
+    text = re.sub(r'[\\{}]', '', _text(entry, 'doi')).lower()
+    doi = re.sub(r'(?:https?://)?(?:www\.|dx\.)?doi\.org/|doi:', '', text)
+    if 'doi.org/' in text:
+        doi = unquote(doi).lower()
+    return '' if '\0' in doi else doi.strip().rstrip('.,;')
 
 
 def _same_title(first: str, second: str) -> bool:

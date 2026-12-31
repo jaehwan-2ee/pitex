@@ -431,10 +431,117 @@ def check_output(output: str, *, append: bool = False) -> None:
         sys.exit(f'Error: {output}: {problem}')
 
 
+def _plain_title(title: str) -> str:
+    """The letters and digits of a title, without markup, accents and case."""
+    title = re.sub(r'</?[a-zA-Z][^<>]*>', '', html.unescape(title))
+    # These commands are markup or accents; any other, as \alpha or \ss, stands for a character.
+    title = re.sub(r'\\(?:text[a-z]+|[a-zA-Z]+\s*(?=\{[^}])|(?:it|em|bf|rm|sc|sl|[cvuHkrbdt])\s+(?=\w))', '', title)
+    letters = str.maketrans({'ø': 'o', 'ł': 'l', 'æ': 'ae', 'œ': 'oe', 'ı': 'i'})
+    return re.sub(r'[\W_]+', '', _ascii_fold(title).casefold().translate(letters))
+
+
+def new_entries(entries: List[str], output: Optional[str] = None) -> List[str]:
+    """The entries to write behind those in ``output``, each under a key that is free.
+
+    BibTeX prints only the first of two entries with one key, ignoring case.
+    So a work that the file or an earlier entry has is left out, and another
+    work whose key is taken gets a letter (a..z, aa..).
+    The keys to cite go to stderr.
+    """
+    # Not at the top: format_bibtex imports this module.
+    from format_bibtex import _ENTRY_KEY, _LOOSE_FIELDS, _doi, _key_suffix, _keys_in_blocks, _same_work, _text
+
+    def same(new: Dict, old: Optional[Dict]) -> bool:
+        """True when it is certain that the key of ``old`` cites the work ``new``.
+
+        With one DOI the titles decide, as databases word all else differently.
+        Without one only a copy is certain: many reports have one title and year.
+        """
+        # BibTeX or Biber cannot read the entry, finds another one under its key, or prints none for it.
+        if (old is None or old.get('verbatim') or taken[old['key'].lower()] is not old or old['type'] in ('xdata', 'set')
+                or _text(new, 'chapter') != _text(old, 'chapter')):
+            return False
+        titles = [_plain_title(f'{_text(entry, "title")} {_text(entry, "subtitle")}') for entry in (new, old)]
+        names = [{field for field, value in entry['fields'].items() if value} for entry in (new, old)]
+        if _doi(new) and _doi(new) == _doi(old):
+            if all(titles):
+                return titles[0] == titles[1]
+            # A title is missing, so what else both have must agree.
+            compared, equal = (names[0] & names[1]) - _LOOSE_FIELDS - {'note'}, {'title': 'x', 'doi': _doi(new)}
+        elif titles[0]:
+            # An author's own remarks tell no works apart.
+            compared, equal = (names[0] | names[1]) - {'abstract', 'annote', 'file', 'ids', 'keywords'}, {}
+        else:
+            return False
+        return _same_work(*(
+            dict(entry, expr_fields=entry['expr_fields'] - equal.keys(),
+                 fields={**{field: value for field, value in entry['fields'].items() if field in compared}, **equal})
+            for entry in (new, old)))
+
+    path = Path(output) if output else None
+    content = path.read_bytes().decode('utf-8', 'replace') if path and path.is_file() else ''
+    non_entries, existing = parse_bibtex_document(content, strict=False)
+    taken: Dict[str, Optional[Dict]] = {}
+    by_doi: Dict[str, List[Dict]] = {}
+    by_title: Dict[str, List[Dict]] = {}
+    for entry in existing:
+        for name in [entry['key'], *_text(entry, 'ids').split(',')]:
+            taken.setdefault(name.strip().lower(), entry)
+        if not entry.get('verbatim'):
+            by_doi.setdefault(_doi(entry), []).append(entry)
+            by_title.setdefault(_plain_title(_text(entry, 'title')), []).append(entry)
+    for key in _keys_in_blocks(non_entries):
+        taken.setdefault(key, None)
+    # BibTeX reads an entry inside a comment too. It hides the ones behind it.
+    for place, block in enumerate(non_entries):
+        for key in map(str.lower, _ENTRY_KEY.findall(block)):
+            old = taken.get(key)
+            if old is None or old['key'].lower() != key or place < old['non_entries_before']:
+                taken[key] = None
+
+    added: List[str] = []
+    for text in entries:
+        parsed = parse_bibtex(text)
+        if not parsed:
+            added.append(text)
+            continue
+        entry, doi = parsed[0], _doi(parsed[0])
+        base = key = entry['key']
+        same_doi = by_doi.setdefault(doi, []) if doi else []
+        same_title = by_title.setdefault(_plain_title(_text(entry, 'title')), [])
+        found = next((other for other in same_doi or same_title if same(entry, other)), None)
+        number = 0
+        while not found and key.lower() in taken:
+            if same(entry, taken[key.lower()]):
+                found = taken[key.lower()]
+            else:
+                key = base + _key_suffix(number)
+                number += 1
+        title = _text(entry, 'title')
+        if found:
+            print(f'Cite {found["key"]} (already there, not added): {title}', file=sys.stderr)
+            continue
+        if key != base:
+            print(f'Cite {key} ({base} is taken): {title}', file=sys.stderr)
+        elif output:
+            print(f'Cite {key}: {title}', file=sys.stderr)
+        if same_doi:
+            print(f'Shared DOI {doi}: {key} added beside {", ".join(other["key"] for other in same_doi)}; '
+                  'check the DOI and the titles', file=sys.stderr)
+        entry['key'] = key
+        taken[key.lower()] = entry
+        same_doi.append(entry)
+        same_title.append(entry)
+        added.append(text.replace(f'{{{base},', f'{{{key},', 1))
+    return added
+
+
 def write_output(output: str, text: str, *, append: bool = False) -> None:
     """Write a new file, or append BibTeX entries to an existing one."""
     check_output(output, append=append)
     path = Path(output)
+    if append and not text.strip():
+        return
     try:
         if append and path.is_file():
             existing = path.read_bytes()
