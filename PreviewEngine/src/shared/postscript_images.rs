@@ -434,12 +434,36 @@ struct SourceBuffer {
     pending: Vec<u8>,
     initialized: bool,
 }
+/// What a filter makes of the rest of its source, which goes on behind the data.
+fn filtered(source: &Value, name: &str, parameters: &BTreeMap<String, Value>) -> Result<Vec<u8>, String> {
+    let (data, used) = match source {
+        // The rest of a file can be long: it is read in place.
+        Value::File(file) => {
+            let file = file.borrow();
+            decode_parameters(&file.0[file.1..], name, parameters)?
+        }
+        Value::String(string) => decode_parameters(&string.borrow(), name, parameters)?,
+        _ => return Err("typecheck: filter source".into()),
+    };
+    let data = undo_predictor(data, parameters)?;
+    if let Value::File(file) = source {
+        file.borrow_mut().1 += used;
+    }
+    Ok(data)
+}
 pub(super) fn sample(data: &[u8], bit: usize, bits: usize) -> u32 {
+    if bits == 8 && bit % 8 == 0 {
+        return data[bit / 8].into();
+    }
     (0..bits).fold(0, |value, i| {
         (value << 1) | ((data[(bit + i) / 8] >> (7 - (bit + i) % 8)) & 1) as u32
     })
 }
 fn store_sample(data: &mut [u8], bit: usize, bits: usize, value: u32) {
+    if bits == 8 && bit % 8 == 0 {
+        data[bit / 8] = value as u8;
+        return;
+    }
     for i in 0..bits {
         data[(bit + i) / 8] |= (((value >> (bits - 1 - i)) & 1) as u8) << (7 - (bit + i) % 8);
     }
@@ -687,19 +711,7 @@ impl Interpreter {
         if let Value::File(src_file) = &pending.source {
             self.nested(|s| s.materialize_file(src_file))?;
         }
-        let (input, start) = match &pending.source {
-            Value::File(src_file) => {
-                let f = src_file.borrow();
-                (f.0[f.1..].to_vec(), f.1)
-            }
-            Value::String(s) => (s.borrow().to_vec(), 0),
-            _ => return Err("typecheck: filter source".into()),
-        };
-        let (data, used) = decode_parameters(&input, &pending.name, &pending.parameters)?;
-        let data = undo_predictor(data, &pending.parameters)?;
-        if let Value::File(src_file) = pending.source {
-            src_file.borrow_mut().1 = start + used;
-        }
+        let data = filtered(&pending.source, &pending.name, &pending.parameters)?;
         *file.borrow_mut() = (data, 0);
         Ok(())
     }
@@ -1097,19 +1109,7 @@ impl Interpreter {
                     );
                     self.stack.push(Value::File(file));
                 } else {
-                    let (input, start) = match &source {
-                        Value::File(file) => {
-                            let f = file.borrow();
-                            (f.0[f.1..].to_vec(), f.1)
-                        }
-                        Value::String(s) => (s.borrow().to_vec(), 0),
-                        _ => return Err("typecheck: filter source".into()),
-                    };
-                    let (data, used) = decode_parameters(&input, &name, &parameters)?;
-                    let data = undo_predictor(data, &parameters)?;
-                    if let Value::File(file) = source {
-                        file.borrow_mut().1 = start + used;
-                    }
+                    let data = filtered(&source, &name, &parameters)?;
                     self.stack
                         .push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
                 }
