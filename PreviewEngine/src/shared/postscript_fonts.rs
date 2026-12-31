@@ -456,8 +456,8 @@ const MAX_FONT: usize = 64 * 1024 * 1024;
 /// Font data from the dictionaries of a Type 1 (CharStrings, Private) or Type 42 (sfnts) font.
 fn font_data(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
     match dict.get("FontType")? {
-        Value::Number(n) if *n == 1. => type1(dict),
-        Value::Number(n) if *n == 42. => sfnt(dict),
+        Value::Number(n) | Value::Real(n) if *n == 1. => type1(dict),
+        Value::Number(n) | Value::Real(n) if *n == 42. => sfnt(dict),
         _ => None,
     }
 }
@@ -494,7 +494,7 @@ fn type1(dict: &BTreeMap<String, Value>) -> Option<Vec<u8>> {
             out.extend_from_slice(tail);
         }
     };
-    if let Some(Value::Number(n)) = private.get("lenIV") {
+    if let Some(Value::Number(n) | Value::Real(n)) = private.get("lenIV") {
         out.extend_from_slice(format!("/lenIV {n} def ").as_bytes());
     }
     if let Some(Value::Array(subrs) | Value::Proc(subrs)) = private.get("Subrs") {

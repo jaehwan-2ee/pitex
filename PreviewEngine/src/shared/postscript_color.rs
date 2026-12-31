@@ -1279,7 +1279,7 @@ mod tests {
     }
     #[test]
     fn full_cie_pipeline_preserves_clipping_and_nonlinear_stages(){
-        let mut i=Interpreter::new();i.budget=100000;i.execute_bytes(b"<< /DecodeABC [{dup mul} {} {}] /MatrixABC [.5 0 .5 0 1 0 .5 0 .5] /RangeLMN [0 .4 0 1 0 1] /DecodeLMN [{dup mul} {} {}] >>").unwrap();let Value::Dict(parameters)=i.pop().unwrap()else{panic!()};let parameters=parameters.borrow().clone();let value=i.cie_xyz("CIEBasedABC",&parameters,&[0.5,0.25,0.75]).unwrap();for(a,b)in value.iter().zip([0.16,0.25,0.5]){assert!((a-b).abs()<1e-12);}
+        let mut i=Interpreter::new();i.budget=100000;i.execute_bytes(b"<< /DecodeABC [{dup mul} {} {}] /MatrixABC [.5 0 .5 0 1 0 .5 0 .5] /RangeLMN [0 .4 0 1 0 1] /DecodeLMN [{dup mul} {} {}] >>").unwrap();let Value::Dict(parameters)=i.pop().unwrap()else{panic!()};let parameters=parameters.borrow().clone();let value=i.cie_xyz("CIEBasedABC",&parameters,&[0.5,0.25,0.75]).unwrap();for(a,b)in value.iter().zip([0.16,0.25,0.5]){assert!((a-b).abs()<1e-7);}
     }
     #[test]
     fn cubic_nonunit_cie_normalization_preserves_native_samples(){

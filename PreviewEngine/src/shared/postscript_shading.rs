@@ -22,7 +22,7 @@ fn pdf_depth(value: &Value, vm: &vm::Vm, depth: usize) -> Result<String, String>
     }
     vm.read(value)?;
     Ok(match value {
-        Value::Number(n) if n.is_finite() => { let mut text=format!("{n:.10}");while text.ends_with('0'){text.pop();}if text.ends_with('.'){text.pop();}if text=="-0"{text="0".into();}text },
+        Value::Number(n) | Value::Real(n) if n.is_finite() => { let mut text=format!("{n:.10}");while text.ends_with('0'){text.pop();}if text.ends_with('.'){text.pop();}if text=="-0"{text="0".into();}text },
         Value::Bool(b) => b.to_string(),
         Value::Name(name) | Value::Word(name) => {
             let mut out = String::from("/");

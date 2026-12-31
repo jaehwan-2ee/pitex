@@ -57,20 +57,24 @@ pub(super) fn names() -> impl Iterator<Item = &'static str> {
 pub(super) fn error_name(error: &str) -> &str {
     error.split([':', ' ']).next().unwrap_or(error)
 }
-/// A number as Ghostscript prints it: whole, or with six significant digits.
-fn number_text(n: f64) -> String {
-    if n.fract() == 0. && n.abs() < 1e15 {
-        return format!("{n:.0}");
+/// A number as Ghostscript prints it: whole, or with six significant digits. The
+/// text of a real number shows that it is one.
+fn number_text(value: &Value) -> Result<String, String> {
+    // Without the sign of a negative zero.
+    let n = value.number()? + 0.;
+    if !value.is_real() {
+        return Ok(format!("{n:.0}"));
     }
     let scientific = format!("{n:.5e}");
     let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
     let exponent = exponent.parse::<i32>().unwrap_or(0);
-    let trim = |s: &str| s.trim_end_matches('0').trim_end_matches('.').to_string();
-    if (-4..6).contains(&exponent) {
-        trim(&format!("{n:.*}", (5 - exponent) as usize))
+    let trim = |s: &str| if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s.into() };
+    Ok(if (-4..6).contains(&exponent) {
+        let text = trim(&format!("{n:.*}", (5 - exponent) as usize));
+        if text.contains('.') { text } else { text + ".0" }
     } else {
         format!("{}e{exponent:+03}", trim(digits))
-    }
+    })
 }
 /// Does `name` match a resource template with `*` and `?`?
 fn matches_template(template: &[u8], name: &[u8]) -> bool {
@@ -334,7 +338,7 @@ impl Interpreter {
             "cvs" => {
                 let target = self.pop()?;
                 let text = match self.pop()? {
-                    Value::Number(n) => number_text(n).into_bytes(),
+                    n @ (Value::Number(_) | Value::Real(_)) => number_text(&n)?.into_bytes(),
                     Value::Bool(b) => b.to_string().into_bytes(),
                     Value::String(s) => {
                         s.read()?;
@@ -350,12 +354,13 @@ impl Interpreter {
             "cvrs" => {
                 let target = self.pop()?;
                 let radix = self.num()?;
-                let n = self.num()?;
+                let value = self.pop()?;
+                let n = value.number()?;
                 if !(2. ..=36.).contains(&radix) {
                     return Err("rangecheck: radix".into());
                 }
                 let text = if radix == 10. {
-                    number_text(n)
+                    number_text(&value)?
                 } else {
                     // Negative numbers show their 32 bits, as in the PLRM.
                     let mut rest = if n < 0. { n as i32 as u32 as u64 } else { n as u64 };
@@ -732,6 +737,36 @@ mod tests {
         ] {
             holds(program);
         }
+    }
+    #[test]
+    fn real_numbers_are_told_from_integers() {
+        let list = |types: &str| types.split(' ').map(|t| format!("exch type /{t}type eq and ")).collect::<String>();
+        for (program, types) in [
+            ("1 1. 1e3 1.5 16#FF -2. 99999999999999999999", "real real integer real real real integer"),
+            ("1 2 add 1 2. add 4 2 div 2 3 mul 3. 2 sub 9223372036854775807 1 add", "real real integer real real integer"),
+            ("4 sqrt 2 neg 2. neg 2.7 floor 3 round 2.5 cvi 2 cvr (3.) cvr (3.) cvi", "integer real real integer integer real real integer real"),
+            ("7 2 idiv 7 2 mod 2 3 exp 0 sin rand count", "integer integer real real integer integer"),
+            ("5 6 moveto currentpoint 1 2 transform matrix 0 get matrix currentmatrix 3 get currentlinewidth currentlinecap", "integer real real real real real real real"),
+        ] {
+            holds(&format!("{program} true {}", list(types)));
+        }
+        for program in [
+            "1. 9 string cvs (1.0) eq 100000. 9 string cvs (100000.0) eq and 1000000. 9 string cvs (1e+06) eq and",
+            "123456.7 9 string cvs (123457.0) eq 0 neg 9 string cvs (0) eq and 4 2 div 10 9 string cvrs (2.0) eq and",
+            "1. 1 eq 1. cvi 1 eq and 3 dict dup 1. (x) put 1 known and",
+            "true 0 1 3. {type /integertype eq and} for 0. 1 3 {type /realtype eq and} for 0 1. 3 {type /realtype eq and} for",
+            // Single precision.
+            "0 0 .1 1 {pop 1 add} for 10 eq",
+            "0 1 -.1 0 {pop 1 add} for 10 eq",
+            "0 /x 0 def {x 1 ge {exit} if /x x .1 add def 1 add} loop 10 eq",
+            ".1 .2 add .3 eq .1 3 mul .3 eq and 1 3 div 3 mul 1 eq and .7 .1 add .8 lt not and",
+            "16777217. 16777216 eq 16777217 16777216 eq not and",
+        ] {
+            holds(program);
+        }
+        // More than the 300,000 operands that Ghostscript takes, and still a limit.
+        holds("mark 1 1 299000 {} for counttomark 299000 eq {cleartomark true} {clear false} ifelse");
+        assert!(Interpreter::new().special("pst: 1 {1} loop", 0., 0., |_| None).unwrap_err().contains("stackoverflow"));
     }
     #[test]
     fn a_string_or_file_runs_only_when_it_is_executable() {

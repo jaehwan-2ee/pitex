@@ -45,7 +45,10 @@ impl PartialEq<str> for Name {
 }
 #[derive(Clone, Debug)]
 enum Value {
+    /// An integer, or a real number that has a fraction.
     Number(f64),
+    /// A real number without a fraction, such as `1.0`.
+    Real(f64),
     Bool(bool),
     Name(Name),
     Word(Name),
@@ -62,11 +65,22 @@ enum Value {
 }
 impl Value {
     fn number(&self) -> Result<f64, String> {
-        if let Self::Number(n) = self {
+        if let Self::Number(n) | Self::Real(n) = self {
             Ok(*n)
         } else {
             Err("typecheck: expected number".into())
         }
+    }
+    /// The real result of an operator.
+    fn real(n: f64) -> Self {
+        Self::exact(single(n))
+    }
+    /// A real number that keeps the digits it has.
+    fn exact(n: f64) -> Self {
+        if n.fract() == 0. { Self::Real(n) } else { Self::Number(n) }
+    }
+    fn is_real(&self) -> bool {
+        matches!(self, Self::Real(_)) || matches!(self, Self::Number(n) if n.fract() != 0.)
     }
     fn name(&self) -> Result<String, String> {
         match self {
@@ -80,7 +94,7 @@ impl Value {
     fn key(&self) -> Result<Name, String> {
         match self {
             Self::Name(n) | Self::Word(n) => Ok(n.clone()),
-            Self::Number(n) => Ok(format!("{OTHER_KEY}{n}").into()),
+            Self::Number(n) | Self::Real(n) => Ok(format!("{OTHER_KEY}{n}").into()),
             Self::Bool(b) => Ok(format!("{OTHER_KEY}{b}").into()),
             other => Ok(match vm::Vm::key(other) {
                 Some((kind, address)) if !matches!(other, Self::String(_)) => {
@@ -105,6 +119,13 @@ impl Value {
     }
 }
 
+/// Real numbers have 32 bits in PostScript. Programs notice: `0 .1 1 {} for` runs ten
+/// times, and `.1 .2 add .3 eq` is true. Positions keep the digits of the source.
+fn single(n: f64) -> f64 {
+    let single = n as f32 as f64;
+    if single.is_finite() { single } else { n }
+}
+
 const MAX_PS_DEPTH: usize = 256;
 /// Device pixels per point inside an EPS figure.
 const EPS_PIXELS: f64 = 10.;
@@ -113,7 +134,8 @@ const OTHER_KEY: char = '\u{1}';
 /// One special may run this long and this many steps, whichever ends first.
 const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_STEPS: usize = 100_000_000;
-const MAX_STACK: usize = 100_000;
+/// Ghostscript's operand stack takes 300,000.
+const MAX_STACK: usize = 350_000;
 /// Bytes one special may keep alive in PostScript objects, and bytes of page content it may write.
 const MAX_MEMORY: usize = 256 * 1024 * 1024;
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
@@ -321,7 +343,7 @@ impl<'a> Reader<'a> {
                     if literal {
                         Value::Name(s.into())
                     } else if let Some(n) = s.parse::<f64>().ok().filter(|n| n.is_finite()) {
-                        Value::Number(n)
+                        if s.parse::<i64>().is_ok() { Value::Number(n) } else { Value::exact(n) }
                     } else if let Some((base, digits)) = s.split_once('#') {
                         // What is not a number after all is a name.
                         let radix = base.parse().ok().filter(|r| (2..=36).contains(r));
@@ -1422,10 +1444,10 @@ impl Interpreter {
             // No borrow lasts while a token runs: the procedure may change itself.
             let tokens = procedure.borrow();
             result = match &tokens[i] {
-                Value::Number(n) => {
-                    let n = *n;
+                n @ (Value::Number(_) | Value::Real(_)) => {
+                    let n = n.clone();
                     drop(tokens);
-                    self.tick().map(|()| self.stack.push(Value::Number(n)))
+                    self.tick().map(|()| self.stack.push(n))
                 }
                 Value::Op(op) => {
                     let op = *op;
@@ -1584,10 +1606,17 @@ impl Interpreter {
         Ok(v)
     }
     fn pushnum(&mut self, n: f64) -> Result<(), String> {
+        self.pushreal(n)?;
+        if n.fract() == 0. {
+            *self.stack.last_mut().unwrap() = Value::Number(n);
+        }
+        Ok(())
+    }
+    fn pushreal(&mut self, n: f64) -> Result<(), String> {
         if !n.is_finite() {
             return Err("undefinedresult: non-finite arithmetic".into());
         }
-        self.stack.push(Value::Number(n));
+        self.stack.push(Value::real(n));
         Ok(())
     }
     fn array(&mut self) -> Result<Array, String> {
@@ -1615,7 +1644,7 @@ impl Interpreter {
     }
     fn set_array_matrix(&mut self, a: &Array, m: [f64; 6])->Result<(),String> {
         self.vm.touch(&Value::Array(a.clone()));a.write()?;if a.borrow().len()<6{return Err("rangecheck: matrix destination".into());}
-        a.borrow_mut()[..6].clone_from_slice(&m.map(Value::Number));Ok(())
+        a.borrow_mut()[..6].clone_from_slice(&m.map(Value::exact));Ok(())
     }
     fn move_to(&mut self, x: f64, y: f64, line: bool) {
         let (x, y) = transform(self.graphics.matrix, x, y);
@@ -1810,7 +1839,7 @@ impl Interpreter {
             "getinterval"=>self.vm.read(get(2)?)?,
             "putinterval"=>{self.vm.write(get(2)?)?;self.vm.read(get(0)?)?;},
             "forall"=>self.vm.read(get(1)?)?,
-            "copy" if !matches!(get(0)?,Value::Number(_))=>{self.vm.read(get(1)?)?;self.vm.write(get(0)?)?;},
+            "copy" if get(0)?.number().is_err()=>{self.vm.read(get(1)?)?;self.vm.write(get(0)?)?;},
             "astore"|"currentmatrix"|"defaultmatrix"|"concatmatrix"|"invertmatrix"=>self.vm.write(get(0)?)?,
             _=>{}
         }
@@ -1952,8 +1981,8 @@ impl Interpreter {
                     width.0 += w.0;
                     width.1 += w.1;
                 }
-                self.pushnum(width.0)?;
-                self.pushnum(width.1)?;
+                self.pushreal(width.0)?;
+                self.pushreal(width.1)?;
             }
             "show" | "ashow" | "widthshow" | "awidthshow" | "charpath" => {
                 let path_only = op == "charpath";
@@ -1985,7 +2014,8 @@ impl Interpreter {
                 })?;
             }
             "add" | "sub" | "mul" | "div" | "idiv" | "mod" | "exp" | "atan" => {
-                let a = self.pair()?;
+                let real = self.stack[self.stack.len().saturating_sub(2)..].iter().any(Value::is_real);
+                let a = self.pair()?.map(|n| if real { single(n) } else { n });
                 let n = match op {
                     "add" => a[0] + a[1],
                     "sub" => a[0] - a[1],
@@ -1996,19 +2026,28 @@ impl Interpreter {
                     "exp" => a[0].powf(a[1]),
                     _ => (a[0].atan2(a[1]).to_degrees() + 360.) % 360.,
                 };
-                self.pushnum(n)?;
+                // Sums and products of integers are integers as long as they fit.
+                let whole = match op {
+                    "idiv" | "mod" => true,
+                    "add" | "sub" | "mul" => !real && n.abs() < i64::MAX as f64,
+                    _ => false,
+                };
+                if whole { self.pushnum(n)? } else { self.pushreal(n)? }
             }
             "neg" | "abs" | "sqrt" | "ln" | "log" | "sin" | "cos" | "floor" | "ceiling"
             | "round" | "truncate" | "cvi" | "cvr" => {
-                let x = match self.pop()? {
-                    Value::String(s) if op.starts_with("cv") => {
-                        s.read()?;
-                        let token = Reader { bytes: &s.borrow(), pos: 0, one: true }.values(None)?;
-                        token.first().ok_or("syntaxerror: number")?.number()?
-                    }
-                    other => other.number()?,
+                let mut x = self.pop()?;
+                if let (Value::String(s), true) = (&x, op.starts_with("cv")) {
+                    s.read()?;
+                    let token = Reader { bytes: &s.borrow(), pos: 0, one: true }.values(None)?;
+                    x = token.into_iter().next().ok_or("syntaxerror: number")?;
+                }
+                let whole = match op {
+                    "neg" | "abs" | "floor" | "ceiling" | "round" | "truncate" => !x.is_real(),
+                    _ => op == "cvi",
                 };
-                self.pushnum(match op {
+                let x = if x.is_real() { single(x.number()?) } else { x.number()? };
+                let n = match op {
                     "neg" => -x,
                     "abs" => x.abs(),
                     "sqrt" => x.sqrt(),
@@ -2021,7 +2060,8 @@ impl Interpreter {
                     "round" => (x + 0.5).floor(),
                     "truncate" | "cvi" => x.trunc(),
                     _ => x,
-                })?;
+                };
+                if whole { self.pushnum(n)? } else { self.pushreal(n)? }
             }
             "dup" => {
                 let v = self.stack.last().ok_or("stackunderflow")?.clone();
@@ -2059,7 +2099,7 @@ impl Interpreter {
             }
             "copy" => {
                 let dest = self.pop()?;
-                if let Value::Number(n) = dest {
+                if let Ok(n) = dest.number() {
                     let n = n as usize;
                     if n > self.stack.len() {
                         return Err("rangecheck: copy".into());
@@ -2355,8 +2395,7 @@ impl Interpreter {
                 let v = self.pop()?;
                 self.stack.push(Value::Name(
                     match v {
-                        Value::Number(n) if n.fract() == 0. => "integertype",
-                        Value::Number(_) => "realtype",
+                        Value::Number(_) | Value::Real(_) => if v.is_real() {"realtype"} else {"integertype"},
                         Value::Bool(_) => "booleantype",
                         Value::Name(_) | Value::Word(_) => "nametype",
                         Value::Op(_) => "operatortype",
@@ -2379,7 +2418,9 @@ impl Interpreter {
                 let a = self.pop()?;
                 if matches!(a,Value::String(_)){self.vm.read(&a)?;}if matches!(b,Value::String(_)){self.vm.read(&b)?;}
                 let cmp = match (&a, &b) {
-                    (Value::Number(a), Value::Number(b)) => a.partial_cmp(b),
+                    (Value::Number(x) | Value::Real(x), Value::Number(y) | Value::Real(y)) => {
+                        if a.is_real() || b.is_real() { single(*x).partial_cmp(&single(*y)) } else { x.partial_cmp(y) }
+                    }
                     (Value::Bool(a), Value::Bool(b)) => a.partial_cmp(b),
                     (Value::Name(a) | Value::Word(a), Value::Name(b) | Value::Word(b)) => {
                         a.partial_cmp(b)
@@ -2424,7 +2465,7 @@ impl Interpreter {
                         "or" => a || b,
                         _ => a ^ b,
                     }),
-                    (Value::Number(a), Value::Number(b)) => Value::Number(match op {
+                    (Value::Number(a) | Value::Real(a), Value::Number(b) | Value::Real(b)) => Value::Number(match op {
                         "and" => (a as i64) & (b as i64),
                         "or" => (a as i64) | (b as i64),
                         _ => (a as i64) ^ (b as i64),
@@ -2437,7 +2478,7 @@ impl Interpreter {
                 let v = self.pop()?;
                 self.stack.push(match v {
                     Value::Bool(b) => Value::Bool(!b),
-                    Value::Number(n) => Value::Number(!(n as i64) as f64),
+                    Value::Number(n) | Value::Real(n) => Value::Number(!(n as i64) as f64),
                     _ => return Err("typecheck: not".into()),
                 })
             }
@@ -2475,20 +2516,24 @@ impl Interpreter {
             }
             "for" => {
                 let p = self.pop()?;
-                let limit = self.num()?;
-                let step = self.num()?;
-                let mut x = self.num()?;
+                let limit = single(self.num()?);
+                let step = self.pop()?;
+                let first = self.pop()?;
+                let real = step.is_real() || first.is_real();
+                let next = |n: f64| if real { Value::real(n) } else { Value::Number(n) };
+                let (step, mut x) = (step.number()?, next(first.number()?));
+                let step = if real { single(step) } else { step };
                 if step == 0. {
                     return Err("rangecheck: zero loop increment".into());
                 }
-                while if step > 0. { x <= limit } else { x >= limit } {
-                    self.pushnum(x)?;
+                while if step > 0. { x.number()? <= limit } else { x.number()? >= limit } {
+                    self.stack.push(x.clone());
                     self.execute(p.clone())?;
                     if self.exit {
                         self.exit = false;
                         break;
                     }
-                    x += step;
+                    x = next(x.number()? + step);
                 }
             }
             "loop" => {
@@ -2550,7 +2595,7 @@ impl Interpreter {
             "matrix" => self.stack.push(Value::Array(Rc::new(RefCell::new(
                 [1., 0., 0., 1., 0., 0.]
                     .into_iter()
-                    .map(Value::Number)
+                    .map(Value::exact)
                     .collect(),
             )).into())),
             "currentmatrix" | "defaultmatrix" => {
@@ -2615,8 +2660,8 @@ impl Interpreter {
                 }
                 let a = self.pair()?;
                 let p = transform(m, a[0], a[1]);
-                self.pushnum(p.0)?;
-                self.pushnum(p.1)?
+                self.pushreal(p.0)?;
+                self.pushreal(p.1)?
             }
             "concatmatrix" => {
                 let dest = self.array()?;
@@ -2670,8 +2715,8 @@ impl Interpreter {
             }
             "currentpoint" => {
                 let p = self.current()?;
-                self.pushnum(p.0)?;
-                self.pushnum(p.1)?
+                self.pushreal(p.0)?;
+                self.pushreal(p.1)?
             }
             "arc" | "arcn" => {
                 let a = self.nums(5)?;
@@ -2706,7 +2751,7 @@ impl Interpreter {
                 }
                 if op == "arcto" {
                     for n in [t1.0, t1.1, t2.0, t2.1] {
-                        self.pushnum(n)?;
+                        self.pushreal(n)?;
                     }
                 }
             }
@@ -2746,7 +2791,7 @@ impl Interpreter {
             "initclip" => self.graphics.clips = self.page.clips.clone(),
             "rectfill" | "rectstroke" | "rectclip" => {
                 // One rectangle as four numbers, or any number of them in an array.
-                let rectangles = if matches!(self.stack.last(), Some(Value::Number(_))) {
+                let rectangles = if self.stack.last().is_some_and(|v| v.number().is_ok()) {
                     self.nums(4)?
                 } else {
                     color::numbers(&self.pop()?)?
@@ -2807,7 +2852,7 @@ impl Interpreter {
                     points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
                     points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
                 ] {
-                    self.pushnum(n)?;
+                    self.pushreal(n)?;
                 }
             }
             "pathforall" => {
@@ -2827,8 +2872,8 @@ impl Interpreter {
                         };
                         for a in a.chunks(2) {
                             let p = transform(inv, a[0], a[1]);
-                            s.pushnum(p.0)?;
-                            s.pushnum(p.1)?
+                            s.pushreal(p.0)?;
+                            s.pushreal(p.1)?
                         }
                         s.execute(p)?;
                     }
@@ -2913,26 +2958,26 @@ impl Interpreter {
             "currentgray" | "currentrgbcolor" | "currentcmykcolor" => {
                 let rgb=self.current_color_rgb()?;
                 if op == "currentgray" {
-                    self.pushnum(0.3 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2])?
+                    self.pushreal(0.3 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2])?
                 } else if op == "currentrgbcolor" {
                     for n in rgb {
-                        self.pushnum(n)?
+                        self.pushreal(n)?
                     }
                 } else {
                     for n in [1. - rgb[0], 1. - rgb[1], 1. - rgb[2], 0.] {
-                        self.pushnum(n)?
+                        self.pushreal(n)?
                     }
                 }
             }
             // Ghostscript takes the absolute value of a negative width.
             "setlinewidth" => self.graphics.width = self.num()?.abs(),
-            "currentlinewidth" => self.pushnum(self.graphics.width)?,
+            "currentlinewidth" => self.pushreal(self.graphics.width)?,
             "setlinecap" => self.graphics.cap = self.num()? as i32,
             "currentlinecap" => self.pushnum(self.graphics.cap as f64)?,
             "setlinejoin" => self.graphics.join = self.num()? as i32,
             "currentlinejoin" => self.pushnum(self.graphics.join as f64)?,
             "setmiterlimit" => self.graphics.miter = self.num()?,
-            "currentmiterlimit" => self.pushnum(self.graphics.miter)?,
+            "currentmiterlimit" => self.pushreal(self.graphics.miter)?,
             "setdash" => {
                 self.graphics.phase = self.num()?;
                 let a = self.array()?;
@@ -2951,12 +2996,12 @@ impl Interpreter {
                         .map(Value::Number)
                         .collect(),
                 )).into()));
-                self.pushnum(self.graphics.phase)?
+                self.pushreal(self.graphics.phase)?
             }
             "setflat" => {
                 self.num()?;
             }
-            "currentflat" => self.pushnum(1.)?,
+            "currentflat" => self.pushreal(1.)?,
             ".setopacityalpha" | ".setshapealpha" => {
                 let a = self.num()?.clamp(0., 1.);
                 self.graphics.fill_alpha = a;
@@ -3011,7 +3056,7 @@ impl Interpreter {
                         };
                         page_size = match &size.borrow()[..] {
                             // TeX has no larger lengths.
-                            [Value::Number(w), Value::Number(h)]
+                            [Value::Number(w) | Value::Real(w), Value::Number(h) | Value::Real(h)]
                                 if [w, h].iter().all(|n| **n > 0. && **n < 16_000.) =>
                             {
                                 Some((*w, *h))
