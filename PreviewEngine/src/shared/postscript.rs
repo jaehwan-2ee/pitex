@@ -184,6 +184,26 @@ fn stack_bounds() -> (usize, usize) {
     }
     (low as usize, size)
 }
+/// The names that have a number in binary tokens (PLRM appendix F).
+const SYSTEM_NAMES: &str = "\
+    abs add aload anchorsearch and arc arcn arct arcto array ashow astore awidthshow begin bind bitshift ceiling charpath \
+    clear cleartomark clip clippath closepath concat concatmatrix copy count counttomark currentcmykcolor currentdash \
+    currentdict currentfile currentfont currentgray currentgstate currenthsbcolor currentlinecap currentlinejoin \
+    currentlinewidth currentmatrix currentpoint currentrgbcolor currentshared curveto cvi cvlit cvn cvr cvrs cvs cvx def \
+    defineusername dict div dtransform dup end eoclip eofill eoviewclip eq exch exec exit file fill findfont flattenpath \
+    floor flush flushfile for forall ge get getinterval grestore gsave gstate gt identmatrix idiv idtransform if ifelse \
+    image imagemask index ineofill infill initviewclip inueofill inufill invertmatrix itransform known le length lineto \
+    load loop lt makefont matrix maxlength mod moveto mul ne neg newpath not null or pathbbox pathforall pop print \
+    printobject put putinterval rcurveto read readhexstring readline readstring rectclip rectfill rectstroke rectviewclip \
+    repeat restore rlineto rmoveto roll rotate round save scale scalefont search selectfont setbbox setcachedevice \
+    setcachedevice2 setcharwidth setcmykcolor setdash setfont setgray setgstate sethsbcolor setlinecap setlinejoin \
+    setlinewidth setmatrix setrgbcolor setshared shareddict show showpage stop stopped store string stringwidth stroke \
+    strokepath sub systemdict token transform translate truncate type uappend ucache ueofill ufill undef upath userdict \
+    ustroke viewclip viewclippath where widthshow write writehexstring writeobject writestring wtranslation xor xshow \
+    xyshow yshow FontDirectory SharedFontDirectory Courier Courier-Bold Courier-BoldOblique Courier-Oblique Helvetica \
+    Helvetica-Bold Helvetica-BoldOblique Helvetica-Oblique Symbol Times-Bold Times-BoldItalic Times-Italic Times-Roman \
+    execuserobject currentcolor currentcolorspace currentglobal execform filter findresource globaldict makepattern \
+    setcolor setcolorspace setglobal setpagedevice setpattern";
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -209,6 +229,63 @@ impl<'a> Reader<'a> {
     }
     fn values_delim(&mut self, end: Option<u8>) -> Result<Vec<Value>, String> {
         self.values_depth(end, 0, true)
+    }
+    fn binary_bytes(&mut self, count: usize) -> Result<&[u8], String> {
+        let bytes = self.bytes.get(self.pos..self.pos + count).ok_or("syntaxerror: cut off binary token")?;
+        self.pos += count;
+        Ok(bytes)
+    }
+    /// The rest of a token in binary form (PLRM 3.14.1), which begins with `kind`.
+    fn binary_token(&mut self, kind: u8) -> Result<Value, String> {
+        let format = match kind {
+            132 => 0,
+            133 => 128,
+            134 => 32,
+            135 => 160,
+            136 => return Ok(Value::Number(self.binary_bytes(1)?[0] as i8 as f64)),
+            137 => self.binary_bytes(1)?[0],
+            138 => 48,
+            139 | 140 => 176,
+            141 => return Ok(Value::Bool(self.binary_bytes(1)?[0] == 1)),
+            142..=144 => {
+                let length = match (kind, self.binary_bytes(if kind == 142 { 1 } else { 2 })?) {
+                    (143, l) => l[0] as usize * 256 + l[1] as usize,
+                    (_, l) => l.iter().rev().fold(0, |n, b| n * 256 + *b as usize),
+                };
+                return Ok(Value::String(self.binary_bytes(length)?.to_vec().into()));
+            }
+            145 | 146 => {
+                let index = self.binary_bytes(1)?[0] as usize;
+                let name = SYSTEM_NAMES.split(' ').nth(index).ok_or("undefined: system name")?;
+                return Ok(if kind == 145 { Value::Name(name.into()) } else { Value::Word(name.into()) });
+            }
+            149 => {
+                let format = self.binary_bytes(1)?[0];
+                let length = self.binary_bytes(2)?;
+                let length = if format < 128 { [length[1], length[0]] } else { [length[0], length[1]] };
+                let numbers = (0..u16::from_le_bytes(length)).map(|_| self.binary_number(format)).collect::<Result<Vec<_>, _>>()?;
+                return Ok(Value::Array(numbers.into()));
+            }
+            _ => return Err("syntaxerror: binary object sequence".into()),
+        };
+        self.binary_number(format)
+    }
+    /// A number in one of the formats of PLRM table 3.26; 128 more is low byte first.
+    fn binary_number(&mut self, format: u8) -> Result<Value, String> {
+        let (low_first, format) = (format >= 128, format % 128);
+        let mut bytes = self.binary_bytes(if (32..48).contains(&format) { 2 } else { 4 })?.to_vec();
+        if low_first {
+            bytes.reverse();
+        }
+        let n = bytes.iter().fold(0u32, |n, b| n << 8 | *b as u32);
+        Ok(match format {
+            0 => Value::Number(n as i32 as f64),
+            32 => Value::Number(n as i16 as f64),
+            1..=31 => Value::exact(n as i32 as f64 / f64::from(1u32 << format)),
+            33..=47 => Value::exact(n as i16 as f64 / f64::from(1u32 << (format - 32))),
+            48 | 49 => Some(f32::from_bits(n)).filter(|n| n.is_finite()).map(|n| Value::exact(n as f64)).ok_or("undefinedresult: binary number")?,
+            _ => return Err("syntaxerror: binary number".into()),
+        })
     }
     fn values_depth(&mut self, end: Option<u8>, depth: usize, consume_delim: bool) -> Result<Vec<Value>, String> {
         if depth > MAX_PS_DEPTH {
@@ -325,6 +402,7 @@ impl<'a> Reader<'a> {
                     Value::String(Rc::new(RefCell::new(s)).into())
                 }
                 b'}' | b')' | b'>' => return Err("syntaxerror: unexpected delimiter".into()),
+                128..=159 => self.binary_token(b)?,
                 _ => {
                     let immediate = b == b'/' && self.bytes.get(self.pos) == Some(&b'/');
                     let literal = b == b'/' && !immediate;
@@ -333,6 +411,7 @@ impl<'a> Reader<'a> {
                     while self.pos < self.bytes.len()
                         && !self.bytes[self.pos].is_ascii_whitespace()
                         && !b"()<>[]{}/%".contains(&self.bytes[self.pos])
+                        && !(128..160).contains(&self.bytes[self.pos])
                     {
                         self.pos += 1;
                     }
@@ -3848,6 +3927,23 @@ mod tests {
         match result {
             Ok(out) => (out.unwrap(), None),
             Err(error) => (i.take_partial(), Some(error)),
+        }
+    }
+    #[test]
+    fn tokens_in_binary_form_mean_the_same_as_in_text() {
+        let drawn = |program: &[u8]| {
+            let eps = [b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n", program].concat();
+            Interpreter::new().special("PSfile=\"f\"", 0., 0., |_| Some(eps.clone()))
+        };
+        let text = drawn(b"/r{10 20 -5 1.5 rectfill} def r 3 2 9 2.5 rectfill").unwrap();
+        assert_eq!(text.as_ref().unwrap().matches("f\n").count(), 2);
+        // Names end where such a token begins.
+        let numbers = b"/r{\x88\x0a\x86\0\x14\x88\xfb\x8a\x3f\xc0\0\0\x92\x80}\x92\x33r\x95\x20\0\x02\0\x03\0\x02\x92\x02\x92\x75\x89\x01\0\0\0\x12\x8b\0\0\x20\x40\x91\x80\x92\x64\x92\x3f";
+        assert_eq!(drawn(numbers).unwrap(), text);
+        let strings = b"\x8e\x02ab length 2 ne \x8f\0\x01c\x90\x01\0c ne or \x8d\0or {nosuch} if";
+        assert!(drawn(strings).is_ok());
+        for cut in [&b"\x84\0\0"[..], b"\x8e\x05ab", b"\x95\x20\xff\xff\0", b"\x92", b"\x92\xff", b"\x80\0\0\0\x9f"] {
+            assert!(drawn(cut).is_err(), "{cut:?}");
         }
     }
     #[test]
