@@ -1846,23 +1846,23 @@ impl AppState {
         });
         im.connect_execute_command(|_, command| {
             let cmd = command.trim().trim_start_matches(':');
+            // Vim goes on with the Return that ran the command, and closing a
+            // tab takes Vim from the view: close it right after that key.
+            let after_key = |close: fn(&mut AppState)| {
+                glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                    with_app_state_mut(close);
+                    glib::ControlFlow::Break
+                });
+                true
+            };
             match cmd {
                 "w" | "write" => {
                     with_app_state_mut(|st| st.save_action());
                     true
                 }
-                "q" | "quit" => {
-                    with_app_state_mut(|st| st.close_tab_action());
-                    true
-                }
-                "q!" | "quit!" => {
-                    with_app_state_mut(|st| st.force_close_tab_action());
-                    true
-                }
-                "wq" | "wq!" | "x" | "x!" => {
-                    with_app_state_mut(|st| st.save_and_close_tab_action());
-                    true
-                }
+                "q" | "quit" => after_key(AppState::close_tab_action),
+                "q!" | "quit!" => after_key(AppState::force_close_tab_action),
+                "wq" | "wq!" | "x" | "x!" => after_key(AppState::save_and_close_tab_action),
                 _ => false,
             }
         });
@@ -23159,6 +23159,8 @@ mod fold_multi_cursor_tests {
         #[cfg(target_os = "linux")]
         clicks_right_after_a_fold_land_in_shown_text();
         #[cfg(target_os = "linux")]
+        a_drag_out_of_the_window_after_a_fold_selects_shown_text();
+        #[cfg(target_os = "linux")]
         a_paste_goes_to_the_caret_after_a_middle_click_without_text();
         force_quit_ends_one_of_two_panes_on_a_document();
     }
@@ -23316,6 +23318,28 @@ mod fold_multi_cursor_tests {
         close(state, root);
     }
 
+    /// The pointer of a drag may be below the window, where GTK lays the lines
+    /// out last.
+    #[cfg(target_os = "linux")]
+    fn a_drag_out_of_the_window_after_a_fold_selects_shown_text() {
+        end_dialogs();
+        let name = "DragAfterFold";
+        let source = format!("\\section{{Part}}\n{}", "Words of the text.\n".repeat(40)).repeat(100);
+        let (state, root) = open(name, &source);
+        let view = editor(&state).view().clone();
+        let buffer = editor(&state).buffer().clone();
+        drive_until("all lines are laid out", || view.line_yrange(&buffer.iter_at_line(4099).unwrap()).1 > 0);
+        mouse(&on_screen(name, &view, place_of(&view, 0, 4)), &["mousedown", "1"]);
+        drive_until("the press is seen", || buffer.cursor_position() > 0);
+        mouse(&on_screen(name, &view, (300.0, f64::from(view.height()) + 60.0)), &[]);
+        state.borrow().fold.clone().unwrap().set_all_folded(true);
+        drive_until("the drag selects", || buffer.has_selection());
+        let line = caret_line(&state);
+        assert!(line > 0 && line % 41 == 0, "the caret is on the hidden line {line}");
+        mouse(&on_screen(name, &view, (300.0, 100.0)), &["mouseup", "1"]);
+        close(state, root);
+    }
+
     /// GTK before 4.16 keeps the place of a middle click with nothing to paste
     /// for the next paste. One with something to paste uses that place.
     #[cfg(target_os = "linux")]
@@ -23366,13 +23390,26 @@ mod fold_multi_cursor_tests {
     /// Vim's `:q!` closes a window, and a text that another one shows stays
     /// with its edits. A document shown once is closed without a question.
     fn force_quit_ends_one_of_two_panes_on_a_document() {
-        let force_quit = |state: &Rc<RefCell<AppState>>| {
+        #[cfg(target_os = "linux")]
+        end_dialogs();
+        // Typed where the test has real keys: Vim still works on the last one
+        // while it runs the command.
+        #[cfg(target_os = "linux")]
+        let force_quit = |name: &str, state: &Rc<RefCell<AppState>>| {
+            let [window, ..] = on_screen(name, editor(state).view(), (0.0, 0.0));
+            for key in ["Escape", "colon", "q", "exclam", "Return"] {
+                super::navigation_tests::press(&window, key);
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let force_quit = |_: &str, state: &Rc<RefCell<AppState>>| {
             let (im, _) = state.borrow().vim_im.borrow().clone().unwrap();
             assert!(im.emit_by_name::<bool>("execute-command", &[&":q!"]));
         };
         let source = "The first line.\nThe last line.\n";
         for right in [false, true] {
-            let (state, root) = open(&format!("ForceQuit{right}"), source);
+            let name = format!("ForceQuit{right}");
+            let (state, root) = open(&name, source);
             let main = state.borrow().model.active_document_url.clone();
             std::fs::write(root.join("other.tex"), "other\n").unwrap();
             state.borrow_mut().model.rescan_project();
@@ -23388,7 +23425,7 @@ mod fold_multi_cursor_tests {
             editor(&state).view().grab_focus();
             drive_until("both panes show", || editor(&state).view().has_focus());
 
-            force_quit(&state);
+            force_quit(&name, &state);
             drive_until("the split ends", || state.borrow().editor_split.is_none());
             assert_eq!(state.borrow().model.active_document_url, main);
             drive_until("the pane that stays has the keyboard", || {
@@ -23411,11 +23448,11 @@ mod fold_multi_cursor_tests {
                 activate(&state, &root, "other.tex");
                 let other = editor(&state).buffer().clone();
                 other.insert(&mut other.start_iter(), "DROPPED ");
-                force_quit(&state);
+                force_quit(&name, &state);
                 drive_until("the other pane's document", || state.borrow().editor_path == main);
                 assert_eq!(text(editor(&state).buffer()), format!("EDIT {source}"));
             }
-            force_quit(&state);
+            force_quit(&name, &state);
             drive_until("the only pane closes its document", || state.borrow().model.open_documents.is_empty());
             assert_eq!(std::fs::read_to_string(root.join("main.tex")).unwrap(), source);
             assert_eq!(std::fs::read_to_string(root.join("other.tex")).unwrap(), "other\n");

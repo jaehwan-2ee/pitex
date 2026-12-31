@@ -144,6 +144,13 @@ pub(crate) fn lay_out_before_click(view: &gtk4::TextView) {
             // A scroll, also one by nothing, lays out what the view shows.
             if let Some(adjustment) = view.vadjustment() {
                 adjustment.emit_by_name::<()>("value-changed", &[]);
+                // A drag may be outside the view: lay out the lines there by
+                // scrolling to them and back, before the next frame.
+                if hides_line_at(&view, y) && view.line_yrange(&view.line_at_y(y).0).1 > 0 {
+                    let shown = adjustment.value();
+                    adjustment.set_value(f64::from(y));
+                    adjustment.set_value(shown);
+                }
             }
         }
     }
