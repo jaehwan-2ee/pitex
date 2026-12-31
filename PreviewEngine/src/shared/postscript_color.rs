@@ -36,6 +36,10 @@ pub(super) fn numbers(value: &Value) -> Result<Vec<f64>, String> {
             a.read()?;
             a.borrow().iter().map(Value::number).collect()
         }
+        Value::String(s) => {
+            s.read()?;
+            operators::encoded_numbers(&s.borrow())
+        }
         _ => Err("typecheck: color parameter array".into()),
     }
 }

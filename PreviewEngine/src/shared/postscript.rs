@@ -2799,6 +2799,7 @@ impl Interpreter {
             }
             "initclip" => self.graphics.clips = self.page.clips.clone(),
             "rectfill" | "rectstroke" | "rectclip" => {
+                let matrix = if op == "rectstroke" { self.matrix_operand() } else { None };
                 // One rectangle as four numbers, or any number of them in an array.
                 let rectangles = if self.stack.last().is_some_and(|v| v.number().is_ok()) {
                     self.nums(4)?
@@ -2824,7 +2825,10 @@ impl Interpreter {
                         .clips
                         .push((self.graphics.path.clone(), false))
                 } else {
-                    self.paint(if op == "rectfill" { "f" } else { "S" })
+                    let outer = self.graphics.matrix;
+                    self.graphics.matrix = matrix.map_or(outer, |m| multiply(outer, m));
+                    self.paint(if op == "rectfill" { "f" } else { "S" });
+                    self.graphics.matrix = outer;
                 }
                 if op == "rectclip" {
                     return self.operator("newpath");
@@ -2889,42 +2893,7 @@ impl Interpreter {
                     Ok::<_, String>(())
                 })?;
             }
-            "flattenpath" => {
-                let mut path = Vec::new();
-                let mut p = (0., 0.);
-                for s in self.graphics.path.clone() {
-                    match s {
-                        Segment::Move(x, y) => {
-                            p = (x, y);
-                            path.push(Segment::Move(x, y));
-                        }
-                        Segment::Line(x, y) => {
-                            p = (x, y);
-                            path.push(Segment::Line(x, y));
-                        }
-                        Segment::Curve(a) => {
-                            let start = p;
-                            for i in 1..=32 {
-                                let t = i as f64 / 32.;
-                                let u = 1. - t;
-                                p = (
-                                    u * u * u * start.0
-                                        + 3. * u * u * t * a[0]
-                                        + 3. * u * t * t * a[2]
-                                        + t * t * t * a[4],
-                                    u * u * u * start.1
-                                        + 3. * u * u * t * a[1]
-                                        + 3. * u * t * t * a[3]
-                                        + t * t * t * a[5],
-                                );
-                                path.push(Segment::Line(p.0, p.1));
-                            }
-                        }
-                        Segment::Close => path.push(Segment::Close),
-                    }
-                }
-                self.graphics.path = path;
-            }
+            "flattenpath" => self.graphics.path = operators::flattened(&self.graphics.path)?,
             "setgray" => {
                 self.select_space(Value::Name("DeviceGray".into()))?;
                 let a = self.num()?.clamp(0., 1.);self.graphics.color_values=vec![a];

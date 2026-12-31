@@ -46,6 +46,7 @@ const OPERATORS: &str = "currentscreen currentcolorscreen currenthalftone curren
     dictstack cleardictstack internaldict status flushfile eexec currenthsbcolor initgraphics \
     initmatrix gstate currentgstate setgstate clippath clipsave cliprestore reversepath uappend ufill ueofill ustroke \
     setcachedevice setcachedevice2 setcharwidth glyphshow xshow yshow xyshow kshow cshow rootfont \
+    strokepath ustrokepath upath infill ineofill instroke inufill inueofill inustroke \
     settransfer setcolortransfer .setblendmode nulldevice identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
     OPERATORS
@@ -144,7 +145,345 @@ pub(super) fn points(path: &[Segment]) -> impl Iterator<Item = (f64, f64)> + '_ 
         Segment::Close => vec![],
     })
 }
+/// Segments that an operator may make of a path.
+const MAX_SEGMENTS: usize = MAX_MEMORY / std::mem::size_of::<Segment>();
+/// The path with its curves as lines.
+pub(super) fn flattened(path: &[Segment]) -> Result<Vec<Segment>, String> {
+    let curves = path.iter().filter(|s| matches!(s, Segment::Curve(_))).count();
+    if path.len() + curves * 32 > MAX_SEGMENTS {
+        return Err("limitcheck: path length".into());
+    }
+    let mut out = Vec::new();
+    let (mut start, mut p) = ((0., 0.), (0., 0.));
+    for s in path {
+        match s {
+            Segment::Move(x, y) => {
+                start = (*x, *y);
+                p = start;
+                out.push(s.clone());
+            }
+            Segment::Line(x, y) => {
+                p = (*x, *y);
+                out.push(s.clone());
+            }
+            Segment::Curve(a) => {
+                let from = p;
+                for i in 1..=32 {
+                    let t = i as f64 / 32.;
+                    let u = 1. - t;
+                    p = (
+                        u * u * u * from.0 + 3. * u * u * t * a[0] + 3. * u * t * t * a[2] + t * t * t * a[4],
+                        u * u * u * from.1 + 3. * u * u * t * a[1] + 3. * u * t * t * a[3] + t * t * t * a[5],
+                    );
+                    out.push(Segment::Line(p.0, p.1));
+                }
+            }
+            Segment::Close => {
+                p = start;
+                out.push(Segment::Close);
+            }
+        }
+    }
+    Ok(out)
+}
+type Point = (f64, f64);
+/// The subpaths that have a line, as corners, and whether each is closed.
+fn polygons(path: &[Segment]) -> Result<Vec<(Vec<Point>, bool)>, String> {
+    let mut out = Vec::new();
+    let mut corners: Vec<Point> = Vec::new();
+    for s in flattened(path)? {
+        match s {
+            Segment::Line(x, y) => corners.push((x, y)),
+            Segment::Close if !corners.is_empty() => {
+                // A line behind it starts where this subpath did.
+                let next = vec![corners[0]];
+                out.push((std::mem::replace(&mut corners, next), true));
+            }
+            Segment::Move(x, y) => {
+                let done = std::mem::replace(&mut corners, vec![(x, y)]);
+                out.push((done, false));
+            }
+            _ => {}
+        }
+    }
+    out.push((corners, false));
+    out.retain(|(corners, closed)| corners.len() > 1 || *closed);
+    Ok(out)
+}
+/// The pieces of a line that the dashes leave.
+fn dashed(corners: &[Point], dash: &[f64], phase: f64) -> Result<Vec<Vec<Point>>, String> {
+    let length = |a: Point, b: Point| (b.0 - a.0).hypot(b.1 - a.1);
+    let (all, period) = (corners.windows(2).map(|p| length(p[0], p[1])).sum::<f64>(), dash.iter().sum::<f64>());
+    if !(all / period * (dash.len() as f64) < 1e6) {
+        return Err("limitcheck: number of dashes".into());
+    }
+    let (mut i, mut left) = (0, dash[0]);
+    let mut skip = phase.rem_euclid(2. * period);
+    while skip > 0. && skip >= left && i < 2 * dash.len() {
+        skip -= left;
+        i += 1;
+        left = dash[i % dash.len()];
+    }
+    left -= skip;
+    let (mut out, mut piece) = (Vec::new(), vec![corners[0]]);
+    for pair in corners.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (whole, mut at) = (length(a, b), 0.);
+        while whole - at > left {
+            at += left;
+            let p = (a.0 + (b.0 - a.0) * at / whole, a.1 + (b.1 - a.1) * at / whole);
+            piece.push(p);
+            let done = std::mem::replace(&mut piece, vec![p]);
+            if i % 2 == 0 {
+                out.push(done);
+            }
+            i += 1;
+            left = dash[i % dash.len()];
+        }
+        left -= whole - at;
+        piece.push(b);
+    }
+    if i % 2 == 0 {
+        out.push(piece);
+    }
+    Ok(out)
+}
+/// Is the point inside the filled path?
+fn inside(area: &[(Vec<Point>, bool)], even: bool, (x, y): Point) -> bool {
+    let mut winding = 0;
+    for (corners, _) in area {
+        for (i, a) in corners.iter().enumerate() {
+            let b = corners[(i + 1) % corners.len()];
+            if (a.1 <= y) != (b.1 <= y) && a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0) > x {
+                winding += if a.1 <= y { 1 } else { -1 };
+            }
+        }
+    }
+    if even { winding % 2 != 0 } else { winding != 0 }
+}
+/// Numbers that a string holds in binary form (PLRM 3.14.5).
+pub(super) fn encoded_numbers(data: &[u8]) -> Result<Vec<f64>, String> {
+    let [149, form, a, b, data @ ..] = data else {
+        return Err("typecheck: encoded number string".into());
+    };
+    let (little, form) = (*form >= 128, form % 128);
+    let count = if little { u16::from_le_bytes([*a, *b]) } else { u16::from_be_bytes([*a, *b]) } as usize;
+    let size = if (32..48).contains(&form) { 2 } else { 4 };
+    let data = data.get(..count * size).filter(|_| form <= 49).ok_or("rangecheck: encoded number string")?;
+    Ok(data
+        .chunks(size)
+        .map(|bytes| {
+            let bits = bytes.iter().enumerate().fold(0u32, |n, (i, byte)| {
+                n | (*byte as u32) << (8 * if little { i } else { size - 1 - i })
+            });
+            match form {
+                0..=31 => bits as i32 as f64 / 2f64.powi(form as i32),
+                32..=47 => bits as i16 as f64 / 2f64.powi(form as i32 - 32),
+                _ => f32::from_bits(bits) as f64,
+            }
+        })
+        .collect())
+}
 impl Interpreter {
+    /// The matrix that ustroke, ustrokepath, inustroke and rectstroke take or leave.
+    pub(super) fn matrix_operand(&mut self) -> Option<[f64; 6]> {
+        let matrix = Self::matrix_value(self.stack.last()?).ok()?;
+        self.stack.pop();
+        Some(matrix)
+    }
+    /// Make this the current path.
+    fn set_path(&mut self, path: Vec<Segment>) {
+        self.vm.allocated += path.len() * std::mem::size_of::<Segment>();
+        let start = path.iter().rfind(|s| matches!(s, Segment::Move(..)));
+        self.graphics.start = start.and_then(|s| points(std::slice::from_ref(s)).next());
+        self.graphics.point = match path.last() {
+            Some(Segment::Close) => self.graphics.start,
+            Some(last) => points(std::slice::from_ref(last)).last(),
+            None => None,
+        };
+        self.graphics.path = path;
+    }
+    /// The outline of a stroked path: like Ghostscript's, a piece for each line and each
+    /// corner. All turn the same way, so that they join when they are filled.
+    fn stroked(&self, path: &[Segment]) -> Result<Vec<Segment>, String> {
+        let g = &self.graphics;
+        let (back, r) = (inverse(g.matrix)?, g.width / 2.);
+        let mut out = Vec::new();
+        let area = |corners: &[Point], out: &mut Vec<Segment>| {
+            for (i, p) in corners.iter().enumerate() {
+                let (x, y) = transform(g.matrix, p.0, p.1);
+                out.push(if i == 0 { Segment::Move(x, y) } else { Segment::Line(x, y) });
+            }
+            out.push(Segment::Close);
+        };
+        let circle = |p: Point, out: &mut Vec<Segment>| {
+            let at = |x: f64, y: f64| transform(g.matrix, p.0 + x * r, p.1 + y * r);
+            let start = at(1., 0.);
+            out.push(Segment::Move(start.0, start.1));
+            let k = 0.552_284_75;
+            for (c, s) in [(1., 0.), (0., 1.), (-1., 0.), (0., -1.)] {
+                let (a, b, e) = (at(c - k * s, s + k * c), at(k * c - s, k * s + c), at(-s, c));
+                out.push(Segment::Curve([a.0, a.1, b.0, b.1, e.0, e.1]));
+            }
+            out.push(Segment::Close);
+        };
+        let dash = g.dash.iter().sum::<f64>() > 0. && g.dash.iter().all(|d| *d >= 0.);
+        for (corners, closed) in polygons(path)? {
+            let mut corners = corners.into_iter().map(|p| transform(back, p.0, p.1)).collect::<Vec<_>>();
+            if closed && dash {
+                corners.push(corners[0]);
+            }
+            let lines = if dash { dashed(&corners, &g.dash, g.phase)? } else { vec![corners] };
+            let closed = closed && !dash;
+            for mut line in lines {
+                line.dedup();
+                if closed && line.len() > 1 && line.first() == line.last() {
+                    line.pop();
+                }
+                let ends = [line[0], line[line.len() - 1]];
+                if line.len() == 1 {
+                    if g.cap == 2 {
+                        let (x, y) = ends[0];
+                        area(&[(x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r)], &mut out);
+                    }
+                } else {
+                    let count = if closed { line.len() } else { line.len() - 1 };
+                    let direction = |i: usize| {
+                        let (a, b) = (line[i % line.len()], line[(i + 1) % line.len()]);
+                        let length = (b.0 - a.0).hypot(b.1 - a.1);
+                        ((b.0 - a.0) / length, (b.1 - a.1) / length)
+                    };
+                    for i in 0..count {
+                        if out.len() > MAX_SEGMENTS {
+                            return Err("limitcheck: outline of a stroke".into());
+                        }
+                        let (mut a, mut b) = (line[i], line[(i + 1) % line.len()]);
+                        let (d, corner) = (direction(i), b);
+                        if g.cap == 2 && !closed && i == 0 {
+                            a = (a.0 - d.0 * r, a.1 - d.1 * r);
+                        }
+                        if g.cap == 2 && !closed && i + 1 == count {
+                            b = (b.0 + d.0 * r, b.1 + d.1 * r);
+                        }
+                        let n = (-d.1 * r, d.0 * r);
+                        area(&[(a.0 - n.0, a.1 - n.1), (b.0 - n.0, b.1 - n.1), (b.0 + n.0, b.1 + n.1), (a.0 + n.0, a.1 + n.1)], &mut out);
+                        if !closed && i + 1 == count {
+                            continue;
+                        }
+                        let e = direction(i + 1);
+                        let (turn, along) = (d.0 * e.1 - d.1 * e.0, d.0 * e.0 + d.1 * e.1);
+                        // The corners of a curve that was made of lines are all but flat.
+                        let flat = along > 0.97;
+                        if g.join == 1 && !flat {
+                            circle(corner, &mut out);
+                            continue;
+                        }
+                        // The gap is on the outer side of the turn.
+                        let side = if turn > 0. { -1. } else { 1. };
+                        let m = (-e.1 * r, e.0 * r);
+                        let at = |x: f64, y: f64| (corner.0 + side * x, corner.1 + side * y);
+                        let mut gap = vec![corner, at(n.0, n.1)];
+                        // 1 / sin(angle / 2) of the corner is its miter length.
+                        if flat || g.join == 0 && (2. / (1. + along)).sqrt() <= g.miter {
+                            gap.push(at((n.0 + m.0) / (1. + along), (n.1 + m.1) / (1. + along)));
+                        }
+                        gap.push(at(m.0, m.1));
+                        if side > 0. {
+                            gap.reverse();
+                        }
+                        area(&gap, &mut out);
+                    }
+                }
+                if g.cap == 1 && !closed || line.len() == 1 && g.cap == 1 {
+                    circle(ends[0], &mut out);
+                    circle(ends[1], &mut out);
+                }
+            }
+        }
+        Ok(out)
+    }
+    /// The path that a user path makes; the current one stays.
+    fn user_path(&mut self, path: Value) -> Result<Vec<Segment>, String> {
+        let prior = self.graphics.clone();
+        self.graphics.path.clear();
+        self.stack.push(path);
+        let result = self.operator("uappend");
+        let made = std::mem::replace(&mut self.graphics, prior).path;
+        result.map(|()| made)
+    }
+    /// A user path of numbers and a string of operator codes (PLRM 4.6.2).
+    fn append_encoded(&mut self, data: &Value, codes: &[u8]) -> Result<(), String> {
+        const OPERATORS: [(&str, usize); 12] = [
+            ("setbbox", 4), ("moveto", 2), ("rmoveto", 2), ("lineto", 2), ("rlineto", 2), ("curveto", 6),
+            ("rcurveto", 6), ("arc", 5), ("arcn", 5), ("arct", 5), ("closepath", 0), ("ucache", 0),
+        ];
+        let data = color::numbers(data)?;
+        let (mut rest, mut turns) = (&data[..], 1);
+        for code in codes {
+            if *code > 32 {
+                turns = code - 32;
+                continue;
+            }
+            let (name, count) = OPERATORS.get(*code as usize).ok_or("typecheck: user path")?;
+            for _ in 0..std::mem::replace(&mut turns, 1) {
+                self.tick()?;
+                self.stack.extend(rest.get(..*count).ok_or("rangecheck: user path")?.iter().map(|n| Value::real(*n)));
+                rest = &rest[*count..];
+                self.operator(name)?;
+            }
+        }
+        Ok(())
+    }
+    /// infill and its relatives: does the point, or the area of a user path, meet what
+    /// the current path or another user path would paint?
+    fn hits(&mut self, op: &str) -> Result<bool, String> {
+        let (user, stroke) = (op.starts_with("inu"), op.ends_with("stroke"));
+        let matrix = if user && stroke { self.matrix_operand() } else { None };
+        let mut path = if user {
+            let path = self.pop()?;
+            self.user_path(path)?
+        } else {
+            self.graphics.path.clone()
+        };
+        if stroke {
+            let outer = self.graphics.matrix;
+            self.graphics.matrix = matrix.map_or(outer, |m| multiply(outer, m));
+            let outline = self.stroked(&path);
+            self.graphics.matrix = outer;
+            path = outline?;
+        }
+        let (area, even) = (polygons(&path)?, op.contains("eo"));
+        if self.stack.last().is_some_and(|v| v.number().is_ok()) {
+            let [x, y] = self.pair()?;
+            return Ok(inside(&area, even, transform(self.graphics.matrix, x, y)));
+        }
+        let aperture = self.pop()?;
+        let aperture = polygons(&self.user_path(aperture)?)?;
+        let side = |a: Point, b: Point, p: Point| (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+        for (corners, _) in &aperture {
+            for (i, a) in corners.iter().enumerate() {
+                self.check_time()?;
+                let b = corners[(i + 1) % corners.len()];
+                let crosses = |other: &Vec<Point>| {
+                    other.iter().enumerate().any(|(i, c)| {
+                        let d = other[(i + 1) % other.len()];
+                        side(*a, b, *c) * side(*a, b, d) < 0. && side(*c, d, *a) * side(*c, d, b) < 0.
+                    })
+                };
+                if inside(&area, even, *a) || area.iter().any(|(other, _)| crosses(other)) {
+                    return Ok(true);
+                }
+            }
+        }
+        // The area may lie in the aperture as a whole.
+        for (corners, _) in &area {
+            self.check_time()?;
+            if inside(&aperture, false, corners[0]) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn system_dict(&self, name: &str) -> Result<Dict, String> {
         match self.system.borrow().get(name) {
             Some(Value::Dict(dict)) => Ok(dict.clone()),
@@ -539,19 +878,68 @@ impl Interpreter {
                 }
             }
             "reversepath" => {
-                self.graphics.path = reversed(&self.graphics.path);
-                let start = self.graphics.path.iter().rfind(|s| matches!(s, Segment::Move(..)));
-                self.graphics.start = start.and_then(|s| points(std::slice::from_ref(s)).next());
-                self.graphics.point = match self.graphics.path.last() {
-                    Some(Segment::Close) => self.graphics.start,
-                    Some(last) => points(std::slice::from_ref(last)).last(),
-                    None => None,
-                };
+                let path = reversed(&self.graphics.path);
+                self.set_path(path);
+            }
+            "strokepath" => {
+                let outline = self.stroked(&self.graphics.path)?;
+                self.set_path(outline);
+            }
+            "ustrokepath" => {
+                let (matrix, path) = (self.matrix_operand(), self.pop()?);
+                self.operator("newpath")?;
+                self.stack.push(path);
+                self.operator("uappend")?;
+                let outer = self.graphics.matrix;
+                self.graphics.matrix = matrix.map_or(outer, |m| multiply(outer, m));
+                let result = self.operator("strokepath");
+                self.graphics.matrix = outer;
+                result?;
+            }
+            "upath" => {
+                let cache = self.pop()?.boolean()?;
+                let back = inverse(self.graphics.matrix)?;
+                let word = |name: &str| Value::Word(name.into());
+                let path = &self.graphics.path;
+                let mut bbox = bounds(points(path).map(|p| transform(back, p.0, p.1)));
+                if path.is_empty() {
+                    bbox = [0.; 4];
+                }
+                let mut out = if cache { vec![word("ucache")] } else { vec![] };
+                out.extend(bbox.map(Value::real));
+                out.push(word("setbbox"));
+                for s in path {
+                    for p in points(std::slice::from_ref(s)) {
+                        let p = transform(back, p.0, p.1);
+                        out.extend([Value::real(p.0), Value::real(p.1)]);
+                    }
+                    out.push(word(match s {
+                        Segment::Move(..) => "moveto",
+                        Segment::Line(..) => "lineto",
+                        Segment::Curve(_) => "curveto",
+                        Segment::Close => "closepath",
+                    }));
+                }
+                self.stack.push(Value::Proc(out.into()));
+            }
+            "infill" | "ineofill" | "instroke" | "inufill" | "inueofill" | "inustroke" => {
+                let hit = self.hits(op)?;
+                self.stack.push(Value::Bool(hit));
             }
             "uappend" => {
                 let path = self.pop()?;
-                if !matches!(path, Value::Array(_) | Value::Proc(_)) {
-                    return Err("typecheck: user path".into());
+                let encoded = match &path {
+                    Value::Array(a) | Value::Proc(a) => match &a.borrow()[..] {
+                        [data @ (Value::Array(_) | Value::Proc(_) | Value::String(_)), Value::String(codes)] => {
+                            codes.read()?;
+                            Some((data.clone(), codes.borrow().to_vec()))
+                        }
+                        _ => None,
+                    },
+                    _ => return Err("typecheck: user path".into()),
+                };
+                if let Some((data, codes)) = encoded {
+                    return self.append_encoded(&data, &codes);
                 }
                 self.stack.push(path);
                 self.operator("cvx")?;
@@ -561,11 +949,15 @@ impl Interpreter {
                 result?;
             }
             "ufill" | "ueofill" | "ustroke" => {
+                let matrix = if op == "ustroke" { self.matrix_operand() } else { None };
                 let path = self.pop()?;
                 self.operator("gsave")?;
                 self.operator("newpath")?;
                 self.stack.push(path);
-                let result = self.operator("uappend").and_then(|()| self.operator(&op[1..]));
+                let result = self.operator("uappend").and_then(|()| {
+                    self.graphics.matrix = matrix.map_or(self.graphics.matrix, |m| multiply(self.graphics.matrix, m));
+                    self.operator(&op[1..])
+                });
                 self.operator("grestore")?;
                 result?;
             }
@@ -767,6 +1159,52 @@ mod tests {
         // More than the 300,000 operands that Ghostscript takes, and still a limit.
         holds("mark 1 1 299000 {} for counttomark 299000 eq {cleartomark true} {clear false} ifelse");
         assert!(Interpreter::new().special("pst: 1 {1} loop", 0., 0., |_| None).unwrap_err().contains("stackoverflow"));
+    }
+    #[test]
+    fn user_paths_and_outlines_follow_the_plrm() {
+        for program in [
+            "10 20 moveto 30 40 lineto 1 2 3 4 5 6 curveto closepath false upath length 19 eq",
+            "10 20 moveto 30 40 lineto false upath dup 0 get 10 eq exch dup 3 get 40 eq exch dup 4 get /setbbox eq exch dup xcheck exch 0 get type /realtype eq and and and and",
+            "newpath false upath length 5 eq",
+            "1 1 moveto true upath 0 get /ucache eq",
+            "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath 5 5 infill 11 5 infill not and -.4 5 infill not and",
+            "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath {3 3 20 20 setbbox 3 3 moveto 5 0 rlineto 0 5 rlineto closepath} infill",
+            "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath {13 13 20 20 setbbox 13 13 moveto 5 0 rlineto 0 5 rlineto closepath} infill not",
+            "newpath 0 0 moveto 10 0 lineto 10 10 lineto 0 10 lineto closepath {-5 3 20 20 setbbox -5 3 moveto 25 0 rlineto 0 1 rlineto -25 0 rlineto closepath} infill",
+            "newpath 0 0 moveto 10 0 lineto 5 5 instroke not 5 0.3 instroke and 5 3 instroke not and",
+            "newpath 0 0 30 30 rectfill 0 0 moveto 30 0 lineto 30 30 lineto 0 30 lineto closepath 10 10 moveto 20 10 lineto 20 20 lineto 10 20 lineto closepath 15 15 infill 15 15 ineofill not and",
+            "5 5 {0 0 10 10 setbbox 0 0 moveto 10 0 lineto 10 10 lineto closepath} inufill not not",
+            "5 2 {0 0 10 10 setbbox 0 0 moveto 10 0 lineto 10 10 lineto closepath} inueofill",
+            "5 0 {0 0 10 10 setbbox 0 0 moveto 10 0 lineto} inustroke",
+            "5 2 {0 0 10 10 setbbox 0 0 moveto 10 0 lineto} [5 0 0 5 0 0] inustroke 5 2 {0 0 10 10 setbbox 0 0 moveto 10 0 lineto} inustroke not and",
+            "{0 0 10 10 setbbox 0 0 moveto 10 0 lineto 10 10 lineto closepath} dup inufill",
+            "newpath {[0 0 10 10 0 0 10 0 10 10] <00 01 03 03 0A>} exec 2 array astore uappend 5 2 infill 2 5 infill not and",
+            "newpath {[0 0 10 10 0 0 10 0 10 10] <00 01 22 03 0A>} exec 2 array astore uappend 5 2 infill 2 5 infill not and",
+            "newpath [<95 20 00 0A 0000 0000 000A 000A 0000 0000 000A 0000 000A 000A> <00 01 22 03 0A>] uappend 5 2 infill 2 5 infill not and",
+            "newpath [<95 A8 0A 00 0000 0000 000A 000A 0000 0000 000A 0000 000A 000A> <00 01 22 03 0A>] uappend currentpoint pop 0 eq",
+            "newpath [<95 30 00 0A 00000000 00000000 41200000 41200000 00000000 00000000 41200000 00000000 41200000 41200000> <00 01 22 03 0A>] uappend 5 2 infill 2 5 infill not and",
+            "newpath [[0 0 50 50 10 10 5 0 90] <00 07>] uappend currentpoint 15 sub abs .1 lt exch 10 sub abs .1 lt and",
+            "newpath 10 10 moveto 20 0 rlineto 4 setlinewidth strokepath 0 {pop pop 1 add} {pop pop 10 add} {stop} {100 add} pathforall 131 eq",
+            "newpath 10 10 moveto 20 0 rlineto 0 20 rlineto 4 setlinewidth strokepath 0 {pop pop 1 add} {pop pop 10 add} {stop} {100 add} pathforall 393 eq",
+            "newpath 10 10 moveto 20 0 rlineto [5 5] 0 setdash 4 setlinewidth strokepath 0 {pop pop 1 add} {pop pop 10 add} {stop} {100 add} pathforall 262 eq",
+            "{0 0 50 50 setbbox 10 10 moveto 30 10 lineto} ustrokepath 20 10.2 infill 20 12 infill not and",
+            "{0 0 50 50 setbbox 10 10 moveto 30 10 lineto} [6 0 0 6 0 0] ustrokepath 20 12 infill 20 14 infill not and",
+            "newpath 10 10 moveto 20 0 rlineto strokepath currentpoint pop pop true",
+            "newpath 10 10 moveto 10 10 lineto strokepath {pathbbox} stopped not {pop pop pop pop} if 1 setlinecap newpath 10 10 moveto 10 10 lineto 10 setlinewidth strokepath 12 10 infill",
+            "newpath 10 10 moveto closepath 1 setlinecap 10 setlinewidth strokepath 12 10 infill",
+            "newpath 10 10 moveto 1 setlinecap 10 setlinewidth strokepath 12 10 infill not",
+        ] {
+            holds(program);
+        }
+        for program in [
+            "newpath 0 0 moveto 1e6 0 lineto [1e-3] 0 setdash strokepath",
+            "newpath 0 0 moveto 160000 {1 1 2 2 3 3 curveto} repeat flattenpath",
+            "[<9530FFFF> <00>] uappend",
+            "[[1 2] <01 21 01>] uappend",
+            "[[1 2] <0C>] uappend",
+        ] {
+            assert!(Interpreter::new().special(&format!("pst: {program}"), 0., 0., |_| None).is_err(), "{program}");
+        }
     }
     #[test]
     fn copy_gives_the_part_it_filled() {
