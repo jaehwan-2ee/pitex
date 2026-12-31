@@ -108,6 +108,9 @@ impl Value {
 const MAX_PS_DEPTH: usize = 256;
 /// Device pixels per point inside an EPS figure.
 const EPS_PIXELS: f64 = 10.;
+/// The procedures of PSTricks by which xdvipdfmx moves and turns TeX's text. It takes
+/// from other `PST:` specials what they define and draw, not their coordinates.
+const MOVES_TEXT: [&str; 4] = ["PutBegin", "PutEnd", "RotBegin", "RotEnd"];
 const PRODUCT: &[u8] = b"Pitex embedded PostScript";
 const OTHER_KEY: char = '\u{1}';
 /// One special may run this long and this many steps, whichever ends first.
@@ -835,6 +838,10 @@ impl Interpreter {
     pub fn opacity_resources(&self) -> Vec<(String, f64, f64)> {
         self.alphas.clone()
     }
+    /// Where a special left the coordinates, in points of the page.
+    pub fn text_matrix(&self) -> [f64; 6] {
+        self.graphics.matrix.map(|v| v * self.page.unit)
+    }
     pub fn begin_page(&mut self) {
         self.graphics = Graphics::default();
         self.saved.clear();
@@ -894,7 +901,7 @@ impl Interpreter {
         let prior_graphics = self.graphics.clone();
         let prior_saved = self.saved.len();
         let prior_saves = self.vm.saves();
-        let prior_dicts = self.dicts.len();
+        let prior_dicts = self.dicts.clone();
         let prior_stack = self.stack.len();
         let isolated = s.starts_with("pst:")
             || s.starts_with('"')
@@ -930,18 +937,19 @@ impl Interpreter {
         if let Some((_, saved)) = job.and_then(|job| self.vm.restore(job, &[]).ok()) {
             self.saved = saved;
         }
-        if isolated {
+        if isolated || result.is_err() {
+            // TeX's text is placed by the coordinates that a special leaves.
             self.graphics = prior_graphics;
             self.saved.truncate(prior_saved);
             self.vm.forget_saves(prior_saves);
-            self.dicts.truncate(prior_dicts);
+            self.dicts = prior_dicts;
             self.stack.truncate(prior_stack);
+        } else if self.dvi_global && !MOVES_TEXT.iter().any(|name| s.contains(name)) {
+            self.graphics.matrix = prior_graphics.matrix;
         }
         self.new_page = None;
         if let Err(e) = result {
             // What was drawn so far stays in `output`; see `take_partial`.
-            self.stack.truncate(prior_stack);
-            self.dicts.truncate(prior_dicts);
             return Err(format!("embedded PostScript: {e}"));
         }
         Ok(Some(std::mem::take(&mut self.output)))
@@ -3093,6 +3101,19 @@ mod tests {
             drawn(&mut i, "PST: 7 dict begin");
             i.begin_page();
         }
+    }
+    #[test]
+    fn only_put_and_rot_move_the_text() {
+        let mut i = Interpreter::new();
+        let page = i.text_matrix();
+        // What xdvipdfmx does not follow, and what fails half way.
+        drawn(&mut i, "PST: [1 0 .5 1 9 9] concat");
+        assert_eq!(i.text_matrix(), page);
+        i.special("PST: gsave 5 5 translate 0 0 moveto 1 1 lineto stroke /PutBegin undefinedname", 0., 0., |_| None).unwrap_err();
+        assert_eq!(i.text_matrix(), page);
+        assert!(i.take_partial().contains("6.000000 6.000000 l"));
+        drawn(&mut i, "PST: 5 7 translate /PutBegin {} def");
+        assert_eq!(i.text_matrix(), [1., 0., 0., 1., 5., 7.]);
     }
     #[test]
     fn random_numbers_are_those_of_ghostscript() {
