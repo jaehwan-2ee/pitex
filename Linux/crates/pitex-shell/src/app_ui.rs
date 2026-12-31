@@ -13771,6 +13771,54 @@ fn leave_launch_folder() {
     }
 }
 
+/// Takes one more reference of each drag that ends. GTK's Win32 code gives up
+/// one that it never took: the drag is then freed while its icon still moves
+/// back, and the app ends with it. An emission hook runs before all handlers,
+/// and one of these two signals always comes before GTK gives up the
+/// reference. A cancelled drag emits `cancel` twice.
+///
+/// shortcut: every drag gets the reference, whatever GTK the app runs with.
+/// Remove this once the bundled GTK has no `g_clear_object
+/// (&ddd->src_object->drag)` in `do_drag_drop_response` any more
+/// (gdk/win32/gdkdrag-win32.c, still there in 4.24.2): each drag would then
+/// stay in memory, and the icon of a cancelled one on the screen.
+#[cfg(any(windows, test))]
+fn keep_ended_drags_alive(drag_type: glib::Type) {
+    use glib::ffi::{gboolean, gpointer, GTRUE};
+    use glib::{gobject_ffi, translate::IntoGlib};
+
+    unsafe extern "C" fn keep(
+        _hint: *mut gobject_ffi::GSignalInvocationHint,
+        _count: std::ffi::c_uint,
+        values: *const gobject_ffi::GValue,
+        _data: gpointer,
+    ) -> gboolean {
+        let key = b"pitex-kept-drag\0".as_ptr().cast();
+        // SAFETY: GLib passes the emitting object as the first value and holds
+        // it during the call; `key` is NUL-terminated.
+        unsafe {
+            let drag = gobject_ffi::g_value_get_object(values);
+            if !drag.is_null() && gobject_ffi::g_object_get_data(drag, key).is_null() {
+                gobject_ffi::g_object_set_data(drag, key, drag.cast());
+                gobject_ffi::g_object_ref(drag);
+            }
+        }
+        // The hook stays for the next drag.
+        GTRUE
+    }
+
+    // SAFETY: the names are NUL-terminated, and `keep` has no data to outlive.
+    // The class exists only once it was asked for, and its signals with it.
+    // This reference is never given up, so they stay valid.
+    unsafe {
+        gobject_ffi::g_type_class_ref(drag_type.into_glib());
+        for name in [&b"cancel\0"[..], b"dnd-finished\0"] {
+            let signal = gobject_ffi::g_signal_lookup(name.as_ptr().cast(), drag_type.into_glib());
+            gobject_ffi::g_signal_add_emission_hook(signal, 0, Some(keep), std::ptr::null_mut(), None);
+        }
+    }
+}
+
 /// Registers internal CLI flags on `app` so GLib's option parser accepts
 /// `--new-window` even on Windows where `g_application_run` reads
 /// `g_win32_get_command_line()` directly instead of the filtered `args` slice
@@ -13811,6 +13859,8 @@ pub fn run(app_version: &str) -> i32 {
         .flags(flags)
         .build();
     register_application_options(&app);
+    #[cfg(windows)]
+    app.connect_startup(|_| keep_ended_drags_alive(gdk::Drag::static_type()));
     app.connect_shutdown(|_| shut_down());
     connect_workspace_open_events(&app, app_version);
     app.run_with_args(&args).value()
@@ -24797,6 +24847,49 @@ mod startup_args_tests {
         // No folder to resolve a relative name against: refused, not guessed.
         let relative = std::ffi::OsString::from_vec(b"c\xFF.tex".to_vec());
         assert!(startup_args(["pitex".into(), relative], Path::new("")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ended_drag_tests {
+    use super::*;
+
+    mod imp {
+        use gtk4::glib::{self, subclass::{prelude::*, Signal}};
+
+        #[derive(Default)]
+        pub struct StandIn;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for StandIn {
+            const NAME: &'static str = "PitexDragStandIn";
+            type Type = super::StandIn;
+        }
+
+        impl ObjectImpl for StandIn {
+            fn signals() -> &'static [Signal] {
+                static SIGNALS: std::sync::OnceLock<Vec<Signal>> = std::sync::OnceLock::new();
+                SIGNALS.get_or_init(|| ["cancel", "dnd-finished"].map(|name| Signal::builder(name).build()).into())
+            }
+        }
+    }
+
+    glib::wrapper! {
+        /// A `GdkDrag` needs a display and a mouse; this has the same signals.
+        pub struct StandIn(ObjectSubclass<imp::StandIn>);
+    }
+
+    #[test]
+    fn a_drag_gets_one_reference_however_often_it_ends() {
+        keep_ended_drags_alive(StandIn::static_type());
+        for ends in [&["cancel"][..], &["dnd-finished"], &["cancel", "cancel"], &["cancel", "dnd-finished"]] {
+            let drag = glib::Object::new::<StandIn>();
+            assert_eq!(drag.ref_count(), 1);
+            for signal in ends {
+                drag.emit_by_name::<()>(signal, &[]);
+                assert_eq!(drag.ref_count(), 2, "{ends:?}");
+            }
+        }
     }
 }
 
