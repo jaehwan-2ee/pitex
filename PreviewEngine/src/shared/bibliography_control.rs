@@ -815,9 +815,12 @@ pub(super) fn output_options(entry: &Entry, root: &Xml) -> String {
         .filter_map(|(name, value)| {
             let scope = entry_scope(root, name).filter(|scope| scope.attr("backendout") == "1")?;
             let value = match value.as_str() {
-                "1" if scope.attr("datatype") == "boolean" => "true",
-                "0" if scope.attr("datatype") == "boolean" => "false",
-                value => value,
+                value if scope.attr("datatype") != "boolean" => value,
+                "1" => "true",
+                "0" => "false",
+                value if ["true", "false"].contains(&value) => value,
+                // A style may take more than its switch says; Biber drops that.
+                _ => return Some(name.clone()),
             };
             Some(format!("{name}={value}"))
         })
@@ -1375,7 +1378,8 @@ fn extradate(entry: &Entry, root: &Xml, label: &mut Label) {
         .into_iter()
         .find_map(|context| match context {
             "labelname" => shown_names(entry, root, label),
-            "labeltitle" => label.title.as_ref().map(|title| bare(super::field(entry, title))),
+            // A title counts as the same as an author that is one bare name.
+            "labeltitle" => label.title.as_ref().map(|title| bare(super::field(entry, title)) + "/"),
             field => Some(bare(super::field(entry, field))).filter(|text| !text.is_empty()),
         });
     let mut date = String::new();

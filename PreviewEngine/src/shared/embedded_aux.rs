@@ -938,7 +938,7 @@ fn prepare_from_controls_uncached(
             section.lists.clone()
         };
         let mut blocks = Vec::new();
-        let mut aliases = Vec::new();
+        let (mut aliases, mut known) = (Vec::new(), BTreeSet::new());
         for list in lists {
             let source = format!(
                 "\\usepackage[sorting={}]{{biblatex}}{}\\nocite{{{}}}",
@@ -976,7 +976,7 @@ fn prepare_from_controls_uncached(
                     }
                 }
                 for line in bbl.lines().filter(|line| line.starts_with("\\keyalias")) {
-                    if !aliases.iter().any(|alias| alias == line) {
+                    if known.insert(line.to_string()) {
                         aliases.push(line.to_string());
                     }
                 }
@@ -1416,7 +1416,7 @@ fn accented_letter(s: &str, start: usize) -> Option<(String, usize)> {
     let at = whitespace(s, end);
     let (base, end) = match s[at..].chars().next()? {
         // No letter has more than a few accents; each deeper level would double the work.
-        '{' => group(s, at, b'{', b'}')
+        '{' => group(&s[..(at + 99..s.len()).find(|&end| s.is_char_boundary(end)).unwrap_or(s.len())], at, b'{', b'}')
             .filter(|(inner, _)| inner.matches('\\').count() < 4)
             .map(|(inner, end)| (decode_accents(inner.trim()), end))?,
         '\\' => {
@@ -2258,7 +2258,7 @@ fn clone_related(all: &mut BTreeMap<String, Entry>, cited: &mut Vec<String>, see
     let mut copied = BTreeSet::new();
     // shortcut: a long chain of related entries needs the square of its length in
     // copies of copies. When their text fills this, an entry names the first copy.
-    let mut room = 16 << 20;
+    let mut room = 2 << 20;
     for stage in 0..3 {
         let starts = [&own, &*cited, &other][stage].clone();
         for key in &starts {
@@ -2359,8 +2359,9 @@ fn inherit_biblatex_fields(
             let child = all.get_mut(&key).expect("the entry was just read");
             let own = child.fields.keys().filter_map(|name| date_of(name)).map(String::from).collect::<BTreeSet<_>>();
             let both_dated = [&parent, &*child].iter().all(|entry| entry.fields.contains_key("datesplit"));
+            let (mut renamed, mut same) = (Vec::new(), Vec::new());
             for (name, value) in parent.fields {
-                if annotated_field(&name).is_some() || name.ends_with("dateunknown") {
+                if annotated_field(&name).is_some() || name.ends_with("dateunknown") || name == "options" {
                     continue;
                 }
                 let targets = document
@@ -2372,12 +2373,17 @@ fn inherit_biblatex_fields(
                             .collect()
                     });
                 for target in targets.into_iter().filter(|target| marks.contains(&name) || model.knows(&target.field)) {
-                    if marks.contains(&name)
-                        || target.override_target
-                        || !child.fields.contains_key(&target.field) && !(both_dated && date_of(&name).is_some_and(|date| own.contains(date)))
-                    {
-                        child.fields.insert(target.field, value.clone());
-                    }
+                    let list = if target.field == name { &mut same } else { &mut renamed };
+                    list.push((name.clone(), value.clone(), target));
+                }
+            }
+            // The title of the parent becomes the booktitle before its own booktitle does.
+            for (name, value, target) in renamed.into_iter().chain(same) {
+                if marks.contains(&name)
+                    || target.override_target
+                    || !child.fields.contains_key(&target.field) && !(both_dated && date_of(&name).is_some_and(|date| own.contains(date)))
+                {
+                    child.fields.insert(target.field, value);
                 }
             }
         }
@@ -5625,8 +5631,9 @@ mod tests {
             @article{c, author={Doe, Ann}, title={Gamma}, year=2020, options={skiplab}}
             @book{e, author={Zz, Z}, editor={Ab, Q}, title={Eps}, year=2020, options={useauthor=false}}
             @article{f, author={Cc, C and Dd, D}, title={Zeta}, year=2020, options={maxnames=1}}
-            @article{g, author={Doe, Ann}, title={Eta}, year=2020}");
-        assert_eq!(entry_keys(&bbl), ["e", "f", "a", "g", "c", "b"]);
+            @article{g, author={Doe, Ann}, title={Eta}, year=2020}
+            @misc{h, title={Zzz}, year=2022, options={useauthor=first}} @misc{i, author={{Zzz}}, title={Zzzz}, year=2022}");
+        assert_eq!(entry_keys(&bbl), ["e", "f", "a", "g", "c", "b", "h", "i"]);
         for expected in [
             r"\entry{a}{article}{skipbib=true}",
             r"\entry{b}{article}{useprefix=true}",
@@ -5634,12 +5641,15 @@ mod tests {
             r"\entry{e}{book}{useauthor=false}",
             r"\entry{f}{article}{maxcitenames=1,maxsortnames=1}",
             r"\entry{g}{article}{}",
+            r"\entry{h}{misc}{useauthor}",
         ] {
             assert!(bbl.contains(expected), "{expected} not in {bbl}");
         }
         assert!(entry_text(&bbl, "e").contains(r"\field{labelnamesource}{editor}"), "{bbl}");
         assert!(entry_text(&bbl, "g").contains(r"\field{extradate}{2}"), "{bbl}");
         assert!(!entry_text(&bbl, "c").contains(r"\field{extradate}"), "{bbl}");
+        // The label Zzz 2022 is there twice, once from a title.
+        assert!(entry_text(&bbl, "h").contains(r"\field{extradate}{1}") && entry_text(&bbl, "i").contains(r"\field{extradate}{2}"), "{bbl}");
         assert!(!bbl.contains(r"\field{options}"), "{bbl}");
     }
 
@@ -5912,6 +5922,13 @@ mod tests {
         assert!(cited.contains("\\strng{crossref}{Book}") && cited.contains("\\strng{xref}{Book}"), "{cited}");
         assert!(!cited.contains("crossrefsource"), "{cited}");
         assert!(!cite(&["four"]).contains("lost"), "{}", cite(&["four"]));
+    }
+
+    #[test]
+    fn a_child_takes_the_title_of_its_parent_but_not_its_options() {
+        let bib = "@incollection{a, title={A}, crossref={p}} @collection{p, title={Whole}, booktitle={Own}, options={skipbib}}";
+        let bbl = biber_section("", "<bcf:citekey>a</bcf:citekey>", "", bib).files["main.bbl"].clone();
+        assert!(bbl.contains("{booktitle}{Whole}") && !bbl.contains("skipbib"), "{bbl}");
     }
 
     #[test]
