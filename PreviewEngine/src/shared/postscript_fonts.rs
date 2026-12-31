@@ -641,7 +641,7 @@ fn with_glyphs(data: &[u8], directory: &Value, metrics: usize) -> Option<Vec<u8>
     for record in (0..short(4)? as usize).map(|i| 12 + 16 * i) {
         let (start, length) = (long(record + 8)?, long(record + 12)?);
         let end = start.saturating_add(length).min(data.len());
-        tables.insert(data[record..record + 4].to_vec(), data.get(start..end).unwrap_or_default().to_vec());
+        tables.insert(data[record..record + 4].to_vec(), std::borrow::Cow::from(data.get(start..end).unwrap_or_default()));
     }
     let count = u16::from_be_bytes(tables.get(&b"maxp"[..])?.get(4..6)?.try_into().ok()?) as usize;
     let glyphs = match directory {
@@ -652,7 +652,7 @@ fn with_glyphs(data: &[u8], directory: &Value, metrics: usize) -> Option<Vec<u8>
     let (mut outlines, mut places, mut widths) = (Vec::new(), vec![0; 4], Vec::new());
     for index in 0..count {
         let glyph = if let Some(Value::String(glyph)) = glyphs.get(&index) { glyph.borrow().to_vec() } else { vec![] };
-        let (head, outline) = glyph.split_at((2 * metrics).min(glyph.len()));
+        let (head, outline) = glyph.split_at(metrics.saturating_mul(2).min(glyph.len()));
         widths.extend((0..4).map(|i| head.get(i).copied().unwrap_or(0)));
         outlines.extend(outline);
         outlines.resize(outlines.len().next_multiple_of(4), 0);
@@ -662,13 +662,17 @@ fn with_glyphs(data: &[u8], directory: &Value, metrics: usize) -> Option<Vec<u8>
         }
     }
     tables.retain(|tag, _| ![b"glyx", b"locx"].iter().any(|t| t[..] == tag[..]));
-    tables.insert(b"glyf".to_vec(), outlines);
-    tables.insert(b"loca".to_vec(), places);
+    tables.insert(b"glyf".to_vec(), outlines.into());
+    tables.insert(b"loca".to_vec(), places.into());
     // The places have four bytes.
-    tables.get_mut(&b"head"[..])?.get_mut(50..52)?.copy_from_slice(&[0, 1]);
+    tables.get_mut(&b"head"[..])?.to_mut().get_mut(50..52)?.copy_from_slice(&[0, 1]);
     if metrics > 0 {
-        tables.insert(b"hmtx".to_vec(), widths);
-        tables.get_mut(&b"hhea"[..])?.get_mut(34..36)?.copy_from_slice(&(count as u16).to_be_bytes());
+        tables.insert(b"hmtx".to_vec(), widths.into());
+        tables.get_mut(&b"hhea"[..])?.to_mut().get_mut(34..36)?.copy_from_slice(&(count as u16).to_be_bytes());
+    }
+    // Tables may lie on each other, thousands of times.
+    if tables.values().map(|table| table.len()).sum::<usize>() > 2 * MAX_FONT {
+        return None;
     }
     let mut out = [&data[..4], &(tables.len() as u16).to_be_bytes(), &[0; 6]].concat();
     let mut start = out.len() + 16 * tables.len();
@@ -678,7 +682,7 @@ fn with_glyphs(data: &[u8], directory: &Value, metrics: usize) -> Option<Vec<u8>
         start += table.len().next_multiple_of(4);
     }
     for table in tables.values() {
-        out.extend(table);
+        out.extend_from_slice(table);
         out.resize(out.len().next_multiple_of(4), 0);
     }
     Some(out)
@@ -1373,6 +1377,28 @@ mod tests {
         let (out, error) = figure(program.as_bytes());
         assert_eq!(error, None);
         assert!(out.contains("55.000000 5.000000 l"), "{out}");
+    }
+    #[test]
+    fn the_subroutines_of_a_cid_font_count_as_steps() {
+        let program = "/F << /CIDFontType 0 /CIDFontName /F /FontMatrix [1 0 0 1 0 0] /FDBytes 0 /GlyphDirectory << 0 (abc) >> /GlyphData 1000 string
+            /FDArray [<< /FontMatrix [1 0 0 1 0 0] /Private << /SubrCount 60000 /SubrMapOffset 0 /SDBytes 0 >> >>] >> /CIDFont defineresource pop
+            /C /Identity-H [/F] composefont setfont 0 0 moveto <0000> show";
+        let mut i = Interpreter::new();
+        i.budget = 5000;
+        let error = i.execute_bytes(program.as_bytes()).unwrap_err();
+        assert!(error.contains("budget"), "{error}");
+    }
+    #[test]
+    fn tables_that_lie_on_each_other_are_no_font() {
+        let count = 60_000u16;
+        let mut data = [&[0, 1, 0, 0][..], &count.to_be_bytes(), &[0; 6]].concat();
+        for i in 0..count as u32 {
+            let tag = if i == 0 { *b"maxp" } else { i.to_be_bytes() };
+            data.extend([tag, [0; 4], [0; 4], (4u32 << 20).to_be_bytes()].concat());
+        }
+        data.resize(4 << 20, 1);
+        let glyphs = Value::Array(vec![Value::String(vec![0; 9].into())].into());
+        assert!(with_glyphs(&data, &glyphs, usize::MAX).is_none());
     }
     #[test]
     fn a_cid_font_of_truetype_glyphs_is_drawn() {
