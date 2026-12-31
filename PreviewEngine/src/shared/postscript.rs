@@ -616,17 +616,18 @@ pub fn cropped_as_repstopdf(bytes: &[u8]) -> Option<bool> {
     let bytes = postscript_part(bytes);
     let program = without_job_commands(bytes);
     let first = first_page(bytes, false);
-    if page_size(program, first, false) != (first[2] - first[0], first[3] - first[1]) {
-        return None;
+    let hires = first != first_page(program, true);
+    if hires {
+        let mut header = program
+            .split(|b| matches!(b, b'\n' | b'\r'))
+            .take_while(|line| line.first() == Some(&b'%') && !line.starts_with(b"%%EndComments"));
+        let exact = header.find_map(|line| std::str::from_utf8(line.strip_prefix(b"%%HiResBoundingBox:")?).ok())?;
+        if box_numbers(exact) != Some(first) {
+            return None;
+        }
     }
-    if first == first_page(program, true) {
-        return Some(false);
-    }
-    let mut header = program
-        .split(|b| matches!(b, b'\n' | b'\r'))
-        .take_while(|line| line.first() == Some(&b'%') && !line.starts_with(b"%%EndComments"));
-    let exact = header.find_map(|line| std::str::from_utf8(line.strip_prefix(b"%%HiResBoundingBox:")?).ok());
-    (exact.and_then(box_numbers) == Some(first)).then_some(true)
+    // Last, because it reads all of the program.
+    (page_size(program, first, false) == (first[2] - first[0], first[3] - first[1])).then_some(hires)
 }
 fn transform(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
