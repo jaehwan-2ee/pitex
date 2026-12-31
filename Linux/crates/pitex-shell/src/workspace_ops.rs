@@ -1329,6 +1329,11 @@ fn copy_entry_with(from: &Path, to: &Path, copy_file: CopyFile) -> Result<Vec<Pa
                 .map_err(|e| WorkspaceOpError::Io(format!("Could not list {}: {e}", from.display())))?
             {
                 let entry = entry.map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
+                // A save during the copy writes this file, then renames it:
+                // it can be gone before it is read.
+                if entry.file_name().to_str().is_some_and(|name| name.starts_with(".pitex-") && name.ends_with(".tmp")) {
+                    continue;
+                }
                 walk(&entry.path(), &to.join(entry.file_name()), copy_file, depth + 1, skipped)?;
             }
             return Ok(());
@@ -4144,6 +4149,16 @@ mod tests {
         assert!(dup1.ends_with("intro copy.tex"));
         assert!(dup2.ends_with("intro copy 2.tex"));
         assert_eq!(std::fs::read_to_string(&dup1).unwrap(), "content");
+
+        // A folder copied while a document in it is saved: the temporary file
+        // of the save stays behind, and is no part of the folder to report.
+        write(&project.0.join("parts/one.tex"), "one");
+        write(&project.0.join("parts/.pitex-c3bd53ae.tmp"), "half");
+        write(&project.0.join("parts/.pitex-notes"), "kept");
+        let (dup, partial) = duplicate_entry(&project.0.join("parts"), &project.0, &|from, to| std::fs::copy(from, to)).unwrap();
+        assert!(partial.is_none());
+        assert!(dup.join("one.tex").exists() && dup.join(".pitex-notes").exists());
+        assert!(!dup.join(".pitex-c3bd53ae.tmp").exists());
 
         let renamed = rename_entry(&dup2, "overview.tex", &project.0).unwrap();
         assert!(renamed.ends_with("overview.tex"));
