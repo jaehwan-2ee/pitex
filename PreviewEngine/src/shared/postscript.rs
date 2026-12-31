@@ -1729,7 +1729,32 @@ impl Interpreter {
             self.graphics.phase * scale
         );
         self.write_states();
-        self.output += &format_path(&self.graphics.path, self.page.unit);
+        // A pen under a matrix that stretches one direction more than the other is no circle.
+        let m = self.graphics.matrix.map(|v| v / scale * self.page.unit);
+        let round = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        let even = round(m[0], m[3]) && round(m[1], -m[2]) || round(m[0], -m[3]) && round(m[1], m[2]);
+        match inverse([m[0], m[1], m[2], m[3], 0., 0.]) {
+            Ok(back) if op == "S" && scale > 0. && !even => {
+                self.output += &format!("{:.9} {:.9} {:.9} {:.9} 0 0 cm\n", m[0], m[1], m[2], m[3]);
+                let path = self.graphics.path.iter().map(|s| match s {
+                    Segment::Move(x, y) => {
+                        let p = transform(back, *x, *y);
+                        Segment::Move(p.0, p.1)
+                    }
+                    Segment::Line(x, y) => {
+                        let p = transform(back, *x, *y);
+                        Segment::Line(p.0, p.1)
+                    }
+                    Segment::Curve(a) => {
+                        let [p, q, r] = [0, 2, 4].map(|i| transform(back, a[i], a[i + 1]));
+                        Segment::Curve([p.0, p.1, q.0, q.1, r.0, r.1])
+                    }
+                    Segment::Close => Segment::Close,
+                });
+                self.output += &format_path(&path.collect::<Vec<_>>(), self.page.unit);
+            }
+            _ => self.output += &format_path(&self.graphics.path, self.page.unit),
+        }
         self.output += op;
         self.output += "\nQ\n";
         self.graphics.path.clear();
@@ -3445,6 +3470,22 @@ mod tests {
         let (out, resources) = run(&format!("/Multiply .setblendmode {draw} initgraphics {draw} /Multiply .setblendmode {draw}"));
         assert!(out.matches("/PSTstate0 gs").count() == 2 && resources.len() == 1, "{out}");
         assert_eq!(resources[0].objects[0].dictionary, "/Type /ExtGState /BM /Multiply");
+    }
+    #[test]
+    fn a_pen_is_stretched_like_the_drawing() {
+        // A line across, twice as thick as the one along; both 100 long.
+        let (out, error) = figure("gsave 2 .5 scale 3 setlinewidth 5 20 moveto 5 120 lineto stroke grestore 4 setlinewidth 0 0 moveto 9 9 lineto stroke");
+        assert_eq!(error, None);
+        assert!(out.contains("\n3.000000 w\n") && out.contains("2.000000000 0.000000000 0.000000000 0.500000000 0 0 cm\n5.000000 20.000000 m\n5.000000 120.000000 l\nS"), "{out}");
+        assert!(out.contains("0.000000 0.000000 m\n9.000000 9.000000 l\nS"), "{out}");
+        // The matrix of rectstroke and ustroke is for the pen alone.
+        for program in ["3 setlinewidth 10 10 40 20 [2 0 0 .5 0 0] rectstroke", "3 setlinewidth {10 10 50 30 setbbox 10 10 moveto 50 10 lineto 50 30 lineto 10 30 lineto closepath} [2 0 0 .5 0 0] ustroke"] {
+            let (out, _) = figure(&format!("{program} 0 0 5 5 rectfill"));
+            assert!(out.contains("0.500000000 0 0 cm\n5.000000 20.000000 m\n25.000000 20.000000 l\n25.000000 60.000000 l"), "{out}");
+            assert!(out.contains("5.000000 5.000000 l"), "{out}");
+        }
+        let (out, _) = figure("1 0 scale 0 0 moveto 9 9 lineto stroke 30 rotate 0 0 moveto 9 9 lineto stroke");
+        assert!(!out.contains(" cm\n") && !out.contains("NaN"), "{out}");
     }
     #[test]
     fn a_negative_line_width_counts_without_its_sign() {
