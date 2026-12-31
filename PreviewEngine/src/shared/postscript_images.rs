@@ -1,6 +1,8 @@
 // Original Pitex PostScript image and stream operators, from the Adobe PLRM.
 // Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
+#[path = "ccitt.rs"]
+mod ccitt;
 pub fn recognizes(op: &str) -> bool {
     matches!(
         op,
@@ -48,6 +50,7 @@ pub(super) fn is_supported_filter(name: &str) -> bool {
             | "ASCII85Decode"
             | "RunLengthDecode"
             | "FlateDecode"
+            | "CCITTFaxDecode"
             | "DCTDecode"
             | "LZWDecode"
             | "SubFileDecode"
@@ -205,6 +208,7 @@ fn decode_parameters(
             }
             Err("limitcheck: decoded stream".into())
         }
+        "CCITTFaxDecode" => ccitt::decode(input, parameters),
         "DCTDecode" => {
             let prefix = input.iter().take_while(|b| b.is_ascii_whitespace()).count();
             let mut cursor = std::io::Cursor::new(&input[prefix..]);
@@ -1535,6 +1539,16 @@ mod regression_tests {
             let out = run(&program.replace("MARK", mark));
             assert!(out.contains("16.000000 18.000000 l"), "{program}: {out}");
         }
+    }
+    #[test]
+    fn a_fax_coded_image_is_drawn_and_the_program_goes_on() {
+        let program = b"/DeviceGray setcolorspace << /ImageType 1 /Width 24 /Height 5 /BitsPerComponent 1 /ImageMatrix [24 0 0 5 0 0] /Decode [0 1] \
+            /DataSource currentfile << /K -1 /Columns 24 >> /CCITTFaxDecode filter >> image\n\
+            \x36\xC9\x1E\xAE\x4D\x40\xB9\x50\x1B\x98\x8F\x35\x00\x10\x01\n7 8 9 10 rectfill";
+        let mut i = Interpreter::new();
+        let out = i.special("PSfile=\"f\"", 0., 0., |_| Some(program.to_vec())).unwrap().unwrap();
+        assert!(out.contains("ID\nF0FFF3F1FFF1000000FFFFFFE3F0FE>"), "{out}");
+        assert!(out.contains("16.000000 18.000000 l"), "{out}");
     }
     #[test]
     fn hex_strings_skip_what_is_no_digit() {
