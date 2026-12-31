@@ -151,7 +151,7 @@ public enum SubmissionBundle {
         _ fls: String, root: URL, workingDirectory: URL? = nil, recorder: URL? = nil, onDevice: Bool = false
     ) -> (inputs: [URL], missing: [URL]) {
         let paths = TeXRecorder(fls, workingDirectory: workingDirectory ?? root, projectRoot: root, onDevice: onDevice)
-        let folders = [root, recorder?.deletingLastPathComponent()].compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
+        let folders = recordedFolders(root: root, recorder: recorder)
         let jobDirectories = [workingDirectory ?? root, recorder?.deletingLastPathComponent()]
             .compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
         let ownBBL = recorder.map { $0.deletingPathExtension().lastPathComponent + ".bbl" }
@@ -159,16 +159,11 @@ public enum SubmissionBundle {
         var existing: [URL] = []
         var missing: [URL] = []
         for path in paths.inputs where !paths.outputs.contains(path) {
-            let url = URL(fileURLWithPath: path)
-            let resolvedParent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-            let canonicalURL = resolvedParent.appendingPathComponent(url.lastPathComponent).standardizedFileURL
+            let canonicalURL = recordedURL(path)
             guard folders.contains(where: { isInside(canonicalURL, directory: $0) }) else { continue }
-            if canonicalURL.lastPathComponent == ownBBL, jobDirectories.contains(where: { $0.path == resolvedParent.path }) { continue }
-            let lower = canonicalURL.lastPathComponent.lowercased()
-            let ext = canonicalURL.pathExtension.lowercased()
-            if generatedRecorderExtensions.contains(ext) || lower.hasSuffix(".run.xml") || lower.hasSuffix(".synctex.gz") {
-                continue
-            }
+            if canonicalURL.lastPathComponent == ownBBL,
+               jobDirectories.contains(where: { $0.path == canonicalURL.deletingLastPathComponent().path }) { continue }
+            guard !isGenerated(canonicalURL) else { continue }
             guard seen.insert(canonicalURL.path).inserted else { continue }
             if FileManager.default.isReadableFile(atPath: canonicalURL.path) {
                 existing.append(canonicalURL)
@@ -177,6 +172,40 @@ public enum SubmissionBundle {
             }
         }
         return (existing, missing)
+    }
+
+    /// The files outside those folders that the run read by a relative name (`../common/x.tex`), which
+    /// no bundle can hold, with that name. TeX names a file of its own tree by its whole path (R21D-05).
+    public static func recordedOutsideInputs(
+        _ fls: String, root: URL, workingDirectory: URL? = nil, recorder: URL? = nil, onDevice: Bool = false
+    ) -> [(name: String, file: URL)] {
+        let paths = TeXRecorder(fls, workingDirectory: workingDirectory ?? root, projectRoot: root, onDevice: onDevice)
+        let folders = recordedFolders(root: root, recorder: recorder)
+        let ownBBL = recorder.map { $0.deletingPathExtension().lastPathComponent + ".bbl" }
+        var seen = Set<String>()
+        return paths.relativeInputs.filter { !paths.outputs.contains($0.path) }.compactMap { input in
+            let file = recordedURL(input.path)
+            guard !folders.contains(where: { isInside(file, directory: $0) }), !isGenerated(file),
+                  file.lastPathComponent != ownBBL, seen.insert(file.path).inserted else { return nil }
+            return (input.name, file)
+        }
+    }
+
+    private static func recordedFolders(root: URL, recorder: URL?) -> [URL] {
+        [root, recorder?.deletingLastPathComponent()].compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
+    }
+
+    /// A recorded path in its real folder, under its own name.
+    private static func recordedURL(_ path: String) -> URL {
+        let url = URL(fileURLWithPath: path)
+        return url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent(url.lastPathComponent).standardizedFileURL
+    }
+
+    /// Whether `url` has the name of a file that TeX itself writes.
+    private static func isGenerated(_ url: URL) -> Bool {
+        let name = url.lastPathComponent.lowercased()
+        return generatedRecorderExtensions.contains(url.pathExtension.lowercased()) || name.hasSuffix(".run.xml") || name.hasSuffix(".synctex.gz")
     }
 
     /// The files a TeX run read, as absolute standardized paths, from its

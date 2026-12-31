@@ -663,6 +663,7 @@ struct TeXProjectResolver {
         )
         var read = Set<String>()
         var recorded: (inputs: [URL], missing: [URL]) = ([], [])
+        var outside: [(name: String, file: URL)] = []
         if let url = recorder.recorder, let data = try? RegularFile.read(url, maxBytes: WorkspaceModel.maxTextBytes) {
             let fls = String(decoding: data, as: UTF8.self)
             let projectRecorded = SubmissionBundle.recordedProjectInputs(
@@ -678,6 +679,9 @@ struct TeXProjectResolver {
                 recorded = projectRecorded
                 recorded.inputs.removeAll { fileSet.contains($0) }
                 recorded.inputs.forEach(push)
+                outside = SubmissionBundle.recordedOutsideInputs(
+                    fls, root: root, workingDirectory: base, recorder: url, onDevice: onDevice
+                )
             }
         }
         if followsExamples, recorder.state == .used, sources.contains(where: { $0.isExample }) {
@@ -753,6 +757,16 @@ struct TeXProjectResolver {
                     missing.append(auxName)
                 }
             }
+        }
+        // R21D-05: the paper's own files outside the project cannot ship, so the export names them, once.
+        let found = outside.isEmpty ? [] : Set(files.map { canonical($0) })
+        for (name, file) in outside where !found.contains(canonical(file)) {
+            let paths = [file.path, file.deletingPathExtension().path]
+            let isReported = missing.contains { known in
+                let tail = known.split(separator: "/").drop { $0 == "." || $0 == ".." }.joined(separator: "/")
+                return paths.contains { $0.hasSuffix("/" + tail) }
+            }
+            if !isReported { missing.append(name) }
         }
         if let url = recorder.recorder {
             let unusable = SubmissionBundle.unusableToolOutputs(recorded, recorder: url, files: files, root: root, mainDirectory: base)

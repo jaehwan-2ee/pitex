@@ -12,9 +12,13 @@ extension URL {
 /// The files TeX read and wrote, resolved against each recorder PWD.
 /// An SSH build can have the same PWD on both machines. Map its paths
 /// onto the local working directory even when that name exists here.
+/// A copied project keeps the recorder of the original, which may still
+/// be on this Mac: its paths move onto the copy too (R21D-05).
 public struct TeXRecorder: Sendable {
     public let inputs: [String]
     public let outputs: Set<String>
+    /// The inputs that the recorder names by a relative path, with that name.
+    public let relativeInputs: [(name: String, path: String)]
 
     public init(_ fls: String, workingDirectory: URL, projectRoot: URL? = nil, onDevice: Bool = false) {
         let local = URL(fileURLWithPath: workingDirectory.path, isDirectory: true)
@@ -33,6 +37,14 @@ public struct TeXRecorder: Sendable {
                 sections[sections.count - 1].entries.append((false, line.dropFirst(7)))
             }
         }
+        // The build ran for this folder when it started there, or read or wrote a file of it from elsewhere.
+        let isOwnRun = !onDevice && sections.contains { section in
+            guard let pwd = section.pwd else { return false }
+            let folder = URL(fileURLWithPath: String(pwd), isDirectory: true)
+            return Self.isSameFolder(folder, local) || section.entries.contains {
+                Self.isSameFolder(URL(fileNamed: String($0.path), from: folder).standardizedFileURL.deletingLastPathComponent(), local)
+            }
+        }
         let nestedSuffix: (withSlash: String, relative: String)? = {
             guard let root else { return nil }
             let rootPrefix = root.path == "/" ? "/" : root.path + "/"
@@ -42,16 +54,24 @@ public struct TeXRecorder: Sendable {
         }()
         var inputs: [String] = []
         var outputs = Set<String>()
+        var relativeInputs: [(name: String, path: String)] = []
+        var copied: (device: String, mirror: URL)?
         for section in sections {
             var directory = local
             var mapping: (device: String, mirror: URL)?
+            // The recorded folder of a copy's original: what lies outside the original is not part of the copy.
+            var original: URL?
             if let rawPWD = section.pwd {
                 let pwd = URL(fileURLWithPath: String(rawPWD), isDirectory: true).standardizedFileURL
                 var isDirectory: ObjCBool = false
-                if !onDevice, FileManager.default.fileExists(atPath: pwd.path, isDirectory: &isDirectory), isDirectory.boolValue {
-                    (directory, mapping) = (pwd.resolvingSymlinksInPath().standardizedFileURL, nil)
+                let isHere = !onDevice && FileManager.default.fileExists(atPath: pwd.path, isDirectory: &isDirectory) && isDirectory.boolValue
+                if isHere, isOwnRun {
+                    directory = [local, root].compactMap { $0 }.first { Self.isSameFolder(pwd, $0) }
+                        ?? pwd.resolvingSymlinksInPath().standardizedFileURL
+                    mapping = (pwd.path, directory)
                 } else {
                     directory = local
+                    original = isHere ? pwd : nil
                     mapping = pwd.path == "/" ? nil : (pwd.path, local)
                     if let root, let suffix = nestedSuffix {
                         if Self.referencesNestedTarget(section.entries, pwd: pwd.path, suffixRelative: suffix.relative) {
@@ -65,10 +85,16 @@ public struct TeXRecorder: Sendable {
                             mapping = (String(pwd.path.dropLast(suffix.withSlash.count)), root)
                         }
                     }
+                    if original != nil {
+                        // A tool may have run in a subfolder of the original after TeX.
+                        if let copied, pwd.path.hasPrefix(copied.device + "/") { mapping = copied }
+                        copied = mapping
+                    }
                 }
             }
             func resolve(_ raw: Substring) -> String {
-                let path = String(raw)
+                var path = String(raw)
+                if let original { path = URL(fileNamed: path, from: original).standardizedFileURL.path }
                 if let mapping, path.hasPrefix(mapping.device + "/") {
                     return mapping.mirror.appendingPathComponent(String(path.dropFirst(mapping.device.count + 1))).standardizedFileURL.path
                 }
@@ -78,6 +104,7 @@ public struct TeXRecorder: Sendable {
                 let resolved = resolve(entry.path)
                 if entry.isInput {
                     inputs.append(resolved)
+                    if !entry.path.hasPrefix("/") { relativeInputs.append((String(entry.path), resolved)) }
                 } else {
                     outputs.insert(resolved)
                 }
@@ -85,6 +112,13 @@ public struct TeXRecorder: Sendable {
         }
         self.inputs = inputs
         self.outputs = outputs
+        self.relativeInputs = relativeInputs
+    }
+
+    /// The same folder on disk, also through a link or in another letter case.
+    private static func isSameFolder(_ lhs: URL, _ rhs: URL) -> Bool {
+        var a = stat(), b = stat()
+        return stat(lhs.path, &a) == 0 && stat(rhs.path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino
     }
 
     private static func referencesNestedTarget(

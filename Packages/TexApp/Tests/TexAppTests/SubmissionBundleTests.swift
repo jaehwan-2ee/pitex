@@ -1233,7 +1233,28 @@ final class SubmissionBundleTests: XCTestCase {
         let prefix = root.resolvingSymlinksInPath().path + "/"
         XCTAssertEqual(result.inputs.map { String($0.path.dropFirst(prefix.count)) }.sorted(), ["figs/plot.pdf", "main.tex", "sections/intro.tex"])
         XCTAssertTrue(SubmissionBundle.recordedInputs(fls, root: root, onDevice: true).contains(root.appendingPathComponent("main.tex").standardizedFileURL.path))
-        XCTAssertEqual(SubmissionBundle.recordedProjectInputs(fls, root: root).inputs, [], "a local build elsewhere is not this project's")
+        // R21D-05: without a device it is a copy of a project that was built, whose original is still here.
+        XCTAssertEqual(SubmissionBundle.recordedProjectInputs(fls, root: root).inputs, result.inputs)
+    }
+
+    /// R21D-05: a file outside the project that the paper reads by a relative path cannot ship, so the export
+    /// must name it, also for a copy, an SSH project and a live build. TeX's own files have whole paths.
+    func testARecorderTellsWhichOfThePapersFilesLieOutsideTheProject() throws {
+        let base = try project([("orig/paper/main.tex", ""), ("orig/common/x.tex", ""), ("copy/main.tex", "")])
+        let paper = base.appendingPathComponent("orig/paper"), copy = base.appendingPathComponent("copy")
+        func outside(_ pwd: String, root: URL, main: URL? = nil, recorder: String = "main.fls", onDevice: Bool = false) -> [String] {
+            let fls = "PWD \(pwd)\nINPUT /usr/share/texlive/article.cls\nINPUT main.tex\nOUTPUT main.pdf\nINPUT ../common/x.tex\nINPUT ./../common/x.tex\n"
+                + "INPUT ../common/x.aux\nOUTPUT ../made.tex\nINPUT ../made.tex\nINPUT ../build/main.bbl\nINPUT ./gone.tex\nINPUT ../../plot.pdf\n"
+            return SubmissionBundle.recordedOutsideInputs(
+                fls, root: root, workingDirectory: main, recorder: (main ?? root).appendingPathComponent(recorder), onDevice: onDevice
+            ).map(\.name)
+        }
+        let both = ["../common/x.tex", "../../plot.pdf"]
+        XCTAssertEqual(outside(paper.path, root: paper), both)
+        XCTAssertEqual(outside(paper.path, root: paper, recorder: ".pitex-live/main/main.fls"), both)
+        XCTAssertEqual(outside(paper.path, root: copy), both, "a copy without the shared folder")
+        XCTAssertEqual(outside("/pitex-no-such-device/paper", root: copy, onDevice: true), both)
+        XCTAssertEqual(outside(paper.path, root: base.appendingPathComponent("orig"), main: paper), ["../../plot.pdf"], "the shared folder is in the project")
     }
 
     /// R12M-25: the data files and figures pgfplots and datatool read are
