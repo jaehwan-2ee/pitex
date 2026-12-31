@@ -155,7 +155,7 @@ const PRODUCT: &[u8] = b"Pitex embedded PostScript";
 const OTHER_KEY: char = '\u{1}';
 /// One special may run this long and this many steps, whichever ends first.
 const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(10);
-const MAX_STEPS: usize = 100_000_000;
+const MAX_STEPS: usize = 300_000_000;
 /// Ghostscript's operand stack takes 300,000.
 const MAX_STACK: usize = 350_000;
 /// Bytes one special may keep alive in PostScript objects, and bytes of page content it may write.
