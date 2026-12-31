@@ -2504,6 +2504,98 @@ final class SubmissionBundleTests: XCTestCase {
                        "\\begin{document}\nA %\n\\end{document}\n")
     }
 
+    /// R21D-02: TeX prints a `%` in these arguments, wherever they start and end; behind them,
+    /// and in the arguments that only look alike, it still starts a comment.
+    func testTextBehindAPrintedPercentStays() {
+        let unclosed = String(repeating: "\\url{\n\\href[\n\\index{\n", count: 10_000)
+        let cases: [(String, String)] = [
+            ("\\bibitem{a} \\href\n  {https://x.org/?a=1%26b=2}\n  {A} % drop\n", "\\bibitem{a} \\href\n  {https://x.org/?a=1%26b=2}\n  {A} %\n"),
+            ("\\href % drop\n% drop\n[page=2,\n pdfnewwindow] % drop\n{https://x.org/a%20b}{A}\n", "\\href %\n[page=2,\n pdfnewwindow] %\n{https://x.org/a%20b}{A}\n"),
+            ("\\href{https://x.org/\\}%20b}{A} % drop\r\n", "\\href{https://x.org/\\}%20b}{A} %\r\n"),
+            ("\\url\n{https://x.org/a%20b\n%20c} % drop\n", "\\url\n{https://x.org/a%20b\n%20c} %\n"),
+            ("\\index{80% rule}\\glossary{5% off} text % drop\n", "\\index{80% rule}\\glossary{5% off} text %\n"),
+            ("\\index[names]{100% {\\bf x}|see{y}}% drop\n", "\\index[names]{100% {\\bf x}|see{y}}%\n"),
+            ("\\index{rule} text % drop }\n", "\\index{rule} text %\n"),
+            ("\\psfrag{N 80% F}[l][l]{$N$ % drop\n}\n\\psfrag*{% x}{x}% drop\n", "\\psfrag{N 80% F}[l][l]{$N$ %\n}\n\\psfrag*{% x}{x}%\n"),
+            ("\\hyperref{https://x.org/a%20b}{}{}{text % drop\n} % drop\n", "\\hyperref{https://x.org/a%20b}{}{}{text %\n} %\n"),
+            ("\\hyperref[sec:a]{text % drop\n} % drop\n", "\\hyperref[sec:a]{text %\n} %\n"),
+            ("\\path[draw] % drop\n  (0,0) node {a % drop\n};\n\\path\n  (0,0) -- (1,1); % drop\n", "\\path[draw] %\n  (0,0) node {a %\n};\n\\path\n  (0,0) -- (1,1); %\n"),
+            // A blank line ends the paragraph, and with it an argument that is not closed.
+            ("\\index{open\n\nnext} % drop\n\\indexes{a % drop\n}\n", "\\index{open\n\nnext} %\n\\indexes{a %\n}\n"),
+            ("\\path\n {[draw] (0,0) -- (1,1) % drop\n };\n", "\\path\n {[draw] (0,0) -- (1,1) %\n };\n"),
+            // A command that is being defined takes no argument there.
+            ("\\renewcommand*\\index[1]{% drop\n x}\\def\\url#1{% drop\n#1}\\newcommand\n\\doi[1]{% drop\n#1}\n", "\\renewcommand*\\index[1]{%\n x}\\def\\url#1{%\n#1}\\newcommand\n\\doi[1]{%\n#1}\n"),
+            ("\\let\\old=\\index\n{\\small % drop\n}\\let\\a\\b \\index{80% rule} % drop\n", "\\let\\old=\\index\n{\\small %\n}\\let\\a\\b \\index{80% rule} %\n"),
+            (unclosed, unclosed),
+        ]
+        for (input, expected) in cases {
+            let stripped = SubmissionBundle.stripComments(input)
+            XCTAssertEqual(stripped, expected, String(input.prefix(200)))
+            XCTAssertEqual(SubmissionBundle.stripComments(stripped), stripped, String(input.prefix(200)))
+        }
+        // Many comments that stay, and many options in one another, are read once.
+        let long = "{\n" + String(repeating: "\\x{80% rule}\n", count: 100_000)
+        XCTAssertEqual(SubmissionBundle.stripComments(long, kept: {}), long)
+        let nested = String(repeating: "\\index[", count: 20_000) + "]"
+        XCTAssertEqual(SubmissionBundle.stripComments(nested), nested)
+    }
+
+    /// R21D-02: a printed `%` hides no file named behind its argument on the same line.
+    func testAScanSeesTheTextBehindAPrintedPercent() {
+        for (source, seen) in [
+            ("\\index{80% rule}\\input{ch}\n", "\\index{80      }\\input{ch}\n"),
+            ("\\href\n  {https://x.org/a%20é\nb}{A}\\input{ch} % \\input{no}\n", "\\href\n  {https://x.org/a   é\nb}{A}\\input{ch} % \\input{no}\n"),
+            ("\\section{A\\index{b % \\input{no}\n}}\n", "\\section{A\\index{b             \n}}\n"),
+            ("\\verb|\\index{80% rule}| % \\index{80% rule}\n", nil),
+        ] as [(String, String?)] {
+            XCTAssertEqual(SubmissionBundle.blankingPrintedPercents(source), seen, source)
+        }
+    }
+
+    /// R21D-02: a command nobody knows may print its `%` too. When the text lacks the brace that a
+    /// comment closes, the comment stays and counts; comments of a text with even braces go.
+    func testACommentThatHoldsAMissingBraceStays() throws {
+        let macro = "\\newcommand{\\a}[1]{% old: \\b{#1}}\n  \\c{#1}% \\end{b}}\n\n  {\\d}%}\n}\n% \\begin{foo}{\n"
+        let macroStripped = "\\newcommand{\\a}[1]{%\n  \\c{#1}%\n\n  {\\d}%\n}\n"
+        for (source, shipped, kept) in [
+            ("Private % note\n\\mycmd{80% rule} more\n% note }\n\nMore % } note\n", "Private %\n\\mycmd{80% rule} more\n% note }\n\nMore %\n", 2),
+            ("{\\small\n\n\\mycmd{80% rule}\n} % note\n", "{\\small\n\n\\mycmd{80% rule}\n} %\n", 1),
+            ("\\mycmd{a%20b}{%\n  text % note\n}\n", "\\mycmd{a%20b}{%\n  text %\n}\n", 1),
+            ("\\mycmd{80% \\{rule\\}}\n\\{ % \\}\n", "\\mycmd{80% \\{rule\\}}\n\\{ %\n", 1),
+            (macro, macroStripped, 0),
+            // Removing a line with as many braces of each kind loses none.
+            ("\\two{\n a\n% }{ note\n b\n}{c}\n", "\\two{\n a\n b\n}{c}\n", 0),
+            ("\\mycmd{80% a}{b\n}\n", "\\mycmd{80% a}{b\n}\n", 1),
+            // TeX may see a comment in an argument that another command has read, and in TikZ's `\path {`.
+            ("\\section{A\\index{b % note\n}}\n", "\\section{A\\index{b % note\n}}\n", 1),
+            ("\\footnote{\\url\n{https://x.org/% note\na\\%b\n%\nc}}\n", "\\footnote{\\url\n{https://x.org/% note\na\\%b\n%\nc}}\n", 1),
+            ("\\path {(0,0) % note\n };\n", "\\path {(0,0) % note\n };\n", 1),
+            ("\\index{80% rule\nb}{\\url{https://x.org/a%20b} \\index{80% rule}\n}\n", "\\index{80% rule\nb}{\\url{https://x.org/a%20b} \\index{80% rule}\n}\n", 0),
+            ("\\{ {a} % } note\n\\verb|{| % } note\n{b \\{ % \\} note\n}\n", "\\{ {a} %\n\\verb|{| %\n{b \\{ %\n}\n", 0),
+        ] {
+            let result = try bundle([("main.tex", "\\input{ch}\n"), ("ch.tex", source)])
+            XCTAssertEqual(result.texts["ch.tex"], shipped, source)
+            XCTAssertEqual(result.changes.keptComments, kept, source)
+        }
+        // A commented-out bibliography is taken out before latexpand runs; the other comments of the file stay.
+        let text = "\\mycmd{80% rule}\n%\\bibliography{old}\n\\bibliography{refs}\n"
+        let root = try project([("main.tex", text), ("main.bbl", "\\begin{thebibliography}{1}\\end{thebibliography}\n")])
+        let main = root.appendingPathComponent("main.tex")
+        for (source, shipped, kept) in [
+            (text, "\\mycmd{80% rule}\n\\bibliography{refs}\n", 1),
+            ("{\\bf a % } \\bibliography{old}\n" + text, "{\\bf a %\n\\mycmd{80%\n\\bibliography{refs}\n", 0),
+        ] {
+            try Data(source.utf8).write(to: main)
+            let flattened = try XCTUnwrap(SubmissionBundle.flatten(
+                root: root, main: main, files: [main], bbl: root.appendingPathComponent("main.bbl"), path: try fakeLatexpand("/bin/cat main.tex", in: root)
+            ))
+            var changes = SubmissionBundle.TextChanges()
+            let entries = try SubmissionBundle.bundleEntries(root: root, main: main, files: [main], flattened: flattened, bbl: nil, changed: { changes = $0 })
+            XCTAssertEqual(entries.map { String(decoding: bytes($0.content), as: UTF8.self) }, [shipped])
+            XCTAssertEqual(changes.keptComments, kept)
+        }
+    }
+
     /// R20D-17: `dir/../file` opens only where `dir` is, so the bundle holds it, empty.
     func testFoldersANamePassesThroughShipEmpty() throws {
         let files = [("main.tex", ""), ("runs/shared.dat", "Data\n"), ("other.dat", "Data\n")]

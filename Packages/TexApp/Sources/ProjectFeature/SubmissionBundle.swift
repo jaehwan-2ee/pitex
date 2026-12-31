@@ -1664,16 +1664,36 @@ public enum SubmissionBundle {
         return process.terminationStatus == 0
     }
 
+    /// The commands whose first `{…}` TeX reads with a `%` as text: whether options may stand
+    /// before it, and whether `\{` is no brace there. `\hyperref{URL}` is the form with four
+    /// arguments. Only what the export cuts depends on them: a `\label` in such an argument still counts.
+    private static let printedArguments: [String: (takesOptions: Bool, escapesBraces: Bool)] = [
+        "url": (false, false), "nolinkurl": (false, false), "path": (false, false), "doi": (false, false),
+        "href": (true, true), "hyperref": (false, true),
+        "index": (true, false), "glossary": (false, false), "psfrag": (false, false),
+    ]
+    /// What takes the command behind it as a name to define, not one to run.
+    private static let definingCommands: Set<String> = [
+        "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand", "def", "gdef", "edef", "xdef", "let",
+    ]
+
     /// TeX-aware, idempotent comment stripper:
     /// - Keeps `%!TEX` / `% !TeX` magic comments at the top of the file.
     /// - Drops whole-line comments (including their line ending).
     /// - Replaces trailing `% text` with `%` (preserving end-of-line space suppression).
     /// - Honours odd/even backslashes before `%`.
     /// - Leaves verbatim/Verbatim/lstlisting/minted/comment environments and
-    ///   `verbatimEnvironments`, `\verb`, `\lstinline`, and the URL argument
-    ///   of `\url`/`\href`, also where its braces run on to later lines, untouched.
+    ///   `verbatimEnvironments`, `\verb`, `\lstinline`, and the literal argument of
+    ///   `printedArguments`, also where it starts or runs on to later lines, untouched.
     /// - Calls `dropped` for each comment with text in it.
-    public static func stripComments(_ source: String, verbatimEnvironments: Set<String> = [], dropped: (() -> Void)? = nil) -> String {
+    /// - With `kept`, a comment that closes a brace the text leaves open stays, and `kept` is
+    ///   called for it: an unknown command may print its `%` (R21D-02).
+    /// - Calls both for text of a literal argument that TeX may take for a comment too, and
+    ///   `printed` with the place of each such argument.
+    public static func stripComments(
+        _ source: String, verbatimEnvironments: Set<String> = [], dropped: (() -> Void)? = nil, kept: (() -> Void)? = nil,
+        printed: ((Range<Int>) -> Void)? = nil
+    ) -> String {
         let bytes = Array(source.utf8)
         let n = bytes.count
         var out: [UInt8] = []
@@ -1681,37 +1701,120 @@ public enum SubmissionBundle {
 
         var i = 0
         var atTop = true
-        // The `\end{name}` of the verbatim environment being copied.
-        var verbatimEnd: Range<Int>? = nil
-        // The `{` a URL-like argument left open at the end of an earlier line.
-        var braceDepth = 0
+        // The verbatim body or literal argument to copy as it is, from its start on.
+        var verbatim: Range<Int>? = nil
+        // Whether TeX may see a comment in that argument: another command has read it, or it is TikZ's.
+        var mayHoldComments = false
+        // The braces the text leaves open, in all and in this paragraph, and whether one closes too many.
+        var openBraces = 0
+        var openInParagraph = 0
+        var hasStrayBrace = false
+        // Comments that close a brace of their paragraph: where they stood in `out`, and whether they
+        // stand behind text and open as many, as the `80% a}{b` of two arguments does.
+        var closing: [(at: Int, text: Range<Int>, isEven: Bool)] = []
+        // Where a search for a closing brace or bracket failed, so that no text is searched twice.
+        var unclosedBraces = Set<Int>()
+        var unclosedOptionEnd = 0
+        // The `]` found for a `[`, and for each `[` in between: they may be nested options.
+        var optionEnds: [Int: Int] = [:]
 
-        /// The braces a `\url{`-like argument from `name` leaves open at `end`.
-        func openBraces(name: Range<Int>, end: Int) -> Int {
-            let cmd = String(decoding: bytes[name], as: UTF8.self)
-            guard ["url", "nolinkurl", "path", "href", "doi"].contains(cmd) else { return 0 }
-            var k = name.upperBound
-            while k < end, bytes[k] == 0x20 || bytes[k] == 0x09 { k += 1 }
-            if cmd == "href", k < end, bytes[k] == 0x5B { // optional [...]
-                var bracketBraceDepth = 0
-                k += 1
-                while k < end, bracketBraceDepth > 0 || bytes[k] != 0x5D {
-                    if bytes[k] == 0x7B { bracketBraceDepth += 1 }
-                    else if bytes[k] == 0x7D, bracketBraceDepth > 0 { bracketBraceDepth -= 1 }
-                    k += 1
-                }
-                guard k < end else { return 0 }
-                k += 1
-                while k < end, bytes[k] == 0x20 || bytes[k] == 0x09 { k += 1 }
+        func hasText(_ range: Range<Int>) -> Bool {
+            bytes[range].contains { $0 != 0x20 && $0 != 0x09 }
+        }
+
+        /// Whether the command at `start` is only named there, by a definition or a `\let`.
+        func isBeingDefined(_ start: Int) -> Bool {
+            var k = start
+            func previousCommand() -> String? {
+                while k > 0, [0x20, 0x09, 0x0A, 0x0D, 0x2A, 0x3D].contains(bytes[k - 1]) { k -= 1 } // blanks, '*' and '='
+                let end = k
+                while k > 0, (0x40...0x5A).contains(bytes[k - 1]) || (0x61...0x7A).contains(bytes[k - 1]) { k -= 1 }
+                guard k > 0, k < end, bytes[k - 1] == 0x5C else { return nil }
+                k -= 1
+                return String(decoding: bytes[(k + 1)..<end], as: UTF8.self)
             }
-            guard k < end, bytes[k] == 0x7B else { return 0 }
-            var depth = 0
-            while k < end {
+            guard let previous = previousCommand() else { return false }
+            return definingCommands.contains(previous) || previousCommand() == "let"
+        }
+
+        /// The `{…}` that TeX reads literally behind the command `name`, up to a blank line. In
+        /// another command's argument an `\index` has a real comment there, which may stay too.
+        func printedArgument(name: Range<Int>) -> Range<Int>? {
+            let command = name.count <= 9 ? String(decoding: bytes[name], as: UTF8.self) : ""
+            guard let (takesOptions, escapesBraces) = printedArguments[command] else { return nil }
+            var k = name.upperBound
+            /// Past blanks, comments and one line break.
+            func skipBlanks() {
+                var sawBreak = false
+                while k < n {
+                    let lineBreak = TeXSourceScan.lineBreakLength(bytes, at: k)
+                    if bytes[k] == 0x25 {
+                        k = TeXSourceScan.contentEnd(bytes, from: k)
+                        k += TeXSourceScan.lineBreakLength(bytes, at: k)
+                    } else if lineBreak > 0, !sawBreak {
+                        sawBreak = true
+                        k += lineBreak
+                    } else if bytes[k] == 0x20 || bytes[k] == 0x09 {
+                        k += 1
+                    } else {
+                        return
+                    }
+                }
+            }
+            func endsParagraph(_ at: Int) -> Bool {
+                var next = at + TeXSourceScan.lineBreakLength(bytes, at: at)
+                guard next > at else { return false }
+                while next < n, bytes[next] == 0x20 || bytes[next] == 0x09 { next += 1 }
+                return TeXSourceScan.lineBreakLength(bytes, at: next) > 0
+            }
+            if k < n, bytes[k] == 0x2A { k += 1 } // '*'
+            if command == "path" { // TikZ's `\path` goes on in the next line
+                while k < n, bytes[k] == 0x20 || bytes[k] == 0x09 { k += 1 }
+            } else {
+                skipBlanks()
+            }
+            if takesOptions, k < n, bytes[k] == 0x5B { // '['
+                guard k >= unclosedOptionEnd else { return nil }
+                if let end = optionEnds[k] {
+                    k = end
+                } else {
+                    var depth = 0
+                    var starts: [Int] = []
+                    while k < n, depth > 0 || bytes[k] != 0x5D, !endsParagraph(k) {
+                        if bytes[k] == 0x7B { depth += 1 } else if bytes[k] == 0x7D, depth > 0 { depth -= 1 }
+                        if bytes[k] == 0x5B, depth == 0 { starts.append(k) }
+                        k += 1
+                    }
+                    guard k < n, bytes[k] == 0x5D else { unclosedOptionEnd = k; return nil }
+                    for start in starts { optionEnds[start] = k }
+                }
+                k += 1
+                skipBlanks()
+            }
+            guard k < n, bytes[k] == 0x7B, !unclosedBraces.contains(k) else { return nil }
+            let start = k
+            var open: [Int] = []
+            while k < n, !endsParagraph(k) {
+                if escapesBraces, bytes[k] == 0x5C { k += 2; continue }
+                if bytes[k] == 0x7B { open.append(k) } else if bytes[k] == 0x7D { open.removeLast() }
+                k += 1
+                if open.isEmpty { return start..<k }
+            }
+            unclosedBraces.formUnion(open)
+            return nil
+        }
+
+        /// Whether the comment text closes a brace opened before it, and opens as many as it closes.
+        func closesBrace(_ text: Range<Int>) -> (closes: Bool, isEven: Bool) {
+            var depth = 0, closes = false
+            var k = text.lowerBound
+            while k < text.upperBound {
                 if bytes[k] == 0x5C { k += 2; continue }
                 if bytes[k] == 0x7B { depth += 1 } else if bytes[k] == 0x7D { depth -= 1 }
+                if depth < 0 { closes = true }
                 k += 1
             }
-            return max(depth, 0)
+            return (closes, depth == 0)
         }
 
         func matchEnvCommand(at pos: Int, keyword: [UInt8]) -> (name: String, end: Int)? {
@@ -1757,7 +1860,7 @@ public enum SubmissionBundle {
             let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
             let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
 
-            if verbatimEnd == nil, atTop, isMagicComment(bytes[lineStart..<contentEnd]) {
+            if verbatim == nil, atTop, isMagicComment(bytes[lineStart..<contentEnd]) {
                 out.append(contentsOf: bytes[lineStart..<lineEnd])
                 i = lineEnd
                 continue
@@ -1769,26 +1872,20 @@ public enum SubmissionBundle {
             var onlyWhitespaceBeforeComment = true
             var dropWholeLine = false
 
-            if braceDepth > 0, verbatimEnd == nil {
-                while p < contentEnd, braceDepth > 0 {
-                    if bytes[p] == 0x5C, p + 1 < contentEnd {
-                        lineOut.append(contentsOf: bytes[p...(p + 1)])
-                        p += 2
-                        continue
-                    }
-                    if bytes[p] == 0x7B { braceDepth += 1 } else if bytes[p] == 0x7D { braceDepth -= 1 }
-                    lineOut.append(bytes[p])
-                    p += 1
-                }
-                onlyWhitespaceBeforeComment = false
-            }
-
             while p < contentEnd {
-                if let end = verbatimEnd {
-                    let copied = p < end.lowerBound ? min(contentEnd, end.lowerBound) : end.upperBound
+                if let span = verbatim, p >= span.lowerBound {
+                    let copied = min(contentEnd, span.upperBound)
+                    if mayHoldComments, span.upperBound > contentEnd {
+                        var percent = p
+                        while percent < contentEnd, bytes[percent] != 0x25 { percent += bytes[percent] == 0x5C ? 2 : 1 }
+                        if percent < contentEnd, hasText((percent + 1)..<contentEnd) {
+                            dropped?()
+                            kept?()
+                        }
+                    }
                     lineOut.append(contentsOf: bytes[p..<copied])
                     p = copied
-                    if p == end.upperBound { verbatimEnd = nil }
+                    if p == span.upperBound { verbatim = nil }
                     onlyWhitespaceBeforeComment = false
                     continue
                 }
@@ -1800,7 +1897,8 @@ public enum SubmissionBundle {
                        verbatimEnvs.contains(name) || verbatimEnvironments.contains(name) {
                         lineOut.append(contentsOf: bytes[p..<nextPos])
                         p = nextPos
-                        verbatimEnd = TeXSourceScan.verbatimEnd(bytes, name: name, from: nextPos) ?? n..<n
+                        verbatim = nextPos..<(TeXSourceScan.verbatimEnd(bytes, name: name, from: nextPos)?.upperBound ?? n)
+                        mayHoldComments = false
                         onlyWhitespaceBeforeComment = false
                         atTop = false
                         continue
@@ -1810,9 +1908,15 @@ public enum SubmissionBundle {
                     while nameEnd < contentEnd, (0x41...0x5A).contains(bytes[nameEnd]) || (0x61...0x7A).contains(bytes[nameEnd]) {
                         nameEnd += 1
                     }
-                    if let q = literalSpanEnd(bytes, name: (p + 1)..<nameEnd, lineEnd: contentEnd) {
+                    let argument = printedArgument(name: (p + 1)..<nameEnd)
+                    if let q = argument != nil ? nameEnd : literalSpanEnd(bytes, name: (p + 1)..<nameEnd, lineEnd: contentEnd),
+                       !isBeingDefined(p) {
+                        if let argument {
+                            verbatim = argument
+                            mayHoldComments = openBraces > 0 || bytes[(p + 1)..<nameEnd].elementsEqual("path".utf8)
+                            printed?(argument)
+                        }
                         lineOut.append(contentsOf: bytes[p..<q])
-                        if q == contentEnd { braceDepth = openBraces(name: (p + 1)..<nameEnd, end: q) }
                         p = q
                         onlyWhitespaceBeforeComment = false
                         atTop = false
@@ -1832,7 +1936,7 @@ public enum SubmissionBundle {
                     p += 1
                     onlyWhitespaceBeforeComment = false
                     atTop = false
-                    if p < contentEnd, bytes[p] == 0x25 {
+                    if p < contentEnd, bytes[p] == 0x25 || bytes[p] == 0x7B || bytes[p] == 0x7D {
                         lineOut.append(bytes[p])
                         p += 1
                     }
@@ -1840,15 +1944,30 @@ public enum SubmissionBundle {
                 }
 
                 if b == 0x25 { // '%'
-                    if let dropped, bytes[(p + 1)..<contentEnd].contains(where: { $0 != 0x20 && $0 != 0x09 }) { dropped() }
+                    if let dropped, hasText((p + 1)..<contentEnd) { dropped() }
                     if onlyWhitespaceBeforeComment {
                         dropWholeLine = true
                     } else {
                         lineOut.append(0x25) // keep '%' to preserve space suppression
                     }
+                    if openInParagraph > 0 {
+                        let (closes, isEven) = closesBrace((p + 1)..<contentEnd)
+                        if closes {
+                            closing.append(dropWholeLine ? (out.count, lineStart..<lineEnd, false)
+                                : (out.count + lineOut.count, (p + 1)..<contentEnd, isEven))
+                        }
+                    }
                     break
                 }
 
+                if b == 0x7B {
+                    openBraces += 1
+                    openInParagraph += 1
+                } else if b == 0x7D {
+                    if openBraces == 0 { hasStrayBrace = true }
+                    openBraces = max(openBraces - 1, 0)
+                    openInParagraph = max(openInParagraph - 1, 0)
+                }
                 if b != 0x20 && b != 0x09 {
                     onlyWhitespaceBeforeComment = false
                     atTop = false
@@ -1860,11 +1979,43 @@ public enum SubmissionBundle {
             if !dropWholeLine {
                 out.append(contentsOf: lineOut)
                 out.append(contentsOf: bytes[contentEnd..<lineEnd])
+                if onlyWhitespaceBeforeComment { openInParagraph = 0 }
             }
             i = lineEnd
         }
 
+        if let kept {
+            // Text whose braces are even without its comments lost none with them.
+            let stripped = out
+            var copied = 0
+            out.removeAll(keepingCapacity: true)
+            for comment in closing where openBraces > 0 || hasStrayBrace || comment.isEven {
+                out += stripped[copied..<comment.at] + bytes[comment.text]
+                copied = comment.at
+                kept()
+            }
+            out += stripped[copied...]
+        }
         return String(decoding: out, as: UTF8.self)
+    }
+
+    /// `source` at the same offsets, blank from a `%` that a command prints to the end of its line or
+    /// argument: a scan that takes the `%` for a comment then finds the files named behind the argument.
+    /// Nil when there is none.
+    public static func blankingPrintedPercents(_ source: String, verbatimEnvironments: Set<String> = []) -> String? {
+        guard source.contains("%") else { return nil }
+        var bytes = Array(source.utf8)
+        var isChanged = false
+        _ = stripComments(source, verbatimEnvironments: verbatimEnvironments, printed: { argument in
+            var isBehindPercent = false
+            for k in argument.dropLast() {
+                if bytes[k] == 0x0A || bytes[k] == 0x0D { isBehindPercent = false }
+                if bytes[k] == 0x25 { (isBehindPercent, isChanged) = (true, true) }
+                // Multi-byte characters stay whole; none can start a command.
+                if isBehindPercent, bytes[k] < 0x80 { bytes[k] = 0x20 }
+            }
+        })
+        return isChanged ? String(decoding: bytes, as: UTF8.self) : nil
     }
 
     /// The folder the live preview's build of `main` writes to:
@@ -3738,9 +3889,13 @@ public enum SubmissionBundle {
             }
             let text = String(decoding: marked, as: UTF8.self)
             let rawData = marked.count == original.utf8.count ? originalData : Data(marked)
-            var stagedData = (stagedBBL != nil && hasCommentedBibliography(text))
-                ? Data(stripComments(text, verbatimEnvironments: environments).utf8)
-                : rawData
+            var stagedData = rawData
+            if stagedBBL != nil, hasCommentedBibliography(text) {
+                // `bundleEntries` counts the comments that stay, unless they hold the command too.
+                let stripped = stripComments(text, verbatimEnvironments: environments, kept: {})
+                stagedData = Data((hasCommentedBibliography(stripped)
+                    ? stripComments(text, verbatimEnvironments: environments) : stripped).utf8)
+            }
             // R19M-03: TeX ends every input file with a line break, including an empty file.
             if rel != mainRel, stagedData.last != 0x0A, stagedData.last != 0x0D {
                 stagedData.append(0x0A)
@@ -3908,7 +4063,7 @@ public enum SubmissionBundle {
         var changes = TextChanges()
         var map: [String: BundleContent] = [:]
         if let flattened, let rel = relativePath(for: mainStd) {
-            map[rel] = .data(Data(stripComments(flattened, verbatimEnvironments: environments).utf8))
+            map[rel] = .data(Data(stripComments(flattened, verbatimEnvironments: environments, kept: { changes.keptComments += 1 }).utf8))
         }
 
         for (std, place) in zip(inRoot, places) {
@@ -3943,7 +4098,7 @@ public enum SubmissionBundle {
                             emptyingFalseBlocks(
                                 in: String(decoding: bytes[..<split], as: UTF8.self), verbatimEnvironments: environments, changes: &changes
                             ),
-                            verbatimEnvironments: environments
+                            verbatimEnvironments: environments, kept: { changes.keptComments += 1 }
                         )
                         // R19M-42: a comment-only included `.tex` file must not become 0 bytes (TeX reads 0 bytes as `\par`).
                         if !isMain, stripped.isEmpty { stripped = "%\n" }

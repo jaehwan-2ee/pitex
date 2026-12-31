@@ -511,7 +511,12 @@ struct TeXProjectResolver {
                 cursor += 1
                 // The folder the file really lies in: a linked folder cannot nest names without end.
                 let lookup = directories + [canonical(file).deletingLastPathComponent()]
-                let original = example == nil ? sourceInfo(file) : Self.parseFileInfo(file: file, text: example ?? "")
+                var original = example == nil ? sourceInfo(file) : Self.parseFileInfo(file: file, text: example ?? "")
+                // R21D-02: a file may be named behind a `%` that TeX prints.
+                if let source = original?.snapshot.source,
+                   let code = SubmissionBundle.blankingPrintedPercents(source, verbatimEnvironments: declaredVerbatim) {
+                    original = Self.parseFileInfo(file: file, text: code)
+                }
                 // Blank custom verbatim blocks before computing inactiveBranches
                 // so `\iffalse` inside custom verbatim never drops active chapters,
                 // and links inside custom verbatim never trigger missing warnings.
