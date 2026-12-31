@@ -1570,6 +1570,7 @@ impl Interpreter {
         self.pending_filters.retain(|_, filter| filter.target.strong_count() > 0);
         self.embedded.retain(|_, font| font.alive());
         let other = self.held
+            + self.stack.iter().map(vm::long_name).sum::<usize>()
             + self.graphics.weight()
             + self.embedded.values().map(fonts::Embedded::weight).sum::<usize>()
             + self.saved.iter().map(Graphics::weight).sum::<usize>()
@@ -3600,6 +3601,8 @@ mod tests {
         for program in [
             "/r 1000000 array 0 1 999999 {1 index exch 1 put} for def {r rectclip} loop",
             "/f {1000000 array {pop f} forall} def f",
+            "/s 1000000 string def {s cvn} loop",
+            "/s 1000000 string def 0 {s 1 index 1 put s cvn 1 def 1 add} loop",
             "/s 1000000 string def {<< /ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 1 0 1 0 1] /DataSource s >> shfill} loop",
         ] {
             let error = error(program);
