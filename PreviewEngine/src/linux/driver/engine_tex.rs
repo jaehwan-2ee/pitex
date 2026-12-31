@@ -33,12 +33,16 @@ extern "C" {
     fn calloc(__nmemb: size_t, __size: size_t) -> *mut ::core::ffi::c_void;
     fn free(__ptr: *mut ::core::ffi::c_void);
     fn abort() -> !;
+    fn setenv(
+        __name: *const ::core::ffi::c_char,
+        __value: *const ::core::ffi::c_char,
+        __replace: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
     fn close(__fd: ::core::ffi::c_int) -> ::core::ffi::c_int;
     fn dup2(__fd: ::core::ffi::c_int, __fd2: ::core::ffi::c_int) -> ::core::ffi::c_int;
-    fn execve(
+    fn execv(
         __path: *const ::core::ffi::c_char,
         __argv: *const *mut ::core::ffi::c_char,
-        __envp: *const *const ::core::ffi::c_char,
     ) -> ::core::ffi::c_int;
     fn _exit(__status: ::core::ffi::c_int) -> !;
     fn fork() -> __pid_t;
@@ -96,6 +100,12 @@ extern "C" {
     static mut stderr: *mut FILE;
     fn fprintf(
         __stream: *mut FILE,
+        __format: *const ::core::ffi::c_char,
+        ...
+    ) -> ::core::ffi::c_int;
+    fn snprintf(
+        __s: *mut ::core::ffi::c_char,
+        __maxlen: size_t,
         __format: *const ::core::ffi::c_char,
         ...
     ) -> ::core::ffi::c_int;
@@ -651,19 +661,13 @@ unsafe extern "C" fn exec_xelatex_generic(
         perror(b"exec_xelatex socketpair\0" as *const u8 as *const ::core::ffi::c_char);
         return -1;
     }
-    // Other threads read the environment of this process, so what only the
-    // engine needs goes to the engine alone.
-    let own = [("TEXPRESSO_FD", sockets[1].to_string())];
-    let environment: Vec<std::ffi::CString> = std::env::vars_os()
-        .filter(|(name, _)| own.iter().all(|(set, _)| name != set))
-        .chain(own.iter().map(|(name, value)| (name.into(), value.into())))
-        .filter_map(|(name, value)| {
-            let entry = [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat();
-            std::ffi::CString::new(entry).ok()
-        })
-        .collect();
-    let environment: Vec<_> =
-        environment.iter().map(|entry| entry.as_ptr()).chain([::core::ptr::null()]).collect();
+    let mut buf: [::core::ffi::c_char; 30] = [0; 30];
+    snprintf(
+        &raw mut buf as *mut ::core::ffi::c_char,
+        30 as size_t,
+        b"%d\0" as *const u8 as *const ::core::ffi::c_char,
+        sockets[1 as ::core::ffi::c_int as usize],
+    );
     let mut pid: pid_t = fork() as pid_t;
     if pid == -(1 as ::core::ffi::c_int) {
         perror(b"exec_xelatex fork\0" as *const u8 as *const ::core::ffi::c_char);
@@ -673,12 +677,17 @@ unsafe extern "C" fn exec_xelatex_generic(
     }
     if pid == 0 as ::core::ffi::c_int {
         close(sockets[0 as ::core::ffi::c_int as usize]);
+        // Here, not before the fork: other threads read the environment of this process.
+        setenv(
+            b"TEXPRESSO_FD\0" as *const u8 as *const ::core::ffi::c_char,
+            &raw mut buf as *mut ::core::ffi::c_char,
+            1 as ::core::ffi::c_int,
+        );
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         dup2(STDERR_FILENO, STDOUT_FILENO);
-        execve(
+        execv(
             *args.offset(0 as ::core::ffi::c_int as isize),
             args as *const *mut ::core::ffi::c_char,
-            environment.as_ptr(),
         );
         _exit(2 as ::core::ffi::c_int);
     }

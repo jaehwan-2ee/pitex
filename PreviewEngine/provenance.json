@@ -435,7 +435,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/driver/engine_tex.rs",
-   "sha256": "9286094757aa43e036e1660ebce4802c1a1643a7ca7b62f543feca2356d9d30d",
+   "sha256": "34a871d65235594bd2a1ed697bf1875e1c328534748661a468aade6bceb21550",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -1044,7 +1044,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/driver/engine_tex.rs",
-   "sha256": "5109695cd4023db4709f8b3ff7b5254045a95449b6b6fa1dfc8c707441ef4e62",
+   "sha256": "46f543d07c391a5a35a776d7c395c556700a6161171da4de7871dc783941762b",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
