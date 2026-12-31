@@ -4799,6 +4799,7 @@ unsafe extern "C" fn interpret(
         let mut op: ::core::ffi::c_int =
             *p.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int;
         let mut sc: ::core::ffi::c_double = (*st).scale;
+        (*(*c).postscript).commands += 1;
         let h_before = (*st).r.h;
         if op < 128 as ::core::ffi::c_int
             || op >= DVI_SET1 as ::core::ffi::c_int

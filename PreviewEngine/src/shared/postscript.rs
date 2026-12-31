@@ -842,6 +842,7 @@ struct Drawn {
     result: Result<(), String>,
     shadings: Vec<shading::Shading>,
     alphas: Vec<(String, f64, f64)>,
+    random: u64,
 }
 static DRAWN: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new(Vec::new());
 /// What takes less is simply drawn again.
@@ -901,6 +902,11 @@ pub struct Interpreter {
     /// A hash of all that was done so far and that a drawing may depend on.
     state: u64,
     random: u64,
+    /// The commands of the DVI file so far.
+    pub commands: u64,
+    /// The last `pst:` special, as a command, and the random number it left: those that
+    /// follow each other at once are one job.
+    drawing: (u64, u64),
     fonts: BTreeMap<String, Rc<fonts::Font>>,
     /// Fonts without a file.
     missing_fonts: std::collections::BTreeSet<String>,
@@ -970,6 +976,8 @@ impl Interpreter {
             page_save: None,
             state: 0,
             random: 1,
+            commands: 0,
+            drawing: (0, 1),
             fonts: BTreeMap::new(),
             missing_fonts: Default::default(),
             unlike_fonts: BTreeMap::new(),
@@ -1229,10 +1237,15 @@ impl Interpreter {
             };
             let state = hash((self.state, x.to_bits(), y.to_bits()));
             if isolated {
-                self.remembered(s, state, x, y, |i| {
+                if self.commands == self.drawing.0 + 1 {
+                    self.random = self.drawing.1;
+                }
+                let result = self.remembered(s, hash((state, self.random)), x, y, |i| {
                     i.execute_loaded(code.as_bytes(), &mut load)?;
                     i.report_missing_fonts()
-                })
+                });
+                self.drawing = (self.commands, self.random);
+                result
             } else {
                 self.state = hash((state, s));
                 self.execute_loaded(code.as_bytes(), &mut load)
@@ -1313,6 +1326,7 @@ impl Interpreter {
             self.output += "Q\n";
             self.shadings.extend(known.shadings.iter().cloned());
             self.alphas.clone_from(&known.alphas);
+            self.random = known.random;
             return known.result.clone();
         }
         let start = std::time::Instant::now();
@@ -1329,6 +1343,7 @@ impl Interpreter {
                 result: result.clone(),
                 shadings: self.shadings[key.2..].to_vec(),
                 alphas: self.alphas.clone(),
+                random: self.random,
                 key,
             });
         }
@@ -3593,11 +3608,16 @@ mod tests {
         assert_eq!(numbers, [16807., 282475249., 84035., 16807., 4., 3.]);
         // Each drawing is a job of its own that begins with the `PST:` specials of its page.
         i.begin_page();
-        let mut random = || drawn(&mut i, "pst: rand 1000 mod 0 moveto 9 9 lineto stroke");
-        let first = random();
-        assert!(first.contains("807.000000 0.000000 m") && random() == first, "{first}");
+        let random = |i: &mut Interpreter| drawn(i, "pst: rand 1000 mod 0 moveto 9 9 lineto stroke");
+        let first = random(&mut i);
+        assert!(first.contains("807.000000 0.000000 m") && random(&mut i) == first, "{first}");
+        i.commands = 5;
+        assert_eq!(random(&mut i), first);
+        i.commands = 6;
+        assert!(random(&mut i).contains("249.000000 0.000000 m"), "nothing between them: one job");
         drawn(&mut i, "PST: rand pop");
-        assert!(drawn(&mut i, "pst: rand 1000 mod 0 moveto 9 9 lineto stroke").contains("249.000000 0.000000 m"));
+        i.commands = 9;
+        assert!(random(&mut i).contains("249.000000 0.000000 m"));
     }
     /// How a program ends that has all the steps and time of a special.
     fn error(program: &str) -> String {
