@@ -83,3 +83,42 @@ fn a_resource_category_has_its_own_entries_and_those_of_an_object() {
     let page = vec![special("pdf:obj @many <</First [/First]>>"), special("pdf:put @resources <</ColorSpace @many>>")];
     assert!(object(&written(1000, &[page], Files::new()).0, "/ColorSpace").contains("/First [/First]"));
 }
+
+#[test]
+fn a_spot_colour_uses_a_space_of_the_page_only() {
+    let space = special("pdf:put @resources <</ColorSpace <</Blue [/Separation/Blue/DeviceGray 9 0 R]>>>>");
+    let rule = || [&[137], &655360u32.to_be_bytes()[..], &655360u32.to_be_bytes()].concat();
+    let page = |name: &str| vec![
+        space.clone(), special("color push rgb 1 0 0"), special(&format!("color push spot {name} 0.5")), rule(),
+        special("color pop"), special("color pop"),
+    ];
+    let (pdf, warnings) = written(1000, &[page("Blue")], Files::new());
+    assert!(pdf.contains("/Blue cs 0.5 scn /Blue CS 0.5 SCN"), "{pdf}");
+    assert_eq!(warnings, "");
+    // What an unknown space paints would not be seen at all.
+    let (pdf, warnings) = written(1000, &[page("Green")], Files::new());
+    assert!(!pdf.contains("/Green") && pdf.contains("1 0 0 rg"), "{pdf}");
+    assert!(warnings.contains("Green"), "{warnings}");
+}
+
+#[test]
+fn a_colour_pair_paints_areas_and_lines() {
+    for (spec, ops) in [
+        ("[0 1 0] [1 0 0]", Some("0 1 0 rg 1 0 0 RG")),
+        ("[0 .5 0]", Some("0 0.5 0 rg 0 0.5 0 RG")),
+        ("0.5 [0 0 1]", Some("0.5 g 0 0 1 RG")),
+        ("[1 0 0 0] [.5]", Some("1 0 0 0 k 0.5 G")),
+        ("rgb 1 0 0", Some("1 0 0 rg 1 0 0 RG")),
+        ("Red [0 0 1]", Some("0 1 1 0 k 0 0 1 RG")),
+        ("", None),
+    ] {
+        let found = unsafe {
+            let bytes = spec.as_bytes().as_ptr_range();
+            let ops = fill_and_line_ops(bytes.start.cast(), bytes.end.cast());
+            let text = (!ops.is_null()).then(|| std::ffi::CStr::from_ptr(ops).to_str().unwrap().split_whitespace().collect::<Vec<_>>().join(" "));
+            free(ops.cast());
+            text
+        };
+        assert_eq!(found.as_deref(), ops, "{spec}");
+    }
+}

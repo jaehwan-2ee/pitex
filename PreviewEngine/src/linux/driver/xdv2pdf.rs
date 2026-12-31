@@ -3661,10 +3661,7 @@ unsafe extern "C" fn do_special(
                 .wrapping_sub(1 as size_t),
         ) == 0
     {
-        old_color_push(
-            c,
-            color_spec_ops(s.offset(10 as ::core::ffi::c_int as isize), end),
-        );
+        old_color_push(c, pdf_document::color_ops(c, s.offset(10 as ::core::ffi::c_int as isize), end));
     } else if end.offset_from(s) as ::core::ffi::c_long as size_t
         >= (::core::mem::size_of::<[::core::ffi::c_char; 10]>() as usize)
             .wrapping_sub(1 as usize)
@@ -3686,7 +3683,8 @@ unsafe extern "C" fn do_special(
                 .wrapping_sub(1 as size_t),
         ) == 0
     {
-        let mut ops: *mut ::core::ffi::c_char = color_spec_ops(
+        let mut ops: *mut ::core::ffi::c_char = pdf_document::color_ops(
+            c,
             s.offset(6 as ::core::ffi::c_int as isize),
             end,
         );
@@ -4031,7 +4029,7 @@ unsafe extern "C" fn do_special(
                         cl,
                     ) == 0
             {
-                old_color_push(c, color_spec_ops(arg, end));
+                old_color_push(c, pdf_document::fill_and_line_ops(arg, end));
             } else if cl
                 == (::core::mem::size_of::<[::core::ffi::c_char; 7]>() as usize)
                     .wrapping_sub(1 as usize)
@@ -4067,7 +4065,7 @@ unsafe extern "C" fn do_special(
                         cl,
                     ) == 0
             {
-                let mut ops_1: *mut ::core::ffi::c_char = color_spec_ops(arg, end);
+                let mut ops_1: *mut ::core::ffi::c_char = pdf_document::fill_and_line_ops(arg, end);
                 if !ops_1.is_null() {
                     set_colorstack_ops(c, ops_1);
                     free(ops_1 as *mut ::core::ffi::c_void);

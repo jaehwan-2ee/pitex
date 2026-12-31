@@ -1806,6 +1806,59 @@ const DVIPS_NAMED_COLORS: &[(&str, [f64; 4])] = &[
     ("White", [0.0, 0.0, 0.0, 0.0]),
 ];
 
+/// Operators of a colour of a `color` special. `spot` names a colour space, which must be one of this
+/// page or form: an unknown space would hide what is painted with it, so the current colour stays then.
+pub unsafe fn color_ops(c: *mut conv_ctx, start: *const ::core::ffi::c_char, end: *const ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
+    let raw = text(start, end.offset_from(start) as usize).replace('\0', " ");
+    let mut words = raw.split_ascii_whitespace();
+    if words.next() != Some("spot") {
+        return color_spec_ops(start, end);
+    }
+    let name = words.next().map_or("", |name| &name[..token_end(name)]);
+    let tint = words.next().and_then(|tint| tint.parse::<f64>().ok()).filter(|tint| tint.is_finite());
+    let resources = &(*cur(c)).res;
+    let space = CAT_COLORSPACE as usize;
+    let objects = resources.cat_ref[space];
+    let known = entries(&resources.cat[space]).any(|(key, _)| key == name)
+        || !objects.is_null() && named_entries(c, &references(objects)).contains_key(name);
+    let ops = match tint {
+        Some(tint) if known => format!("/{name} cs {tint} scn /{name} CS {tint} SCN\0"),
+        _ => {
+            diagnostic(c, "spot-color", &format!("the spot colour {name} is not defined on this page"));
+            return strdup(match (*c).old_depth {
+                0 => b"0 g 0 G\0".as_ptr().cast(),
+                depth => (*c).old_colors[depth as usize - 1].cast_const(),
+            });
+        }
+    };
+    strdup(ops.as_ptr().cast())
+}
+/// Operators of `pdf:bcolor` and `pdf:scolor`: one colour, or one to fill and one for lines.
+pub unsafe fn fill_and_line_ops(start: *const ::core::ffi::c_char, end: *const ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
+    let raw = text(start, end.offset_from(start) as usize).replace('\0', " ");
+    let ops = |color: &str| {
+        let color = std::ffi::CString::new(color.trim_matches(|b: char| b == '[' || b == ']' || b.is_ascii_whitespace())).unwrap();
+        let ops = color_spec_ops(color.as_ptr(), color.as_ptr().add(color.as_bytes().len()));
+        let found = (!ops.is_null()).then(|| std::ffi::CStr::from_ptr(ops).to_string_lossy().into_owned());
+        free(ops.cast());
+        found
+    };
+    let raw = raw.trim();
+    let word = raw.find(|b: char| !b.is_ascii_alphabetic()).unwrap_or(raw.len());
+    let (first, second) = raw.split_at(match &raw[..word] {
+        "" if raw.starts_with('[') => raw.find(']').map_or(raw.len(), |i| i + 1),
+        "" => raw.find(|b: char| b == '[' || b.is_ascii_alphabetic()).unwrap_or(raw.len()),
+        // Not dvipdfmx's, but a colour of the `color` special.
+        "rgb" | "cmyk" | "gray" | "hsb" => raw.len(),
+        name => name.len(),
+    });
+    let Some(first) = ops(first) else { return std::ptr::null_mut() };
+    // Each is the operands and the operator to fill, then the same for lines.
+    let half = |ops: &str| ops.find(|b: char| b.is_ascii_alphabetic() && b != 'e').map_or(ops.len(), |i| i + ops[i..].find(' ').unwrap_or(0));
+    let line = ops(second).unwrap_or_else(|| first.clone());
+    let both = format!("{}{}\0", &first[..half(&first)], &line[half(&line)..]);
+    strdup(both.as_ptr().cast())
+}
 pub fn named_color(name: &[u8]) -> Option<[f64; 4]> {
     DVIPS_NAMED_COLORS
         .iter()
