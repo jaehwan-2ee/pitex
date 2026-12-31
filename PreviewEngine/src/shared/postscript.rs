@@ -865,6 +865,8 @@ pub struct Interpreter {
     headers: std::collections::BTreeSet<String>,
     /// The dictionaries that are open on a new page: a header may leave its own open.
     open_dicts: Vec<Dict>,
+    /// xdvipdfmx forgets with each page what `PST:` defined on it.
+    page_save: Option<u64>,
     random: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
     /// Fonts without a file.
@@ -932,6 +934,7 @@ impl Interpreter {
             alphas: vec![],
             headers: Default::default(),
             open_dicts: dicts,
+            page_save: None,
             random: 1,
             fonts: BTreeMap::new(),
             missing_fonts: Default::default(),
@@ -1079,8 +1082,12 @@ impl Interpreter {
         content
     }
     pub fn begin_page(&mut self) {
+        if let Some(save) = self.page_save.take() {
+            let _ = self.vm.restore(save, &[]);
+        }
         self.graphics = Graphics::default();
-        self.saved.clear();
+        self.page_save = Some(self.vm.save(&self.graphics, &[], true));
+        self.saved = vec![self.graphics.clone()];
         self.stack.clear();
         self.dicts.clone_from(&self.open_dicts);
     }
@@ -1125,7 +1132,11 @@ impl Interpreter {
             // Once is enough for a header that fails, too: every page names it again.
             self.headers.insert(file.into());
             let (dicts, stack) = (self.dicts.len(), self.stack.len());
-            if let Err(e) = self.execute_loaded(&data, &mut load) {
+            let result = self.execute_loaded(&data, &mut load);
+            // The pages behind this one have its definitions, too.
+            self.vm.forget_saves(0);
+            self.page_save = self.page_save.map(|_| self.vm.save(&self.graphics, &[], true));
+            if let Err(e) = result {
                 self.output.clear();
                 self.stack.truncate(stack);
                 self.dicts.truncate(dicts);
@@ -3459,11 +3470,15 @@ mod tests {
         i.special(special, 0., 0., |_| None).unwrap().unwrap()
     }
     #[test]
-    fn a_drawing_sees_headers_and_globals_but_no_other_drawing() {
+    fn a_drawing_sees_headers_and_its_page_but_no_other_drawing() {
         let mut i = Interpreter::new();
+        i.begin_page();
         i.special("header=a.pro", 0., 0., |_| Some(b"/one 1 def /table 9 dict def table begin /two 2 def".to_vec())).unwrap();
-        drawn(&mut i, "PST: /three 3 def");
+        i.special("header=b.pro", 0., 0., |_| Some(b"/three 0 def".to_vec())).unwrap();
         for page in 0..2 {
+            let content = drawn(&mut i, "pst: 0 three moveto 9 9 lineto stroke");
+            assert!(content.contains("0.000000 0.000000 m\n"), "page {page}: {content}");
+            drawn(&mut i, "PST: /three 3 def globaldict /three 3 put");
             drawn(&mut i, "pst: /own 4 def /three 5 def globaldict /shared 6 put 7 dict begin");
             let content = drawn(&mut i, "pst: one two moveto three /own where {pop 1}{0} ifelse lineto \
                 /shared where {pop 1}{0} ifelse currentdict /two known {7}{0} ifelse lineto stroke");
