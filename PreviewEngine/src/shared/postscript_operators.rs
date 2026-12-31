@@ -1468,6 +1468,12 @@ mod tests {
         holds("/f {add} bind def /add {pop pop 7} def 1 2 f 3 eq");
     }
     #[test]
+    fn right_angles_are_exact() {
+        holds("90 cos 0 eq 180 sin 0 eq and -270 cos 0 eq and 720 cos 1 eq and -90 sin -1 eq and");
+        holds("90 matrix rotate aload pop pop pop 0 eq 4 1 roll pop pop 0 eq and");
+        holds("{0 0 atan} stopped $error /errorname get /undefinedresult eq and {clear true} if");
+    }
+    #[test]
     fn templates_match_whole_names() {
         for (template, name, expected) in [
             ("*", "", true),

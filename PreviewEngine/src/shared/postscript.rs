@@ -697,6 +697,17 @@ fn format_path(path: &[Segment], unit: f64) -> String {
     s
 }
 
+/// Exact for right angles: a program may ask whether its viewer looks straight down.
+fn sin_cos(degrees: f64) -> (f64, f64) {
+    match (degrees / 90.).rem_euclid(4.) {
+        0. => (0., 1.),
+        1. => (1., 0.),
+        2. => (0., -1.),
+        3. => (-1., 0.),
+        _ => degrees.to_radians().sin_cos(),
+    }
+}
+
 struct PendingFilter {
     target: std::rc::Weak<RefCell<(Vec<u8>, usize)>>,
     source: Value,
@@ -2324,6 +2335,7 @@ impl Interpreter {
                     "idiv" => (a[0] / a[1]).trunc(),
                     "mod" => a[0] % a[1],
                     "exp" => a[0].powf(a[1]),
+                    _ if a == [0., 0.] => return Err("undefinedresult: atan".into()),
                     _ => (a[0].atan2(a[1]).to_degrees() + 360.) % 360.,
                 };
                 // Sums and products of integers are integers as long as they fit.
@@ -2353,8 +2365,8 @@ impl Interpreter {
                     "sqrt" => x.sqrt(),
                     "ln" => x.ln(),
                     "log" => x.log10(),
-                    "sin" => x.to_radians().sin(),
-                    "cos" => x.to_radians().cos(),
+                    "sin" => sin_cos(x).0,
+                    "cos" => sin_cos(x).1,
                     "floor" => x.floor(),
                     "ceiling" => x.ceil(),
                     "round" => (x + 0.5).floor(),
@@ -2938,8 +2950,8 @@ impl Interpreter {
                 };
                 let m = if op == "rotate" {
                     let angle = self.num()?;
-                    let a = (if self.in_tex_axes() { -angle } else { angle }).to_radians();
-                    [a.cos(), a.sin(), -a.sin(), a.cos(), 0., 0.]
+                    let (sin, cos) = sin_cos(if self.in_tex_axes() { -angle } else { angle });
+                    [cos, sin, -sin, cos, 0., 0.]
                 } else {
                     let a = self.pair()?;
                     if op == "scale" {
