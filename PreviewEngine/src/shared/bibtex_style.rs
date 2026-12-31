@@ -13,12 +13,16 @@ enum Token {
     Str(String),
     Quote(String),
     Block(Vec<Token>),
+    /// An empty line between commands, up to which BibTeX skips a wrong one.
+    Blank,
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
     Int(i64),
     Str(String),
     Missing,
+    /// What BibTeX takes from an empty stack.
+    Nothing,
     Function(Vec<Token>),
     Name(String),
 }
@@ -43,6 +47,10 @@ fn tokens_depth(
         let c = s.as_bytes()[*i];
         if c.is_ascii_whitespace() {
             *i += 1;
+            let line = s[*i..].split('\n').next().unwrap_or("");
+            if depth == 0 && c == b'\n' && line.trim().is_empty() && out.last() != Some(&Token::Blank) {
+                out.push(Token::Blank);
+            }
             continue;
         }
         if c == b'%' {
@@ -108,6 +116,9 @@ fn tokens_depth(
     Ok(out)
 }
 fn block<'a>(ts: &'a [Token], i: &mut usize) -> Result<&'a [Token], String> {
+    while ts.get(*i) == Some(&Token::Blank) {
+        *i += 1;
+    }
     match ts.get(*i) {
         Some(Token::Block(body)) => {
             *i += 1;
@@ -140,23 +151,41 @@ struct Vm {
     preamble: String,
 }
 impl Vm {
-    fn pop(&mut self) -> Result<Value, String> {
-        self.stack
-            .pop()
-            .ok_or_else(|| "Bibliography style stack underflow".into())
-    }
-    fn integer(&mut self) -> Result<i64, String> {
-        match self.pop()? {
-            Value::Int(i) => Ok(i),
-            v => Err(format!("Bibliography style expected integer, got {v:?}")),
+    /// BibTeX reports a problem, goes on and leaves an empty string or a zero.
+    fn problem(&mut self, text: &str) {
+        let text = format!("Bibliography style {text}");
+        if !self.warnings.contains(&text) {
+            self.warnings.push(text);
         }
     }
-    fn string(&mut self) -> Result<String, String> {
-        match self.pop()? {
-            Value::Str(s) => Ok(s),
-            Value::Missing => Ok(String::new()),
-            v => Err(format!("Bibliography style expected string, got {v:?}")),
+    /// No value of one entry reaches the next.
+    fn empty_stack(&mut self) {
+        if !self.stack.is_empty() {
+            self.problem("left values on its stack");
+            self.stack.clear();
         }
+    }
+    fn pop(&mut self) -> Value {
+        self.stack.pop().unwrap_or_else(|| {
+            self.problem("stack underflow");
+            Value::Nothing
+        })
+    }
+    fn integer(&mut self) -> Option<i64> {
+        match self.pop() {
+            Value::Int(i) => return Some(i),
+            Value::Nothing => {}
+            _ => self.problem("expected an integer"),
+        }
+        None
+    }
+    fn string(&mut self) -> Option<String> {
+        match self.pop() {
+            Value::Str(s) => return Some(s),
+            Value::Nothing => {}
+            _ => self.problem("expected a string"),
+        }
+        None
     }
     fn pushs(&mut self, s: String) {
         self.stack.push(Value::Str(s));
@@ -179,6 +208,7 @@ impl Vm {
                 Token::Quote(n) => self.stack.push(Value::Name(n.clone())),
                 Token::Block(b) => self.stack.push(Value::Function(b.clone())),
                 Token::Word(n) => self.call(n, depth + 1)?,
+                Token::Blank => {}
             }
         }
         Ok(())
@@ -187,7 +217,10 @@ impl Vm {
         match value {
             Value::Name(n) => self.call(&n, depth + 1),
             Value::Function(b) => self.run(&b, depth + 1),
-            v => Err(format!("Bibliography style expected function, got {v:?}")),
+            _ => {
+                self.problem("expected a function");
+                Ok(())
+            }
         }
     }
     fn call(&mut self, name: &str, depth: usize) -> Result<(), String> {
@@ -196,86 +229,76 @@ impl Vm {
         }
         match name {
             "+" | "-" | ">" | "<" => {
-                let b = self.integer()?;
-                let a = self.integer()?;
-                self.pushi(match name {
-                    "+" => a.saturating_add(b),
-                    "-" => a.saturating_sub(b),
-                    ">" => i64::from(a > b),
-                    _ => i64::from(a < b),
+                let (b, a) = (self.integer(), self.integer());
+                self.pushi(match a.zip(b) {
+                    None => 0,
+                    Some((a, b)) => match name {
+                        "+" => a.saturating_add(b),
+                        "-" => a.saturating_sub(b),
+                        ">" => i64::from(a > b),
+                        _ => i64::from(a < b),
+                    },
                 });
             }
             "=" => {
-                let b = self.pop()?;
-                let a = self.pop()?;
-                self.pushi(i64::from(a == b));
+                let (b, a) = (self.pop(), self.pop());
+                self.pushi(i64::from(a == b && matches!(a, Value::Int(_) | Value::Str(_))));
             }
             "*" => {
-                let b = self.string()?;
-                let a = self.string()?;
+                let (b, a) = (self.string(), self.string());
+                let (a, b) = a.zip(b).unwrap_or_default();
                 if a.len().saturating_add(b.len()) > 8 * 1024 * 1024 {
                     return Err("Bibliography style string limit exceeded".into());
                 }
                 self.pushs(a + &b);
             }
             ":=" => {
-                let var = match self.pop()? {
-                    Value::Name(s) => s,
-                    _ => {
-                        return Err("Bibliography style assignment requires quoted variable".into())
-                    }
+                let (var, value) = (self.pop(), self.pop());
+                let Value::Name(var) = var else {
+                    self.problem("assigned to what is no variable");
+                    return Ok(());
                 };
-                let v = self.pop()?;
-                if let Some(row) = self.current.and_then(|i| self.rows.get_mut(i)) {
-                    if row.variables.contains_key(&var) {
-                        row.variables.insert(var, v);
-                        return Ok(());
-                    }
-                }
-                if self.globals.contains_key(&var) {
-                    self.globals.insert(var, v);
-                } else {
-                    return Err(format!("Undeclared bibliography style variable {var}"));
+                let row = self.current.and_then(|i| self.rows.get_mut(i)).and_then(|row| row.variables.get_mut(&var));
+                let Some(old) = row.or_else(|| self.globals.get_mut(&var)) else {
+                    self.problem(&format!("has no variable {var}"));
+                    return Ok(());
+                };
+                match (&old, &value) {
+                    (Value::Int(_), Value::Int(_)) | (Value::Str(_), Value::Str(_)) => *old = value,
+                    _ => self.problem(&format!("gave {var} a value of the wrong type")),
                 }
             }
             "duplicate$" => {
-                let v = self
-                    .stack
-                    .last()
-                    .cloned()
-                    .ok_or("Bibliography style stack underflow")?;
-                self.stack.push(v);
+                let v = self.pop();
+                self.stack.extend([v.clone(), v]);
             }
             "swap$" => {
-                let b = self.pop()?;
-                let a = self.pop()?;
-                self.stack.push(b);
-                self.stack.push(a);
+                let (b, a) = (self.pop(), self.pop());
+                self.stack.extend([b, a]);
             }
             // BibTeX only shows what top$ pops on the terminal and in its log.
             "pop$" | "top$" => {
-                self.pop()?;
+                self.pop();
             }
             "skip$" => {}
             "if$" => {
-                let otherwise = self.pop()?;
-                let yes = self.pop()?;
-                let c = self.integer()?;
-                self.invoke(if c > 0 { yes } else { otherwise }, depth + 1)?;
+                let (otherwise, yes) = (self.pop(), self.pop());
+                if let Some(c) = self.integer() {
+                    self.invoke(if c > 0 { yes } else { otherwise }, depth + 1)?;
+                }
             }
             "while$" => {
-                let body = self.pop()?;
-                let condition = self.pop()?;
+                let (body, condition) = (self.pop(), self.pop());
                 loop {
                     self.invoke(condition.clone(), depth + 1)?;
-                    if self.integer()? <= 0 {
+                    if self.integer().unwrap_or(0) <= 0 {
                         break;
                     }
                     self.invoke(body.clone(), depth + 1)?;
                 }
             }
             "write$" => {
-                let s = self.string()?;
+                let s = self.string().unwrap_or_default();
                 if self.output.len().saturating_add(s.len()) > 64 * 1024 * 1024 {
                     return Err("Bibliography output limit exceeded".into());
                 }
@@ -283,8 +306,9 @@ impl Vm {
             }
             "newline$" => self.output.push('\n'),
             "warning$" => {
-                let w = self.string()?;
-                self.warnings.push(w);
+                if let Some(w) = self.string() {
+                    self.warnings.push(w);
+                }
             }
             "stack$" => {
                 self.warnings
@@ -292,7 +316,7 @@ impl Vm {
                 self.stack.clear();
             }
             "empty$" => {
-                let v = self.pop()?;
+                let v = self.pop();
                 self.pushi(i64::from(match v {
                     Value::Missing => true,
                     Value::Str(s) => s.trim().is_empty(),
@@ -300,7 +324,7 @@ impl Vm {
                 }));
             }
             "missing$" => {
-                let v = self.pop()?;
+                let v = self.pop();
                 self.pushi(i64::from(v == Value::Missing));
             }
             "cite$" => {
@@ -333,47 +357,47 @@ impl Vm {
             "quote$" => self.pushs("\"".into()),
             "global.max$" | "entry.max$" => self.pushi(1_000_000),
             "int.to.str$" => {
-                let i = self.integer()?;
-                self.pushs(i.to_string());
+                let i = self.integer();
+                self.pushs(i.map_or(String::new(), |i| i.to_string()));
             }
             "int.to.chr$" => {
-                let i = self.integer()?;
-                self.pushs(char::from_u32(i as u32).unwrap_or('\u{fffd}').to_string());
+                let i = self.integer();
+                self.pushs(i.map_or(String::new(), |i| char::from_u32(i as u32).unwrap_or('\u{fffd}').to_string()));
             }
             "chr.to.int$" => {
-                let s = self.string()?;
+                let s = self.string().unwrap_or_default();
                 self.pushi(s.chars().next().map(|c| c as i64).unwrap_or(0));
             }
             "num.names$" => {
-                let s = self.string()?;
+                let s = self.string().unwrap_or_default();
                 self.pushi(names(&s).len() as i64);
             }
             "format.name$" => {
-                let f = self.string()?;
-                let n = self.integer()?;
-                let s = self.string()?;
-                self.pushs(format_name(&s, n, &f)?);
+                let (f, n, s) = (self.string(), self.integer(), self.string());
+                let name = match (f, n, s) {
+                    (Some(f), Some(n), Some(s)) => format_name(&s, n, &f)?,
+                    _ => String::new(),
+                };
+                self.pushs(name);
             }
             "add.period$" => {
-                let mut s = self.string()?;
+                let mut s = self.string().unwrap_or_default();
                 if !s.trim_end_matches('}').ends_with(['.', '?', '!']) && !s.is_empty() {
                     s.push('.');
                 }
                 self.pushs(s);
             }
             "change.case$" => {
-                let mode = self.string()?;
-                let s = self.string()?;
-                self.pushs(change_case(&s, &mode));
+                let (mode, s) = (self.string(), self.string());
+                self.pushs(s.zip(mode).map_or(String::new(), |(s, mode)| change_case(&s, &mode)));
             }
             "purify$" => {
-                let s = self.string()?;
+                let s = self.string().unwrap_or_default();
                 self.pushs(purify(&s));
             }
             "substring$" => {
-                let count = self.integer()?;
-                let from = self.integer()?;
-                let s = self.string()?;
+                let (count, from, s) = (self.integer(), self.integer(), self.string());
+                let (count, from, s) = (count.unwrap_or(0), from.unwrap_or(0), s.unwrap_or_default());
                 let chars = s.chars().collect::<Vec<_>>();
                 let (start, end) = if from > 0 {
                     (from - 1, (from - 1).saturating_add(count))
@@ -395,16 +419,15 @@ impl Vm {
                 self.pushs(out);
             }
             "text.length$" => {
-                let s = self.string()?;
+                let s = self.string().unwrap_or_default();
                 self.pushi(text_units(&s).len() as i64);
             }
             "text.prefix$" => {
-                let count = self.integer()?;
-                let s = self.string()?;
+                let (count, s) = (self.integer().unwrap_or(0), self.string().unwrap_or_default());
                 self.pushs(text_prefix(&s, count.max(0) as usize));
             }
             "width$" => {
-                let s = self.string()?;
+                let s = self.string().unwrap_or_default();
                 self.pushi(width(&s));
             }
             _ => {
@@ -426,7 +449,7 @@ impl Vm {
                     self.stack.push(Value::Missing);
                     return Ok(());
                 }
-                return Err(format!("Unknown bibliography style function '{name}'"));
+                self.problem(&format!("has no function '{name}'"));
             }
         }
         Ok(())
@@ -731,13 +754,9 @@ fn text_length(s: &str) -> usize {
 }
 fn format_name(s: &str, n: i64, format: &str) -> Result<String, String> {
     let ns = names(s);
-    if n <= 0 || n as usize > ns.len() {
-        return Err(format!(
-            "Bibliography style name index {n} outside{} names",
-            ns.len()
-        ));
-    }
-    let name = &ns[n as usize - 1];
+    // Behind the end BibTeX takes the last name.
+    let none = super::Name::default();
+    let name = usize::try_from(n.saturating_sub(1)).ok().and_then(|index| ns.get(index).or(ns.last())).unwrap_or(&none);
     let mut out = String::new();
     let mut i = 0;
     while i < format.len() {
@@ -869,7 +888,11 @@ pub(super) fn render_with_preamble(
     while i < ts.len() {
         let directive = match &ts[i] {
             Token::Word(s) => s.as_str(),
-            _ => return Err("Expected bibliography style directive".into()),
+            Token::Blank => {
+                i += 1;
+                continue;
+            }
+            _ => "",
         };
         i += 1;
         match directive {
@@ -883,6 +906,7 @@ pub(super) fn render_with_preamble(
                     }
                 }
                 for row in &mut vm.rows {
+                    row.entry.fields.retain(|name, _| vm.globals.contains_key(&format!("@field:{name}")));
                     for t in integers {
                         if let Token::Word(n) = t {
                             row.variables.insert(n.clone(), Value::Int(0));
@@ -925,6 +949,7 @@ pub(super) fn render_with_preamble(
                 let body = block(&ts, &mut i)?;
                 vm.current = None;
                 vm.run(body, 0)?;
+                vm.empty_stack();
             }
             "iterate" | "reverse" => {
                 let body = block(&ts, &mut i)?;
@@ -935,6 +960,7 @@ pub(super) fn render_with_preamble(
                 for index in order {
                     vm.current = Some(index);
                     vm.run(body, 0)?;
+                    vm.empty_stack();
                 }
                 vm.current = None;
             }
@@ -948,15 +974,12 @@ pub(super) fn render_with_preamble(
                     });
             }
             _ => {
-                return Err(format!(
-                    "Unknown bibliography style directive '{directive}'"
-                ))
+                vm.problem(&format!("has no command '{directive}'"));
+                while i < ts.len() && ts[i] != Token::Blank {
+                    i += 1;
+                }
             }
         }
-    }
-    if !vm.stack.is_empty() {
-        vm.warnings
-            .push("Bibliography style left values on its stack".into());
     }
     Ok((vm.output, vm.warnings))
 }
@@ -1066,6 +1089,39 @@ mod tests {
             assert_eq!(width(text), expected, "{text}");
         }
     }
+    // The expected text comes from BibTeX 0.99d.
+    #[test]
+    fn mistakes_of_a_style_are_passed_over_as_in_bibtex() {
+        let entry = |key: &str| Entry { kind: "book".into(), key: key.into(), fields: BTreeMap::from([("title".into(), "T".into()), ("isbn".into(), "I".into())]) };
+        let head = "n%% a letter too many\n%\n\nENTRY {title note} {} {} INTEGERS {i} STRINGS {s}\n\n";
+        for (body, expected) in [
+            // An empty stack, a missing field and values of a wrong type give nothing.
+            ("title * \"a\" * write$", "a"),
+            ("\"x\" note * write$ \"b\" write$", "b"),
+            ("#1 \"x\" + int.to.str$ write$", "0"),
+            ("\"x\" #2 =  note note = + int.to.str$ write$", "0"),
+            ("\"s\" 's := #3 's := note 's := s write$", "s"),
+            ("\"c\" write$ if$ pop$ \"d\" write$", "cd"),
+            ("title {\"y\" write$} {\"n\" write$} if$ \"e\" write$", "e"),
+            ("title #2 #1 text.prefix$ \"-\" * write$", "-"),
+            // So do names that the style does not declare.
+            ("\"f\" is.kanji.str$ isbn write$", "f"),
+            // Behind the end of a list of names stands the last one.
+            ("\"Ann Abel and Bo Berg\" #3 \"{ll}\" format.name$ write$", "Berg"),
+            ("\"\" #1 \"{ll}-\" format.name$ write$", "-"),
+            ("\"Ann Abel\" #0 \"{ll}-\" format.name$ write$", "-"),
+        ] {
+            let style = format!("{head}FUNCTION {{f}}\n\n{{ {body} }}\n\nREAD\n\nITERATE {{f}}\n\n\\endinput\n%% end \n");
+            let (text, warnings) = render(&style, &[entry("a")]).unwrap();
+            assert_eq!(text, expected, "{body}");
+            assert!(warnings.iter().any(|warning| warning.contains("no command '\\endinput'")), "{warnings:?}");
+        }
+        // What one entry leaves on the stack is not there for the next one.
+        let style = format!("{head}FUNCTION {{f}} {{ cite$ \"a\" = {{ \"left\" }} {{ write$ \"|\" write$ }} if$ }} READ ITERATE {{f}}");
+        assert_eq!(render(&style, &[entry("a"), entry("b")]).unwrap().0, "|");
+        assert_eq!(format_name("Ann Abel", i64::MIN, "{ll}-").unwrap(), "-");
+    }
+
     #[test]
     fn top_is_no_problem_of_the_document() {
         let program = r#"ENTRY {} {} {} FUNCTION {out} { "-- style version 1" top$ "text" write$ } READ EXECUTE {out}"#;
