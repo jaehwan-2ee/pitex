@@ -769,6 +769,20 @@ mod tests {
         assert!(Interpreter::new().special("pst: 1 {1} loop", 0., 0., |_| None).unwrap_err().contains("stackoverflow"));
     }
     #[test]
+    fn copy_gives_the_part_it_filled() {
+        for program in [
+            "(abc) (0123456789) copy (abc) eq",
+            "[1 2] 4 array copy length 2 eq",
+            "4 array dup [1 2] exch copy pop dup 1 get 2 eq exch 2 get null eq and",
+            "[1 2] {0 0 0} copy dup xcheck exch length 2 eq and",
+            "/join {2 copy length exch length add string dup dup 4 3 roll 4 index length exch putinterval 3 1 roll copy pop} def (ab) (cde) join (abcde) eq",
+            "(ab) dup length 9 string dup 3 -1 roll 4 -1 roll putinterval 0 2 getinterval () 9 string copy length 0 eq exch (cd) exch copy (cd) eq and",
+            "<< /a 1 >> << /b 2 >> copy length 2 eq",
+        ] {
+            holds(program);
+        }
+    }
+    #[test]
     fn a_string_or_file_runs_only_when_it_is_executable() {
         for program in [
             "(3 4 add) cvx exec 7 eq",

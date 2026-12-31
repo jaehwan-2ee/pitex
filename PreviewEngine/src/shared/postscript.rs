@@ -2109,21 +2109,30 @@ impl Interpreter {
                 } else {
                     let src = self.pop()?;
                     match &src {Value::Array(a)|Value::Proc(a)=>for item in a.borrow().iter(){self.vm.store(&dest,item)?;},Value::Dict(d)=>for item in d.borrow().values(){self.vm.store(&dest,item)?;},_=>{}}
-                    match (&src, &dest) {
+                    // An array or a string comes back as the part that was filled.
+                    let filled = match (&src, &dest) {
                         (Value::Dict(a), Value::Dict(b)) => {
-                            let values=a.borrow().clone();b.borrow_mut().extend(values)
+                            let values=a.borrow().clone();b.borrow_mut().extend(values);dest
                         }
                         (Value::Array(a) | Value::Proc(a), Value::Array(b) | Value::Proc(b)) => {
                             let a = a.borrow().to_vec();
                             if a.len() > b.borrow().len() {
                                 return Err("rangecheck: array copy".into());
                             }
-                            b.borrow_mut()[..a.len()].clone_from_slice(&a)
+                            b.borrow_mut()[..a.len()].clone_from_slice(&a);
+                            let part = b.interval(0, a.len())?;
+                            if matches!(dest, Value::Proc(_)) { Value::Proc(part) } else { Value::Array(part) }
                         }
-                        (Value::String(a),Value::String(b))=>{let values=a.borrow().to_vec();if values.len()>b.borrow().len(){return Err("rangecheck: string copy".into());}b.borrow_mut()[..values.len()].copy_from_slice(&values);},
+                        (Value::String(a),Value::String(b))=>{let values=a.borrow().to_vec();if values.len()>b.borrow().len(){return Err("rangecheck: string copy".into());}b.borrow_mut()[..values.len()].copy_from_slice(&values);Value::String(b.interval(0,values.len())?)},
+                        (Value::State(a), Value::State(b)) => {
+                            let state = a.borrow().clone();
+                            self.vm.allocated += state.weight();
+                            *b.borrow_mut() = state;
+                            dest
+                        }
                         _ => return Err("typecheck: copy".into()),
-                    }
-                    self.stack.push(dest)
+                    };
+                    self.stack.push(filled)
                 }
             }
             "mark" | "[" | "<<" => self.stack.push(Value::Mark),
