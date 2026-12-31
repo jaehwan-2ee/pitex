@@ -2677,7 +2677,9 @@ impl Interpreter {
                 let v2 = (a[2] - a[0], a[3] - a[1]);
                 let n1 = v1.0.hypot(v1.1);
                 let n2 = v2.0.hypot(v2.1);
-                if n1 == 0. || n2 == 0. {
+                // Two points that differ by rounding only have no direction.
+                let same = 1e-6 * a[0].abs().max(a[1].abs()).max(1.);
+                if n1 < same || n2 < same {
                     return Err("undefinedresult: arc tangent".into());
                 }
                 let u = (v1.0 / n1, v1.1 / n1);
@@ -3192,6 +3194,15 @@ mod tests {
     fn a_drawing_on_the_page_rounds_to_fine_device_pixels() {
         let content = drawn(&mut Interpreter::new(), "pst: 1.26 0 dtransform exch round exch idtransform moveto 9 9 lineto stroke");
         assert!(content.contains("1.300000 0.000000 m"), "{content}");
+    }
+    #[test]
+    fn a_corner_is_not_rounded_towards_its_own_end() {
+        // The corners of pspolygonbox: PSTricks goes on without the arc then.
+        for x in ["100", "100.00000000001"] {
+            let mut i = Interpreter::new();
+            let content = drawn(&mut i, &format!("pst: newpath 100 100 moveto {{{x} 100 150 150 5 arcto}} stopped {{9 9 lineto}} if stroke"));
+            assert!(content.contains("100.000000 100.000000 m\n9.000000 9.000000 l\nS"), "{content}");
+        }
     }
     #[test]
     fn random_numbers_are_those_of_ghostscript() {
