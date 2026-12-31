@@ -1741,6 +1741,20 @@ impl Interpreter {
         }
         Ok(())
     }
+    /// `Rot` of pstricks.pro turns TeX's text: `neg rotate NET` counts in axes that
+    /// point down. The page here points up, as the drawings of PSTricks expect.
+    fn in_tex_axes(&self) -> bool {
+        self.dvi_global
+            && self.executing.last().is_some_and(|procedure| {
+                procedure.borrow().windows(3).any(|tokens| {
+                    tokens.iter().zip(["neg", "rotate", "NET"]).all(|(token, name)| match token {
+                        Value::Word(word) => word == name,
+                        Value::Op(op) => *op == name,
+                        _ => false,
+                    })
+                })
+            })
+    }
     fn guard_operator(&self,op:&str)->Result<(),String>{
         let get=|depth:usize|self.stack.get(self.stack.len().checked_sub(depth+1).unwrap_or(usize::MAX)).ok_or_else(||"stackunderflow".to_string());
         match op {
@@ -2510,9 +2524,7 @@ impl Interpreter {
                 };
                 let m = if op == "rotate" {
                     let angle = self.num()?;
-                    // PST globals use the DVI rotation convention, while
-                    // isolated PostScript literals use PostScript's axes.
-                    let a = (if self.dvi_global { -angle } else { angle }).to_radians();
+                    let a = (if self.in_tex_axes() { -angle } else { angle }).to_radians();
                     [a.cos(), a.sin(), -a.sin(), a.cos(), 0., 0.]
                 } else {
                     let a = self.pair()?;
@@ -3100,6 +3112,16 @@ mod tests {
             drawn(&mut i, "PST: 7 dict begin");
             i.begin_page();
         }
+    }
+    #[test]
+    fn node_connections_turn_as_postscript_does_and_text_as_tex_does() {
+        let mut i = Interpreter::new();
+        let content = drawn(&mut i, "PST: gsave 90 rotate 0 0 moveto 10 0 lineto stroke grestore");
+        assert!(content.contains("0.000000 10.000000 l"), "{content}");
+        drawn(&mut i, "PST: /NET {neg exch neg exch translate} def /Rot {0 0 translate 0 0 3 -1 roll neg rotate NET} bind def");
+        drawn(&mut i, "PST: 90 Rot /RotBegin {} def");
+        let [a, b, ..] = i.text_matrix();
+        assert!(a.abs() < 1e-9 && (b - 1.).abs() < 1e-9);
     }
     #[test]
     fn only_put_and_rot_move_the_text() {
