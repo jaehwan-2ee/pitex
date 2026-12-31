@@ -259,6 +259,7 @@ mod native {
         let mut chars = pattern.chars().peekable();
         let mut class = false;
         let mut quoted = false;
+        let (mut depth, mut alternatives) = (0, false);
         while let Some(c) = chars.next() {
             if c == '\\' {
                 let Some(next) = chars.next() else {
@@ -269,6 +270,11 @@ mod native {
                     quoted = true;
                 } else if quoted && next == 'E' {
                     quoted = false;
+                }
+                if !class && !quoted && next == 'K' && depth == 0 && !alternatives {
+                    // The match starts here; what is in front of it stays.
+                    out = format!("(?<={out})");
+                    continue;
                 }
                 if !class && !quoted && (next == 'g' || next == 'k') && chars.peek() == Some(&'{') {
                     chars.next();
@@ -311,6 +317,13 @@ mod native {
                 class = true;
             } else if c == ']' {
                 class = false;
+            } else if !class {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    '|' => alternatives |= depth == 0,
+                    _ => {}
+                }
             }
             out.push(c);
             if !class && c == '(' && chars.peek() == Some(&'?') {
@@ -620,6 +633,11 @@ mod native {
                     .unwrap()
                     .0
             );
+        }
+        #[test]
+        fn a_match_can_start_behind_text_that_stays() {
+            assert_eq!(regex(r"(?:\A|[^{])\K\.([^\d}])", "v. {.x} .5", false, Some("$1")).unwrap(), (true, Some("v {.x} .5".into())));
+            assert!(regex(r"x|a\Kb", "ab", false, None).is_err());
         }
         #[test]
         fn encodings_take_only_the_characters_they_have() {
