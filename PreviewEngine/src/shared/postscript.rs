@@ -2310,7 +2310,7 @@ impl Interpreter {
                     Value::Proc(p) => p.borrow().len(),
                     Value::String(s) => s.borrow().len(),
                     Value::Dict(d) => d.borrow().len(),
-                    Value::Name(n) => n.len(),
+                    Value::Name(n) | Value::Word(n) => n.len(),
                     _ => return Err("typecheck: length".into()),
                 };
                 self.pushnum(n as f64)?
@@ -2440,7 +2440,8 @@ impl Interpreter {
             }
             "type" => {
                 let v = self.pop()?;
-                self.stack.push(Value::Name(
+                // An executable name: programs run it to choose by the kind.
+                self.stack.push(Value::Word(
                     match v {
                         Value::Number(_) | Value::Real(_) => if v.is_real() {"realtype"} else {"integertype"},
                         Value::Bool(_) => "booleantype",
@@ -3193,6 +3194,15 @@ mod tests {
         i.execute_bytes(b"/square {dup mul} def 5 square /x exch def x 25 eq")
             .unwrap();
         assert!(i.pop().unwrap().boolean().unwrap());
+    }
+    #[test]
+    fn a_program_runs_the_name_of_a_type() {
+        let mut i = Interpreter::new();
+        i.budget = 10000;
+        i.execute_bytes(b"/realtype {integertype} def /integertype {8} def 5 type exec 5.5 type exec add 16 eq 5 type xcheck and 5 type /integertype eq and << /integertype 4 >> 5 type get 4 eq and")
+            .unwrap();
+        assert!(i.pop().unwrap().boolean().unwrap());
+        assert!(i.stack.is_empty());
     }
     #[test]
     fn native_shapes_and_transparency() {
