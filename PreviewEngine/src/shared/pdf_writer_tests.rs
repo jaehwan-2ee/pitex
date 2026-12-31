@@ -112,19 +112,6 @@ fn colours_deeper_than_the_stack_are_written_whole() {
 }
 
 #[test]
-fn a_form_has_colours_of_its_own() {
-    let stack = |action: &str| special(&format!("pdfcolorstack 0 {action}"));
-    let rule = || vec![137, 0, 1, 0, 0, 0, 1, 0, 0];
-    let first = vec![stack("push (1 0 0 rg)")];
-    let form = [special("pdf:bxobj @f width 9pt height 9pt depth 0pt"), stack("push (0 1 0 rg)"), stack("pop"), rule(), stack("push (0 0 1 rg)"), special("pdf:exobj")];
-    let second = vec![form.concat(), special("pdf:uxobj @f"), stack("current"), rule()];
-    let (pdf, _) = written(1000, &[first, second], Files::new());
-    let colours = |stream: &str| stream.lines().filter(|line| line.ends_with(" rg") || line.ends_with(" G")).map(str::to_owned).collect::<Vec<_>>();
-    let streams = pdf.split("stream\n").map(colours).filter(|colours| !colours.is_empty()).collect::<Vec<_>>();
-    assert!(streams.contains(&vec!["0 1 0 rg".into(), "0 g 0 G".into(), "0 0 1 rg".into()]), "the form: {streams:?}");
-    assert!(streams.contains(&vec!["1 0 0 rg".into(), "1 0 0 rg".into()]), "the page behind it: {streams:?}");
-}
-#[test]
 fn a_colour_pair_paints_areas_and_lines() {
     for (spec, ops) in [
         ("[0 1 0] [1 0 0]", Some("0 1 0 rg 1 0 0 RG")),
@@ -347,4 +334,27 @@ fn a_figure_keeps_the_order_of_its_font() {
         let pdf = document("/Encoding/WinAnsiEncoding", pdftex);
         assert!(object(&pdf, "/F").replace(' ', "").contains(name), "{pdf}");
     }
+}
+
+#[test]
+fn colours_do_not_pass_between_a_page_and_its_forms() {
+    let stack = |text: &str| special(&format!("pdfcolorstack 0 {text}"));
+    let form = |id: u8, content: Vec<Vec<u8>>| {
+        let begin = special(&format!("pdf:bxobj @pitexform{id} width 10pt height 10pt depth 0pt"));
+        [vec![begin], content, vec![special("pdf:exobj << >>")]].concat()
+    };
+    // XDV has a form in front of its page. The first one leaves its color on the stack.
+    let page = [
+        form(1, vec![stack("push (1 0 0 rg)")]),
+        form(2, vec![stack("push (0 1 0 rg)"), stack("pop"), stack("pop")]),
+        vec![stack("push (0 0 1 rg)"), special("pdf:uxobj @pitexform1"), stack("pop")],
+    ].concat();
+    let (pdf, warnings) = written(1000, &[page.clone(), page], Files::new());
+    assert_eq!(warnings, "");
+    let streams: Vec<Vec<&str>> = pdf.split("\nstream\n").skip(1).map(|stream| {
+        let content = stream.split("endstream").next().unwrap();
+        content.lines().filter(|line| line.contains("rg") || line.ends_with('G')).collect()
+    }).filter(|colors: &Vec<&str>| !colors.is_empty()).collect();
+    let [first, second, page] = [vec!["1 0 0 rg"], vec!["0 1 0 rg", "1 0 0 rg", "0 g 0 G"], vec!["0 g 0 G", "0 0 1 rg", "0 g 0 G"]];
+    assert_eq!(streams, [&first, &second, &page, &first, &second, &page].map(Clone::clone));
 }

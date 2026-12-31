@@ -27,8 +27,8 @@ pub struct Document {
     logical_pages: BTreeMap<i32,usize>,
     image_attributes: BTreeMap<usize, BTreeMap<String,String>>,
     color_stacks: Vec<PitexColorStack>,
-    /// The colours of the page, or of the form around, while a form is written.
-    outer_colors: Vec<Vec<PitexColorStack>>,
+    /// The stacks of the forms while a page is written, and those of the page inside a form.
+    other_color_stacks: Vec<PitexColorStack>,
     version_request: Option<(i32,i32)>,
     page_dicts: BTreeMap<i32, BTreeMap<String, String>>,
     annotations: BTreeMap<i32, Vec<i32>>,
@@ -518,20 +518,16 @@ impl Document {
     }
     pub unsafe fn reset_colors(c:*mut conv_ctx) {
         (*(*c).document).color_stacks.clear();
-        (*(*c).document).outer_colors.clear();
         let mut main=PitexColorStack::default();main.page=true;main.direct=true;
         (*(*c).document).color_stacks.push(main);
+        (*(*c).document).other_color_stacks=(*(*c).document).color_stacks.clone();
     }
-    /// Colours of a form begin anew, as in pdfTeX, and one that stays open ends with it.
-    pub unsafe fn begin_form_colors(c:*mut conv_ctx) {
-        let doc=&mut *(*c).document;
-        doc.outer_colors.push(doc.color_stacks.clone());
-        for stack in &mut doc.color_stacks {stack.values.clear();}
-    }
-    pub unsafe fn end_form_colors(c:*mut conv_ctx) {
-        let doc=&mut *(*c).document;
-        if let Some(outer)=doc.outer_colors.pop() {
-            doc.color_stacks.splice(..outer.len(),outer);
+    /// At both ends of a \pdfxform: as in pdfTeX, forms and pages do not see each other's colors.
+    pub unsafe fn switch_colors(c:*mut conv_ctx) {
+        let form=target_form(c,cur(c));
+        if !form.is_null()&&std::ffi::CStr::from_ptr((*form).name).to_bytes().starts_with(b"@pitexform") {
+            let document=&mut *(*c).document;
+            std::mem::swap(&mut document.color_stacks,&mut document.other_color_stacks);
         }
     }
     pub unsafe fn restore_colors(c:*mut conv_ctx) {
@@ -551,8 +547,11 @@ impl Document {
             let value=paren_content(pointer,pointer.add(remainder.len()));
             let value_string=std::ffi::CStr::from_ptr(value).to_string_lossy().into_owned();free(value.cast());
             if number> (*(*c).document).color_stacks.len() {diagnostic(c,"colorstack","color stacks must be initialized in order");return;}
-            if number==(*(*c).document).color_stacks.len() {(*(*c).document).color_stacks.push(PitexColorStack::default());}
-            (*(*c).document).color_stacks[number]=PitexColorStack {initial:value_string.clone(),values:Vec::new(),page,direct};
+            let stack=PitexColorStack {initial:value_string.clone(),values:Vec::new(),page,direct};
+            let document=&mut *(*c).document;
+            for stacks in [&mut document.color_stacks,&mut document.other_color_stacks] {
+                if number==stacks.len() {stacks.push(stack.clone());} else {stacks[number]=stack.clone();}
+            }
             if page {Self::color_operations(c,&value_string,direct,x,y);}
             return;
         }

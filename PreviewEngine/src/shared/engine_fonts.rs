@@ -433,6 +433,13 @@ pub fn accepts_prefix(command: i32, code: i32) -> bool {
 pub unsafe fn define_font_copy(code: i32, global: bool) {
     tex::get_r_token();
     let control = state::cur_cs;
+    let define = |font| if global {
+        tex::geq_define(control, tex::SET_FONT as u16, font);
+    } else {
+        tex::eq_define(control, tex::SET_FONT as u16, font);
+    };
+    // Looking for `nolig` can expand the new name, which often follows.
+    define(tex::FONT_BASE);
     tex::scan_optional_equals();
     tex::scan_font_ident();
     let source = state::cur_val;
@@ -446,11 +453,7 @@ pub unsafe fn define_font_copy(code: i32, global: bool) {
     } else {
         new_letterspaced_font(source, 0)
     };
-    if global {
-        tex::geq_define(control, tex::SET_FONT as u16, target);
-    } else {
-        tex::eq_define(control, tex::SET_FONT as u16, target);
-    }
+    define(target);
     name_font(control, target);
 }
 // The entry that \the\font shows, as new_font makes it.

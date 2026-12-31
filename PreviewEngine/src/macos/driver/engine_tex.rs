@@ -1253,6 +1253,10 @@ unsafe fn project_file_in_other_case(
 }
 /// True when a file that TeX asked for and did not find is there now.
 unsafe fn missing_file_appeared(self_0: *mut tex_engine, e: *mut fileentry_t) -> bool {
+    if (*e).seen == INT_MAX && (*e).saved.level == FILE_READ && !(*e).fs_data.is_null() {
+        // It came between two places of one run: TeX missed it at the first and read it at the second.
+        return (*e).edit_data.is_null();
+    }
     if (*e).seen != INT_MAX || (*e).fs_stat.st_ino != 0 || !entry_data(e).is_null() {
         return false;
     }
@@ -1566,7 +1570,12 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                     tbuf_drop((*e).fs_data);
                                     (*e).fs_data = data;
                                     (*e).saved.level = FILE_READ;
+                                    let mut measured = (*e).fs_stat;
                                     stat(fs_path, &raw mut (*e).fs_stat);
+                                    // scan_entry does not look at a file that TeX has not opened again yet.
+                                    if !stat_same(&raw mut measured, &raw mut (*e).fs_stat) {
+                                        (*e).pic_cache.type_0 = -(1 as ::core::ffi::c_int);
+                                    }
                                     current_block_280 = 15004371738079956865;
                                 }
                             }
@@ -1841,6 +1850,12 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             let (data_1, len_1) = text_at(self_0, cell_2, INT_MAX);
             if data_1.is_null() {
                 return stop_broken_process(self_0, q);
+            }
+            let e_3: *mut fileentry_t = (*cell_2).entry;
+            // Any change of the file can change its size, so TeX has seen it all.
+            if len_1 > (*e_3).seen {
+                log_fileentry((*self_0).log, e_3);
+                record_seen(self_0, e_3, len_1, (*q).time);
             }
             a.tag = A_SIZE;
             a.c2rust_unnamed.size.size = len_1 as uint32_t;
@@ -2968,6 +2983,14 @@ mod disk_change_tests {
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), -1);
             std::fs::write(&file, "one two").unwrap();
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 0);
+            // TeX can read it before the next scan, behind the place where it was missing.
+            entry.saved.level = FILE_READ;
+            entry.fs_data = tbuf_read_file(path.as_ptr());
+            stat(path.as_ptr(), &raw mut entry.fs_stat);
+            assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 0);
+            tbuf_drop(entry.fs_data);
+            entry.fs_data = ::core::ptr::null_mut();
+            entry.saved.level = FILE_NONE;
             // A font that the engine opens itself was there all along.
             stat(path.as_ptr(), &raw mut entry.fs_stat);
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), -1);
@@ -3180,6 +3203,49 @@ mod live_session_tests {
             assert_eq!(text(1, 0), "old text");
             assert_eq!((*(*s.eng).st.table.as_ptr().add(1)).read, ::core::ptr::null_mut());
             assert_eq!(txp_engine_get_status(s.eng), DOC_RUNNING);
+        }
+    }
+
+    #[test]
+    fn any_change_of_a_file_leads_back_behind_the_question_for_its_size() {
+        unsafe {
+            let s = Session::new();
+            let part = s.open(c"part.pdf", 1, "0123456789", 0);
+            s.ask(query(Q_SIZE, C2RustUnnamed { size: C2RustUnnamed_5 { fid: 1 } }));
+            assert_eq!(s.received(), b"SIZE\x0a\0\0\0");
+            txp_engine_begin_changes(s.eng);
+            txp_engine_notify_file_changes(s.eng, part, 9);
+            assert!((*part).seen < 9, "{}", (*part).seen);
+        }
+    }
+
+    #[test]
+    fn a_picture_that_changed_before_tex_came_to_it_is_measured_again() {
+        unsafe {
+            let s = Session::new();
+            let file = std::env::temp_dir().join(format!("pitex-measured-{}.png", std::process::id()));
+            let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+            let path = path.as_ptr() as *mut _;
+            let measured = || {
+                s.ask(query(Q_OPRD, C2RustUnnamed { open: C2RustUnnamed_9 { fid: 1, path, kind: TXP_KIND_PICT } }));
+                s.ask(query(Q_CLOS, C2RustUnnamed { clos: C2RustUnnamed_6 { fid: 1 } }));
+                while !s.received().is_empty() {}
+                s.ask(query(Q_GPIC, C2RustUnnamed { gpic: C2RustUnnamed_1 { path, type_0: 0, page: 0 } }));
+                s.received().starts_with(&A_GPIC.to_le_bytes())
+            };
+            std::fs::write(&file, "small").unwrap();
+            let before = log_snapshot((*s.eng).log);
+            assert!(!measured());
+            let cache = pic_cache { type_0: 0, page: 0, bounds: [0., 0., 10., 10.] };
+            s.ask(query(Q_SPIC, C2RustUnnamed { spic: C2RustUnnamed_0 { path, cache } }));
+            assert!(measured());
+            // An edit in front of the picture leads back to here; then the picture changes too.
+            log_rollback((*s.eng).log, before);
+            std::fs::write(&file, "larger").unwrap();
+            let e = txp_engine_find_file(s.eng, path);
+            assert_eq!(scan_entry(s.eng, e), -1, "TeX has not opened it again yet");
+            assert!(!measured());
+            std::fs::remove_file(&file).unwrap();
         }
     }
 
