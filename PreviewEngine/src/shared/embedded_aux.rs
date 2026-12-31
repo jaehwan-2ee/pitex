@@ -2312,9 +2312,12 @@ fn clone_related(all: &mut BTreeMap<String, Entry>, cited: &mut Vec<String>, see
 /// the members, which the list shows within the set. Returns their keys.
 fn join_sets(all: &mut BTreeMap<String, Entry>, cited: &[String]) -> Vec<String> {
     let mut joined = Vec::new();
-    for key in cited {
-        let Some(set) = all.get(key).filter(|entry| entry.kind == "set") else { continue };
-        let members = comma_list(field(set, "entryset")).into_iter().map(String::from).collect::<Vec<_>>();
+    // A set may be a member itself, and members lose their own list below.
+    let sets = cited.iter().filter_map(|key| {
+        let set = all.get(key).filter(|entry| entry.kind == "set")?;
+        Some((key, comma_list(field(set, "entryset")).into_iter().map(String::from).collect::<Vec<_>>()))
+    });
+    for (key, members) in sets.collect::<Vec<_>>() {
         let Some(mut fields) = members.first().map(|first| all[first].fields.clone()) else { continue };
         fields.retain(|name, _| !["annotation", "crossref", "options"].contains(&name.as_str()) && annotated_field(name).is_none());
         for member in &members {
@@ -3298,6 +3301,8 @@ fn biblatex_bbl(
         // A set shows nothing but its label; its members have the data.
         let set = e.kind == "set";
         let mut members = comma_list(field(e, "entryset"));
+        // biblatex would follow a set that is a member of itself for ever.
+        members.retain(|member| *member != e.key);
         if set && bibliography_control::sorts_sets(document) {
             members.sort_by_key(|member| position.get(member));
         }
@@ -5819,11 +5824,6 @@ mod tests {
     }
 
     #[test]
-    fn undefined_bib_strings_are_empty() {
-        let macros = BTreeMap::from([("acmcs".to_string(), "Surveys".to_string())]);
-        let bib = r#"@article{a, month=July, journal=physrev, note="A" # unknown # 42, year=2020, volume=ACMCS, title={July}, number=jul, publisher=July, date=2020-05}"#;
-        let (entries, _, undefined, _) = parse_bib_with_macros(bib, &macros, false);
-    #[test]
     fn strings_made_of_each_other_do_not_grow_without_end() {
         let doubled = (0..60).map(|i| format!("@string{{s{} = s{i} # s{i}}}\n", i + 1)).collect::<String>();
         let bib = format!("@string{{s0 = \"abcdefgh\"}}\n{doubled}@book{{a, note=s3, title=s60, year=2020}} @book{{b, title={{Plain}}}}");
@@ -5833,6 +5833,11 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
+    #[test]
+    fn undefined_bib_strings_are_empty() {
+        let macros = BTreeMap::from([("acmcs".to_string(), "Surveys".to_string())]);
+        let bib = r#"@article{a, month=July, journal=physrev, note="A" # unknown # 42, year=2020, volume=ACMCS, title={July}, number=jul, publisher=July, date=2020-05}"#;
+        let (entries, _, undefined, _) = parse_bib_with_macros(bib, &macros, false);
         for (name, value) in [("month", ""), ("journal", ""), ("note", "A42"), ("year", "2020"), ("volume", "Surveys"), ("title", "July"), ("number", "July"), ("publisher", ""), ("date", "2020-05")] {
             assert_eq!(field(&entries[0], name), value, "{name}");
         }
@@ -5868,6 +5873,13 @@ mod tests {
         assert_eq!(p.files["main.bbl"], "a First\n");
         let p = biber_section("", "<bcf:citekey>a</bcf:citekey>", "", bib);
         assert!(p.files["main.bbl"].contains("\\field{title}{Second}"), "{}", p.files["main.bbl"]);
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn sets_that_name_each_other_make_no_ring() {
+        let (bbl, _) = biber(&[], "", "@set{a, entryset={a,b}} @set{b, entryset={a,b}}");
+        assert!(entry_text(&bbl, "a").contains("\\set{b}\n") && !entry_text(&bbl, "b").contains("\\set"), "{bbl}");
     }
 
     #[test]
