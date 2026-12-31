@@ -3538,13 +3538,13 @@ unsafe extern "C" fn do_special(
         if let Some(factors) = rest.strip_prefix("bscale") {
             let f: Vec<f64> = factors.split_whitespace().filter_map(|w| w.parse().ok()).collect();
             if let [sx, sy, ..] = f[..] {
-                emit_q(c);
-                emit_cm(c, mat_about(mat { a: sx, b: 0., c: 0., d: sy, e: 0., f: 0. }, cx, cy));
+                pdf_document::begin_box(c);
+                pdf_document::transform_box(c, mat_about(mat { a: sx, b: 0., c: 0., d: sy, e: 0., f: 0. }, cx, cy));
             }
             return;
         }
         if rest == "escale" {
-            emit_Q(c);
+            pdf_document::end_box(c);
             return;
         }
     }
@@ -3588,7 +3588,10 @@ unsafe extern "C" fn do_special(
                     && !special_text.starts_with("psfile=")
                     && !special_text.starts_with("header=")
                 {
-                    pdf_document::probe_postscript_state(c);
+                    pdf_document::inherit_postscript_matrix(c);
+                    if !special_text.starts_with("PST:") {
+                        pdf_document::inherit_postscript_color(c);
+                    }
                 }
                 if !(*c).render {return;}
                 for (name,fill,stroke) in (*(*c).postscript).opacity_resources() {
@@ -3606,15 +3609,18 @@ unsafe extern "C" fn do_special(
                 postscript_pdf::resources(c);
                 set_origin(c, 0., 0.);
                 if !ops.is_empty() {
-                    if (ps_scale - 1.0).abs() > 1e-9 {
+                    let figure = special_text.starts_with("PSfile=") || special_text.starts_with("psfile=");
+                    let m = pdf_document::drawing_matrix(c, figure);
+                    if [m.a - 1., m.b, m.c, m.d - 1., m.e, m.f].iter().any(|v| v.abs() > 1e-9) {
                         emit_q(c);
-                        emit_cm(c, mat { a: ps_scale, b: 0., c: 0., d: ps_scale, e: 0., f: 0. });
+                        emit_cm(c, m);
                         emit_raw(c, ops.as_ptr().cast(), ops.len());
                         emit_Q(c);
                     } else {
                         emit_raw(c, ops.as_ptr().cast(), ops.len());
                     }
                 }
+                pdf_document::clip_box(c);
                 return;
             },
             None=>{},
@@ -3736,7 +3742,7 @@ unsafe extern "C" fn do_special(
                 .wrapping_sub(1 as size_t),
         ) == 0
     {
-        emit_q(c);
+        pdf_document::begin_box(c);
     } else if end.offset_from(s) as ::core::ffi::c_long as size_t
         >= (::core::mem::size_of::<[::core::ffi::c_char; 11]>() as usize)
             .wrapping_sub(1 as usize)
@@ -3747,7 +3753,7 @@ unsafe extern "C" fn do_special(
                 .wrapping_sub(1 as size_t),
         ) == 0
     {
-        emit_Q(c);
+        pdf_document::end_box(c);
     } else if end.offset_from(s) as ::core::ffi::c_long as size_t
         >= (::core::mem::size_of::<[::core::ffi::c_char; 9]>() as usize)
             .wrapping_sub(1 as usize)
@@ -3762,7 +3768,7 @@ unsafe extern "C" fn do_special(
             s.offset(8 as ::core::ffi::c_int as isize),
             ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
         ) * M_PI / 180.0f64;
-        emit_cm(
+        pdf_document::transform_box(
             c,
             mat_about(
                 mat {
@@ -3798,7 +3804,7 @@ unsafe extern "C" fn do_special(
             q,
             ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
         );
-        emit_cm(
+        pdf_document::transform_box(
             c,
             mat_about(
                 mat {
@@ -3892,7 +3898,7 @@ unsafe extern "C" fn do_special(
                         cl,
                     ) == 0
             {
-                emit_q(c);
+                pdf_document::begin_box(c);
                 let mut m: mat = mat {
                     a: 0.,
                     b: 0.,
@@ -3902,7 +3908,7 @@ unsafe extern "C" fn do_special(
                     f: 0.,
                 };
                 if parse_transform(arg, end, &raw mut m) {
-                    emit_cm(c, mat_about(m, cx, cy));
+                    pdf_document::transform_box(c, mat_about(m, cx, cy));
                 }
             } else if cl
                 == (::core::mem::size_of::<[::core::ffi::c_char; 7]>() as usize)
@@ -3921,7 +3927,7 @@ unsafe extern "C" fn do_special(
                         cl,
                     ) == 0
             {
-                emit_Q(c);
+                pdf_document::end_box(c);
             } else if cl
                 == (::core::mem::size_of::<[::core::ffi::c_char; 9]>() as usize)
                     .wrapping_sub(1 as usize)

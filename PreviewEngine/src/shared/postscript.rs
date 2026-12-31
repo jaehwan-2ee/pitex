@@ -356,10 +356,22 @@ enum Segment {
 }
 impl Segment {
     fn scaled(&self, by: f64) -> Self {
+        self.transformed([by, 0., 0., by, 0., 0.])
+    }
+    fn transformed(&self, m: [f64; 6]) -> Self {
         match self {
-            Self::Move(x, y) => Self::Move(x * by, y * by),
-            Self::Line(x, y) => Self::Line(x * by, y * by),
-            Self::Curve(a) => Self::Curve(a.map(|v| v * by)),
+            Self::Move(x, y) => {
+                let (x, y) = transform(m, *x, *y);
+                Self::Move(x, y)
+            }
+            Self::Line(x, y) => {
+                let (x, y) = transform(m, *x, *y);
+                Self::Line(x, y)
+            }
+            Self::Curve(a) => {
+                let (p, q, r) = (transform(m, a[0], a[1]), transform(m, a[2], a[3]), transform(m, a[4], a[5]));
+                Self::Curve([p.0, p.1, q.0, q.1, r.0, r.1])
+            }
             Self::Close => Self::Close,
         }
     }
@@ -845,6 +857,44 @@ impl Interpreter {
     pub fn text_matrix(&self) -> [f64; 6] {
         self.graphics.matrix.map(|v| v * self.page.unit)
     }
+    /// The colour operators that a special left; empty for a pattern.
+    pub fn text_color(&self) -> &str {
+        &self.graphics.color
+    }
+    /// A box that TeX clips or turns keeps to itself what specials in it do to the
+    /// graphics. Returns what `end_box` needs, or None before the first of them.
+    pub fn begin_box(&mut self) -> Option<usize> {
+        let saved = self.saved.len();
+        (!self.only_figures && self.special("PST: gsave", 0., 0., |_| None).is_ok()).then_some(saved)
+    }
+    pub fn end_box(&mut self, saved: usize) {
+        self.saved.truncate(saved + 1);
+        if self.saved.len() > saved {
+            self.graphics = self.saved.pop().unwrap();
+        }
+    }
+    pub fn transform(&mut self, m: [f64; 6]) {
+        self.graphics.matrix = multiply(self.graphics.matrix, m);
+    }
+    pub fn clips(&self) -> usize {
+        self.graphics.clips.len()
+    }
+    /// The clips after the first `known` ones as page content. xdvipdfmx cuts no text by
+    /// a clip without a path, which `pscharclip` sets.
+    pub fn clips_behind(&self, known: usize, m: [f64; 6]) -> String {
+        let unit = self.page.unit;
+        let m = multiply(m, [unit, 0., 0., unit, 0., 0.]);
+        let mut content = String::new();
+        for (path, even) in self.graphics.clips.iter().skip(known) {
+            if !path.iter().any(|segment| matches!(segment, Segment::Line(..) | Segment::Curve(_))) {
+                continue;
+            }
+            let path = path.iter().map(|segment| segment.transformed(m)).collect::<Vec<_>>();
+            content += &format_path(&path, 1.);
+            content += if *even { "W* n\n" } else { "W n\n" };
+        }
+        content
+    }
     pub fn begin_page(&mut self) {
         self.graphics = Graphics::default();
         self.saved.clear();
@@ -928,6 +978,8 @@ impl Interpreter {
             self.graphics.point = Some(transform(self.graphics.matrix, x, y));
         }
         let result = if s.starts_with("PSfile=") || s.starts_with("psfile=") {
+            // The page content moves and cuts a figure like the text around it.
+            self.graphics.clips.clear();
             self.eps(s, x, y, &mut load)
         } else {
             let code = if s.starts_with('!') || s.starts_with('"') {

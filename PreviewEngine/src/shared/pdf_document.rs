@@ -42,6 +42,17 @@ pub struct Document {
     links: Vec<Link>,
     phantom: Phantom,
     tpic: TpicState,
+    /// The open boxes that turn, scale or clip what is in them.
+    boxes: Vec<PostscriptBox>,
+    ps: PostscriptBox,
+}
+/// What the page content around already has of the state of the PostScript interpreter.
+#[derive(Clone, Copy, Default)]
+struct PostscriptBox {
+    matrix: Option<[f64; 6]>,
+    clips: usize,
+    /// How many states the interpreter had saved when the box began.
+    saved: Option<usize>,
 }
 struct TpicState {
     pen: f64,
@@ -208,6 +219,8 @@ impl Document {
         doc.ctm = [1., 0., 0., 1., 0., 0.];
         doc.graphics_stack.clear();
         doc.tpic.reset();
+        doc.boxes.clear();
+        doc.ps = PostscriptBox::default();
         pdf_threads::Threads::page(c);
     }
     pub unsafe fn form_resource(c:*mut conv_ctx,object:i32)->String {
@@ -1525,6 +1538,134 @@ mod tests {
         assert!((dimension("25.4mm").unwrap() - 72.).abs() < 1e-10);
         assert!((dimension("65536sp").unwrap() - 72. / 72.27).abs() < 1e-10);
     }
+    /// What the specials write into a page whose origin is its lower left corner. Between
+    /// them, "rule" stands for a rule of TeX, 5 wide and 2 high, and "text" for a letter.
+    fn page(steps: &[(&str, f64)]) -> String {
+        unsafe {
+            let mut c: conv_ctx = std::mem::zeroed();
+            (c.render, c.ntargets, c.mag, c.conv) = (true, 1, 1., 1.);
+            c.document = Box::into_raw(Box::new(Document { origin: Some([0., 0.]), ..Document::default() }));
+            c.font_output = Box::into_raw(Box::new(font_output::State::default()));
+            c.postscript = Box::into_raw(Box::new(crate::shared_postscript::Interpreter::new()));
+            let c = &raw mut c;
+            for (step, h) in steps {
+                match *step {
+                    "rule" => emit_rule(c, *h, 0., 5., 2.),
+                    "text" if (*c).in_bt => pbuf_puts(&raw mut (*cur(c)).content, b"more\n\0".as_ptr().cast()),
+                    "text" => {
+                        pbuf_puts(&raw mut (*cur(c)).content, b"BT\n\0".as_ptr().cast());
+                        (*c).in_bt = true;
+                    }
+                    special => {
+                        let special = std::ffi::CString::new(special).unwrap();
+                        do_special(c, special.as_ptr(), special.as_bytes().len(), *h, 0.);
+                    }
+                }
+            }
+            let content = &(*c).targets[0].content;
+            let text = String::from_utf8(std::slice::from_raw_parts(content.data, content.len).to_vec()).unwrap();
+            pbuf_free(&raw mut (*c).targets[0].content);
+            drop(Box::from_raw((*c).document));
+            drop(Box::from_raw((*c).font_output));
+            drop(Box::from_raw((*c).postscript));
+            text
+        }
+    }
+    /// Two opposite corners of every rule and every drawn rectangle on the page.
+    fn rectangles(content: &str) -> Vec<[f64; 4]> {
+        let (mut m, mut saved, mut n) = (mat_1(), vec![], vec![]);
+        let (mut path, mut found) = (vec![], vec![]);
+        for word in content.split_whitespace() {
+            if let Ok(number) = word.parse::<f64>() {
+                n.push(number);
+                continue;
+            }
+            let at = |m: mat, x: f64, y: f64| (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f);
+            match (word, &n[..]) {
+                ("q", _) => saved.push(m),
+                ("Q", _) => m = saved.pop().unwrap(),
+                ("cm", &[a, b, c, d, e, f]) => m = unsafe { mat_mul(mat { a, b, c, d, e, f }, m) },
+                ("re", &[x, y, w, h]) => path = vec![at(m, x, y), at(m, x + w, y), at(m, x + w, y + h)],
+                ("m" | "l", &[x, y]) => path.push(at(m, x, y)),
+                ("f", _) => {
+                    let (p, q) = (path[0], path[2]);
+                    found.push([p.0, p.1, q.0, q.1].map(|v| (v * 100.).round() / 100.));
+                }
+                _ => {}
+            }
+            if matches!(word, "f" | "n" | "S") {
+                path.clear();
+            }
+            n.clear();
+        }
+        found
+    }
+    fn mat_1() -> mat {
+        mat { a: 1., b: 0., c: 0., d: 1., e: 0., f: 0. }
+    }
+    // As \rput does it.
+    const PUT: &str = "PST: /outer matrix currentmatrix def 100 50 translate /PutBegin {} def";
+    const END: &str = "PST: outer setmatrix /PutEnd {} def";
+    #[test]
+    fn a_box_in_moved_text_grows_and_turns_about_its_own_place() {
+        let plain = rectangles(&page(&[(PUT, 0.), ("rule", 10.), (END, 0.), ("rule", 10.)]));
+        assert_eq!(plain, [[110., 50., 115., 52.], [10., 0., 15., 2.]]);
+        for (open, close) in [("x:bscale 2 2", "x:escale"), ("pdf:btrans scale 2", "pdf:etrans"), ("pdf:bt xscale 2 yscale 2", "pdf:et")] {
+            let content = page(&[(PUT, 0.), (open, 10.), ("rule", 10.), (close, 0.), ("rule", 10.), (END, 0.), ("rule", 10.)]);
+            assert_eq!(rectangles(&content), [[110., 50., 120., 54.], [110., 50., 115., 52.], [10., 0., 15., 2.]], "{open}");
+        }
+        let turned = page(&[(PUT, 0.), ("x:gsave", 0.), ("x:rotate 90", 10.), ("rule", 10.), ("x:grestore", 0.), (END, 0.)]);
+        assert_eq!(rectangles(&turned), [[110., 50., 108., 55.]]);
+        // Boxes in each other, and moved text in the inner one: 2 * (100, 50) from there.
+        let nested = page(&[("x:bscale 2 2", 0.), (PUT, 0.), ("pdf:btrans", 0.), ("x:scale 3 3", 10.), ("rule", 10.), ("pdf:etrans", 0.), (END, 0.), ("rule", 0.), ("x:escale", 0.), ("rule", 0.)]);
+        assert_eq!(rectangles(&nested), [[220., 100., 250., 112.], [0., 0., 10., 4.], [0., 0., 5., 2.]]);
+    }
+    #[test]
+    fn drawings_and_nodes_in_a_box_are_where_its_text_is() {
+        let square = "pst: 0 0 5 2 rectfill";
+        let content = page(&[(PUT, 0.), ("x:bscale 2 2", 10.), (square, 10.), ("PST: /here matrix currentmatrix def", 0.), ("x:escale", 0.), (END, 0.),
+            ("PST: here setmatrix 10 0 5 2 rectfill", 0.), ("rule", 0.)]);
+        assert_eq!(rectangles(&content), [[110., 50., 120., 54.], [110., 50., 120., 54.], [0., 0., 5., 2.]]);
+    }
+    #[test]
+    fn a_figure_moves_with_the_text_around_it() {
+        // The figure is missing here: what counts is the matrix around its drawing.
+        unsafe {
+            let mut c: conv_ctx = std::mem::zeroed();
+            c.mag = 2.;
+            let figure = |c: &mut conv_ctx| { let m = drawing_matrix(c, true); [m.a, m.d, m.e, m.f] };
+            assert_eq!(figure(&mut c), [2., 2., 0., 0.]);
+            (c.ps_has_mat, c.ps_mat) = (true, mat { a: 3., b: 0., c: 0., d: 3., e: 100., f: 50. });
+            assert_eq!(figure(&mut c), [6., 6., 100., 50.]);
+        }
+    }
+    #[test]
+    fn a_clip_cuts_the_text_in_its_box_and_nothing_behind_it() {
+        let clip = "PST: newpath 0 0 20 20 rectclip";
+        let content = page(&[("pst: 0 0 5 2 rectfill", 0.), ("x: gsave", 0.), (clip, 0.), ("rule", 0.), ("x: grestore", 0.), ("rule", 0.), ("pst: 0 0 5 2 rectfill", 0.)]);
+        let clipped = content.find("W n").expect("no clip");
+        let rule = content.find("re f").unwrap();
+        assert!(clipped < rule && !content[clipped..rule].contains('Q'), "{content}");
+        assert!(!content[content.find("re f\nQ").unwrap()..].contains('W'), "{content}");
+        assert_eq!(rectangles(&content).len(), 4);
+        assert!(!page(&[("x: gsave", 0.), ("PST: newpath 5 5 moveto clip", 0.), ("rule", 0.), ("x: grestore", 0.)]).contains('W'));
+        // Without PostScript, only the page content is told of the box.
+        assert_eq!(page(&[("x:gsave", 0.), ("rule", 0.), ("x:grestore", 0.)]).split_whitespace().collect::<Vec<_>>().join(" "), "q 0 0 5 2 re f Q");
+    }
+    #[test]
+    fn moved_text_starts_a_new_text_object_and_other_text_does_not() {
+        let ends = |special: &str| page(&[("text", 0.), (special, 0.), ("text", 0.)]).contains("ET");
+        assert!(ends(PUT));
+        assert!(!ends("PST: /a 1 def"));
+        assert!(!ends("PST: gsave 10 0 translate grestore"));
+    }
+    #[test]
+    fn a_colour_of_pstricks_is_not_the_colour_of_text() {
+        assert!(!page(&[("PST: 0 setgray", 0.), ("rule", 0.)]).contains('g'));
+        assert!(!page(&[("PST: 1 0 0 setrgbcolor", 0.), ("rule", 0.)]).contains("rg"));
+        assert!(page(&[("ps: 1 0 0 setrgbcolor", 0.), ("rule", 0.)]).contains("rg"));
+        assert!(page(&[("pst: 1 0 0 setrgbcolor 0 0 5 2 rectfill", 0.), ("rule", 0.)]).contains("rg"));
+    }
     #[test]
     fn deep_outline_visibility_computes_bottom_up() {
         let depth: usize = 6000;
@@ -1819,60 +1960,109 @@ pub fn pdf_header_slice(bytes: &[u8]) -> Option<(usize, usize)> {
     Some((off, bytes.len() - off))
 }
 
-/// Inspect the PostScript interpreter's live CTM and colour state via an isolated
-/// `pst:` probe so TeX text, rules, and images between `PST:`/`ps:` specials inherit
-/// matrix and colour without holding an open `q ... Q` across other specials.
-pub unsafe fn probe_postscript_state(c: *mut conv_ctx) {
-    (*c).ps_has_mat = false;
-    (*c).ps_has_color = false;
-    (*c).ps_color = [0; 128];
-    let Ok(Some(probe)) = (*(*c).postscript).special(
-        "pst: newpath 0 0 moveto 1 0 lineto 0 1 lineto fill",
-        0.,
-        0.,
-        |_| None,
-    ) else {
-        return;
+unsafe fn postscript_matrix(c: *mut conv_ctx) -> [f64; 6] {
+    let [a, b, cc, d, e, f] = (*(*c).postscript).text_matrix();
+    [a, b, cc, d, e * (*c).mag, f * (*c).mag]
+}
+
+/// From the page as the interpreter knows it to the page content, where the matrix of
+/// the box around is in effect already.
+unsafe fn into_box(c: *mut conv_ctx) -> mat {
+    let around = (*(*c).document).ps.matrix.and_then(inverse_matrix);
+    let [a, b, cc, d, e, f] = around.unwrap_or([1., 0., 0., 1., 0., 0.]);
+    mat { a, b, c: cc, d, e, f }
+}
+
+/// The same for what the interpreter draws, which does not know the magnification.
+/// Figures are drawn where TeX puts them and move with the text around.
+pub unsafe fn drawing_matrix(c: *mut conv_ctx, figure: bool) -> mat {
+    let m = match figure {
+        true if (*c).ps_has_mat => (*c).ps_mat,
+        true => mat_translate(0., 0.),
+        false => into_box(c),
     };
-    let lines: Vec<&str> = probe.lines().collect();
-    if let Some(w_idx) = lines.iter().position(|l| l.ends_with(" w")) {
-        if w_idx > 0 {
-            let color_line = lines[w_idx - 1].trim();
-            if !color_line.is_empty() && color_line != "0 g 0 G" && color_line.len() < 128 {
-                for (to, from) in (*c).ps_color.iter_mut().zip(color_line.bytes()) {
-                    *to = from as ::core::ffi::c_char;
-                }
-                (*c).ps_has_color = true;
-            }
+    mat_mul(mat { a: (*c).mag, b: 0., c: 0., d: (*c).mag, e: 0., f: 0. }, m)
+}
+
+/// A box that TeX turns, scales or clips begins.
+pub unsafe fn begin_box(c: *mut conv_ctx) {
+    emit_q(c);
+    let doc = &mut *(*c).document;
+    doc.boxes.push(doc.ps);
+    doc.ps.saved = (*(*c).postscript).begin_box();
+    doc.ps.clips = (*(*c).postscript).clips();
+}
+
+/// Turn or scale the box, also for the interpreter: a node in it is where its text is.
+pub unsafe fn transform_box(c: *mut conv_ctx, m: mat) {
+    let doc = &mut *(*c).document;
+    if doc.ps.saved.is_some() && inverse_matrix([m.a, m.b, m.c, m.d, m.e, m.f]).is_some() {
+        if (*c).ps_has_mat {
+            emit_cm(c, (*c).ps_mat);
+        }
+        (*(*c).postscript).transform([m.a, m.b, m.c, m.d, m.e / (*c).mag, m.f / (*c).mag]);
+        doc.ps.matrix = Some(postscript_matrix(c));
+        inherit_postscript_matrix(c);
+    }
+    emit_cm(c, m);
+}
+
+pub unsafe fn end_box(c: *mut conv_ctx) {
+    emit_Q(c);
+    let doc = &mut *(*c).document;
+    if let Some(around) = doc.boxes.pop() {
+        if let Some(saved) = doc.ps.saved {
+            (*(*c).postscript).end_box(saved);
+        }
+        doc.ps = around;
+        inherit_postscript_matrix(c);
+    }
+}
+
+/// TeX's text in a box is cut by the clip that a special leaves, until the box ends.
+pub unsafe fn clip_box(c: *mut conv_ctx) {
+    let doc = &mut *(*c).document;
+    if doc.boxes.is_empty() {
+        return;
+    }
+    let m = drawing_matrix(c, false);
+    let clips = (*(*c).postscript).clips_behind(doc.ps.clips, [m.a, m.b, m.c, m.d, m.e, m.f]);
+    doc.ps.clips = (*(*c).postscript).clips();
+    if !clips.is_empty() {
+        emit_raw(c, clips.as_ptr().cast(), clips.len());
+    }
+}
+
+/// TeX text, rules, and images behind a special inherit the matrix that it leaves,
+/// without an open `q ... Q` across other specials.
+pub unsafe fn inherit_postscript_matrix(c: *mut conv_ctx) {
+    let [a, b, cc, d, e, f] = postscript_matrix(c);
+    let m = mat_mul(mat { a, b, c: cc, d, e, f }, into_box(c));
+    let old = if (*c).ps_has_mat { (*c).ps_mat } else { mat_translate(0., 0.) };
+    let differs = |o: mat| {
+        [m.a - o.a, m.b - o.b, m.c - o.c, m.d - o.d, m.e - o.e, m.f - o.f].iter().any(|v| v.abs() > 1e-6)
+    };
+    // An open text object goes on where the last glyph ended.
+    if differs(old) {
+        text_end(c);
+        (*c).ps_mat = m;
+        (*c).ps_has_mat = differs(mat_translate(0., 0.));
+    }
+}
+
+/// The same for the colour. PSTricks sets one in `PST:` for its own drawings only.
+pub unsafe fn inherit_postscript_color(c: *mut conv_ctx) {
+    let line = (*(*c).postscript).text_color();
+    let mut color = [0; 128];
+    if line != "0 g 0 G" && line.len() < color.len() {
+        for (to, from) in color.iter_mut().zip(line.bytes()) {
+            *to = from as ::core::ffi::c_char;
         }
     }
-    let parse_pt = |line: &str, op: &str| -> Option<(f64, f64)> {
-        let mut parts = line.split_whitespace();
-        let x: f64 = parts.next()?.parse().ok()?;
-        let y: f64 = parts.next()?.parse().ok()?;
-        (parts.next()? == op).then_some((x, y))
-    };
-    if let Some(f_idx) = lines.iter().rposition(|l| l.trim() == "f") {
-        if f_idx >= 3 {
-            if let (Some((e, f)), Some((x1, y1)), Some((x2, y2))) = (
-                parse_pt(lines[f_idx - 3], "m"),
-                parse_pt(lines[f_idx - 2], "l"),
-                parse_pt(lines[f_idx - 1], "l"),
-            ) {
-                let mag = (*c).mag;
-                let (a, b, cc, d, te, tf) = (x1 - e, y1 - f, x2 - e, y2 - f, e * mag, f * mag);
-                if (a - 1.).abs() > 1e-6
-                    || b.abs() > 1e-6
-                    || cc.abs() > 1e-6
-                    || (d - 1.).abs() > 1e-6
-                    || te.abs() > 1e-6
-                    || tf.abs() > 1e-6
-                {
-                    (*c).ps_mat = mat { a, b, c: cc, d, e: te, f: tf };
-                    (*c).ps_has_mat = true;
-                }
-            }
-        }
+    if color != (*c).ps_color {
+        text_end(c);
+        (*c).ps_color = color;
+        (*c).ps_has_color = color[0] != 0;
     }
 }
 
