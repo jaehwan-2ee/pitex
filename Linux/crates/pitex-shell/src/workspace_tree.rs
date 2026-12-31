@@ -2672,7 +2672,7 @@ impl AppState {
                     x as i32,
                     y as i32,
                 );
-                editor.view().iter_at_location(bx, by)
+                crate::fold::iter_at_location(editor.view(), bx, by)
             })
             .unwrap_or_else(|| buffer.iter_at_mark(&buffer.get_insert()));
 

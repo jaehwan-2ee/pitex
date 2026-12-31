@@ -107,6 +107,83 @@ pub(crate) fn set_map_view(map: &sourceview5::Map, view: &sourceview5::View) {
     }
 }
 
+/// The first character a fold hides on the line at `y`, in buffer
+/// coordinates.
+fn hidden_at(view: &impl IsA<gtk4::TextView>, y: i32) -> Option<gtk4::TextIter> {
+    let tag = view.buffer().tag_table().lookup(FOLD_TAG)?;
+    let (line, _top) = view.line_at_y(y);
+    let mut at = line;
+    let hidden = at.has_tag(&tag) || (at.forward_to_tag_toggle(Some(&tag)) && at.line() == line.line());
+    hidden.then_some(at)
+}
+
+/// Whether a fold hides text of the line at `y`, in buffer coordinates. GTK
+/// lays out a new fold a little later. Until then it finds hidden lines at
+/// their old places, and asked for a character there it ends the process:
+/// check this before `iter_at_location` or `iter_at_position`.
+pub(crate) fn hides_line_at(view: &impl IsA<gtk4::TextView>, y: i32) -> bool {
+    hidden_at(view, y).is_some()
+}
+
+/// The character at `x`, `y`, in buffer coordinates; None beside the text and
+/// on a line a fold hides.
+pub(crate) fn iter_at_location(view: &impl IsA<gtk4::TextView>, x: i32, y: i32) -> Option<gtk4::TextIter> {
+    if hides_line_at(view, y) {
+        return None;
+    }
+    view.iter_at_location(x, y)
+}
+
+/// A click or a drag makes GTK itself look for the character there, in the
+/// text and in the minimap. On a line a fold hides, it lays the fold out first.
+pub(crate) fn lay_out_before_click(view: &gtk4::TextView) {
+    fn lay_out(widget: gtk4::Widget, x: f64, y: f64) {
+        let Ok(view) = widget.downcast::<gtk4::TextView>() else { return };
+        let (_, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+        if hides_line_at(&view, y) {
+            // A scroll, also one by nothing, lays out what the view shows.
+            if let Some(adjustment) = view.vadjustment() {
+                adjustment.emit_by_name::<()>("value-changed", &[]);
+            }
+        }
+    }
+    let press = gtk4::GestureClick::new();
+    press.set_button(0);
+    press.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    press.connect_pressed(|press, _n, x, y| lay_out(press.widget(), x, y));
+    view.add_controller(press);
+    let drag = gtk4::EventControllerMotion::new();
+    drag.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    drag.connect_motion(|drag, x, y| {
+        if drag.current_event_state().contains(gtk4::gdk::ModifierType::BUTTON1_MASK) {
+            lay_out(drag.widget(), x, y);
+        }
+    });
+    view.add_controller(drag);
+}
+
+/// The end of the line at `y`, in buffer coordinates; for a line a fold
+/// hides, the end of the text shown before the fold.
+pub(crate) fn line_end_at(view: &impl IsA<gtk4::TextView>, y: i32) -> gtk4::TextIter {
+    let mut at = match hidden_at(view, y) {
+        Some(mut hidden) => {
+            let tag = view.buffer().tag_table().lookup(FOLD_TAG);
+            if !hidden.starts_tag(tag.as_ref()) {
+                hidden.backward_to_tag_toggle(tag.as_ref());
+            }
+            if !hidden.starts_line() || !hidden.backward_line() {
+                return hidden;
+            }
+            hidden
+        }
+        None => view.line_at_y(y).0,
+    };
+    if !at.ends_line() {
+        at.forward_to_line_end();
+    }
+    at
+}
+
 pub(crate) fn offers_primary(clipboard: &gtk4::gdk::Clipboard, buffer: &sourceview5::Buffer) -> bool {
     clipboard.content().and_downcast::<SelectedText>().is_some_and(|content| {
         content.imp().0.upgrade().as_ref() == Some(buffer.upcast_ref())
@@ -323,6 +400,7 @@ impl FoldEngine {
         self.buffer_handlers.borrow_mut().push(changed_id);
 
         withhold_primary(self.view.upcast_ref());
+        lay_out_before_click(self.view.upcast_ref());
         let weak = Rc::downgrade(self);
         let selected_id = self.buffer.connect_mark_set(move |buffer, _, mark| {
             if mark != &buffer.get_insert() && mark != &buffer.selection_bound() {

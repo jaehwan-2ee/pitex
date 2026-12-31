@@ -2528,26 +2528,13 @@ impl AppState {
                 return;
             }
             let Some(view) = view.upgrade() else { return };
-            let (bx, by) = view.window_to_buffer_coords(
-                gtk4::TextWindowType::Widget,
-                x as i32,
-                y as i32,
-            );
-            let iter = view.iter_at_location(bx, by).or_else(|| {
-                let (mut iter, _top) = view.line_at_y(by);
-                if !iter.ends_line() {
-                    iter.forward_to_line_end();
-                }
-                Some(iter)
-            });
-            if let Some(iter) = iter {
-                let line = iter.line() as usize + 1;
-                let mut start = iter;
-                start.set_line_offset(0);
-                let col_text = view.buffer().text(&start, &iter, true);
-                let column = crate::model::utf16_len(col_text.as_str());
-                with_app_state_mut(move |s| s.sync_forward_at(line, column));
-            }
+            let iter = iter_at_point(&view, x, y);
+            let line = iter.line() as usize + 1;
+            let mut start = iter;
+            start.set_line_offset(0);
+            let col_text = view.buffer().text(&start, &iter, true);
+            let column = crate::model::utf16_len(col_text.as_str());
+            with_app_state_mut(move |s| s.sync_forward_at(line, column));
         });
         editor.view().add_controller(click);
         // Capture-phase Alt+Click adds/removes a secondary caret before
@@ -2564,21 +2551,8 @@ impl AppState {
                 }
                 let Some(view) = view_weak.upgrade() else { return };
                 let Some(mc) = mc.upgrade() else { return };
-                let (bx, by) = view.window_to_buffer_coords(
-                    gtk4::TextWindowType::Widget,
-                    x as i32,
-                    y as i32,
-                );
-                if let Some(iter) = view.iter_at_location(bx, by).or_else(|| {
-                    let (mut iter, _top) = view.line_at_y(by);
-                    if !iter.ends_line() {
-                        iter.forward_to_line_end();
-                    }
-                    Some(iter)
-                }) {
-                    gesture.set_state(gtk4::EventSequenceState::Claimed);
-                    mc.toggle_caret_at(iter.offset().max(0) as usize);
-                }
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                mc.toggle_caret_at(iter_at_point(&view, x, y).offset().max(0) as usize);
             });
             editor.view().add_controller(alt_click);
         }
@@ -2620,6 +2594,8 @@ impl AppState {
         crate::workspace_tree::install_editor_image_paste(editor.view());
         if cfg!(windows) {
             install_paste_line_break(editor.view());
+        } else {
+            forget_middle_click(editor.view());
         }
 
         // Track selection → editor_selection + agent attachment chip.
@@ -5262,13 +5238,20 @@ impl AppState {
     }
 
     /// Vim `:q!` / `:quit!` — force-close the active tab without prompting to
-    /// save locally or uploading on SSH (R15L-82).
+    /// save locally or uploading on SSH (R15L-82). While the other pane shows
+    /// the same document only the split ends, and the edits stay.
     pub fn force_close_tab_action(&mut self) {
         let Some(url) = self.model.active_document_url.clone() else {
             self.close_after_save();
             self.record_recovery();
             return;
         };
+        if self.editor_split.as_ref().is_some_and(|split| split.shows_twice(&url)) {
+            self.toggle_split_editor();
+            // The editor moves to the left when it was the pane on the right.
+            self.place_caret(None);
+            return;
+        }
         if let Some(root) = self.model.project_url.clone() {
             let target_url = crate::model::standardize(url.clone());
             cancel_autosaves(|armed| {
@@ -11554,13 +11537,19 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) -> g
 /// The place in the text a click at `x`, `y` of the view means.
 pub(crate) fn iter_at_point(view: &sourceview5::View, x: f64, y: f64) -> gtk4::TextIter {
     let (x, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
-    view.iter_at_location(x, y).unwrap_or_else(|| {
-        let (mut end, _top) = view.line_at_y(y);
-        if !end.ends_line() {
-            end.forward_to_line_end();
+    crate::fold::iter_at_location(view, x, y).unwrap_or_else(|| crate::fold::line_end_at(view, y))
+}
+
+/// Before 4.16 GTK keeps the place of a middle click that found nothing to
+/// paste, and the next paste would go there instead of to the caret. A middle
+/// click that does paste does not send this signal.
+fn forget_middle_click(view: &sourceview5::View) {
+    view.connect_paste_clipboard(|view| {
+        let buffer = view.buffer();
+        if let Some(mark) = buffer.mark("gtk_paste_point_override") {
+            buffer.delete_mark(&mark);
         }
-        end
-    })
+    });
 }
 
 /// R12W-11: on Windows GTK turns every line break of copied text into LF, so
@@ -15670,6 +15659,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     let minimap = sourceview5::Map::new();
     minimap.set_visible(state.borrow().store.minimap());
     crate::fold::withhold_primary(minimap.upcast_ref());
+    crate::fold::lay_out_before_click(minimap.upcast_ref());
     a11y(&minimap, "pitex.minimap", "editor.title");
     ui.minimap.replace(Some(minimap.clone()));
     editor_row.append(&minimap);
@@ -15712,22 +15702,8 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
         let state = state.clone();
         let split_view_for_click = split_view.clone();
         split_click.connect_pressed(move |_, _, x, y| {
-            let (bx, by) = split_view_for_click.window_to_buffer_coords(
-                gtk4::TextWindowType::Widget,
-                x as i32,
-                y as i32,
-            );
-            let char_offset = split_view_for_click
-                .iter_at_location(bx, by)
-                .or_else(|| {
-                    let (mut iter, _) = split_view_for_click.line_at_y(by);
-                    if !iter.ends_line() {
-                        iter.forward_to_line_end();
-                    }
-                    Some(iter)
-                })
-                .map(|iter| iter.offset().max(0) as usize);
-            with_state_mut(&state, move |s| s.focus_passive_pane_at(char_offset));
+            let char_offset = iter_at_point(&split_view_for_click, x, y).offset().max(0) as usize;
+            with_state_mut(&state, move |s| s.focus_passive_pane_at(Some(char_offset)));
         });
     }
     split_view.add_controller(split_click);
@@ -23129,6 +23105,274 @@ mod fold_multi_cursor_tests {
         own_colors_show_as_custom_in_the_theme_row();
         the_tab_width_row_names_the_chosen_width();
         the_first_window_leaves_room_for_the_preview();
+        the_pointer_over_a_new_fold_finds_no_hidden_text();
+        #[cfg(target_os = "linux")]
+        clicks_right_after_a_fold_land_in_shown_text();
+        #[cfg(target_os = "linux")]
+        a_paste_goes_to_the_caret_after_a_middle_click_without_text();
+        force_quit_ends_one_of_two_panes_on_a_document();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait(milliseconds: u64) {
+        let start = std::time::Instant::now();
+        drive_until("time passes", || start.elapsed() >= Duration::from_millis(milliseconds));
+    }
+
+    /// Folded, the first sections have shown text behind them.
+    const FOLDED: &str = "Before the first section.\n\\section{One}\nThe first words of the part.\nMore words.\n\\section{Two}\nThe last words of the text.\n\\section{Part Three}\nThe end.\n";
+
+    /// A place inside the character at `line` and `column`, in the view.
+    fn place_of(view: &sourceview5::View, line: i32, column: i32) -> (f64, f64) {
+        let at = view.iter_location(&view.buffer().iter_at_line_offset(line, column).unwrap());
+        let (x, y) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, at.x() + at.width() / 4, at.y() + at.height() / 2);
+        (f64::from(x), f64::from(y))
+    }
+
+    /// Waits until GTK has laid out that the folds hide line 2, or that they
+    /// show it.
+    fn laid_out(view: &sourceview5::View, hidden: bool) {
+        drive_until("the folds are laid out", || {
+            (view.line_yrange(&view.buffer().iter_at_line(2).unwrap()).1 == 0) == hidden
+        });
+    }
+
+    /// GTK lays out a fold a little after it is made. Before that it finds the
+    /// hidden lines at their old places, and ends the process when it is asked
+    /// for a character there.
+    fn the_pointer_over_a_new_fold_finds_no_hidden_text() {
+        let (state, root) = open("PointerOverFold", FOLDED);
+        let view = editor(&state).view().clone();
+        laid_out(&view, false);
+        let fold = state.borrow().fold.clone().unwrap();
+        let controllers = view.observe_controllers();
+        let motions: Vec<_> =
+            (0..controllers.n_items()).filter_map(|i| controllers.item(i).and_downcast::<gtk4::EventControllerMotion>()).collect();
+        let under = |(x, y): (f64, f64)| crate::reference_hover::character_at(&view, &motions[0], x, y);
+        let clicked = |(x, y): (f64, f64)| {
+            let at = iter_at_point(&view, x, y);
+            (at.line(), at.line_offset())
+        };
+        let offset = |line: i32, column: i32| Some(view.buffer().iter_at_line_offset(line, column).unwrap().offset() as usize);
+        let (shown, body, last) = (place_of(&view, 0, 7), place_of(&view, 2, 4), place_of(&view, 5, 4));
+        assert_eq!((under(shown), under(body)), (offset(0, 7), offset(2, 4)));
+        assert_eq!((clicked(shown), clicked(body)), ((0, 7), (2, 4)));
+
+        fold.set_all_folded(true);
+        assert_eq!(under(shown), offset(0, 7), "a shown line answers as before");
+        assert_eq!(clicked(shown), (0, 7));
+        for hidden in [body, last] {
+            assert_eq!(under(hidden), None);
+            for motion in &motions {
+                motion.emit_by_name::<()>("motion", &[&hidden.0, &hidden.1]);
+            }
+        }
+        assert_eq!(clicked(body), (1, 13), "the end of the heading above");
+        assert_eq!(clicked(last), (4, 13));
+        laid_out(&view, true);
+        assert_eq!(under(place_of(&view, 6, 4)), offset(6, 4), "the lines below the folds have moved up");
+        assert_eq!(clicked(place_of(&view, 6, 4)), (6, 4));
+        fold.set_all_folded(false);
+        laid_out(&view, false);
+        assert_eq!(under(place_of(&view, 2, 4)), offset(2, 4));
+
+        // Hidden text that an outside edit joins to its heading hides the end
+        // of that line until the folds are read again.
+        fold.toggle(1);
+        let buffer = editor(&state).buffer().clone();
+        buffer.place_cursor(&buffer.start_iter());
+        buffer.delete(&mut buffer.iter_at_line_offset(1, 13).unwrap(), &mut buffer.iter_at_line(2).unwrap());
+        assert_eq!(clicked(place_of(&view, 1, 2)), (1, 13));
+        assert_eq!(caret_line(&state), 0);
+        close(state, root);
+    }
+
+    /// The X window named `name`, and `at`, a point of `widget`, in it.
+    #[cfg(target_os = "linux")]
+    fn on_screen(name: &str, widget: &impl IsA<gtk4::Widget>, at: (f64, f64)) -> [String; 3] {
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        let xid = super::navigation_tests::x_window(window.upcast_ref(), name);
+        let at = widget.compute_point(&window, &gtk4::graphene::Point::new(at.0 as f32, at.1 as f32)).unwrap();
+        [xid, at.x().round().to_string(), at.y().round().to_string()]
+    }
+
+    /// Closes the question about unsaved text that an earlier test's window
+    /// asks: it keeps the mouse from every other window.
+    #[cfg(target_os = "linux")]
+    fn end_dialogs() {
+        let windows = gtk4::Window::list_toplevels().into_iter().filter_map(|window| window.downcast::<gtk4::Window>().ok());
+        windows.filter(|window| window.is_modal()).for_each(|window| window.destroy());
+    }
+
+    /// Real mouse commands, which wait in GTK's queue until the test goes on.
+    #[cfg(target_os = "linux")]
+    fn mouse([xid, x, y]: &[String; 3], then: &[&str]) {
+        let status = std::process::Command::new("xdotool")
+            .args(["mousemove", "--window", xid.as_str(), x.as_str(), y.as_str(), "sleep", "0.1"])
+            .args(then)
+            .status();
+        assert!(status.unwrap().success());
+    }
+
+    /// GTK's own handlers look for the character under a click or a drag too,
+    /// in the text and in the minimap.
+    #[cfg(target_os = "linux")]
+    fn clicks_right_after_a_fold_land_in_shown_text() {
+        end_dialogs();
+        let name = "ClickAfterFold";
+        let (state, root) = open(name, FOLDED);
+        let view = editor(&state).view().clone();
+        let map = UI.with(|ui| ui.minimap.borrow().clone().unwrap());
+        laid_out(&view, false);
+        laid_out(map.upcast_ref(), false);
+        let fold = state.borrow().fold.clone().unwrap();
+        let buffer = editor(&state).buffer().clone();
+        // The third row: line 2, or the second heading when all is folded.
+        let row = on_screen(name, &view, place_of(&view, 2, 4));
+        let first = on_screen(name, &view, place_of(&view, 0, 4));
+        let in_map = on_screen(name, &map, (f64::from(map.width()) / 2.0, place_of(map.upcast_ref(), 2, 0).1));
+        view.settings().set_gtk_enable_primary_paste(true);
+        for what in ["a click", "a middle click", "a drag", "a click in the minimap"] {
+            buffer.place_cursor(&buffer.start_iter());
+            view.primary_clipboard().set_text("PASTED");
+            if what == "a drag" {
+                mouse(&first, &["mousedown", "1"]);
+                drive_until("the press is seen", || caret_line(&state) == 0 && buffer.cursor_position() > 0);
+            }
+            match what {
+                "a click" => mouse(&row, &["click", "1"]),
+                "a middle click" => mouse(&row, &["click", "2"]),
+                "a drag" => mouse(&row, &["mouseup", "1"]),
+                _ => mouse(&in_map, &["click", "1"]),
+            }
+            fold.set_all_folded(true);
+            if what == "a click in the minimap" {
+                // Seen after that one.
+                mouse(&row, &["click", "1"]);
+            }
+            if what == "a middle click" {
+                drive_until(what, || text(&buffer).lines().nth(4).unwrap().contains("PASTED"));
+                buffer.undo();
+            } else {
+                drive_until(what, || caret_line(&state) == 4);
+            }
+            fold.set_all_folded(false);
+            laid_out(&view, false);
+            laid_out(map.upcast_ref(), false);
+        }
+        assert_eq!(text(&buffer), FOLDED);
+        mouse(&row, &["click", "1"]);
+        drive_until("a click on a shown line goes there", || caret_line(&state) == 2);
+        close(state, root);
+    }
+
+    /// GTK before 4.16 keeps the place of a middle click with nothing to paste
+    /// for the next paste. One with something to paste uses that place.
+    #[cfg(target_os = "linux")]
+    fn a_paste_goes_to_the_caret_after_a_middle_click_without_text() {
+        end_dialogs();
+        let name = "PasteAtCaret";
+        let source = "The first line.\nThe last line.\n";
+        let (state, root) = open(name, source);
+        let view = editor(&state).view().clone();
+        let buffer = editor(&state).buffer().clone();
+        drive_until("the text is laid out", || view.line_yrange(&buffer.iter_at_line(1).unwrap()).1 > 0);
+        view.settings().set_gtk_enable_primary_paste(true);
+        view.clipboard().set_text("WORD ");
+        let place = on_screen(name, &view, place_of(&view, 0, 4));
+        let clicks = Rc::new(Cell::new(0));
+        let middle = gtk4::GestureClick::new();
+        middle.set_button(gdk::BUTTON_MIDDLE);
+        middle.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        middle.connect_pressed({
+            let clicks = clicks.clone();
+            move |_, _, _, _| clicks.set(clicks.get() + 1)
+        });
+        view.add_controller(middle);
+        let pastes: [(&str, &dyn Fn()); 2] = [
+            ("the key", &|| super::navigation_tests::press(&place[0], "ctrl+v")),
+            ("the menu", &|| view.activate_action("clipboard.paste", None).unwrap()),
+        ];
+        view.primary_clipboard().set_content(None::<&gdk::ContentProvider>).unwrap();
+        for (count, (what, paste)) in pastes.into_iter().enumerate() {
+            view.grab_focus();
+            mouse(&place, &["click", "2"]);
+            drive_until("the click is seen", || clicks.get() == count + 1);
+            wait(200);
+            assert_eq!(text(&buffer), source, "nothing to paste");
+            buffer.place_cursor(&buffer.iter_at_line(1).unwrap());
+            paste();
+            drive_until(what, || text(&buffer) != source);
+            assert_eq!(text(&buffer), "The first line.\nWORD The last line.\n", "{what}");
+            buffer.undo();
+        }
+        view.primary_clipboard().set_text("PRIMARY ");
+        mouse(&place, &["click", "2"]);
+        drive_until("a middle click with text", || text(&buffer) != source);
+        assert_eq!(text(&buffer), "The PRIMARY first line.\nThe last line.\n");
+        close(state, root);
+    }
+
+    /// Vim's `:q!` closes a window, and a text that another one shows stays
+    /// with its edits. A document shown once is closed without a question.
+    fn force_quit_ends_one_of_two_panes_on_a_document() {
+        let force_quit = |state: &Rc<RefCell<AppState>>| {
+            let (im, _) = state.borrow().vim_im.borrow().clone().unwrap();
+            assert!(im.emit_by_name::<bool>("execute-command", &[&":q!"]));
+        };
+        let source = "The first line.\nThe last line.\n";
+        for right in [false, true] {
+            let (state, root) = open(&format!("ForceQuit{right}"), source);
+            let main = state.borrow().model.active_document_url.clone();
+            std::fs::write(root.join("other.tex"), "other\n").unwrap();
+            state.borrow_mut().model.rescan_project();
+            state.borrow_mut().store.set_vim_mode(true);
+            state.borrow().sync_vim_mode();
+            state.borrow_mut().toggle_split_editor();
+            if right {
+                state.borrow_mut().focus_passive_pane();
+            }
+            let buffer = editor(&state).buffer().clone();
+            buffer.insert(&mut buffer.start_iter(), "EDIT ");
+            buffer.place_cursor(&buffer.iter_at_line(1).unwrap());
+            editor(&state).view().grab_focus();
+            drive_until("both panes show", || editor(&state).view().has_focus());
+
+            force_quit(&state);
+            drive_until("the split ends", || state.borrow().editor_split.is_none());
+            assert_eq!(state.borrow().model.active_document_url, main);
+            drive_until("the pane that stays has the keyboard", || {
+                editor(&state).view().is_mapped() && editor(&state).view().has_focus()
+            });
+            assert_eq!(text(editor(&state).buffer()), format!("EDIT {source}"));
+            assert_eq!(caret_line(&state), 1);
+            assert!(state.borrow().vim_im.borrow().is_some());
+            assert_eq!(state.borrow().local_unsaved(None).len(), 1, "the edit still asks to be saved");
+            state.borrow_mut().record_recovery();
+            let copies = state.borrow().recovery.as_ref().unwrap().dir().to_path_buf();
+            drive_until("the edit has a recovery copy", || {
+                let files = std::fs::read_dir(&copies).into_iter().flatten().flatten();
+                files.filter_map(|file| std::fs::read_to_string(file.path()).ok()).any(|copy| copy.contains("EDIT "))
+            });
+
+            // Beside another document, this one closes.
+            if right {
+                state.borrow_mut().toggle_split_editor();
+                activate(&state, &root, "other.tex");
+                let other = editor(&state).buffer().clone();
+                other.insert(&mut other.start_iter(), "DROPPED ");
+                force_quit(&state);
+                drive_until("the other pane's document", || state.borrow().editor_path == main);
+                assert_eq!(text(editor(&state).buffer()), format!("EDIT {source}"));
+            }
+            force_quit(&state);
+            drive_until("the only pane closes its document", || state.borrow().model.open_documents.is_empty());
+            assert_eq!(std::fs::read_to_string(root.join("main.tex")).unwrap(), source);
+            assert_eq!(std::fs::read_to_string(root.join("other.tex")).unwrap(), "other\n");
+            // The preferences are this process's, not this window's.
+            state.borrow_mut().store.set_vim_mode(false);
+            close(state, root);
+        }
     }
 
     fn drive_until(label: &str, mut condition: impl FnMut() -> bool) {
