@@ -476,8 +476,8 @@ fn dimensions(
 ) -> Result<(usize, usize), String> {
     if width == 0
         || height == 0
-        || width > 30000
-        || height > 30000
+        || width > 65535
+        || height > 65535
         || !matches!(bits, 1 | 2 | 4 | 8 | 12 | 16)
         || components == 0
         || components > 32
@@ -1527,6 +1527,12 @@ mod regression_tests {
         assert_eq!(image(1, 8, "(00100120 013001>) /ASCIIHexDecode filter", "0 1]"), [vec![0x40, 0xFF, 0xFF], vec![0x10, 0x20, 0, 0, 0, 0]]);
         assert_eq!(image(2, 1, "(001020 00304050>) /ASCIIHexDecode filter", "1 0]"), [vec![0, 0, 0], vec![0x10, 0x20, 0x30, 0x40, 0, 0]]);
         assert_eq!(image(3, 1, "(102030>) /ASCIIHexDecode filter", "0 1] /DataSource <00>"), [vec![0, 0xFF, 0xFF], vec![0x10, 0x20, 0, 0, 0, 0]]);
+    }
+    #[test]
+    fn a_palette_of_asymptote_is_one_row_of_32766_samples() {
+        let program = "/s 32766 string def 32766 1 8 [32766 0 0 1 0 0] {s} image 0 0 9 9 rectfill";
+        let drawn = Interpreter::new().special("PSfile=\"f\"", 0., 0., |_| Some(program.as_bytes().to_vec())).unwrap().unwrap();
+        assert!(drawn.contains("9.000000 9.000000 l"));
     }
     #[test]
     fn sub_file_and_reusable_streams_read_what_they_should() {
