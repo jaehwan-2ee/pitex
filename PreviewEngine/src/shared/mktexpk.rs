@@ -87,7 +87,7 @@ fn enabled() -> bool {
 }
 
 /// Waits for the child and stops its process group at the limit.
-fn finish(child: &mut Child, limit: Duration) -> bool {
+pub fn finish(child: &mut Child, limit: Duration) -> bool {
     let end = Instant::now() + limit;
     let group = child.id() as libc::pid_t;
     let mut stopping = false;

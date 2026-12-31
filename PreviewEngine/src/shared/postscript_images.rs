@@ -580,7 +580,7 @@ impl Interpreter {
                 .unwrap_or(false),
         })
     }
-    fn image_begin(&mut self, placement: [f64; 6]) {
+    pub(super) fn image_begin(&mut self, placement: [f64; 6]) {
         self.output += "q\n";
         for (path, even) in &self.graphics.clips {
             self.output += &format_path(path, self.page.unit);
@@ -1221,6 +1221,8 @@ impl Interpreter {
                         .push(Value::Number((file.0.len() - file.1) as f64)),
                 }
             }
+            // The first mark; its data may be long.
+            "image" | "imagemask" | "colorimage" if self.probing => return self.fatal("page size found"),
             "image" | "imagemask" if matches!(self.stack.last(), Some(Value::Dict(_))) => {
                 let Value::Dict(dict) = self.pop()? else {
                     unreachable!()

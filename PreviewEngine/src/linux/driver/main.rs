@@ -7462,6 +7462,7 @@ unsafe fn main_0(
         ))
     };
     crate::mktexpk::set_folders(folder(cfg.main_dir.as_ptr()), folder(cfg.out.as_ptr()));
+    crate::epstopdf::set_folder(std::env::var_os("PITEX_PREVIEW_CACHE").map_or_else(|| folder(cfg.out.as_ptr()), Into::into));
     writer = xdv2pdf_new(xdv_resolver {
         env: NULL,
         load: Some(
@@ -7508,7 +7509,7 @@ unsafe fn main_0(
         }
         let mut timeout: ::core::ffi::c_int = if efd >= 0 as ::core::ffi::c_int {
             50 as ::core::ffi::c_int
-        } else if crate::mktexpk::working() {
+        } else if crate::mktexpk::working() || crate::epstopdf::working() {
             200 as ::core::ffi::c_int
         } else {
             -(1 as ::core::ffi::c_int)
@@ -7600,8 +7601,8 @@ unsafe fn main_0(
                     == DOC_RUNNING as ::core::ffi::c_int as ::core::ffi::c_uint;
             run_engine_slice();
         }
-        // Fonts made since the last conversion. A running pass converts with them at its end.
-        if crate::mktexpk::take_made()
+        // Fonts and figures made since the last conversion. A running pass converts with them at its end.
+        if (crate::mktexpk::take_made() | crate::epstopdf::take_made())
             && txp_engine_get_status(engine) as ::core::ffi::c_uint
                 == DOC_TERMINATED as ::core::ffi::c_int as ::core::ffi::c_uint
             && can_convert_again()
