@@ -2759,7 +2759,7 @@ pub struct RemoteSync {
     /// the one it placed). A failed build puts the first back; that copy
     /// stands for the device's and is no edit to upload or to conflict.
     replaced_outputs: Arc<Mutex<ReplacedOutputs>>,
-    /// `inner.conflicts` as the last finished operation left it, for the
+    /// `inner.conflicts` as the last operation returned them, for the
     /// window's banner: reading it never waits for a running transfer.
     reported_conflicts: Arc<Mutex<BTreeMap<String, RemoteFileState>>>,
     /// What went to the device's Trash since `take_trashed_places`.
@@ -2778,8 +2778,9 @@ struct SyncInner {
     /// Paths changed on both sides, kept here so every window sharing the
     /// engine sees one list, and entries leave it once the sides agree.
     /// Each holds what the device had when an operation last looked
-    /// (`Unavailable`: not known), so "Keep mine" never replaces a device
-    /// edit that the user has not been told about.
+    /// (one it could not read keeps what was seen before; `Unavailable`:
+    /// never known), so "Keep mine" never replaces a device edit that the
+    /// user has not been told about.
     conflicts: HashMap<String, RemoteFileState>,
     /// Windows: remote paths folding onto a same-named sibling under the
     /// filesystem's case-insensitivity. Refreshed every pull; `resolve`
@@ -2793,14 +2794,6 @@ struct SyncInner {
     /// Folders the sync saw on the device or made there. Only these leave
     /// the local copy when they are gone there; a folder made here stays.
     device_dirs: BTreeSet<String>,
-}
-
-impl SyncInner {
-    fn conflict_paths(&self) -> Vec<String> {
-        let mut paths: Vec<String> = self.conflicts.keys().cloned().collect();
-        paths.sort();
-        paths
-    }
 }
 
 /// A device file changed less than this many seconds before the pull read
@@ -3107,12 +3100,15 @@ impl RemoteSync {
         for path in settled.iter().chain(&local_only) {
             inner.conflicts.remove(path);
         }
-        inner.conflicts.extend(plan.conflicts.iter().map(|path| (path.clone(), RemoteFileState::Unavailable)));
+        for path in &plan.conflicts {
+            inner.conflicts.entry(path.clone()).or_insert(RemoteFileState::Unavailable);
+        }
         for (path, state) in &mut inner.conflicts {
-            *state = match remote.get(path) {
-                Some(hash) => RemoteFileState::File(hash.clone()),
-                None => unlisted_states.get(path).cloned().unwrap_or(RemoteFileState::Unavailable),
-            };
+            match (remote.get(path), unlisted_states.get(path)) {
+                (Some(hash), _) => *state = RemoteFileState::File(hash.clone()),
+                (None, Some(now)) if *now != RemoteFileState::Unavailable => *state = now.clone(),
+                _ => {}
+            }
         }
         for (path, hash) in &plan.adopt {
             inner.manifest.insert(path.clone(), hash.clone());
@@ -3318,7 +3314,7 @@ impl RemoteSync {
         if let Ok(bytes) = serde_json::to_vec(&inner.device_dirs) {
             let _ = write_atomic(&self.mirror.device_dirs_path(), &bytes);
         }
-        report.conflicts = inner.conflict_paths();
+        report.conflicts = self.report_conflicts(&inner);
         #[cfg(windows)]
         failed.extend(blocked);
         failed.sort();
@@ -3514,7 +3510,7 @@ impl RemoteSync {
             changed
         };
         let mut report = SyncReport::default();
-        report.conflicts = inner.conflict_paths();
+        report.conflicts = self.report_conflicts(&inner);
         #[cfg(windows)]
         let changed: Vec<String> = {
             let (allowed, clashing_skipped): (Vec<String>, Vec<String>) = changed
@@ -3566,7 +3562,7 @@ impl RemoteSync {
                 _ => failed.push(path),
             }
         }
-        report.conflicts = inner.conflict_paths();
+        report.conflicts = self.report_conflicts(&inner);
         self.save_manifest(&mut inner)?;
         if !unsupported.is_empty() {
             return Err(SshError::Remote {
@@ -3638,7 +3634,16 @@ impl RemoteSync {
         Ok(())
     }
 
-    /// The conflicts as the last finished operation reported them, each with
+    /// The paths in conflict, for the caller of an operation; what
+    /// `reported_conflicts` tells the window from then on.
+    fn report_conflicts(&self, inner: &SyncInner) -> Vec<String> {
+        let reported: BTreeMap<_, _> = inner.conflicts.clone().into_iter().collect();
+        let paths = reported.keys().cloned().collect();
+        *lock(&self.reported_conflicts) = reported;
+        paths
+    }
+
+    /// The conflicts as the last operation reported them, each with
     /// what the device held then. Never waits for a running transfer.
     pub fn reported_conflicts(&self) -> BTreeMap<String, RemoteFileState> {
         lock(&self.reported_conflicts).clone()
@@ -3671,7 +3676,7 @@ impl RemoteSync {
         let current = inner.conflicts.get(path).cloned();
         // The transfer this waited for settled it: its baseline stands.
         if seen.is_some() && current.is_none() {
-            return Ok(inner.conflict_paths());
+            return Ok(self.report_conflicts(&inner));
         }
         // Or it found newer content there, which the user has yet to see.
         let settled = seen.is_none() || seen == current;
@@ -3697,7 +3702,7 @@ impl RemoteSync {
             inner.conflicts.remove(path);
         }
         self.save_manifest(&mut inner)?;
-        Ok(inner.conflict_paths())
+        Ok(self.report_conflicts(&inner))
     }
 
     /// Build outputs (PDF, SyncTeX, log…) from the remote, overwriting the
@@ -3918,7 +3923,7 @@ impl RemoteSync {
     /// conflicts.
     pub fn resolve(&self, path: &str, keep_local: bool) -> Result<Vec<String>, SshError> {
         if !RemoteSyncRules::is_safe_relative_path(path) {
-            return Ok(lock(&self.inner).conflict_paths());
+            return Ok(self.report_conflicts(&lock(&self.inner)));
         }
         // Windows: a name the mirror cannot hold, or one folding onto a
         // remote sibling, can never be settled by picking a side — refuse
@@ -4028,7 +4033,7 @@ impl RemoteSync {
             }
             inner.conflicts.remove(path);
             self.save_manifest(&mut inner)?;
-            return Ok(inner.conflict_paths());
+            return Ok(self.report_conflicts(&inner));
         }
         let changed_here = || SshError::Remote {
             status: -1,
@@ -4102,7 +4107,7 @@ impl RemoteSync {
                 sync.save_manifest(inner)
             })?;
         }
-        Ok(inner.conflict_paths())
+        Ok(self.report_conflicts(&inner))
     }
 
     /// The remote counterpart of a local path inside the mirror.
@@ -5599,9 +5604,7 @@ impl RemoteSync {
         lock(&self.local_cache).remove(path);
     }
 
-    /// Every operation that changed the manifest or the conflicts finishes here.
     fn save_manifest(&self, inner: &mut SyncInner) -> Result<(), SshError> {
-        *lock(&self.reported_conflicts) = inner.conflicts.clone().into_iter().collect();
         let mut outputs = lock(&self.replaced_outputs);
         outputs.retain(|path, (_, placed)| inner.manifest.get(path) == Some(placed));
         let outputs_path = self.mirror.replaced_outputs_path();
@@ -7882,7 +7885,7 @@ mod r14_unit_tests {
         let mut inner = lock(&sync.inner);
         inner.conflicts.insert("main.tex".into(), RemoteFileState::Absent);
         assert!(sync.reported_conflicts().is_empty(), "not reported yet");
-        sync.save_manifest(&mut inner).unwrap();
+        assert_eq!(sync.report_conflicts(&inner), ["main.tex"]);
         assert_eq!(sync.reported_conflicts(), BTreeMap::from([("main.tex".to_string(), RemoteFileState::Absent)]));
         drop(inner);
         let _ = std::fs::remove_dir_all(&store);

@@ -12,9 +12,10 @@ pub struct FileIdentity {
     pub inode: u64,
 }
 
-fn entry_metadata(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(Some(metadata)),
+/// None when nothing is there.
+fn existing<T>(entry: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match entry {
+        Ok(entry) => Ok(Some(entry)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         #[cfg(unix)]
         Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => Ok(None),
@@ -25,7 +26,7 @@ fn entry_metadata(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
 /// The entry at `path` itself, a link not followed: its identity and
 /// whether it is a regular file. None when nothing is there.
 pub fn file_identity(path: &Path) -> std::io::Result<Option<(FileIdentity, bool)>> {
-    let Some(metadata) = entry_metadata(path)? else { return Ok(None) };
+    let Some(metadata) = existing(std::fs::symlink_metadata(path))? else { return Ok(None) };
     let regular = metadata.file_type().is_file();
     #[cfg(unix)]
     {
@@ -52,17 +53,19 @@ pub struct FileStamp {
 /// The stamp of the entry at `path` itself, a link not followed. None when
 /// nothing is there.
 pub fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
-    let Some(metadata) = entry_metadata(path)? else { return Ok(None) };
     #[cfg(unix)]
-    let (identity, changed) = {
+    let (metadata, identity, changed) = {
         use std::os::unix::fs::MetadataExt;
+        let Some(metadata) = existing(std::fs::symlink_metadata(path))? else { return Ok(None) };
         let since_1970 = Duration::new(metadata.ctime().try_into().unwrap_or(0), metadata.ctime_nsec() as u32);
-        (FileIdentity { device: metadata.dev(), inode: metadata.ino() }, SystemTime::UNIX_EPOCH + since_1970)
+        let identity = FileIdentity { device: metadata.dev(), inode: metadata.ino() };
+        (metadata, identity, SystemTime::UNIX_EPOCH + since_1970)
     };
     #[cfg(windows)]
-    let (identity, changed) = {
-        let file = open_entry(path)?;
-        (handle_identity(&file)?, handle_change_time(&file)?)
+    let (metadata, identity, changed) = {
+        // One open for all of it: a save asks for every file of a mirror.
+        let Some(file) = existing(open_entry(path))? else { return Ok(None) };
+        (file.metadata()?, handle_identity(&file)?, handle_change_time(&file)?)
     };
     Ok(Some(FileStamp { identity, size: metadata.len(), modified: metadata.modified()?, changed }))
 }

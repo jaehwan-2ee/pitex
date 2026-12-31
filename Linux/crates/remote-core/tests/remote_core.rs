@@ -1945,6 +1945,53 @@ fn keep_mine_that_waited_for_a_pull_leaves_its_news_open() {
     assert_eq!(sync.push().unwrap().uploaded, ["main.tex"], "the settled baseline stands");
 }
 
+/// A pull that cannot read the device's file does not forget what was
+/// reported: text that turns up there later has not been shown.
+#[cfg(unix)]
+#[test]
+fn keep_mine_does_not_replace_text_that_took_the_place_of_a_folder() {
+    let directory = TempDir::new("keep-mine-folder");
+    let (theirs, _, sync) = both_sides_changed(&directory);
+    sync.pull().unwrap();
+    std::fs::remove_file(&theirs).unwrap();
+    std::fs::create_dir(&theirs).unwrap();
+    assert_eq!(sync.pull().unwrap().conflicts, ["main.tex"]);
+    std::fs::remove_dir(&theirs).unwrap();
+    write(&theirs, "never shown\n");
+    assert!(keep_mine(&sync, "main.tex").is_empty());
+    assert_eq!(sync.push().unwrap().conflicts, ["main.tex"]);
+    assert_eq!(read(&theirs).as_deref(), Some("never shown\n"));
+
+    // With the folder still there "Keep mine" settles it all the same.
+    std::fs::remove_file(&theirs).unwrap();
+    std::fs::create_dir(&theirs).unwrap();
+    assert!(keep_mine(&sync, "main.tex").is_empty());
+    assert!(sync.pull().unwrap().conflicts.is_empty());
+    assert!(sync.push().is_err(), "a folder is in its place");
+}
+
+/// A pull that breaks off has settled a conflict without reporting it: the
+/// next answer or Save takes it off the window's list.
+#[cfg(unix)]
+#[test]
+fn a_conflict_that_a_broken_pull_settled_leaves_the_list() {
+    for by_save in [false, true] {
+        let directory = TempDir::new("settled-broken-pull");
+        let (theirs, mine, sync) = both_sides_changed(&directory);
+        assert_eq!(sync.pull().unwrap().conflicts, ["main.tex"]);
+        write(&theirs, "base\n");
+        write(&mine, "base\n");
+        write(&directory.join("remote/other.tex"), "new\n");
+        let work = sync.mirror.work_dir();
+        let _ = std::fs::remove_dir_all(&work);
+        write(&work, "in the way of the download");
+        assert!(sync.pull().is_err());
+        let left = if by_save { sync.push().unwrap().conflicts } else { keep_mine(&sync, "main.tex") };
+        assert!(left.is_empty());
+        assert!(sync.reported_conflicts().is_empty(), "by_save: {by_save}");
+    }
+}
+
 /// The device is asked only when the reported state is not known.
 #[cfg(unix)]
 #[test]
