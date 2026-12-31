@@ -424,6 +424,21 @@ pub(super) struct DataModel {
     pub list_fields: BTreeSet<String>,
     pub range_fields: BTreeSet<String>,
     pub verbatim_fields: BTreeSet<String>,
+    pub date_fields: BTreeSet<String>,
+    /// Fields that hold several values with commas between them.
+    pub comma_fields: BTreeSet<String>,
+    /// Fields and entry types that Biber keeps out of the .bbl.
+    pub hidden: BTreeSet<String>,
+    /// The parts of names beyond family, given, prefix and suffix.
+    pub name_parts: Vec<String>,
+    /// Every field there is. Empty without a data model; then any field counts.
+    known: BTreeSet<String>,
+}
+impl DataModel {
+    /// Whether Biber reads the field; it leaves out what the data model lacks.
+    pub fn knows(&self, field: &str) -> bool {
+        self.known.is_empty() || self.known.contains(super::annotated_field(field).unwrap_or(field))
+    }
 }
 
 /// Field classifications from `<bcf:datamodel>`, seeded with standard biblatex fields.
@@ -459,7 +474,26 @@ pub(super) fn data_model(root: &Xml) -> DataModel {
         .iter()
         .map(|&f| f.to_string())
         .collect();
-    if let Some(fields) = root.child("datamodel").and_then(|m| m.child("fields")) {
+    let set = |fields: &[&str]| fields.iter().map(|field| field.to_string()).collect::<BTreeSet<_>>();
+    let mut date_fields = set(&super::DATE_FIELDS);
+    let mut comma_fields = set(&["related", "keywords"]);
+    let mut hidden = set(&["xdata", "ids", "entryset", "options", "relatedoptions"]);
+    let mut known = BTreeSet::new();
+    let model = root.child("datamodel");
+    let name_parts = model
+        .and_then(|m| m.child("constants"))
+        .and_then(|constants| constants.children("constant").find(|constant| constant.attr("name") == "nameparts"))
+        .map_or(Vec::new(), |constant| super::comma_list(&constant.text))
+        .into_iter()
+        .filter(|part| !NAME_PARTS.contains(part))
+        .map(String::from)
+        .collect();
+    for kind in model.and_then(|m| m.child("entrytypes")).into_iter().flat_map(|types| types.children("entrytype")) {
+        if kind.attr("skip_output") == "true" {
+            hidden.insert(kind.text.trim().into());
+        }
+    }
+    if let Some(fields) = model.and_then(|m| m.child("fields")) {
         for field in fields.children("field") {
             let name = field.text.trim();
             if name.is_empty() {
@@ -468,6 +502,16 @@ pub(super) fn data_model(root: &Xml) -> DataModel {
             let fieldtype = field.attr("fieldtype");
             let datatype = field.attr("datatype");
             let skip_output = field.attr("skip_output") == "true";
+            known.insert(name.to_string());
+            if skip_output {
+                hidden.insert(name.into());
+            }
+            if field.attr("format") == "xsv" {
+                comma_fields.insert(name.into());
+            }
+            if datatype == "date" {
+                date_fields.insert(name.into());
+            }
             if fieldtype == "list" && datatype == "name" {
                 all_name_fields.insert(name.into());
                 if !skip_output && !name_fields.iter().any(|existing| existing == name) {
@@ -488,6 +532,11 @@ pub(super) fn data_model(root: &Xml) -> DataModel {
         list_fields,
         range_fields,
         verbatim_fields,
+        date_fields,
+        comma_fields,
+        hidden,
+        name_parts,
+        known,
     }
 }
 
@@ -663,6 +712,10 @@ fn flag(root: &Xml, name: &str, entry: &Entry, default: bool) -> bool {
 pub(super) fn minimum_references(root: &Xml, name: &str) -> Option<usize> {
     option(root, "biber", name, None)?.parse().ok()
 }
+/// Whether the members of a set stand in the order of the list.
+pub(super) fn sorts_sets(root: &Xml) -> bool {
+    boolean(option(root, "biblatex", "sortsets", None), false)
+}
 fn entry_scope<'a>(root: &'a Xml, name: &str) -> Option<&'a Xml> {
     root.children("optionscope")
         .find(|scope| scope.attr("type") == "ENTRY")?
@@ -761,9 +814,16 @@ pub(super) struct Label {
     pub extradate_scope: Option<String>,
     /// Entries with the same value here get extradate numbers.
     pub extradate: Option<(String, String)>,
+    /// The same for extraname, extratitle and extratitleyear.
+    pub extraname: Option<String>,
+    pub extratitle: Option<(String, String)>,
+    pub extratitleyear: Option<(String, String)>,
     pub alpha: Option<String>,
-    pub sort_init: Option<char>,
+    pub sort_init: Option<String>,
     pub single_title: bool,
+    pub unique_title: bool,
+    pub unique_bare_title: bool,
+    pub unique_work: bool,
     pub unique_primary_author: bool,
     /// How many names tell the list from the others; the "ul" of the .bbl.
     pub unique_list: Option<usize>,
@@ -818,9 +878,30 @@ fn part<'a>(name: &'a super::Name, part: &str) -> &'a str {
     }
 }
 const NAME_PARTS: [&str; 4] = ["family", "given", "prefix", "suffix"];
-/// Hashes stand for equal names, whatever their braces, ties and periods.
+/// Hashes stand for equal names, whatever their braces, ties and periods. A
+/// command counts as its name, an accent as its number.
 fn bare(text: &str) -> String {
-    text.chars().filter(|c| !matches!(c, '{' | '}' | '~' | '.' | ' ')).collect()
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if c != '\\' {
+            out.extend(Some(c).filter(|c| !matches!(c, '{' | '}' | '~' | '.') && !c.is_whitespace()));
+            continue;
+        }
+        let end = rest.find(|c: char| !c.is_alphabetic()).unwrap_or(rest.len());
+        match rest.chars().next() {
+            Some(symbol) if end == 0 => {
+                out.push_str(&format!("{}:", symbol as u32));
+                rest = &rest[symbol.len_utf8()..];
+            }
+            _ => {
+                out.push_str(&format!("{}:", &rest[..end]));
+                rest = &rest[end..];
+            }
+        }
+    }
+    out
 }
 fn name_text(name: &super::Name) -> String {
     let raw = NAME_PARTS.map(|part_name| bare(part(name, part_name))).concat();
@@ -1148,27 +1229,44 @@ pub(super) fn labels(
         })
         .collect::<Vec<_>>();
     tell_apart(&mut labels);
-    let mut works = BTreeMap::<String, usize>::new();
+    // How many entries have the name, the title without and with a name, and both.
+    let mut works = BTreeMap::<(&str, String), usize>::new();
     let mut primary = BTreeMap::<String, BTreeSet<String>>::new();
     for (entry, label) in entries.iter().zip(&mut labels) {
         let skip = flag(root, "skiplab", entry, false);
-        if let Some(name) = &label.name {
-            *works.entry(full_hash(entry, name, root)).or_default() += usize::from(flag(root, "singletitle", entry, false));
+        for work in work_keys(entry, label, root).into_iter().flatten() {
+            *works.entry(work).or_default() += 1;
+        }
+        if label.name.is_some() {
             if let Some(first) = label.names.first().filter(|_| flag(root, "uniqueprimaryauthor", entry, false)) {
                 primary.entry(first.forms[0].text.clone()).or_default().insert(first.hash.clone());
             }
         }
         if !skip && flag(root, "labelalpha", entry, true) {
-            label.alpha = Some(alpha_label(entry, root, list, "alphaothers", warnings)).filter(|alpha| !alpha.is_empty());
-            label.sort_alpha = alpha_label(entry, root, list, "sortalphaothers", warnings);
+            label.alpha = Some(alpha_label(entry, root, list, &label.year, "alphaothers", warnings)).filter(|alpha| !alpha.is_empty());
+            label.sort_alpha = alpha_label(entry, root, list, &label.year, "sortalphaothers", warnings);
         }
-        if !skip && flag(root, "labeldateparts", entry, true) {
+        if skip {
+            continue;
+        }
+        if flag(root, "labeldateparts", entry, true) {
             extradate(entry, root, label);
+        }
+        label.extraname = shown_names(entry, root, label);
+        if let Some(title) = label.title.as_ref().map(|title| super::field(entry, title)) {
+            if flag(root, "labeltitle", entry, false) {
+                label.extratitle = Some((label.extraname.clone().unwrap_or_default(), title.into()));
+            }
+            if flag(root, "labeltitleyear", entry, false) {
+                let year = if label.year.is_empty() { super::field(entry, "year") } else { &label.year };
+                label.extratitleyear = Some((title.into(), year.into()));
+            }
         }
     }
     for (entry, label) in entries.iter().zip(&mut labels) {
-        if let Some(name) = &label.name {
-            label.single_title = flag(root, "singletitle", entry, false) && works[&full_hash(entry, name, root)] == 1;
+        [label.single_title, label.unique_title, label.unique_bare_title, label.unique_work] =
+            work_keys(entry, label, root).map(|work| work.is_some_and(|work| works[&work] == 1));
+        if label.name.is_some() {
             label.unique_primary_author = label
                 .names
                 .first()
@@ -1178,8 +1276,38 @@ pub(super) fn labels(
     }
     entries.iter().map(|entry| entry.key.clone()).zip(labels).collect()
 }
-fn full_hash(entry: &Entry, field: &str, root: &Xml) -> String {
-    list_hash(&super::name_list(super::field(entry, field)), "full", None, entry, root)
+/// What the options singletitle, uniquetitle, uniquebaretitle and uniquework
+/// compare, where they are on and the entry has it.
+fn work_keys(entry: &Entry, label: &Label, root: &Xml) -> [Option<(&'static str, String)>; 4] {
+    let on = |option: &'static str, key: Option<String>| Some((option, key.filter(|_| flag(root, option, entry, false))?));
+    let hash = |name: &String| list_hash(&super::name_list(super::field(entry, name)), "full", None, entry, root);
+    let title = label.title.as_ref().map(|title| super::field(entry, title).to_string());
+    [
+        on("singletitle", label.name.as_ref().map(hash)),
+        on("uniquetitle", title.clone()),
+        on("uniquebaretitle", title.clone().filter(|_| label.name.is_none())),
+        on("uniquework", label.name.as_ref().map(hash).zip(title).map(|(name, title)| name + &title)),
+    ]
+}
+/// The names a label shows, in the form it shows them.
+fn shown_names(entry: &Entry, root: &Xml, label: &Label) -> Option<String> {
+    let count = label.names.len();
+    let shown = visible(count, "cite", label.unique_list, entry, root);
+    // A prefix counts the same whether the label shows it or not.
+    let mut text = super::name_list(super::field(entry, label.name.as_ref()?)).names[..shown]
+        .iter()
+        .zip(&label.names)
+        .map(|(name, form)| {
+            let prefix = bare(&name.prefix);
+            let form = bare(&form.forms[form.shown.unwrap_or(0)].text);
+            format!("{}/{prefix}", form.strip_prefix(&prefix).unwrap_or(&form))
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    if (shown < count || label.others) && !flag(root, "nohashothers", entry, false) {
+        text.push('+');
+    }
+    Some(text)
 }
 /// Entries whose labels show the same names (or title) and the same date.
 fn extradate(entry: &Entry, root: &Xml, label: &mut Label) {
@@ -1188,25 +1316,7 @@ fn extradate(entry: &Entry, root: &Xml, label: &mut Label) {
         .unwrap_or_else(|| vec!["labelname", "labeltitle"])
         .into_iter()
         .find_map(|context| match context {
-            "labelname" => {
-                let count = label.names.len();
-                let shown = visible(count, "cite", label.unique_list, entry, root);
-                // A prefix counts the same whether the label shows it or not.
-                let mut text = super::name_list(super::field(entry, label.name.as_ref()?)).names[..shown]
-                    .iter()
-                    .zip(&label.names)
-                    .map(|(name, form)| {
-                        let prefix = bare(&name.prefix);
-                        let form = bare(&form.forms[form.shown.unwrap_or(0)].text);
-                        format!("{}/{prefix}", form.strip_prefix(&prefix).unwrap_or(&form))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(";");
-                if (shown < count || label.others) && !flag(root, "nohashothers", entry, false) {
-                    text.push('+');
-                }
-                Some(text)
-            }
+            "labelname" => shown_names(entry, root, label),
             "labeltitle" => label.title.as_ref().map(|title| bare(super::field(entry, title))),
             field => Some(bare(super::field(entry, field))).filter(|text| !text.is_empty()),
         });
@@ -1467,9 +1577,6 @@ pub(super) fn sort(
     labels: &mut BTreeMap<String, Label>,
     warnings: &mut Vec<String>,
 ) -> bool {
-    if list.sorting == "none" {
-        return true;
-    }
     let Some(template) = root
         .children("sortingtemplate")
         .find(|n| n.attr("name") == list.sorting)
@@ -1490,7 +1597,7 @@ pub(super) fn sort(
                 &list.section
             }
     }) {
-        for cite in section.children("citekey") {
+        for cite in section.children("citekey").filter(|cite| cite.attr("type") != "set") {
             let order = cite.attr("order").parse::<usize>().unwrap_or(0);
             let internal = cite.attr("intorder").parse::<usize>().unwrap_or(0);
             emitted_order
@@ -1564,11 +1671,23 @@ pub(super) fn sort(
         .map(|field| field.text.trim())
         .chain(["citeorder", "intciteorder"])
         .collect::<BTreeSet<_>>();
+    // \\DeclareSortExclusion: fields that do not count for an entry type.
+    let excluded = |list: &str, kind: &str, field: &str| {
+        root.children(list)
+            .filter(|node| node.attr("type") == kind)
+            .flat_map(|node| &node.children)
+            .any(|node| node.text.trim() == field)
+    };
     let keys = entries
         .iter()
         .map(|entry| {
             let label = labels.get_mut(&entry.key).expect("every entry has a label");
             let mut result = Vec::new();
+            let mut texts = String::new();
+            let presort = match super::field(entry, "presort") {
+                "" => root.child("presort").map_or("", |node| node.text.trim()),
+                presort => presort,
+            };
             let mut master = None;
             for (group, collator) in groups.iter().zip(&collators) {
                 let mut items = group.children("sortitem").collect::<Vec<_>>();
@@ -1581,6 +1700,11 @@ pub(super) fn sort(
                         "labeltitle" => label.title.as_deref().unwrap_or(""),
                         field => field,
                     };
+                    if [item.text.trim(), field].iter().any(|field| excluded("sortexclusion", &entry.kind, field)
+                        || excluded("sortexclusion", "*", field) && !excluded("sortinclusion", &entry.kind, field))
+                    {
+                        continue;
+                    }
                     let candidate = if item.attr("literal") == "1" {
                         field.into()
                     } else if is_name_field(root, field) {
@@ -1617,13 +1741,6 @@ pub(super) fn sort(
                     };
                     if !candidate.is_empty() {
                         value = sort_item(&candidate, item);
-                        if field != "presort" && master.is_none() && label.sort_init.is_none() {
-                            label.sort_init = compose(&value)
-                                .as_deref()
-                                .unwrap_or(&value)
-                                .chars()
-                                .find(|c| c.is_alphanumeric());
-                        }
                         break;
                     }
                 }
@@ -1637,18 +1754,27 @@ pub(super) fn sort(
                 if let Some(master) = &master {
                     value = if found { master.clone() } else { String::new() };
                 }
+                if !(texts.is_empty() && (value.is_empty() || value == presort)) {
+                    texts.push_str(&value);
+                }
                 let desc = group.attr("direction") == "descending"
                     || group.attr("sort_direction") == "descending";
                 result.push((
                     desc,
                     if number {
-                        let number = value.trim().parse::<i64>().unwrap_or(2_000_000_000);
+                        let number = value.trim().parse().ok().or_else(|| super::roman(&value)).unwrap_or(2_000_000_000);
                         (number.wrapping_sub(i64::MIN) as u64).to_be_bytes().to_vec()
                     } else {
                         collator.key(&value)
                     },
                 ));
             }
+            // The letter of the entry in an index of the list.
+            label.sort_init = Some(texts).filter(|text| !text.is_empty()).map(|text| {
+                let text = compose(&text).unwrap_or(text);
+                // The zero alone stands for a missing volume.
+                text.chars().find(|c| c.is_alphanumeric() && text != "0").map_or(String::new(), String::from)
+            });
             (entry.key.clone(), result)
         })
         .collect::<BTreeMap<_, _>>();
@@ -1724,6 +1850,29 @@ fn with_captures(text: &str, digits: usize, captures: &[String]) -> String {
     out + rest
 }
 
+/// The sets that the document itself makes with \defbibentryset, by their key.
+pub(super) fn document_sets<'a>(root: &'a Xml, section: &str) -> BTreeMap<&'a str, &'a str> {
+    let section = if section.is_empty() { "0" } else { section };
+    root.children("section")
+        .filter(|node| node.attr("number") == section)
+        .flat_map(|node| node.children("citekey"))
+        .filter(|node| node.attr("type") == "set")
+        .map(|node| (node.text.trim(), node.attr("members")))
+        .collect()
+}
+/// The keys a section cites, and those it names in \nocite.
+pub(super) fn cited_keys<'a>(root: &'a Xml, section: &str) -> (BTreeSet<&'a str>, BTreeSet<&'a str>) {
+    let section = if section.is_empty() { "0" } else { section };
+    let citekeys = |nocite: bool| {
+        root.children("section")
+            .filter(|node| node.attr("number") == section)
+            .flat_map(|node| node.children("citekey"))
+            .filter(|node| (node.attr("nocite") == "1") == nocite)
+            .map(|node| node.text.trim())
+            .collect::<BTreeSet<_>>()
+    };
+    (citekeys(false), citekeys(true))
+}
 // Apply the maps actually emitted by biblatex. This includes installed driver
 // maps (legacy entry/field names) and document-declared field/type/regex maps.
 pub(super) fn sourcemap(
@@ -1735,16 +1884,8 @@ pub(super) fn sourcemap(
     let Some(sourcemap) = root.child("sourcemap") else {
         return;
     };
+    let (cited_keys, nocited_keys) = cited_keys(root, section);
     let section = if section.is_empty() { "0" } else { section };
-    let citekeys = |nocite: bool| {
-        root.children("section")
-            .filter(|node| node.attr("number") == section)
-            .flat_map(|node| node.children("citekey"))
-            .filter(|node| (node.attr("nocite") == "1") == nocite)
-            .map(|node| node.text.trim())
-            .collect::<BTreeSet<_>>()
-    };
-    let (cited_keys, nocited_keys) = (citekeys(false), citekeys(true));
     let all_nocited = nocited_keys.contains("*");
     let databases = root
         .children("bibdata")
@@ -2025,7 +2166,12 @@ pub(super) fn sourcemap(
                             {
                                 continue;
                             }
-                            if step.attr("map_append") == "1" {
+                            if step.attr("map_appendstrict") == "1" {
+                                // Appends only to a field that is there.
+                                if let Some(field) = entry.fields.get_mut(target) {
+                                    field.push_str(&value);
+                                }
+                            } else if step.attr("map_append") == "1" {
                                 entry
                                     .fields
                                     .entry(target.into())
@@ -2063,6 +2209,7 @@ pub(super) fn sourcemap(
                                 "map_origentrytype",
                                 "map_field_value",
                                 "map_append",
+                                "map_appendstrict",
                             ]
                             .contains(&attribute.as_str())
                             {
@@ -2101,7 +2248,7 @@ fn substring(s: &str, part: &Xml) -> String {
 /// Text as alphabetic labels show it: letters and digits with their spaces and
 /// hyphens.
 pub(super) fn label_text(text: &str) -> String {
-    let keep = |c: &char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\u{300}'..='\u{36f}');
+    let keep = |c: &char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\u{2010}'..='\u{2015}' | '\u{300}'..='\u{36f}');
     let kept = sort_text(text).chars().filter(keep).collect::<String>();
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -2111,16 +2258,18 @@ pub(super) fn alpha_label(
     entry: &Entry,
     root: &Xml,
     list: Option<&List>,
+    label_year: &str,
     others: &str,
     warnings: &mut Vec<String>,
 ) -> String {
-    let Some(template) = root
-        .children("labelalphatemplate")
-        .find(|n| n.attr("type") == "global")
+    let Some(template) = [entry.kind.as_str(), "global"]
+        .iter()
+        .find_map(|kind| root.children("labelalphatemplate").find(|n| n.attr("type") == *kind))
     else {
         return super::alpha_label(entry);
     };
-    let mut authors = super::name_list(name_fields(entry, root).first().map_or("", |name| super::field(entry, name)));
+    let label_name = name_fields(entry, root).into_iter().next();
+    let mut authors = super::name_list(label_name.as_ref().map_or("", |name| super::field(entry, name)));
     // Biber cuts a list longer than maxalphanames to minalphanames names and
     // appends alphaothers; ifnames counts the names that are left.
     let shown = visible(authors.names.len(), "alpha", None, entry, root);
@@ -2136,9 +2285,9 @@ pub(super) fn alpha_label(
     let mut result = String::new();
     for element in elements {
         for part in element.children("labelpart") {
-            if !part.attr("ifnames").is_empty()
-                && part.attr("ifnames").parse::<usize>().ok() != Some(authors.len())
-            {
+            // A number of names, or a range such as 2-3 or 4-.
+            let (from, to) = part.attr("ifnames").split_once('-').unwrap_or((part.attr("ifnames"), part.attr("ifnames")));
+            if from.parse::<usize>().is_ok_and(|from| authors.len() < from) || to.parse::<usize>().is_ok_and(|to| authors.len() > to) {
                 continue;
             }
             if !part.attr("substring_width").is_empty()
@@ -2164,11 +2313,11 @@ pub(super) fn alpha_label(
                 .unwrap_or(false);
             let value = if part.attr("literal") == "1"
                 || (!known_field
-                    && !["labelname", "labelyear", "year"].contains(&field)
+                    && !["labelname", "labelyear", "year", "labeltitle", "entrykey", "citekey"].contains(&field)
                     && !entry.fields.contains_key(field))
             {
-                field.into()
-            } else if field == "labelname" {
+                field.chars().map(|c| if "_^$#%&".contains(c) { format!("\\{c}") } else { c.to_string() }).collect()
+            } else if field == "labelname" || label_name.as_deref() == Some(field) {
                 let entry_useprefix = flag(root, "useprefix", entry, false);
                 let wanted_name_template = entry_options(entry, root)
                     .remove("labelalphanametemplatename")
@@ -2233,16 +2382,21 @@ pub(super) fn alpha_label(
                         }
                     })
                     .collect::<String>()
-                    + &others
+                    + if part.attr("noalphaothers") == "1" { "" } else { &others }
             } else if field == "labelyear" || field == "year" {
-                let year = super::field(entry, "year");
+                let year = label_text(if field == "year" { super::field(entry, "year") } else { label_year });
                 if year.is_empty() || year == "0" {
                     String::new()
                 } else if super::field(entry, "dateera") == "bce" {
                     substring(&format!("-{year}"), part)
                 } else {
-                    substring(year, part)
+                    substring(&year, part)
                 }
+            } else if ["entrykey", "citekey"].contains(&field) {
+                substring(&entry.key, part)
+            } else if field == "labeltitle" {
+                let title = label_fields(entry, root, "labeltitlespec", &["shorttitle", "title", "maintitle"]).into_iter().next();
+                substring(&label_text(title.as_ref().map_or("", |title| super::field(entry, title))), part)
             } else if ["shorthand", "label", "sortkey"].contains(&field) {
                 substring(super::field(entry, field), part)
             } else {
@@ -2259,6 +2413,7 @@ pub(super) fn alpha_label(
                 if ![
                     "literal",
                     "ifnames",
+                    "noalphaothers",
                     "final",
                     "substring_width",
                     "substring_side",

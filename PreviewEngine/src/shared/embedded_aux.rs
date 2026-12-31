@@ -963,7 +963,7 @@ fn prepare_from_controls_uncached(
                 if assembled.is_empty() {
                     assembled.push_str(bbl.split("\\refsection{").next().unwrap_or(""));
                 }
-                if let Some(start) = bbl.find("\\datalist[") {
+                if let Some(start) = bbl.find("\\datalist[").filter(|_| bbl.contains("\n\\entry{")) {
                     if let Some(end) = bbl.rfind("\\enddatalist") {
                         let mut block = bbl[start..end + "\\enddatalist".len()].to_string();
                         if let (Some(open), Some(close)) = (block.find('{'), block.find('}')) {
@@ -1560,7 +1560,8 @@ fn name(s: &str, bibtex: bool) -> Name {
         }
         text
     };
-    let comma = split_top(s, ",");
+    // Biber overlooks the comma of "J. B. Mason, and J. P. Habicht".
+    let comma = split_top(if bibtex { s } else { s.trim_end_matches([',', ' ']) }, ",");
     if !bibtex {
         if let Some(parts) = extended_name(&comma) {
             return parts;
@@ -1746,11 +1747,14 @@ fn bibliography(
             slot.insert(entry);
         }
     }
+    let empty = bibliography_control::Xml::default();
+    let document = control.map_or(&empty, |(document, _)| document);
+    let model = bibliography_control::data_model(document);
     if let Some((document, list)) = control {
         if bibliography_control::writes_utf8(document) {
             for entry in all.values_mut() {
                 for (name, value) in &mut entry.fields {
-                    if value.contains('\\') && !VERBATIM_FIELDS.contains(&name.as_str()) {
+                    if value.contains('\\') && !model.verbatim_fields.contains(name) {
                         *value = decode_accents(value);
                     }
                 }
@@ -1760,9 +1764,8 @@ fn bibliography(
     }
     if biblatex {
         for entry in all.values_mut() {
-            // Biber takes an empty field, also one a map emptied, as absent,
-            // and drops malformed date fields before crossref inheritance.
-            entry.fields.retain(|_, value| !value.is_empty());
+            // Biber takes an empty field, also one a map emptied, as absent.
+            entry.fields.retain(|name, value| !value.is_empty() && model.knows(name));
             // It knows a month by its first three letters: Sept., July--August.
             if let Some(month) = entry.fields.get_mut("month") {
                 let start = month.get(..3).unwrap_or("").to_lowercase();
@@ -1771,14 +1774,13 @@ fn bibliography(
                     *month = (index + 1).to_string();
                 }
             }
-            drop_invalid_dates(entry);
+            split_dates(entry, &model.date_fields);
         }
     }
-    inherit_parent_fields(&mut all, biblatex, control.map(|(doc, _)| doc));
-    if biblatex {
-        for entry in all.values_mut() {
-            split_dates(entry);
-        }
+    let document_sets = bibliography_control::document_sets(document, control.map_or("", |(_, list)| &list.section));
+    for (&key, &members) in &document_sets {
+        let fields = BTreeMap::from([("entryset".into(), members.into())]);
+        all.entry(key.into()).or_insert(Entry { kind: "set".into(), key: key.into(), fields });
     }
     let mut cited = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1842,6 +1844,25 @@ fn bibliography(
                 }
             }
         }
+        // The other fields that name entries: by their own keys, and only
+        // entries that exist.
+        let keys = all.keys().cloned().collect::<BTreeSet<_>>();
+        for entry in all.values_mut() {
+            for name in ["crossref", "xref", "xdata", "related", "entryset"] {
+                let Some(value) = entry.fields.get(name) else { continue };
+                let named = comma_list(value)
+                    .into_iter()
+                    .map(|key| aliases.get(key).map_or(key, String::as_str))
+                    .filter(|key| keys.contains(*key))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if named.is_empty() {
+                    entry.fields.remove(name);
+                } else {
+                    entry.fields.insert(name.into(), named);
+                }
+            }
+        }
     }
     let mut cited_aliases = BTreeMap::new();
     let mut all_cited = false;
@@ -1870,37 +1891,41 @@ fn bibliography(
             }
         }
     }
-    if all_cited && control.is_some_and(|(_, list)| list.sorting != "none") {
+    if all_cited && control.is_some() {
         // Biber then starts to sort from the order of the database.
         let position = database_order.iter().enumerate().map(|(i, key)| (key, i)).collect::<BTreeMap<_, _>>();
         cited.sort_by_key(|key| position.get(key).copied().unwrap_or(usize::MAX));
     }
     if biblatex {
+        clone_related(&mut all, &mut cited, &mut seen, &document_sets);
+        for member in join_sets(&mut all, &cited) {
+            if seen.insert(member.clone()) {
+                cited.push(member);
+            }
+        }
         let mut parents = Vec::new();
         for (field_name, option) in [("crossref", "mincrossrefs"), ("xref", "minxrefs")] {
-            let mut counts = Vec::<(&str, usize)>::new();
-            for entry in cited.iter().filter_map(|key| all.get(key)) {
-                let parent = field(entry, field_name);
-                let parent = aliases.get(parent).map_or(parent, String::as_str);
-                match counts.iter_mut().find(|(key, _)| *key == parent) {
-                    Some((_, count)) => *count += 1,
-                    None if all.contains_key(parent) => counts.push((parent, 1)),
-                    None => {}
-                }
+            let mut counts = BTreeMap::<&str, usize>::new();
+            for parent in cited.iter().filter_map(|key| all.get(key)?.fields.get(field_name)) {
+                *counts.entry(parent).or_default() += 1;
             }
             let minimum = match control {
                 Some((document, _)) => bibliography_control::minimum_references(document, option),
                 None => option_value(source, option).and_then(|value| value.parse().ok()),
             }
             .unwrap_or(2);
-            parents.extend(counts.into_iter().filter(|(_, count)| *count >= minimum).map(|(key, _)| key.to_string()));
+            parents.extend(counts.into_iter().filter(|(_, count)| *count >= minimum).map(|(key, _)| (key.to_string(), field_name)));
         }
-        for parent in parents {
-            if seen.insert(parent.clone()) {
-                cited.push(parent);
+        parents.retain(|(parent, _)| seen.insert(parent.clone()));
+        cited.extend(parents.iter().map(|(parent, _)| parent.clone()));
+        inherit_biblatex_fields(&mut all, &cited, control.map(|(document, _)| document), &model);
+        for (parent, field_name) in parents {
+            if let Some(entry) = all.get_mut(&parent) {
+                entry.fields.insert(format!("{field_name}source"), "true".into());
             }
         }
     } else {
+        inherit_parent_fields(&mut all);
         let mut referenced = BTreeMap::<String, (String, usize)>::new();
         for key in &cited {
             if let Some(entry) = all.get(&lookup(key)) {
@@ -1929,6 +1954,7 @@ fn bibliography(
             }
         }
     }
+    let (cited_keys, nocited_keys) = bibliography_control::cited_keys(document, control.map_or("", |(_, list)| &list.section));
     let mut entries = Vec::new();
     let spelling = cited
         .iter()
@@ -1946,11 +1972,26 @@ fn bibliography(
                     *parent = spelled.clone();
                 }
             }
-            if biblatex && e.kind == "set" {
-                result.warnings.push(format!(
-                    "Bibliography set '{}' is shown without its members; the preview does not support @set yet",
-                    e.key
-                ));
+            if biblatex {
+                // biblatex reads these two only when the list has the entry they name.
+                e.fields.retain(|name, parent| !["crossref", "xref"].contains(&name.as_str()) || seen.contains(parent));
+                for (name, value) in &e.fields {
+                    let whole = value.trim_start().get(..6).is_some_and(|start| start.eq_ignore_ascii_case("xdata="));
+                    let missing = if whole && !model.verbatim_fields.contains(name) {
+                        "single fields of xdata entries".to_string()
+                    } else if let Some(part) = model.name_parts.iter().find(|part| model.all_name_fields.contains(name) && value.contains(&format!("{part}="))) {
+                        format!("the name part '{part}'")
+                    } else {
+                        continue;
+                    };
+                    let warning = format!("Bibliography field '{name}' uses {missing}, which the preview does not show yet");
+                    if !result.warnings.contains(&warning) {
+                        result.warnings.push(warning);
+                    }
+                }
+                if !cited_keys.contains(e.key.as_str()) && ["*", &e.key].iter().any(|key| nocited_keys.contains(key)) {
+                    e.fields.insert("nocite".into(), "true".into());
+                }
             }
             entries.push(e);
         } else {
@@ -1969,8 +2010,6 @@ fn bibliography(
             result.warnings.push(warning);
         }
     }
-    let empty = bibliography_control::Xml::default();
-    let document = control.map_or(&empty, |(document, _)| document);
     let mut labels = if biblatex {
         bibliography_control::labels(&entries, document, control.map(|(_, list)| list), &mut result.warnings)
     } else {
@@ -2076,6 +2115,7 @@ fn bibliography(
             label_prefix,
             load,
             document,
+            &model,
             &labels,
         );
         if preamble.is_empty() {
@@ -2108,29 +2148,196 @@ fn bibliography(
     };
     result.files.insert(output, bbl);
 }
-/// Resolve crossref/xdata without mutating the input database. Chains are
-/// followed up to eight levels; a round that inherits nothing ends it.
-fn inherit_parent_fields(
+/// The items of a field that lists keys, keywords or options.
+fn comma_list(value: &str) -> Vec<&str> {
+    let mut items = value.split(',').map(str::trim).collect::<Vec<_>>();
+    while items.last().is_some_and(|item| item.is_empty()) {
+        items.pop();
+    }
+    items
+}
+/// The field an annotation such as author+an or title+an:note belongs to.
+fn annotated_field(name: &str) -> Option<&str> {
+    let (field, rest) = name.split_once("+an")?;
+    (rest.is_empty() || rest.starts_with(':')).then_some(field)
+}
+/// The options of entries that only lend their data to another one.
+const DATA_ONLY: &str = "skipbib,skiplab,skipbiblist,uniquename=false,uniquelist=false";
+/// Biber prints a related entry from a copy under a key of its own, which the
+/// list itself leaves out unless `relatedoptions` says otherwise. Adds the copies
+/// of what the cited entries and the members of cited sets name, and of what those
+/// name in turn, to the database and to the cited keys. An entry that is copied
+/// after its own related entries were gets copies of these copies, as in Biber.
+fn clone_related(all: &mut BTreeMap<String, Entry>, cited: &mut Vec<String>, seen: &mut BTreeSet<String>, document_sets: &BTreeMap<&str, &str>) {
+    struct Open {
+        key: String,
+        related: std::vec::IntoIter<String>,
+        options: Option<String>,
+        copies: Vec<String>,
+    }
+    let open = |all: &BTreeMap<String, Entry>, key: &String| {
+        let fields = &all.get(key)?.fields;
+        let related = comma_list(fields.get("related")?).into_iter().map(String::from).collect::<Vec<_>>();
+        Some(Open { key: key.clone(), related: related.into_iter(), options: fields.get("relatedoptions").cloned(), copies: Vec::new() })
+    };
+    let members = |own: bool| {
+        let sets = cited.iter().filter(move |key| document_sets.contains_key(key.as_str()) == own).filter_map(|key| all.get(key));
+        sets.filter(|entry| entry.kind == "set").flat_map(|set| comma_list(field(set, "entryset"))).map(String::from)
+    };
+    let starts = members(true).chain(cited.iter().cloned()).chain(members(true)).chain(members(false)).collect::<Vec<_>>();
+    let mut copied = BTreeSet::new();
+    // shortcut: a long chain of related entries needs the square of its length in
+    // copies of copies. When their text fills this, an entry names the first copy.
+    let mut room = 16 << 20;
+    for key in &starts {
+        let mut stack = open(all, key).into_iter().collect::<Vec<_>>();
+        while let Some(entry) = stack.last_mut() {
+            let Some(source) = entry.related.next() else {
+                let entry = stack.pop().expect("the loop just read it");
+                all.get_mut(&entry.key).expect("the entry was opened").fields.insert("related".into(), entry.copies.join(","));
+                cited.extend(entry.copies.into_iter().filter(|copy| seen.insert(copy.clone())));
+                continue;
+            };
+            let copy = md5(&source);
+            if copied.contains(&source) {
+                entry.copies.push(copy);
+                continue;
+            }
+            let mut clone = all[&source].clone();
+            if clone.fields.contains_key("clonesourcekey") {
+                let size = 256 + clone.fields.values().map(String::len).sum::<usize>();
+                if size > room {
+                    entry.copies.push(source);
+                    continue;
+                }
+                room -= size;
+            }
+            // The options that come last win.
+            let options = match &entry.options {
+                Some(options) if seen.contains(&source) => format!("{options},skipbib,skipbiblist"),
+                Some(options) => options.clone(),
+                None => format!("{DATA_ONLY},{}", field(&clone, "options")),
+            };
+            clone.fields.insert("options".into(), options);
+            clone.fields.insert("clonesourcekey".into(), source.clone());
+            clone.key.clone_from(&copy);
+            entry.copies.push(copy.clone());
+            all.insert(copy.clone(), clone);
+            copied.insert(source);
+            stack.extend(open(all, &copy));
+        }
+    }
+}
+/// Lets each cited set get its label and place from its first member, and marks
+/// the members, which the list shows within the set. Returns their keys.
+fn join_sets(all: &mut BTreeMap<String, Entry>, cited: &[String]) -> Vec<String> {
+    let mut joined = Vec::new();
+    for key in cited {
+        let Some(set) = all.get(key).filter(|entry| entry.kind == "set") else { continue };
+        let members = comma_list(field(set, "entryset")).into_iter().map(String::from).collect::<Vec<_>>();
+        let Some(mut fields) = members.first().map(|first| all[first].fields.clone()) else { continue };
+        fields.retain(|name, _| !["annotation", "crossref", "options"].contains(&name.as_str()) && annotated_field(name).is_none());
+        for member in &members {
+            let member = all.get_mut(member).expect("the database has every member");
+            member.fields.insert("entryset".into(), key.clone());
+            if !field(member, "options").ends_with(DATA_ONLY) {
+                let options = format!("{},{DATA_ONLY}", field(member, "options"));
+                member.fields.insert("options".into(), options);
+            }
+        }
+        let set = all.get_mut(key).expect("the set was just read");
+        fields.append(&mut set.fields);
+        set.fields = fields;
+        joined.extend(members);
+    }
+    joined
+}
+/// What a date such as 1997? or 2001/2003 says beside its numbers. `datesplit`
+/// only marks a date field, which year and month fields are not.
+const DATE_MARKS: [&str; 10] = [
+    "datesplit", "dateunspecified", "dateuncertain", "enddateuncertain", "datecirca", "enddatecirca",
+    "dateera", "enddateera", "yeardivision", "endyeardivision",
+];
+/// The date that a field such as urlendmonth is a number of, without "date".
+fn date_of(field: &str) -> Option<&str> {
+    let prefix = ["year", "month", "day", "hour", "minute", "second", "timezone"].iter().find_map(|part| field.strip_suffix(part))?;
+    Some(prefix.strip_suffix("end").unwrap_or(prefix))
+}
+/// The fields biblatex entries get from the xdata entries they name and then,
+/// through any number of levels, from their crossref parents.
+fn inherit_biblatex_fields(
     all: &mut BTreeMap<String, Entry>,
-    biblatex: bool,
+    cited: &[String],
     document: Option<&bibliography_control::Xml>,
+    model: &bibliography_control::DataModel,
 ) {
+    let marks = model.date_fields.iter().flat_map(|date| DATE_MARKS.map(|mark| format!("{}{mark}", date.strip_suffix("date").unwrap_or(date)))).collect::<BTreeSet<_>>();
+    let (mut done, mut resolved) = (BTreeSet::new(), BTreeSet::new());
+    for key in cited {
+        let mut chain = Vec::new();
+        let mut next = Some(key.clone());
+        while let Some(key) = next.filter(|key| done.insert(key.clone())) {
+            insert_xdata(all, &key, &marks, &mut resolved, 0);
+            next = all.get(&key).and_then(|entry| entry.fields.get("crossref")).cloned();
+            chain.push(key);
+        }
+        for key in chain.into_iter().rev() {
+            let Some(parent) = all.get(&key).and_then(|entry| all.get(field(entry, "crossref"))).cloned() else { continue };
+            let child = all.get_mut(&key).expect("the entry was just read");
+            let own = child.fields.keys().filter_map(|name| date_of(name)).map(String::from).collect::<BTreeSet<_>>();
+            let both_dated = [&parent, &*child].iter().all(|entry| entry.fields.contains_key("datesplit"));
+            for (name, value) in parent.fields {
+                if annotated_field(&name).is_some() || name.ends_with("dateunknown") {
+                    continue;
+                }
+                let targets = document
+                    .and_then(|document| bibliography_control::inherited_fields(document, &parent.kind, &child.kind, &name))
+                    .unwrap_or_else(|| {
+                        biblatex_inherited_fields(&parent.kind, &child.kind, &name)
+                            .into_iter()
+                            .map(|field| bibliography_control::InheritTarget { field, override_target: false })
+                            .collect()
+                    });
+                for target in targets.into_iter().filter(|target| marks.contains(&name) || model.knows(&target.field)) {
+                    if marks.contains(&name)
+                        || target.override_target
+                        || !child.fields.contains_key(&target.field) && !(both_dated && date_of(&name).is_some_and(|date| own.contains(date)))
+                    {
+                        child.fields.insert(target.field, value.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+/// Copies the fields of the xdata entries that an entry names into it.
+fn insert_xdata(all: &mut BTreeMap<String, Entry>, key: &str, marks: &BTreeSet<String>, resolved: &mut BTreeSet<String>, depth: usize) {
+    let Some(sources) = all.get(key).and_then(|entry| entry.fields.get("xdata")).cloned() else { return };
+    // shortcut: 50 levels of xdata entries within xdata entries are no document.
+    if depth > 50 || !resolved.insert(key.into()) {
+        return;
+    }
+    for source in comma_list(&sources) {
+        if all.get(source).is_none_or(|entry| entry.kind != "xdata") {
+            continue;
+        }
+        insert_xdata(all, source, marks, resolved, depth + 1);
+        let fields = all[source].fields.clone();
+        let entry = all.get_mut(key).expect("the entry was just read");
+        entry.fields.extend(fields.into_iter().filter(|(name, _)| {
+            !["ids", "xdata"].contains(&name.as_str()) && annotated_field(name).is_none() && !marks.contains(name)
+        }));
+    }
+}
+/// Lets BibTeX entries inherit from their crossref parents. Chains are followed
+/// up to eight levels; a round that inherits nothing ends it.
+fn inherit_parent_fields(all: &mut BTreeMap<String, Entry>) {
     let parents = |e: &Entry| {
         ["xdata", "crossref"]
             .into_iter()
-            .flat_map(|parent| field(e, parent).split(',').map(move |key| (parent, key)))
-            .map(|(parent, key)| (parent, key.trim()))
-            .filter(|(_, key)| !key.is_empty())
-            .map(|(parent, key)| {
-                (
-                    parent,
-                    if biblatex {
-                        key.to_string()
-                    } else {
-                        key.to_lowercase()
-                    },
-                )
-            })
+            .flat_map(|parent| field(e, parent).split(','))
+            .map(|key| key.trim().to_lowercase())
+            .filter(|key| !key.is_empty())
             .collect::<Vec<_>>()
     };
     if all.values().all(|e| parents(e).is_empty()) {
@@ -2140,51 +2347,12 @@ fn inherit_parent_fields(
         let previous = all.clone();
         let mut inherited = false;
         for e in all.values_mut() {
-            for (relation, key) in parents(e) {
+            for key in parents(e) {
                 if let Some(p) = previous.get(&key) {
                     for (k, v) in &p.fields {
-                        if k == "crossref" || k == "xdata" {
-                            continue;
-                        }
-                        let targets = if biblatex && relation == "crossref" {
-                            document
-                                .and_then(|doc| {
-                                    bibliography_control::inherited_fields(doc, &p.kind, &e.kind, k)
-                                })
-                                .unwrap_or_else(|| {
-                                    biblatex_inherited_fields(&p.kind, &e.kind, k)
-                                        .into_iter()
-                                        .map(|field| bibliography_control::InheritTarget {
-                                            field,
-                                            override_target: false,
-                                        })
-                                        .collect()
-                                })
-                        } else {
-                            vec![bibliography_control::InheritTarget {
-                                field: k.clone(),
-                                override_target: false,
-                            }]
-                        };
-                        for target in targets {
-                            if target.override_target {
-                                if e.fields.get(&target.field) != Some(v) {
-                                    e.fields.insert(target.field, v.clone());
-                                    inherited = true;
-                                }
-                                continue;
-                            }
-                            let shadowed_by_year = biblatex
-                                && ["date", "urldate", "eventdate", "origdate"]
-                                    .contains(&target.field.as_str())
-                                && e.fields.contains_key(&format!(
-                                    "{}year",
-                                    target.field.trim_end_matches("date")
-                                ));
-                            if !e.fields.contains_key(&target.field) && !shadowed_by_year {
-                                e.fields.insert(target.field, v.clone());
-                                inherited = true;
-                            }
+                        if k != "crossref" && k != "xdata" && !e.fields.contains_key(k) {
+                            e.fields.insert(k.clone(), v.clone());
+                            inherited = true;
                         }
                     }
                 }
@@ -2777,78 +2945,89 @@ fn parse_date_field(prefix: &str, value: &str) -> Option<Vec<(String, String)>> 
     }
     Some(fields)
 }
-fn drop_invalid_dates(e: &mut Entry) {
-    for name in DATE_FIELDS {
-        let prefix = name.trim_end_matches("date");
-        if e.fields
-            .get(name)
-            .is_some_and(|value| parse_date_field(prefix, value).is_none())
-        {
-            e.fields.remove(name);
-        }
-    }
-}
 /// Biber keeps a date as the integers of its parts, with an empty year for the
 /// open/unknown side of a range, and prefers it to the year and month fields.
-fn split_dates(e: &mut Entry) {
-    for name in DATE_FIELDS {
+fn split_dates(e: &mut Entry, dates: &BTreeSet<String>) {
+    for name in dates {
         let Some(value) = e.fields.remove(name).filter(|value| !value.is_empty()) else {
             continue;
         };
-        let prefix = name.trim_end_matches("date");
+        let prefix = name.strip_suffix("date").unwrap_or(name);
         if let Some(parts) = parse_date_field(prefix, &value) {
-            for (key, val) in parts {
-                e.fields.insert(key, val);
-            }
+            e.fields.extend(parts);
+            e.fields.insert(format!("{prefix}datesplit"), "true".into());
         }
     }
 }
+/// The ranges of a page field as Biber cuts them: a start and, behind a dash, an
+/// end, which is empty for an open range.
+fn ranges(value: &str) -> Vec<(String, Option<String>)> {
+    let dash = |c: char| matches!(c, '-' | '\u{2010}'..='\u{2015}');
+    // Braces hide a dash in front of the one that makes the range.
+    let first = |text: &str| {
+        let end = match text.strip_prefix('{').and_then(|inner| inner.find('}')) {
+            Some(end) => end + 2,
+            None => text.find(|c| dash(c) || c == ' ').unwrap_or(text.len()),
+        };
+        let rest = text[end..].trim_start();
+        let after = rest.trim_start_matches(dash).trim_start();
+        let whole = after.strip_prefix('{').and_then(|inner| inner.strip_suffix('}')).is_some_and(|inner| !inner.contains('}'));
+        (end > 0 && rest.starts_with(dash) && (whole || !after.contains(dash))).then_some((end, text.len() - after.len()))
+    };
+    // Otherwise the last long dash counts, or else the last one: M-1--M-4.
+    let last = |text: &str, length: usize| {
+        let chars = text.char_indices().collect::<Vec<_>>();
+        let at = (1..chars.len().saturating_sub(length)).rev().find(|&i| chars[i..i + length].iter().all(|(_, c)| dash(*c)))?;
+        Some((chars[at].0, chars[at + length].0))
+    };
+    let bare = |side: &str| {
+        let side = side.trim();
+        let inner = side.strip_prefix('{').and_then(|side| side.strip_suffix('}'));
+        inner.filter(|inner| !inner.is_empty() && !inner.contains('}')).unwrap_or(side).to_string()
+    };
+    let mut values = value.split([',', ';']).map(|value| value.trim().replace('~', " ")).collect::<Vec<_>>();
+    while values.last().is_some_and(String::is_empty) {
+        values.pop();
+    }
+    values
+        .iter()
+        .map(|value| match first(value).or_else(|| last(value, 2)).or_else(|| last(value, 1)) {
+            Some((start, end)) => (bare(&value[..start]), Some(bare(&value[end..]))),
+            None => (bare(value), None),
+        })
+        .collect()
+}
 /// A page field as Biber writes it: each range in the list with \bibrangedash.
 fn page_ranges(value: &str) -> String {
-    let dash = |c: char| matches!(c, '-' | '\u{2010}'..='\u{2015}');
-    // A command may hide a comma or a dash.
-    if value.contains('\\') {
-        return value.into();
-    }
-    let value = value.replace('~', " ");
-    let range = |value: &str| {
-        // Runs of dashes outside braces.
-        let mut runs = Vec::<(usize, usize)>::new();
-        let mut depth = 0;
-        for (i, c) in value.char_indices() {
-            depth += i32::from(c == '{') - i32::from(c == '}');
-            if depth == 0 && dash(c) {
-                match runs.last_mut() {
-                    Some((_, end)) if *end == i => *end += c.len_utf8(),
-                    _ => runs.push((i, i + c.len_utf8())),
-                }
-            }
-        }
-        // In M-1--M-4 the long run is the range.
-        let run = runs
-            .iter()
-            .rev()
-            .find(|(start, end)| value[*start..*end].chars().count() > 1)
-            .or(runs.last());
-        let bare = |side: &str| {
-            let side = side.trim();
-            let inner = side.strip_prefix('{').and_then(|side| side.strip_suffix('}'));
-            inner.filter(|inner| !inner.contains('}')).unwrap_or(side).to_string()
-        };
-        match run {
-            Some((start, end)) if !value[..*start].trim().is_empty() => {
-                let end = bare(&value[*end..]);
-                let space = if end.is_empty() { "" } else { " " };
-                format!("{}\\bibrangedash{space}{end}", bare(&value[..*start]))
-            }
-            _ => value.into(),
-        }
+    let range = |(start, end): (String, Option<String>)| match end {
+        Some(end) if end.is_empty() => format!("{start}\\bibrangedash"),
+        Some(end) => format!("{start}\\bibrangedash {end}"),
+        None => start,
     };
-    value
-        .split([',', ';'])
-        .map(|value| range(value.trim()))
-        .collect::<Vec<_>>()
-        .join("\\bibrangessep ")
+    ranges(value).into_iter().map(range).collect::<Vec<_>>().join("\\bibrangessep ")
+}
+/// The value of a Roman number.
+fn roman(text: &str) -> Option<i64> {
+    const NUMERALS: [(&str, i64); 13] = [
+        ("m", 1000), ("cm", 900), ("d", 500), ("cd", 400), ("c", 100), ("xc", 90), ("l", 50), ("xl", 40), ("x", 10), ("ix", 9),
+        ("v", 5), ("iv", 4), ("i", 1),
+    ];
+    let text = Some(text.to_ascii_lowercase()).filter(|text| (1..16).contains(&text.len()))?;
+    let mut rest = text.as_str();
+    let mut value = 0;
+    for (numeral, worth) in NUMERALS {
+        while let Some(after) = rest.strip_prefix(numeral) {
+            (value, rest) = (value + worth, after);
+        }
+    }
+    // Only the regular way to write the value counts.
+    let mut left = value;
+    let regular = NUMERALS.iter().map(|(numeral, worth)| {
+        let count = left / worth;
+        left %= worth;
+        numeral.repeat(count as usize)
+    });
+    (regular.collect::<String>() == text).then_some(value)
 }
 fn alpha_label(e: &Entry) -> String {
     let ns = name_list(author_or_editor(e)).names;
@@ -2907,41 +3086,63 @@ fn year_suffix(year: &str) -> &str {
     let start = year.char_indices().rev().nth(1).map_or(0, |(i, _)| i);
     &year[start..]
 }
-/// Total item count of a biblatex range field, or -1 for open/non-numeric ranges.
+/// How many pages a range field names, or -1 when it does not say.
 fn range_length(value: &str) -> i64 {
-    let dash = |c: char| matches!(c, '-' | '\u{2010}'..='\u{2015}');
-    let mut total = 0i64;
-    for part in value.split([',', ';']) {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let mut sides = part.split(dash).filter(|s| !s.trim().is_empty());
-        let Some(first) = sides.next() else {
-            return -1;
+    let number = |text: &str| roman(text).or_else(|| text.parse::<i64>().ok().filter(|_| text.bytes().all(|b| b.is_ascii_digit())));
+    let length = |(start, end): (String, Option<String>)| {
+        let Some(end) = end else {
+            let digits = "0123456789ivxlcdmIVXLCDM";
+            return (!start.is_empty() && start.chars().all(|c| digits.contains(c))).then_some(1);
         };
-        let second = sides.next();
-        if sides.next().is_some() {
-            return -1;
+        let first = number(&start)?;
+        let mut last = number(&end)?;
+        if last < first {
+            // 135--38 leaves out the digits that stay.
+            let (first, last_digits) = (first.to_string(), last.to_string());
+            let kept = first.len().saturating_sub(last_digits.len());
+            let digits = last_digits.bytes().zip(first[kept..].bytes()).map(|(last, first)| if last == b'0' { first } else { last });
+            last = String::from_utf8(first[..kept].bytes().chain(digits).collect()).ok()?.parse().ok()?;
         }
-        let Ok(start) = first.trim().parse::<i64>() else {
-            return -1;
-        };
-        if let Some(second) = second {
-            let Ok(end) = second.trim().parse::<i64>() else {
-                return -1;
-            };
-            if end < start {
-                return -1;
-            }
-            total = total.saturating_add(end - start + 1);
-        } else if part.chars().any(dash) {
-            return -1;
-        } else {
-            total = total.saturating_add(1);
-        }
+        Some(last.saturating_sub(first).saturating_add(1))
+    };
+    ranges(value).into_iter().map(length).try_fold(0i64, |total, length| Some(total.saturating_add(length?))).unwrap_or(-1)
+}
+/// Text without the braces around all of it.
+fn without_braces(text: String) -> String {
+    match group(&text, 0, b'{', b'}') {
+        Some((inner, end)) if end == text.len() && !inner.is_empty() => inner,
+        _ => text,
     }
-    if total > 0 { total } else { -1 }
+}
+/// The annotations in the field `key`, such as author+an, of `field`: values for
+/// the whole field, for one of its items, or for a part of a name.
+fn annotations(field: &str, key: &str, value: &str) -> String {
+    let name = key.split_once("+an:").map_or("default", |(_, name)| name);
+    let mut found = BTreeMap::new();
+    for annotation in value.split(';').map(str::trim) {
+        let (place, value) = match annotation.split_once('=') {
+            Some((place, value)) if !value.is_empty() => (place, value),
+            _ => ("", ""),
+        };
+        let part = place.trim_start_matches(|c: char| c.is_ascii_digit());
+        let item = &place[..place.len() - part.len()];
+        let part = part.strip_prefix(':').unwrap_or(part);
+        let scope = if !part.is_empty() {
+            "part"
+        } else if item.is_empty() {
+            "field"
+        } else {
+            "item"
+        };
+        let quoted = value.trim().strip_prefix('"').and_then(|value| value.strip_suffix('"')).filter(|value| !value.is_empty());
+        found.insert((scope, item, part), (u8::from(quoted.is_some()), quoted.unwrap_or(value)));
+    }
+    found
+        .into_iter()
+        .map(|((scope, item, part), (literal, value))| {
+            format!("\\annotation{{{scope}}}{{{field}}}{{{name}}}{{{item}}}{{{part}}}{{{literal}}}{{{value}}}\n")
+        })
+        .collect()
 }
 fn biblatex_bbl(
     entries: &[Entry],
@@ -2950,9 +3151,9 @@ fn biblatex_bbl(
     label_prefix: &str,
     load: &mut impl FnMut(&str) -> Option<String>,
     document: &bibliography_control::Xml,
+    datamodel: &bibliography_control::DataModel,
     labels: &BTreeMap<String, bibliography_control::Label>,
 ) -> String {
-    let datamodel = bibliography_control::data_model(document);
     let package = load("biblatex.sty").unwrap_or_default();
     let version = package
         .split("\\def\\blx@bblversion{")
@@ -2966,16 +3167,38 @@ fn biblatex_bbl(
     // bbl format 3.3 (biblatex 3.21) adds a sixth refcontext part and a fourth \entry argument.
     let (context_tail, entry_tail) = if format >= (3, 3) { ("/global", "{}") } else { ("", "") };
     let mut s=format!("% $ biblatex auxiliary file $\n% $ biblatex bbl format version {version} $\n% Pitex in-process bibliography data\n\\refsection{{0}}\n\\datalist[entry]{{{sorting}/global//global/global{context_tail}}}\n");
-    let mut date_counts = BTreeMap::new();
-    let mut alpha_counts = BTreeMap::new();
-    for label in labels.values() {
-        *date_counts.entry(&label.extradate).or_insert(0) += 1;
-        *alpha_counts.entry(&label.alpha).or_insert(0) += 1;
+    // Labels that look the same in several entries get numbers.
+    let same = |label: &bibliography_control::Label| {
+        let pair = |pair: &Option<(String, String)>| pair.as_ref().map(|(first, second)| format!("{first}\u{0}{second}"));
+        [
+            ("extraname", label.extraname.clone()),
+            ("extradate", pair(&label.extradate)),
+            ("extratitle", pair(&label.extratitle)),
+            ("extratitleyear", pair(&label.extratitleyear)),
+            ("extraalpha", label.alpha.clone()),
+        ]
+        .into_iter()
+        .filter_map(|(field, text)| Some((field, text?)))
+    };
+    let mut same_labels = BTreeMap::<_, (usize, usize)>::new();
+    for label in labels.values().flat_map(same) {
+        same_labels.entry(label).or_default().0 += 1;
     }
-    let mut date_seen = BTreeMap::new();
-    let mut alpha_seen = BTreeMap::new();
+    let position = entries.iter().enumerate().map(|(i, e)| (e.key.as_str(), i)).collect::<BTreeMap<_, _>>();
     for e in entries {
         let label = &labels[&e.key];
+        let mut numbers = Vec::new();
+        for key in same(label) {
+            let field = key.0;
+            if let Some((_, number)) = same_labels.get_mut(&key).filter(|(count, _)| *count > 1) {
+                *number += 1;
+                numbers.push((field, *number));
+            }
+        }
+        // xdata entries count, but only lend their fields to others.
+        if datamodel.hidden.contains(&e.kind) {
+            continue;
+        }
         s.push_str(&format!(
             "\\entry{{{}}}{{{}}}{{{}}}{entry_tail}\n",
             e.key,
@@ -2986,6 +3209,18 @@ fn biblatex_bbl(
             },
             bibliography_control::output_options(e, document)
         ));
+        // A set shows nothing but its label; its members have the data.
+        let set = e.kind == "set";
+        let mut members = comma_list(field(e, "entryset"));
+        if set && bibliography_control::sorts_sets(document) {
+            members.sort_by_key(|member| position.get(member));
+        }
+        if !members.is_empty() {
+            s.push_str(&format!("\\{}{{{}}}\n", if set { "set" } else { "inset" }, members.join(",")));
+        }
+        let mut shown = e.clone();
+        shown.fields.retain(|name, _| !set || ["label", "annotation", "keywords", "shorthand", "options"].contains(&name.as_str()));
+        let e = &shown;
         let mut hashes = String::new();
         for role in &datamodel.name_fields {
             let role = role.as_str();
@@ -3054,44 +3289,51 @@ fn biblatex_bbl(
             ("labeldatesource", &label.date),
             ("labelalpha", &label.alpha),
         ] {
-            if let Some(value) = value {
+            if let Some(value) = value.as_ref().filter(|_| !set || source == "labelalpha") {
                 s.push_str(&format!("\\field{{{source}}}{{{value}}}\n"));
             }
         }
-        if label.extradate.is_some() && date_counts[&label.extradate] > 1 {
-            let number = date_seen.entry(&label.extradate).or_insert(0);
-            *number += 1;
-            s.push_str(&format!("\\field{{extradate}}{{{number}}}\n"));
+        for (field, number) in numbers.iter().filter(|(field, _)| !set || *field == "extraalpha") {
+            s.push_str(&format!("\\field{{{field}}}{{{number}}}\n"));
         }
-        if label.alpha.is_some() && alpha_counts[&label.alpha] > 1 {
-            let number = alpha_seen.entry(&label.alpha).or_insert(0);
-            *number += 1;
-            s.push_str(&format!("\\field{{extraalpha}}{{{number}}}\n"));
-        }
-        for (name, holds) in [("singletitle", label.single_title), ("uniqueprimaryauthor", label.unique_primary_author)] {
-            if holds {
+        for (name, holds) in [
+            ("singletitle", label.single_title),
+            ("uniquetitle", label.unique_title),
+            ("uniquebaretitle", label.unique_bare_title),
+            ("uniquework", label.unique_work),
+            ("uniqueprimaryauthor", label.unique_primary_author),
+        ] {
+            if holds && !set {
                 s.push_str(&format!("\\true{{{name}}}\n"));
             }
         }
-        let sort_init = label.sort_init.or_else(|| {
+        let sort_init = label.sort_init.clone().or_else(|| {
             let title = label.title.as_deref().map(|title| field(e, title).to_string());
             [author_label(e, false), title.unwrap_or_default()].iter().find_map(|text| {
-                bibliography_control::label_text(text).chars().find(|c| c.is_alphanumeric())
+                bibliography_control::label_text(text).chars().find(|c| c.is_alphanumeric()).map(String::from)
             })
         });
         if let Some(init) = sort_init {
             s.push_str(&format!(
                 "\\field{{sortinit}}{{{init}}}\n\\field{{sortinithash}}{{{}}}\n",
-                stable_hash(&init.to_string())
+                stable_hash(&init)
             ));
         }
         if !label_prefix.is_empty() && field(e, "labelprefix").is_empty() {
             s.push_str(&format!("\\field{{labelprefix}}{{{label_prefix}}}\n"));
         }
         for (key, value) in &e.fields {
-            if datamodel.all_name_fields.contains(key.as_str())
-                || ["crossref", "xdata", "entryset", "ids", "keywords", "options"].contains(&key.as_str())
-            {
+            if set && ["shorthand", "nocite"].contains(&key.as_str()) {
+                continue;
+            }
+            if let Some(field) = annotated_field(key) {
+                s.push_str(&annotations(field, key, value));
+                continue;
+            }
+            if datamodel.all_name_fields.contains(key.as_str()) || datamodel.hidden.contains(key) || key.ends_with("datesplit") {
+                continue;
+            }
+            if key.strip_suffix("dateera").is_some_and(|date| !e.fields.contains_key(&format!("{date}year"))) {
                 continue;
             }
             let target = match key.as_str() {
@@ -3101,7 +3343,7 @@ fn biblatex_bbl(
                 _ => key,
             };
             if datamodel.list_fields.contains(target) {
-                let mut items = split_top(value, " and ");
+                let mut items = split_top(value, " and ").into_iter().map(without_braces).collect::<Vec<_>>();
                 if items
                     .last()
                     .is_some_and(|item| item.trim().eq_ignore_ascii_case("others"))
@@ -3120,7 +3362,7 @@ fn biblatex_bbl(
                 s.push_str(&format!("\\field{{{target}}}{{{}}}\n", page_ranges(value)));
                 s.push_str(&format!("\\range{{{target}}}{{{}}}\n", range_length(value)));
             } else if datamodel.verbatim_fields.contains(target) {
-                let encoded = if target == "url" && !value.contains('%') {
+                let encoded = if target == "url" {
                     value
                         .bytes()
                         .map(|b| {
@@ -3138,19 +3380,21 @@ fn biblatex_bbl(
                     s.push_str(&format!("\\verb{{urlraw}}\n\\verb {value}\n\\endverb\n"));
                 }
                 s.push_str(&format!("\\verb{{{target}}}\n\\verb {encoded}\n\\endverb\n"));
-            } else if target.ends_with("dateuncertain")
-                || target.ends_with("datecirca")
-                || target.ends_with("dateunknown")
+            } else if ["dateuncertain", "datecirca", "dateunknown"].iter().any(|end| target.ends_with(end))
+                || ["nocite", "crossrefsource", "xrefsource"].contains(&target)
             {
                 if value == "true" {
                     s.push_str(&format!("\\true{{{target}}}\n"));
                 }
+            } else if ["crossref", "xref"].contains(&target) {
+                s.push_str(&format!("\\strng{{{target}}}{{{value}}}\n"));
+            } else if target == "keywords" {
+                s.push_str(&format!("\\keyw{{{}}}\n", comma_list(value).join(",")));
+            } else if datamodel.comma_fields.contains(target) {
+                s.push_str(&format!("\\field{{{target}}}{{{}}}\n", comma_list(value).join(",")));
             } else {
                 s.push_str(&format!("\\field{{{target}}}{{{value}}}\n"));
             }
-        }
-        if !field(e, "keywords").is_empty() {
-            s.push_str(&format!("\\keyw{{{}}}\n", field(e, "keywords")));
         }
         s.push_str("\\endentry\n");
     }
@@ -4725,7 +4969,7 @@ mod tests {
         let biber = |sorting: &str, keys: &[&str]| {
             let cites = keys.iter().enumerate().map(|(i, key)| format!(r#"<bcf:citekey order="{}">{key}</bcf:citekey>"#, i + 1)).collect::<String>();
             let lists = format!(
-                r#"<bcf:sortingtemplate name="cited"><bcf:sort order="1"><bcf:sortitem order="1">year</bcf:sortitem></bcf:sort><bcf:sort order="2"><bcf:sortitem order="1">citeorder</bcf:sortitem></bcf:sort></bcf:sortingtemplate><bcf:datalist section="0" name="{sorting}/global//global/global" type="entry" sortingtemplatename="{sorting}"/>"#
+                r#"<bcf:sortingtemplate name="none"><bcf:sort order="1"><bcf:sortitem order="1">citeorder</bcf:sortitem></bcf:sort></bcf:sortingtemplate><bcf:sortingtemplate name="cited"><bcf:sort order="1"><bcf:sortitem order="1">year</bcf:sortitem></bcf:sort><bcf:sort order="2"><bcf:sortitem order="1">citeorder</bcf:sortitem></bcf:sort></bcf:sortingtemplate><bcf:datalist section="0" name="{sorting}/global//global/global" type="entry" sortingtemplatename="{sorting}"/>"#
             );
             let p = biber_section("", &cites, &lists, bib);
             assert!(p.warnings.is_empty(), "{:?}", p.warnings);
@@ -4887,18 +5131,19 @@ mod tests {
                 &entry("Ann Alpha and Bob Beta and Carl Gamma and Dan Delta", "2001"),
                 &root,
                 None,
+                "",
                 "alphaothers",
                 &mut warnings
             ),
             "Alp+01"
         );
         assert_eq!(
-            bibliography_control::alpha_label(&entry("Ann Alpha and Bob Beta", "2003"), &root, None, "alphaothers", &mut warnings),
+            bibliography_control::alpha_label(&entry("Ann Alpha and Bob Beta", "2003"), &root, None, "", "alphaothers", &mut warnings),
             "AB03"
         );
         // Without useprefix the "de la" prefix stays out of the label.
         assert_eq!(
-            bibliography_control::alpha_label(&entry("de la Fontaine, Jean", "2003"), &root, None, "alphaothers", &mut warnings),
+            bibliography_control::alpha_label(&entry("de la Fontaine, Jean", "2003"), &root, None, "", "alphaothers", &mut warnings),
             "Fon03"
         );
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -4907,6 +5152,26 @@ mod tests {
     /// The .bbl and the warnings for `bib` with the control file biblatex
     /// writes for authoryear. `options` replace the global ones, `extra` adds
     /// elements. The expected values below come from Biber 2.19.
+    /// The fields of a data model for the names it declares, as biblatex writes them.
+    fn data_model() -> String {
+        [
+            (r#"fieldtype="list" datatype="name""#, "author shortauthor editor translator bookauthor sortname"),
+            (r#"fieldtype="list" datatype="literal""#, "publisher location"),
+            (r#"fieldtype="field" datatype="literal""#, "title shorttitle subtitle titleaddon maintitle booktitle note addendum relatedtype relatedstring usera userb userc userd usere userf verba lista journaltitle type volume number shorthand label month gender extradate annotation"),
+            (r#"fieldtype="field" datatype="literal" skip_output="true""#, "sorttitle sortkey presort"),
+            (r#"fieldtype="field" datatype="datepart""#, "year day endyear endmonth endday eventyear eventmonth eventday eventendyear eventendmonth eventendday"),
+            (r#"fieldtype="field" datatype="date" skip_output="true""#, "date origdate eventdate urldate"),
+            (r#"fieldtype="field" datatype="range""#, "pages"),
+            (r#"fieldtype="field" datatype="uri""#, "url"),
+            (r#"fieldtype="field" format="xsv" datatype="keyword""#, "keywords"),
+            (r#"fieldtype="field" format="xsv" datatype="entrykey""#, "related entryset"),
+            (r#"fieldtype="field" format="xsv" datatype="option" skip_output="true""#, "options relatedoptions ids xdata"),
+            (r#"fieldtype="field" datatype="entrykey""#, "crossref xref"),
+        ]
+        .iter()
+        .flat_map(|(kind, names)| names.split(' ').map(move |name| format!("<bcf:field {kind}>{name}</bcf:field>")))
+        .collect()
+    }
     #[cfg(pitex_native_icu)]
     fn biber(options: &[(&str, &str)], extra: &str, bib: &str) -> (String, Vec<String>) {
         let mut values = BTreeMap::from([
@@ -4930,10 +5195,11 @@ mod tests {
             .iter()
             .map(|(key, value)| format!("<bcf:option type=\"singlevalued\"><bcf:key>{key}</bcf:key><bcf:value>{value}</bcf:value></bcf:option>"))
             .collect::<String>();
+        let fields = data_model();
         let bcf = format!(
             r#"<bcf:controlfile><bcf:options component="biblatex" type="global">{options}</bcf:options>
 <bcf:optionscope type="ENTRY"><bcf:option datatype="boolean" backendout="1">skipbib</bcf:option><bcf:option datatype="boolean" backendout="1">skiplab</bcf:option><bcf:option datatype="boolean" backendout="1">useauthor</bcf:option><bcf:option datatype="boolean" backendout="1">useprefix</bcf:option><bcf:option datatype="integer" backendout="1" backendin="maxcitenames,maxsortnames">maxnames</bcf:option><bcf:option datatype="integer" backendout="1">maxcitenames</bcf:option><bcf:option datatype="integer" backendout="1">maxsortnames</bcf:option></bcf:optionscope>
-<bcf:datamodel><bcf:fields><bcf:field>shorthand</bcf:field><bcf:field>label</bcf:field><bcf:field fieldtype="field" datatype="datepart">year</bcf:field></bcf:fields></bcf:datamodel>
+<bcf:datamodel><bcf:fields>{fields}</bcf:fields></bcf:datamodel>
 <bcf:labelalphatemplate type="global"><bcf:labelelement order="1"><bcf:labelpart final="1">shorthand</bcf:labelpart><bcf:labelpart>label</bcf:labelpart><bcf:labelpart substring_width="3" substring_side="left" ifnames="1">labelname</bcf:labelpart><bcf:labelpart substring_width="1" substring_side="left">labelname</bcf:labelpart></bcf:labelelement><bcf:labelelement order="2"><bcf:labelpart substring_width="2" substring_side="right">year</bcf:labelpart></bcf:labelelement></bcf:labelalphatemplate>
 <bcf:sortingnamekeytemplate name="global" visibility="sort"><bcf:keypart order="1"><bcf:part type="namepart" order="1" use="1">prefix</bcf:part><bcf:part type="namepart" order="2">family</bcf:part></bcf:keypart><bcf:keypart order="2"><bcf:part type="namepart" order="1">given</bcf:part></bcf:keypart><bcf:keypart order="3"><bcf:part type="namepart" order="1">suffix</bcf:part></bcf:keypart><bcf:keypart order="4"><bcf:part type="namepart" order="1" use="0">prefix</bcf:part></bcf:keypart></bcf:sortingnamekeytemplate>
 <bcf:sortingtemplate name="anyt"><bcf:sort order="1"><bcf:sortitem order="1">labelalpha</bcf:sortitem></bcf:sort><bcf:sort order="2"><bcf:sortitem order="1">author</bcf:sortitem></bcf:sort></bcf:sortingtemplate>
@@ -5116,7 +5382,7 @@ mod tests {
         let labels = bibliography_control::labels(&entries, &document, None, &mut Vec::new());
         for (version, options) in [("3.0", 0), ("3.1", 2), ("3.2", 2), ("3.3", 2)] {
             let mut load = |_: &str| Some(format!("\\def\\blx@bblversion{{{version}}}"));
-            let bbl = biblatex_bbl(&entries, &BTreeMap::new(), "nyt", "", &mut load, &document, &labels);
+            let bbl = biblatex_bbl(&entries, &BTreeMap::new(), "nyt", "", &mut load, &document, &bibliography_control::data_model(&document), &labels);
             assert_eq!(bbl.matches("un=1,uniquepart=given,").count(), options, "{version}: {bbl}");
         }
     }
@@ -5377,15 +5643,16 @@ mod tests {
         let (bbl, warnings) = biber(&[], r#"<bcf:sourcemap><bcf:maps datatype="bibtex">
             <bcf:map map_overwrite="1" map_foreach="TITLE, note,"><bcf:map_step map_field_source="$MAPLOOP" map_match="&amp;" map_replace="and"/></bcf:map>
             <bcf:map map_foreach="usera"><bcf:map_step map_field_set="userb" map_field_value="$MAPLOOP"/><bcf:map_step map_field_set="user$MAPLOOP" map_field_value="x"/></bcf:map>
+            <bcf:map map_overwrite="1"><bcf:map_step map_field_set="userb" map_field_value="+" map_appendstrict="1"/><bcf:map_step map_field_set="userf" map_field_value="lost" map_appendstrict="1"/></bcf:map>
             <bcf:map map_foreach="userd"><bcf:map_step map_field_set="usere" map_field_value="$MAPLOOP"/></bcf:map>
             <bcf:map><bcf:map_step map_field_set="keywords" map_field_value=",own" map_append="1"/><bcf:map_step map_field_set="userc" map_field_value="on"/></bcf:map>
             <bcf:map><bcf:map_step map_field_set="note" map_field_value="new" map_final="1"/><bcf:map_step map_field_set="addendum" map_field_value="reached"/></bcf:map>
         </bcf:maps></bcf:sourcemap>"#, bib);
         let (a, b) = (entry_text(&bbl, "a"), entry_text(&bbl, "b"));
-        for text in ["{title}{A and B}", "{note}{C and D}", "{userb}{note}", "{usere}{userd}", "{userc}{on}"] {
+        for text in ["{title}{A and B}", "{note}{C and D}", "{userb}{note+}", "{usere}{userd}", "{userc}{on}"] {
             assert!(a.contains(text), "{text} in {a}");
         }
-        assert!(!bbl.contains("MAPLOOP") && !a.contains("own") && !a.contains("reached"), "{a}");
+        assert!(!bbl.contains("MAPLOOP") && !bbl.contains("lost") && !a.contains("own") && !a.contains("reached"), "{a}");
         assert!(b.contains("own") && b.contains("{note}{new}") && b.contains("{addendum}{reached}"), "{b}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
@@ -5427,11 +5694,206 @@ mod tests {
     }
 
     #[test]
-    fn a_cited_set_is_reported() {
-        let bib = "@article{a, title={A}} @article{c, title={C}} @set{s, entryset={a,c}}";
-        let warnings = |key: &str| biber_section("", &format!("<bcf:citekey>{key}</bcf:citekey>"), "", bib).warnings;
-        assert!(warnings("s").iter().any(|warning| warning.contains("set 's'")), "{:?}", warnings("s"));
-        assert!(warnings("a").is_empty(), "{:?}", warnings("a"));
+    #[cfg(pitex_native_icu)]
+    fn a_set_names_its_members_and_gets_their_label() {
+        let bib = "@article{a, author={Ann Abel}, title={A}, year=2001} @article{c, author={Carl Cobb}, title={C}, year=2002, annotation={Mine}}
+            @set{s, entryset={c,a}, annotation={Both}} @article{b, author={Bo Berg}, title={B}, year=2001}";
+        let (bbl, warnings) = biber(&[("sortsets", "1")], "", bib);
+        assert_eq!(entry_keys(&bbl), ["a", "b", "c", "s"]);
+        let set = entry_text(&bbl, "s");
+        assert!(set.contains("\\entry{s}{set}{}\n\\set{a,c}\n") && set.contains("\\field{annotation}{Both}"), "{set}");
+        assert!(!set.contains("\\name") && !set.contains("{title}"), "{set}");
+        for member in ["a", "c"] {
+            let member = entry_text(&bbl, member);
+            assert!(member.contains("{skipbib=true,skiplab=true}\n\\inset{s}\n"), "{member}");
+        }
+        assert!(!entry_text(&bbl, "b").contains("inset"), "{bbl}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let cited = biber_section("", r#"<bcf:citekey order="1">s</bcf:citekey>"#, "", bib);
+        assert!(cited.files["main.bbl"].contains("\\set{c,a}"), "{}", cited.files["main.bbl"]);
+        assert!(cited.files["main.bbl"].contains("\\entry{c}"), "{}", cited.files["main.bbl"]);
+
+        // A set of the document itself.
+        let own = r#"<bcf:citekey type="set" members="b, lost,a">own</bcf:citekey><bcf:citekey order="1">own</bcf:citekey>"#;
+        let own = biber_section("", own, "", bib);
+        assert!(own.warnings.is_empty(), "{:?}", own.warnings);
+        assert!(own.files["main.bbl"].contains("\\set{b,a}") && own.files["main.bbl"].contains("\\entry{a}"), "{}", own.files["main.bbl"]);
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn related_entries_come_as_copies_that_the_list_leaves_out() {
+        let bib = "@book{a, author={Ann Abel}, title={A}, related={b, lost, old}, relatedtype={reprintof}, relatedstring={See}}
+            @book{b, ids={older}, author={Bo Berg}, title={B}, related={a}, options={useauthor=false}, title+an={=x}}
+            @book{c, ids={old}, title={C}} @book{d, title={D}, related={older}, relatedoptions={skiplab}} @book{e, title={E}, related={lost}}";
+        let (copy_a, copy_b, copy_c) = (md5("a"), md5("b"), md5("c"));
+        let (bbl, warnings) = biber(&[], "", bib);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let a = entry_text(&bbl, "a");
+        assert!(a.contains(&format!("\\field{{related}}{{{copy_b},{copy_c}}}")), "{a}");
+        assert!(a.contains("\\field{relatedtype}{reprintof}") && a.contains("\\field{relatedstring}{See}"), "{a}");
+        let copy = entry_text(&bbl, &copy_b);
+        assert!(copy.contains("{book}{skipbib=true,skiplab=true,useauthor=false}"), "{copy}");
+        assert!(copy.contains("\\field{clonesourcekey}{b}") && copy.contains("\\annotation{field}{title}{default}{}{}{0}{x}"), "{copy}");
+        assert!(copy.contains(&format!("\\field{{related}}{{{copy_a}}}")) && copy.contains("{title}{B}"), "{copy}");
+        assert!(!entry_text(&bbl, "e").contains("related"), "{bbl}");
+        assert_eq!(bbl.matches("\\entry{").count(), 8, "{bbl}");
+
+        // Copies are made for cited entries only. An entry that stands in the
+        // list itself is never listed twice, whatever relatedoptions says.
+        let cite = |keys: &[&str]| {
+            let cites = keys.iter().map(|key| format!("<bcf:citekey>{key}</bcf:citekey>")).collect::<String>();
+            let scope = r#"<bcf:optionscope type="ENTRY"><bcf:option datatype="boolean" backendout="1">skipbib</bcf:option><bcf:option datatype="boolean" backendout="1">skiplab</bcf:option></bcf:optionscope>"#;
+            biber_section(scope, &cites, "", bib).files["main.bbl"].clone()
+        };
+        assert!(cite(&["d"]).contains(&format!("\\entry{{{copy_b}}}{{book}}{{skiplab=true}}")), "{}", cite(&["d"]));
+        assert!(cite(&["d", "b"]).contains(&format!("\\entry{{{copy_b}}}{{book}}{{skipbib=true,skiplab=true}}")), "{}", cite(&["d", "b"]));
+        assert_eq!(cite(&["c"]).matches("\\entry{").count(), 1);
+    }
+
+    #[test]
+    fn annotations_reach_fields_items_and_name_parts() {
+        let bib = r#"@article{a, author={Ann Abel and Bo Berg}, title={A}, author+an={1=own; 2:family="Mr; B"; =all}, title+an:note={="Q"}, publisher+an={2=x}, crossref={p}}
+            @proceedings{p, title={P}, title+an={=parent}}"#;
+        let bbl = biber_section("", "<bcf:citekey>a</bcf:citekey>", "", bib).files["main.bbl"].clone();
+        for annotation in [
+            "{item}{author}{default}{1}{}{0}{own}",
+            "{part}{author}{default}{2}{family}{0}{\"Mr}",
+            "{field}{author}{default}{}{}{0}{all}",
+            "{field}{title}{note}{}{}{1}{Q}",
+            "{item}{publisher}{default}{2}{}{0}{x}",
+        ] {
+            assert!(bbl.contains(&format!("\\annotation{annotation}\n")), "{annotation} in {bbl}");
+        }
+        assert!(!bbl.contains("parent}"), "{bbl}");
+    }
+
+    #[test]
+    fn the_crossref_fields_name_parents_that_are_listed() {
+        let bib = "@inbook{one, title={One}, crossref={Alias}} @inbook{two, title={Two}, crossref={Book}} @inbook{three, title={Three}, xref={Book}} @inbook{four, title={Four}, crossref={lost}}
+            @book{Book, ids={Alias}, title={Whole}, date={1999-05/}}";
+        let cite = |keys: &[&str]| {
+            let cites = keys.iter().map(|key| format!("<bcf:citekey>{key}</bcf:citekey>")).collect::<String>();
+            biber_section("", &cites, "", bib).files["main.bbl"].clone()
+        };
+        let both = cite(&["one", "two"]);
+        assert_eq!(both.matches("\\strng{crossref}{Book}").count(), 2, "{both}");
+        assert_eq!(both.matches("\\true{crossrefsource}").count(), 1, "{both}");
+        let single = cite(&["one"]);
+        assert!(single.contains("{booktitle}{Whole}") && !single.contains("{crossref}"), "{single}");
+        let cited = cite(&["one", "three", "Book"]);
+        assert!(cited.contains("\\strng{crossref}{Book}") && cited.contains("\\strng{xref}{Book}"), "{cited}");
+        assert!(!cited.contains("crossrefsource"), "{cited}");
+        assert!(!cite(&["four"]).contains("lost"), "{}", cite(&["four"]));
+    }
+
+    #[test]
+    fn a_child_inherits_the_parts_of_a_date_it_lacks() {
+        let bib = "@inbook{old, title={O}, year=2000, crossref={p}} @inbook{own, title={W}, date={2001~}, crossref={p}} @inbook{none, title={N}, crossref={p}}
+            @book{p, title={P}, date={1999-05/2003}, urldate={2020-01-02}}";
+        let text = |key: &str| {
+            let bbl = biber_section("", &format!("<bcf:citekey>{key}</bcf:citekey>"), "", bib).files["main.bbl"].clone();
+            assert!(bbl.contains("\\field{urlday}{2}"), "{bbl}");
+            bbl
+        };
+        let old = text("old");
+        assert!(["{year}{2000}", "{month}{5}", "{endyear}{2003}", "{dateera}{ce}"].iter().all(|part| old.contains(part)), "{old}");
+        let own = text("own");
+        assert!(own.contains("{year}{2001}") && own.contains("\\true{datecirca}") && !own.contains("{month}"), "{own}");
+        assert!(!own.contains("endyear") && !own.contains("enddateera"), "{own}");
+        assert!(text("none").contains("{year}{1999}"), "{}", text("none"));
+    }
+
+    #[test]
+    fn xdata_entries_are_read_once_however_often_they_are_named() {
+        // Each entry names the next one twice, and the last one the first.
+        let mut bib = String::from("@article{a, title={A}, xdata={x0, x1}} @xdata{x30, publisher={Deep}, xdata={x0}}");
+        for i in 0..30 {
+            bib += &format!("@xdata{{x{i}, volume={{{i}}}, xdata={{x{0}, x{0}}}}}", i + 1);
+        }
+        let bbl = biber_section("", "<bcf:citekey>a</bcf:citekey>", "", &bib).files["main.bbl"].clone();
+        assert!(bbl.contains("{Deep}") && bbl.contains("\\field{title}{A}") && !bbl.contains("\\entry{x"), "{bbl}");
+    }
+
+    #[test]
+    fn names_dates_and_hidden_fields_of_a_data_model_count() {
+        let model = r#"<bcf:datamodel><bcf:constants><bcf:constant type="list" name="nameparts">prefix,family,given,suffix,cjk</bcf:constant></bcf:constants><bcf:entrytypes><bcf:entrytype skip_output="true">hiddenkind</bcf:entrytype></bcf:entrytypes><bcf:fields>
+<bcf:field fieldtype="list" datatype="name">author</bcf:field><bcf:field fieldtype="list" datatype="name">illustrator</bcf:field><bcf:field fieldtype="field" datatype="literal">title</bcf:field><bcf:field fieldtype="field" datatype="literal" skip_output="true">sorttitle</bcf:field><bcf:field fieldtype="field" datatype="date" skip_output="true">update</bcf:field><bcf:field fieldtype="field" format="xsv" datatype="key">topics</bcf:field></bcf:fields></bcf:datamodel>"#;
+        let inheritance = r#"<bcf:inheritance><bcf:defaults inherit_all="true" override_target="false"/><bcf:inherit><bcf:type_pair source="*" target="*"/><bcf:field source="title" target="lostfield"/></bcf:inherit></bcf:inheritance>"#;
+        let model = &format!("{model}{inheritance}");
+        let bib = "@book{a, crossref={x}, author={family=Hua, cjk={林}}, illustrator={Ivo Ink}, title={A}, sorttitle={Z}, update={2003-04?/2005}, topics={x , y,}, owner={me # you}} @hiddenkind{h, title={H}} @book{x, title={xdata=h-title}}";
+        let p = biber_section(model, "<bcf:citekey nocite=\"1\">*</bcf:citekey><bcf:citekey>x</bcf:citekey>", "", bib);
+        let bbl = &p.files["main.bbl"];
+        for part in ["\\name{illustrator}{1}", "{upyear}{2003}", "{upmonth}{4}", "\\true{updateuncertain}", "{upendyear}{2005}", "{updateera}{ce}", "{topics}{x,y}"] {
+            assert!(bbl.contains(part), "{part} in {bbl}");
+        }
+        for part in ["sorttitle", "owner", "\\entry{h}", "datesplit", "lostfield"] {
+            assert!(!bbl.contains(part), "{part} in {bbl}");
+        }
+        assert_eq!(bbl.matches("\\true{nocite}").count(), 1, "{bbl}");
+        assert_eq!(p.warnings.len(), 2, "{:?}", p.warnings);
+        assert!(p.warnings.iter().any(|warning| warning.contains("'author' uses the name part 'cjk'")), "{:?}", p.warnings);
+        assert!(p.warnings.iter().any(|warning| warning.contains("'title' uses single fields")), "{:?}", p.warnings);
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn labels_say_which_names_titles_and_works_repeat() {
+        let bib = "@book{a, author={Ann Abel}, title={Same}, year=2001} @book{b, author={Ann Abel}, title={Same}, year=2002} @book{c, author={Bo Berg}, title={Same}, year=2001} @book{d, title={Lone}, year=2001}";
+        let options = [("labeltitle", "1"), ("labeltitleyear", "1"), ("singletitle", "1"), ("uniquetitle", "1"), ("uniquebaretitle", "1"), ("uniquework", "1")];
+        let (bbl, _) = biber(&options, "", bib);
+        let numbers = |key: &str| {
+            let entry = entry_text(&bbl, key);
+            let field = |name: &str| entry.split(&format!("\\field{{{name}}}{{")).nth(1).and_then(|rest| rest.split('}').next()).unwrap_or("-").to_string();
+            let flags = ["singletitle", "uniquetitle", "uniquebaretitle", "uniquework"].map(|name| entry.contains(&format!("\\true{{{name}}}")) as u8);
+            (["extraname", "extratitle", "extratitleyear"].map(field).join(" "), flags)
+        };
+        assert_eq!(numbers("a"), ("1 1 1".into(), [0, 0, 0, 0]));
+        assert_eq!(numbers("b"), ("2 2 -".into(), [0, 0, 0, 0]));
+        assert_eq!(numbers("c"), ("- - 2".into(), [1, 0, 0, 1]));
+        assert_eq!(numbers("d"), ("- - -".into(), [0, 1, 1, 0]));
+        assert!(!biber(&[], "", bib).0.contains("extratitle"));
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn label_templates_have_literals_types_titles_and_name_ranges() {
+        let bib = "@book{a, author={Ann Abel}, title={One}, year=2001} @book{b, author={Bo Berg and Al Cobb and Di Dorn}, title={Two}, year=2002} @misc{c, author={Carl Cobb}, title={Three}} @book{d, title={Four}, year={[2004?]}}";
+        let template = |kind: &str, parts: &str| format!(r#"<bcf:labelalphatemplate type="{kind}">{parts}</bcf:labelalphatemplate>"#);
+        let extra = template("misc", r#"<bcf:labelelement order="1"><bcf:labelpart>entrykey</bcf:labelpart></bcf:labelelement>"#)
+            + &template(
+                "global",
+                r#"<bcf:labelelement order="1"><bcf:labelpart ifnames="2-" substring_width="1">labelname</bcf:labelpart><bcf:labelpart ifnames="-1" noalphaothers="1" substring_width="2">author</bcf:labelpart><bcf:labelpart substring_width="2">labeltitle</bcf:labelpart></bcf:labelelement><bcf:labelelement order="2"><bcf:labelpart>X_</bcf:labelpart></bcf:labelelement><bcf:labelelement order="3"><bcf:labelpart substring_width="2" substring_side="right">year</bcf:labelpart></bcf:labelelement>"#,
+            );
+        let options = r#"<bcf:options component="biblatex" type="global"><bcf:option type="singlevalued"><bcf:key>labelalpha</bcf:key><bcf:value>1</bcf:value></bcf:option><bcf:option type="singlevalued"><bcf:key>maxalphanames</bcf:key><bcf:value>3</bcf:value></bcf:option><bcf:option type="singlevalued"><bcf:key>alphaothers</bcf:key><bcf:value>+</bcf:value></bcf:option></bcf:options>"#;
+        let p = biber_section(&format!("{options}<bcf:datamodel><bcf:fields>{}</bcf:fields></bcf:datamodel>{extra}", data_model()), r#"<bcf:citekey nocite="1">*</bcf:citekey>"#, "", bib);
+        let (bbl, warnings) = (&p.files["main.bbl"], &p.warnings);
+        for (key, label) in [("a", "AbX\\_01"), ("d", "FoX\\_04"), ("b", "BCDX\\_02"), ("c", "c")] {
+            assert!(entry_text(bbl, key).contains(&format!("\\field{{labelalpha}}{{{label}}}")), "{key}: {bbl}");
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    #[cfg(pitex_native_icu)]
+    fn excluded_fields_do_not_sort_an_entry_type() {
+        let bib = "@inbook{a, editor={Zoe Zorn}, title={Apple}} @book{b, editor={Mia Moor}, title={Pear}} @inbook{c, author={Bo Berg}, title={Fig}}";
+        let extra = r#"<bcf:sortexclusion type="inbook"><bcf:exclusion>editor</bcf:exclusion></bcf:sortexclusion><bcf:sortexclusion type="*"><bcf:exclusion>author</bcf:exclusion></bcf:sortexclusion><bcf:sortinclusion type="inbook"><bcf:inclusion>author</bcf:inclusion></bcf:sortinclusion>"#;
+        assert_eq!(entry_keys(&biber(&[], extra, bib).0), ["a", "c", "b"]);
+        assert_eq!(entry_keys(&biber(&[], "", bib).0), ["c", "b", "a"]);
+    }
+
+    #[test]
+    fn page_ranges_and_their_length_follow_biber() {
+        for (value, text, length) in [
+            ("5", "5", 1), ("5--8", "5\\bibrangedash 8", 4), ("5, 7-9", "5\\bibrangessep 7\\bibrangedash 9", 4), ("135--38", "135\\bibrangedash 38", 4),
+            ("xi-xv", "xi\\bibrangedash xv", 5), ("12--", "12\\bibrangedash", -1), ("M-1--M-4", "M-1\\bibrangedash M-4", -1), ("A-1", "A\\bibrangedash 1", -1),
+            ("{A-1}--{A-3}", "A-1\\bibrangedash A-3", -1), ("11\\recto-11\\verso", "11\\recto\\bibrangedash 11\\verso", -1), ("e12", "e12", -1), ("", "", 0),
+            ("9999999999999999999--2", "9999999999999999999\\bibrangedash 2", -1), ("iiii", "iiii", 1), ("iiii-vi", "iiii\\bibrangedash vi", -1),
+        ] {
+            assert_eq!((page_ranges(value).as_str(), range_length(value)), (text, length), "{value}");
+        }
+        assert_eq!(["MCMXCIX", "iv", "ic", "vv", "", "x1"].map(roman), [Some(1999), Some(4), None, None, None, None]);
     }
 
     #[test]
@@ -5629,7 +6091,8 @@ mod tests {
         assert!(rq.contains("\\true{origdatecirca}\n"), "{rq}");
         assert!(rq.contains("\\true{origenddateuncertain}\n"), "{rq}");
 
-        // Crossref inheritance does not create hybrid child/parent date ranges.
+        // A date of the child keeps out every part of the parent's date, a
+        // year alone keeps out the year.
         let cd = entry_text(&bbl, "cproc_date");
         assert!(cd.contains("\\field{year}{2020}\n"), "{cd}");
         assert!(cd.contains("\\field{dateera}{ce}\n"), "{cd}");
@@ -5641,7 +6104,7 @@ mod tests {
 
         let cy = entry_text(&bbl, "cproc_year");
         assert!(cy.contains("\\field{year}{2020}\n"), "{cy}");
-        assert!(!cy.contains("\\field{endyear}"), "{cy}");
+        assert!(cy.contains("\\field{month}{6}\n") && cy.contains("\\field{endyear}{2019}\n"), "{cy}");
 
         let cb = entry_text(&bbl, "cproc_bad");
         assert!(cb.contains("\\field{year}{2019}\n"), "{cb}");
@@ -5816,7 +6279,7 @@ mod tests {
         assert!(legacy.sections[0].lists.is_empty());
 
         // R19L-12, 13, 14, 15, 30, 31, 33, 61: end-to-end prepare_from_controls check.
-        let bcf = concat!(
+        let bcf = [
             r#"<bcf:controlfile>"#,
             r#"<bcf:options component="biblatex" type="global">"#,
             r#"<bcf:option><bcf:key>sortingtemplatename</bcf:key><bcf:value>nyt</bcf:value></bcf:option>"#,
@@ -5831,6 +6294,8 @@ mod tests {
             r#"<bcf:field fieldtype="list" datatype="name">illustrator</bcf:field>"#,
             r#"<bcf:field fieldtype="list" datatype="literal">archive</bcf:field>"#,
             r#"<bcf:field fieldtype="field" datatype="range">myrange</bcf:field>"#,
+            &data_model(),
+            r#"<bcf:field fieldtype="field" datatype="literal">shortjournal</bcf:field>"#,
             r#"</bcf:fields></bcf:datamodel>"#,
             r#"<bcf:labelalphatemplate type="global"><bcf:labelelement order="1"><bcf:labelpart substring_width="1">labelname</bcf:labelpart></bcf:labelelement><bcf:labelelement order="2"><bcf:labelpart substring_width="2" substring_side="right">year</bcf:labelpart></bcf:labelelement></bcf:labelalphatemplate>"#,
             r#"<bcf:labelalphanametemplate name="global"><bcf:namepart order="1">family</bcf:namepart></bcf:labelalphanametemplate>"#,
@@ -5839,14 +6304,15 @@ mod tests {
             r#"<bcf:datalist section="0" name="nyt/global/PREF/global/global" type="entry" sortingtemplatename="nyt" labelprefix="P" labelalphanametemplatename="global"/>"#,
             r#"<bcf:datalist section="0" name="shortjournal:nyt/global//global/global" type="list" sortingtemplatename="nyt"><bcf:filter type="field">shortjournal</bcf:filter></bcf:datalist>"#,
             r#"</bcf:controlfile>"#,
-        );
+        ]
+        .concat();
         let bib = concat!(
             r#"@preamble{"\providecommand{\own}{OK}"}"#, "\n",
             r#"@conference{a, author={van der Aalst, Wil}, illustrator={Gray, Gil}, archive={Bonn and others}, myrange={1--5}, shortjournal={JLN}, url={https://ex.org/München}, year={2013}, crossref={p}}"#, "\n",
             r#"@proceedings{p, title={Proc}, note={SkipMe}, publisher={Press and others}, year={2013}}"#, "\n",
         );
         let prepared = prepare_from_controls("main.tex", |p| match p {
-            "main.bcf" => Some(bcf.into()),
+            "main.bcf" => Some(bcf.clone()),
             "refs.bib" => Some(bib.into()),
             _ => None,
         });
