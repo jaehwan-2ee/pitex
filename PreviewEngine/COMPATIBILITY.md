@@ -152,7 +152,7 @@ Fonts and package prologs come from the user's TeX installation.
 
 BibLaTeX formats generated BBL data in TeX.
 The services read virtual AUX/BCF control data, expanded resource paths and citation keys, including multiple reference sections.
-They process supported sorting, labels, related entries, sets, annotations, inheritance and field/type/regular-expression sourcemaps internally. Databases are read in their declared encoding; an entry with a character that the encoding of the document lacks is written with TeX commands. A set leaves out members that are sets themselves; TeX stops at such a document. `\DeclareSortTranslit` is not applied.
+They process supported sorting, labels, related entries, sets, annotations, inheritance and field/type/regular-expression sourcemaps internally. Databases are read in their declared encoding; an entry with a character that the encoding of the document lacks is written with TeX commands. A set leaves out members that are sets themselves; TeX stops at most documents with a set inside another. `\DeclareSortTranslit` is not applied.
 ICU implements supported Perl-style lookaround, numbered/named captures and backreferences.
 Sourcemaps normalize Unicode for Biber-compatible matching and BBL output.
 Locale collation consumes emitted BCF locale, case, name and sorting controls.

@@ -32,17 +32,13 @@ extern "C" {
     fn calloc(__count: size_t, __size: size_t) -> *mut ::core::ffi::c_void;
     fn free(_: *mut ::core::ffi::c_void);
     fn abort() -> !;
-    fn setenv(
-        __name: *const ::core::ffi::c_char,
-        __value: *const ::core::ffi::c_char,
-        __overwrite: ::core::ffi::c_int,
-    ) -> ::core::ffi::c_int;
     fn _exit(_: ::core::ffi::c_int) -> !;
     fn close(_: ::core::ffi::c_int) -> ::core::ffi::c_int;
     fn dup2(_: ::core::ffi::c_int, _: ::core::ffi::c_int) -> ::core::ffi::c_int;
-    fn execv(
+    fn execve(
         __path: *const ::core::ffi::c_char,
         __argv: *const *mut ::core::ffi::c_char,
+        __envp: *const *const ::core::ffi::c_char,
     ) -> ::core::ffi::c_int;
     fn fork() -> pid_t;
     fn memcmp(
@@ -89,12 +85,6 @@ extern "C" {
     static mut __stderrp: *mut FILE;
     fn fprintf(_: *mut FILE, _: *const ::core::ffi::c_char, ...) -> ::core::ffi::c_int;
     fn perror(_: *const ::core::ffi::c_char);
-    fn snprintf(
-        __str: *mut ::core::ffi::c_char,
-        __size: size_t,
-        __format: *const ::core::ffi::c_char,
-        ...
-    ) -> ::core::ffi::c_int;
     fn print_backtrace();
     fn channel_new() -> *mut channel_t;
     fn channel_free(c: *mut channel_t);
@@ -657,27 +647,22 @@ unsafe extern "C" fn exec_xelatex_generic(
         perror(b"exec_xelatex socketpair\0" as *const u8 as *const ::core::ffi::c_char);
         return -1;
     }
-    let mut buf: [::core::ffi::c_char; 30] = [0; 30];
-    snprintf(
-        &raw mut buf as *mut ::core::ffi::c_char,
-        30 as size_t,
-        b"%d\0" as *const u8 as *const ::core::ffi::c_char,
-        sockets[1 as ::core::ffi::c_int as usize],
-    );
-    setenv(
-        b"TEXPRESSO_FD\0" as *const u8 as *const ::core::ffi::c_char,
-        &raw mut buf as *mut ::core::ffi::c_char,
-        1 as ::core::ffi::c_int,
-    );
-    static mut env_init: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    if env_init == 0 {
-        env_init = 1 as ::core::ffi::c_int;
-        setenv(
-            b"OBJC_DISABLE_INITIALIZE_FORK_SAFETY\0" as *const u8 as *const ::core::ffi::c_char,
-            b"YES\0" as *const u8 as *const ::core::ffi::c_char,
-            1 as ::core::ffi::c_int,
-        );
-    }
+    // Other threads read the environment of this process, so what only the
+    // engine needs goes to the engine alone.
+    let own = [
+        ("TEXPRESSO_FD", sockets[1].to_string()),
+        ("OBJC_DISABLE_INITIALIZE_FORK_SAFETY", "YES".to_string()),
+    ];
+    let environment: Vec<std::ffi::CString> = std::env::vars_os()
+        .filter(|(name, _)| own.iter().all(|(set, _)| name != set))
+        .chain(own.iter().map(|(name, value)| (name.into(), value.into())))
+        .filter_map(|(name, value)| {
+            let entry = [name.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat();
+            std::ffi::CString::new(entry).ok()
+        })
+        .collect();
+    let environment: Vec<_> =
+        environment.iter().map(|entry| entry.as_ptr()).chain([::core::ptr::null()]).collect();
     let mut pid: pid_t = fork();
     if pid == -(1 as pid_t) {
         perror(b"exec_xelatex fork\0" as *const u8 as *const ::core::ffi::c_char);
@@ -688,7 +673,7 @@ unsafe extern "C" fn exec_xelatex_generic(
     if pid == 0 as pid_t {
         close(sockets[0 as ::core::ffi::c_int as usize]);
         dup2(STDERR_FILENO, STDOUT_FILENO);
-        execv(*args.offset(0 as ::core::ffi::c_int as isize), args);
+        execve(*args.offset(0 as ::core::ffi::c_int as isize), args, environment.as_ptr());
         _exit(2 as ::core::ffi::c_int);
     }
     close(sockets[1 as ::core::ffi::c_int as usize]);
@@ -2953,6 +2938,21 @@ mod checkpoint_tests {
 #[cfg(test)]
 mod command_line_tests {
     use super::*;
+
+    #[test]
+    fn only_the_engine_gets_the_variables_that_are_for_it() {
+        let script = c"[ $TEXPRESSO_FD -gt 2 ] && [ -n \"$PATH\" ]";
+        let mut args = [c"/bin/sh", c"-c", script].map(|arg| arg.as_ptr().cast_mut()).to_vec();
+        args.push(::core::ptr::null_mut());
+        let (mut fd, mut status) = (-1, -1);
+        unsafe {
+            let pid = exec_xelatex_generic(args.as_mut_ptr(), &raw mut fd);
+            assert_eq!(waitpid(pid, &raw mut status, 0), pid);
+            close(fd);
+        }
+        assert_eq!(status, 0);
+        assert_eq!(std::env::var_os("TEXPRESSO_FD"), None);
+    }
 
     #[test]
     fn a_main_file_that_starts_with_a_hyphen_is_not_an_option() {
