@@ -1064,7 +1064,8 @@ impl Interpreter {
                     source = self.procedure_data(source)?;
                 }
                 if name == "ReusableStreamDecode" {
-                    return self.reusable_stream(source, &parameters);
+                    // Its own filters may be of this kind, too.
+                    return self.nested(|s| s.reusable_stream(source, &parameters));
                 }
                 let defer = match &source {
                     Value::File(src) => {

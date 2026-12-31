@@ -1987,9 +1987,9 @@ impl Interpreter {
     /// Fill the current path with a shading pattern.
     fn pattern_fill(&mut self, even: bool) -> Result<(), String> {
         let pattern = self.graphics.pattern.clone().ok_or("undefined: pattern")?;
-        let pattern = pattern.borrow();
-        let shading = pattern.get("Shading").ok_or("undefined: Shading")?.clone();
-        let matrix = Self::matrix_value(pattern.get("Implementation").ok_or("undefined: Implementation")?)?;
+        // The shading may run procedures that change the pattern: no borrow lasts.
+        let get = |key: &str| pattern.borrow().get(key).cloned().ok_or_else(|| format!("undefined: {key}"));
+        let (shading, matrix) = (get("Shading")?, Self::matrix_value(&get("Implementation")?)?);
         let prior = self.graphics.clone();
         self.graphics.clips.push((prior.path.clone(), even));
         self.graphics.matrix = matrix;
@@ -2744,7 +2744,7 @@ impl Interpreter {
                 self.pushnum(if n >= 0 {
                     v.checked_shl(n as u32).unwrap_or(0)
                 } else {
-                    ((v as u64).checked_shr((-n) as u32).unwrap_or(0)) as i64
+                    ((v as u64).checked_shr(n.unsigned_abs()).unwrap_or(0)) as i64
                 } as f64)?
             }
             "if" => {
@@ -3531,6 +3531,7 @@ mod tests {
             // The encrypted program is `s //eexec`.
             "/s <D9D66F632CF8B8292A6A885B5145> def s eexec",
         ] {
+            "/d << /Filter /ReusableStreamDecode >> def d /DecodeParms d put (abc) d /ReusableStreamDecode filter",
             // The stack of a main thread, and that of another one.
             for size in [8 << 20, 2 << 20] {
                 let thread = std::thread::Builder::new().stack_size(size);
@@ -3982,6 +3983,12 @@ mod tests {
         i.special("pst: /s [/CIEBasedABC << /WhitePoint [0.95 1 1.09] /DecodeABC [{dup mul} dup dup] >>] def s setcolorspace 0 setgray s setcolorspace", 0., 0., |_| None).unwrap();
         assert_eq!(i.shadings.len(), 1);
         assert_eq!(i.graphics.color_resource, "/DeviceGray");
+    fn a_shading_may_change_its_pattern_while_it_is_worked_out() {
+        let (out, error) = figure("/P << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace [/Separation /x /DeviceGray {P /Shading 1 put}]
+            /Coords [0 0 9 0] /Function << /FunctionType 2 /Domain [0 1] /N 1 >> >> >> matrix makepattern def P setpattern 0 0 9 9 rectfill");
+        assert!(out.contains("sh") && error.is_none(), "{out} {error:?}");
+    }
+    #[test]
     }
     /// One TrueType collection: a face per name, with no glyph names and with one
     /// glyph for "A", a square whose side is 100 times the number of the face.
