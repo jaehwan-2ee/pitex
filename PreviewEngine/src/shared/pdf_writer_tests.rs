@@ -160,3 +160,70 @@ fn magnification_scales_raw_operators_and_boxes_too() {
     assert!(!content.contains("2 0 0 2"), "{content}");
     assert_eq!(size(&pdf), (100., 50.));
 }
+
+/// A Type 1 font whose own order gives code 1 to the glyph `first`.
+fn type1(first: &str) -> [Vec<u8>; 3] {
+    let crypt = |data: &[u8], mut key: u16| -> Vec<u8> {
+        let mut byte = |b: &u8| {
+            let c = b ^ (key >> 8) as u8;
+            key = (c as u16).wrapping_add(key).wrapping_mul(52845).wrapping_add(22719);
+            c
+        };
+        data.iter().map(&mut byte).collect()
+    };
+    let clear = format!("%!PS-AdobeFont-1.0: Fig\n11 dict begin\n/FontName /Fig def\n/PaintType 0 def\n/FontType 1 def\n/FontMatrix [0.001 0 0 0.001 0 0] readonly def\n/Encoding 256 array\n0 1 255 {{1 index exch /.notdef put}} for\ndup 1 /{first} put\nreadonly def\n/FontBBox {{0 0 500 500}} readonly def\ncurrentdict end\ncurrentfile eexec\n");
+    let mut private = b"\0\0\0\0dup /Private 8 dict dup begin\n/RD {string currentfile exch readstring pop} executeonly def\n/ND {def} def\n/NP {put} def\n/BlueValues [] def\n/lenIV 4 def\n2 index /CharStrings 3 dict dup begin\n".to_vec();
+    for name in [".notdef", "alpha", "beta"] {
+        let code = crypt(&[0, 0, 0, 0, 139, 248, 136, 13, 14], 4330);
+        private.extend(format!("/{name} {} RD ", code.len()).bytes());
+        private.extend(code);
+        private.extend(b" ND\n");
+    }
+    private.extend(b"end\nend\nreadonly put\ndup /FontName get exch definefont pop\nmark currentfile closefile\n");
+    [clear.into_bytes(), crypt(&private, 55665), format!("{}\ncleartomark\n", "0".repeat(64)).into_bytes()]
+}
+#[test]
+fn a_figure_keeps_the_order_of_its_font() {
+    // The installed font has another glyph at code 1 than the one in the figure.
+    let figure = |encoding: &str| {
+        let parts = type1("beta");
+        let mut objects = [
+            "<</Type/Catalog/Pages 2 0 R>>".into(),
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>".into(),
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 90 90]/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>".into(),
+            "<</Length 29>>\nstream\nBT /F 9 Tf 9 9 Td <01> Tj ET \nendstream".into(),
+            format!("<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+Fig/FirstChar 1/LastChar 1/Widths[500]/FontDescriptor 6 0 R{encoding}>>"),
+            "<</Type/FontDescriptor/FontName/ABCDEF+Fig/Flags 4/FontBBox[0 0 500 500]/ItalicAngle 0/Ascent 500/Descent 0/CapHeight 500/StemV 50/CharSet( /beta /alpha)/FontFile 7 0 R>>".into(),
+        ].map(String::into_bytes).to_vec();
+        let head = format!("<</Length {}/Length1 {}/Length2 {}/Length3 {}>>\nstream\n", parts.concat().len(), parts[0].len(), parts[1].len(), parts[2].len());
+        objects.push([head.as_bytes(), &parts.concat(), b"\nendstream"].concat());
+        let (mut file, mut table) = (b"%PDF-1.5\n".to_vec(), format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+        for (index, body) in objects.iter().enumerate() {
+            table += &format!("{:010} 00000 n \n", file.len());
+            file.extend([format!("{} 0 obj\n", index + 1).as_bytes(), body, b"\nendobj\n"].concat());
+        }
+        let start = file.len();
+        file.extend(format!("{table}trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n", objects.len() + 1).bytes());
+        file
+    };
+    let installed = type1("alpha");
+    let pfb = installed.iter().zip([1u8, 2, 1]).flat_map(|(part, kind)| [&[128, kind], &(part.len() as u32).to_le_bytes()[..], part].concat()).chain([128, 3]).collect::<Vec<u8>>();
+    let document = |encoding: &str, pdftex: i32| {
+        let files = Files::from([("fig.pdf", figure(encoding)), ("fig.pfb", pfb.clone()), ("pdftex.map", b"fig Fig <fig.pfb\n".to_vec())]);
+        let page = vec![special(&format!("pdf:pitexorigin 0 0 {pdftex}")), special("pdf:image (fig.pdf)")];
+        written(1000, &[page.clone(), page], files).0
+    };
+    let pdf = document("", 1);
+    let font = object(&pdf, "/F");
+    assert!(font.contains("/Differences[ 1/beta]"), "{font}");
+    assert!(font.contains("/BaseFont/Fig"), "{font}");
+    // A figure that names its glyphs is as it was.
+    let pdf = document("/Encoding<</Type/Encoding/Differences[1/alpha]>>", 1);
+    assert_eq!(object(&pdf, "/F").matches("alpha").count(), 1);
+    assert!(!object(&pdf, "/F").contains("beta"));
+    // The encoding that cairo names may lack the glyphs. XeLaTeX shows them all the same, pdfLaTeX does not.
+    for (pdftex, name) in [(1, "/BaseFont/Fig"), (0, "/BaseFont/ABCDEF+Fig")] {
+        let pdf = document("/Encoding/WinAnsiEncoding", pdftex);
+        assert!(object(&pdf, "/F").replace(' ', "").contains(name), "{pdf}");
+    }
+}

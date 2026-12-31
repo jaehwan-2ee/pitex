@@ -58,6 +58,44 @@ unsafe fn reals(o: *mut pbuf, values: &[f64]) {
     }
 }
 
+type FtHandle = *mut ::core::ffi::c_void;
+extern "C" {
+    fn FT_Init_FreeType(library: *mut FtHandle) -> i32;
+    fn FT_Done_FreeType(library: FtHandle) -> i32;
+    fn FT_New_Memory_Face(library: FtHandle, data: *const u8, length: ::core::ffi::c_long, index: ::core::ffi::c_long, face: *mut FtHandle) -> i32;
+    fn FT_Select_Charmap(face: FtHandle, encoding: u32) -> i32;
+    fn FT_Get_Char_Index(face: FtHandle, code: ::core::ffi::c_ulong) -> u32;
+    fn FT_Get_Glyph_Name(face: FtHandle, glyph: u32, name: *mut ::core::ffi::c_char, size: u32) -> i32;
+}
+/// Calls `read` with a font program as FreeType opens it.
+unsafe fn with_face<T>(program: &[u8], read: impl FnOnce(FtHandle) -> Option<T>) -> Option<T> {
+    let (mut library, mut face) = (std::ptr::null_mut(), std::ptr::null_mut());
+    if FT_Init_FreeType(&mut library) != 0 {
+        return None;
+    }
+    let opened = FT_New_Memory_Face(library, program.as_ptr(), program.len() as _, 0, &mut face) == 0;
+    let result = opened.then(|| read(face)).flatten();
+    // Its faces go with it.
+    FT_Done_FreeType(library);
+    result
+}
+/// The glyph names of the codes in the order built into a Type 1 or CFF program.
+pub unsafe fn program_encoding(program: &[u8]) -> Option<Vec<Option<String>>> {
+    with_face(program, |face| {
+        let own = [b"ADBC", b"ADOB", b"ADBE"].iter().any(|map| FT_Select_Charmap(face, u32::from_be_bytes(**map)) == 0);
+        own.then(|| {
+            (0..256)
+                .map(|code| {
+                    let mut name = [0; 128];
+                    let glyph = FT_Get_Char_Index(face, code);
+                    let known = glyph != 0 && FT_Get_Glyph_Name(face, glyph, name.as_mut_ptr(), 128) == 0;
+                    known.then(|| std::ffi::CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned())
+                })
+                .collect()
+        })
+    })
+}
+
 /// Glyph names of the codes `font` uses, from its encoding vector or the
 /// program's built-in encoding.
 pub unsafe fn used_names(c: *mut conv_ctx, font: *mut pdf_font) -> Vec<(usize, String)> {

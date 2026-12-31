@@ -625,6 +625,7 @@ impl Document {
             "pitexorigin" => {
                 let values = raw.split_whitespace().filter_map(|s|s.parse::<i32>().ok()).collect::<Vec<_>>();
                 if values.len()>=2 {
+                    (*(*c).document).inclusion.pdftex = values.get(2) == Some(&1);
                     let scale = if values.get(2) == Some(&1) { (*c).page_mag } else { 1. };
                     (*(*c).document).origin=Some([values[0] as f64 * 72. / 72.27 / 65536. * scale, values[1] as f64 * 72. / 72.27 / 65536. * scale]);
                 }
