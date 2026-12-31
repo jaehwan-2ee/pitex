@@ -3121,25 +3121,19 @@ impl Interpreter {
                         // A moveto that nothing follows is no part of the box.
                         Segment::Move(..) if path.get(i + 1).map_or(i > 0, |next| matches!(next, Segment::Move(..))) => {}
                         Segment::Move(x, y) | Segment::Line(x, y) => {
-                            points.push(transform(inv, *x, *y))
+                            points.push((*x, *y))
                         }
-                        Segment::Curve(a) => {
-                            for p in a.chunks(2) {
-                                points.push(transform(inv, p[0], p[1]))
-                            }
-                        }
+                        Segment::Curve(a) => points.extend(a.chunks(2).map(|p| (p[0], p[1]))),
                         _ => {}
                     }
                 }
                 if points.is_empty() {
                     return Err("nocurrentpoint".into());
                 }
-                for n in [
-                    points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
-                    points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
-                    points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
-                    points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
-                ] {
+                // The box on the page, and around it the one in the coordinates of the program.
+                let [l, b, r, t] = operators::bounds(points.into_iter());
+                let corners = [(l, b), (r, b), (r, t), (l, t)].into_iter();
+                for n in operators::bounds(corners.map(|(x, y)| transform(inv, x, y))) {
                     self.pushreal(n)?;
                 }
             }

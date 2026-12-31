@@ -1453,6 +1453,9 @@ mod tests {
     fn boxes_and_bound_procedures_follow_the_plrm() {
         holds("0 0 moveto 5 6 moveto 10 20 lineto 50 50 moveto pathbbox 20 eq exch 10 eq and exch 6 eq and exch 5 eq and");
         holds("3 4 moveto pathbbox pop pop 4 eq exch 3 eq and");
+        // A turned program gets a box around the box on the page.
+        holds("10 0 moveto 50 30 lineto 0 30 lineto 30 rotate pathbbox 25.98 sub abs .01 lt exch 58.3 sub abs .01 lt and \
+            exch -25 sub abs .01 lt and exch abs .01 lt and");
         // A second bind must not see later meanings of the names inside.
         holds("/p {1 {M} 2} bind def /M /add load def /p load bind 1 get dup wcheck not exch 0 get /M eq and");
     }
