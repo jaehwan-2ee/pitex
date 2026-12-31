@@ -197,8 +197,7 @@ impl Interpreter {
         }
     }
     fn end_ranges(&mut self, op: &str) -> Result<(), String> {
-        let mark = self.stack.iter().rposition(|v| matches!(v, Value::Mark)).ok_or("unmatchedmark")?;
-        let values = self.stack.split_off(mark);
+        let values = self.stack.split_off(self.mark()?);
         let kind = match op {
             "endcodespacerange" => Kind::CodeSpace,
             "endcidchar" | "endcidrange" => Kind::Cid,

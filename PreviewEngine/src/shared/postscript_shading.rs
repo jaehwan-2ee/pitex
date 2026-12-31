@@ -309,16 +309,15 @@ impl Interpreter {
         self.output += "q\n";
         self.write_states();
         for (path, even) in &self.graphics.clips {
-            self.output += &format_path(path, self.page.unit);
+            self.output += &format_path(path, UNIT);
             self.output += if *even { "W* n\n" } else { "W n\n" };
         }
-        let unit = self.page.unit;
         self.output += &format!(
             "{} cm\n/{name} sh\nQ\n",
             self.graphics
                 .matrix
                 .iter()
-                .map(|v| format!("{:.10}", v * unit))
+                .map(|v| format!("{:.10}", v * UNIT))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
