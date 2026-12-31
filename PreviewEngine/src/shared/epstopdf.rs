@@ -158,9 +158,7 @@ fn convert(folder: &Path, program: &Path, job: &Job, limit: Duration) -> bool {
     let made = run(program, &job.eps, job.key.ends_with(HIRES), &work, limit).is_some()
         && std::fs::rename(work.join("figure.pdf"), folder.join(&job.key)).is_ok();
     let _ = std::fs::remove_dir_all(&work);
-    if made {
-        prune(folder, MAX_CACHE_FILES, MAX_CACHE_BYTES);
-    }
+    prune(folder, MAX_CACHE_FILES, MAX_CACHE_BYTES);
     made
 }
 
@@ -410,6 +408,18 @@ mod tests {
         std::fs::write(folder.join("d"), "%PDF").unwrap();
         assert!(read(&folder.join("d")).is_none());
         assert_eq!(names(), "Running.worka");
+    }
+    #[test]
+    fn a_conversion_that_fails_leaves_nothing_behind() {
+        let scratch = Scratch::new("leftovers");
+        let folder = scratch.0.join("work");
+        let killed = folder.join("Killed.work");
+        std::fs::create_dir(&killed).unwrap();
+        std::fs::write(killed.join("figure.eps"), "%!PS").unwrap();
+        std::fs::File::open(&killed).unwrap().set_modified(SystemTime::now() - Duration::from_secs(7200)).unwrap();
+        let job = Job { key: "key".into(), eps: b"%!PS".to_vec() };
+        assert!(!convert(&folder, &scratch.program("exit 1"), &job, Duration::from_secs(10)));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     }
     /// The only test of the state that a session shares.
     #[test]
