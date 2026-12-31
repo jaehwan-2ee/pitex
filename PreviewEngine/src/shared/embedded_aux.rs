@@ -749,6 +749,8 @@ fn collect_sources(
 struct PreparedInputs {
     main: String,
     reads: BTreeMap<String, Option<String>>,
+    /// Stands for the databases and styles among them.
+    databases: String,
     prepared: Prepared,
 }
 
@@ -773,15 +775,21 @@ pub fn prepare(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prep
             reads.entry(path.to_string()).or_insert_with(|| text.clone());
             text
         });
+        let databases = reads.iter().filter(|(path, _)| is_database(path)).filter_map(|(_, text)| text.as_deref());
         LAST_PREPARED.set(Some(PreparedInputs {
             main: main.to_string(),
+            databases: md5(databases.collect::<String>()),
             reads,
             prepared: prepared.clone(),
         }));
         prepared
     });
-    reuse_executed_bbl(main, &mut result.files);
+    let databases = LAST_PREPARED.with_borrow(|last| last.as_ref().map_or(String::new(), |last| last.databases.clone()));
+    reuse_executed_bbl(main, &mut result.files, databases, &mut load);
     result
+}
+fn is_database(path: &str) -> bool {
+    path.ends_with(".bib") || path.ends_with(".bst")
 }
 
 fn prepare_uncached(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prepared {
@@ -836,9 +844,16 @@ fn prepare_uncached(main: &str, mut load: impl FnMut(&str) -> Option<String>) ->
     result
 }
 
+/// Per main file: the last source-scan BBL and the executed-control BBL that replaced it.
+struct ExecutedBbl {
+    bootstrap: String,
+    databases: String,
+    executed: String,
+    /// The AUX and BCF files that name what `executed` holds.
+    controls: BTreeMap<String, Option<String>>,
+}
 thread_local! {
-    // Per main file: the last source-scan BBL and the executed-control BBL that replaced it.
-    static BBL_CACHE: std::cell::RefCell<BTreeMap<String, (String, String)>> =
+    static BBL_CACHE: std::cell::RefCell<BTreeMap<String, ExecutedBbl>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
 }
 
@@ -847,39 +862,55 @@ fn bbl_name(main: &str) -> String {
     format!("{job}.bbl")
 }
 
-// Any change to main.bbl reruns TeX. The bootstrap is a pure function of the cited
-// keys, the bibliography databases and the sorting options, so while it is unchanged
-// the executed BBL still holds; refresh_embedded_bibliography corrects anything else.
-fn reuse_executed_bbl(main: &str, files: &mut BTreeMap<String, String>) {
+// Any change to main.bbl reruns TeX. The bootstrap is a function of the citations and
+// databases a source scan finds, so while it is unchanged the executed BBL still holds;
+// refresh_embedded_bibliography corrects anything else. The scan misses citations by
+// other commands and what the control file says about fields, so with other databases
+// the last control files say what is new.
+fn reuse_executed_bbl(main: &str, files: &mut BTreeMap<String, String>, databases: String, load: &mut impl FnMut(&str) -> Option<String>) {
+    let name = bbl_name(main);
     BBL_CACHE.with_borrow_mut(|cache| {
-        let Some(bbl) = files.get_mut(&bbl_name(main)) else {
+        let Some(bbl) = files.get_mut(&name) else {
             cache.remove(main);
             return;
         };
-        match cache.get(main) {
-            Some((bootstrap, executed)) if bootstrap == bbl => *bbl = executed.clone(),
+        match cache.get_mut(main) {
+            Some(last) if last.bootstrap == *bbl => {
+                if last.databases != databases {
+                    last.databases = databases;
+                    let controls = &last.controls;
+                    let prepared = prepare_from_controls_uncached(main, |path| controls.get(path).cloned().unwrap_or_else(|| load(path)));
+                    last.executed = prepared.files.get(&name).unwrap_or(&last.executed).clone();
+                }
+                bbl.clone_from(&last.executed);
+            }
             _ => {
-                cache.insert(main.to_string(), (bbl.clone(), bbl.clone()));
+                let last = ExecutedBbl { bootstrap: bbl.clone(), databases, executed: bbl.clone(), controls: BTreeMap::new() };
+                cache.insert(main.to_string(), last);
             }
         }
     });
 }
 
-fn remember_executed_bbl(main: &str, files: &BTreeMap<String, String>) {
-    if let Some(bbl) = files.get(&bbl_name(main)) {
+// Actual TeX execution supplies expanded citation/resource names and section
+// contexts. Source scanning is only the first-pass bootstrap.
+pub fn prepare_from_controls(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prepared {
+    let mut controls = BTreeMap::new();
+    let result = prepare_from_controls_uncached(main, |path| {
+        let text = load(path);
+        if path.ends_with(".aux") || path.ends_with(".bcf") {
+            controls.insert(path.to_string(), text.clone());
+        }
+        text
+    });
+    if let Some(bbl) = result.files.get(&bbl_name(main)) {
         BBL_CACHE.with_borrow_mut(|cache| {
-            if let Some((_, executed)) = cache.get_mut(main) {
-                *executed = bbl.clone();
+            if let Some(last) = cache.get_mut(main) {
+                last.executed.clone_from(bbl);
+                last.controls = controls;
             }
         });
     }
-}
-
-// Actual TeX execution supplies expanded citation/resource names and section
-// contexts. Source scanning is only the first-pass bootstrap.
-pub fn prepare_from_controls(main: &str, load: impl FnMut(&str) -> Option<String>) -> Prepared {
-    let result = prepare_from_controls_uncached(main, load);
-    remember_executed_bbl(main, &result.files);
     result
 }
 
@@ -4600,6 +4631,11 @@ mod tests {
     fn bib_edit_replaces_executed_bbl() {
         let (bbl, _) = edit_after_executed_bbl("main.tex", SOURCE, &BIB.replace("{One}", "{Changed}"));
         assert!(bbl.contains("{Changed}"), "{bbl}");
+        // The scan of the source does not know that this entry is cited.
+        let (bbl, executed) = edit_after_executed_bbl("hidden.tex", SOURCE, &BIB.replace("{Hidden}", "{Changed}"));
+        assert_eq!(bbl, executed.replace("{Hidden}", "{Changed}"));
+        let (bbl, executed) = edit_after_executed_bbl("new.tex", SOURCE, &format!("{BIB}@misc{{new, title={{New}}}}"));
+        assert_eq!(bbl, executed);
     }
     #[test]
     fn biblatex_option_edit_replaces_executed_bbl() {
