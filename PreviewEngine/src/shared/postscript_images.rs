@@ -684,7 +684,7 @@ impl Interpreter {
     }
     pub(super) fn materialize_file(&mut self, file: &File) -> Result<(), String> {
         let key = Rc::as_ptr(&file.data) as usize;
-        let Some(pending) = self.pending_filters.remove(&key) else {
+        let Some(mut pending) = self.pending_filters.remove(&key) else {
             return Ok(());
         };
         if !pending.target.ptr_eq(&Rc::downgrade(&file.data)) {
@@ -692,6 +692,9 @@ impl Interpreter {
         }
         if let Value::File(src_file) = &pending.source {
             self.nested(|s| s.materialize_file(src_file))?;
+        }
+        if let Value::Proc(_) = pending.source {
+            pending.source = self.procedure_data(pending.source)?;
         }
         let data = filtered(&pending.source, &pending.name, &pending.parameters)?;
         *file.borrow_mut() = (data, 0);
@@ -729,6 +732,9 @@ impl Interpreter {
         }
         if let Value::File(file) = &source {
             self.materialize_file(file)?;
+        }
+        if let Value::Proc(_) = source {
+            source = self.procedure_data(source)?;
         }
         let data = bytes(&source)?;
         self.stack.push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
@@ -1054,15 +1060,12 @@ impl Interpreter {
                     parameters.insert("EODCount".into(), self.pop()?);
                     parameters.insert("EODString".into(), end);
                 }
-                let mut source = self.pop()?;
+                let source = self.pop()?;
                 self.vm.read(&source)?;
                 if !is_supported_filter(&name) {
                     return Err(format!("undefined: filter {name}"));
                 }
                 self.check_time()?;
-                if matches!(source, Value::Proc(_)) {
-                    source = self.procedure_data(source)?;
-                }
                 if name == "ReusableStreamDecode" {
                     return self.reusable_stream(source, &parameters);
                 }
@@ -1075,6 +1078,8 @@ impl Interpreter {
                                 .pending_filters
                                 .contains_key(&(Rc::as_ptr(&src.data) as usize))
                     }
+                    // It may find what it reads on the stack when the data are wanted.
+                    Value::Proc(_) => true,
                     _ => false,
                 };
                 if defer {
@@ -1535,6 +1540,8 @@ mod regression_tests {
             "/s 9 string def currentfile 0 (%END) /SubFileDecode filter s readstring\n12 34%END\npop (12 34) eq {MARK} if",
             "currentfile << /EODCount 2 /EODString (;) >> /SubFileDecode filter 9 string readstring\na;b;\npop (a;b;) eq {MARK} if",
             "(abcdef) 3 () /SubFileDecode filter 9 string readstring pop (abc) eq {MARK} if",
+            // A procedure is asked for data when they are wanted, not before.
+            "{next} /ASCIIHexDecode filter /next {(4142>) /next {()} def} def 2 string readstring pop (AB) eq {MARK} if",
             // A reusable stream holds all of its data at once and can be read twice.
             "/r currentfile /ASCIIHexDecode filter /ReusableStreamDecode filter\n4142> def /s 2 string def r s readstring pop pop r 0 setfileposition r s readstring pop (AB) eq {MARK} if",
             "/r (4142>) << /Filter [/ASCIIHexDecode] >> /ReusableStreamDecode filter def r 2 string readstring pop (AB) eq {MARK} if",
