@@ -1158,6 +1158,11 @@ impl Interpreter {
             let data = load(file).ok_or_else(|| format!("PostScript header not found: {file}"))?;
             // Once is enough for a header that fails, too: every page names it again.
             self.headers.insert(file.into());
+            // Only xdvipdfmx has headers, and it runs Ghostscript without -dALLOWPSTRANSPARENCY.
+            // pstricks.pro then ignores opacity.
+            for name in [".setopacityalpha", ".setshapealpha", ".setfillconstantalpha", ".setstrokeconstantalpha", ".setalphaisshape"] {
+                self.system.borrow_mut().remove(name);
+            }
             let (dicts, stack) = (self.dicts.len(), self.stack.len());
             let result = self.execute_loaded(&data, &mut load);
             // The pages behind this one have its definitions, too.
@@ -3521,6 +3526,14 @@ mod tests {
             drawn(&mut i, "PST: 7 dict begin");
             i.begin_page();
         }
+    }
+    #[test]
+    fn pstricks_ignores_opacity_as_in_xdvipdfmx() {
+        let mut i = Interpreter::new();
+        let header = b"systemdict /.setopacityalpha known not {/.setopacityalpha {pop} def} if";
+        i.special("header=a.pro", 0., 0., |_| Some(header.to_vec())).unwrap();
+        let content = drawn(&mut i, "pst: .5 .setopacityalpha 0 0 9 9 rectfill");
+        assert!(content.contains("9.000000 9.000000 l") && !content.contains(" gs\n"), "{content}");
     }
     #[test]
     fn node_connections_turn_as_postscript_does_and_text_as_tex_does() {
