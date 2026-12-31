@@ -3541,6 +3541,38 @@ mod tests {
     }
     /// The work that recurses by itself must fit behind the last level, too.
     #[test]
+    #[test]
+    fn arrays_that_hold_one_array_many_times_reach_a_limit() {
+        let function = "/f << /FunctionType 2 /Domain [0 1] /N 1 >> def";
+        let twice = "60 {/a [a a] def} repeat";
+        let shading = |space: &str, rest: &str| format!("<< /ShadingType 2 /ColorSpace {space} /Coords [0 0 1 1] {rest} >> shfill");
+        let cie = "[/CIEBasedABC << /WhitePoint [.9 1 1] /RangeABC [0 2 0 2 0 2] >>]";
+        for program in [
+            format!("{function} /a [f f] def {twice} {}", shading("/DeviceRGB", "/Function a")),
+            format!("{function} /a [f f] def {twice} {}", shading(cie, "/Function a")),
+            format!("{function} f /C0 500000 array 0 1 499999 {{1 index exch 0 put}} for put f /C1 f /C0 get put /a [f f] def {twice} {}", shading(cie, "/Function a")),
+            format!("{function} /a [0 1] def {twice} {}", shading("/DeviceRGB", "/BBox a /Function f")),
+            format!("/a [(ab) (cd)] def {twice} [/CIEBasedDEF << /WhitePoint [.9 1 1] /Table [2 2 2 a] >>] setcolorspace"),
+        ] {
+            let error = error(&program);
+            assert!(error.contains("limitcheck: size of a color or shading object"), "{program}: {error}");
+        }
+    }
+    #[test]
+    fn one_long_operator_after_another_ends_in_time() {
+        for program in [
+            // Nothing of the images shows, so their size does not end the program.
+            "newpath clip 30000 1400 8 [1 0 0 1 0 0] (a) (b) (c) true 3 colorimage",
+            "currentfile << /EODCount 0 /EODString () >> /SubFileDecode filter 9 string readstring ",
+        ] {
+            let mut i = Interpreter::new();
+            // Too few steps for a look at the clock between them.
+            i.budget = 1000;
+            i.deadline = Some(std::time::Instant::now());
+            let error = i.execute_loaded(program.as_bytes(), &mut |_| None).unwrap_err();
+            assert!(error.contains("execution time"), "{program}: {error}");
+        }
+    }
     fn deep_work_at_the_recursion_limit_fits_the_stack() {
         let (open, close) = ("{".repeat(255), "}".repeat(255));
         for program in [
