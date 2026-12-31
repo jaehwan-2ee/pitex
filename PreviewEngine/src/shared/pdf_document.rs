@@ -42,6 +42,8 @@ pub struct Document {
     links: Vec<Link>,
     phantom: Phantom,
     tpic: TpicState,
+    /// Resource categories made of the entries of some objects and entries of their own.
+    joined_resources: Vec<(i32, Vec<i32>, BTreeMap<String, String>)>,
 }
 struct TpicState {
     pen: f64,
@@ -160,6 +162,31 @@ unsafe fn dictionary(value: &str) -> BTreeMap<String, String> {
         p = ve;
     }
     dict
+}
+/// The object numbers of `5 0 R 9 0 R`.
+unsafe fn references(value: *const ::core::ffi::c_char) -> Vec<i32> {
+    let value = std::ffi::CStr::from_ptr(value).to_string_lossy();
+    value.split_ascii_whitespace().step_by(3).filter_map(|n| n.parse().ok()).collect()
+}
+/// Pages share their resources: one that names another object for a category adds it to those before.
+pub unsafe fn add_reference(all: *mut *mut ::core::ffi::c_char, value: *const ::core::ffi::c_char) {
+    let mut objects = if (*all).is_null() { Vec::new() } else { references(*all) };
+    for object in references(value) {
+        objects.retain(|o| *o != object);
+        objects.push(object);
+    }
+    free((*all).cast());
+    let text = objects.iter().map(|o| format!("{o} 0 R ")).collect::<String>();
+    *all = strdup(std::ffi::CString::new(if objects.is_empty() { "null" } else { text.trim() }).unwrap().as_ptr());
+}
+unsafe fn entries(list: &kvlist) -> impl Iterator<Item = (String, String)> + '_ {
+    let text = |s| std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+    (0..list.n as usize).map(move |i| &*list.items.add(i)).map(move |e| (text(e.key), text(e.value)))
+}
+/// The entries of the named objects with these numbers, as far as they are known now.
+unsafe fn named_entries(c: *mut conv_ctx, objects: &[i32]) -> BTreeMap<String, String> {
+    let named = || (0..(*c).nnamed as usize).map(|i| &*(*c).named.add(i));
+    objects.iter().flat_map(|number| named().filter(move |o| o.obj == *number)).flat_map(|o| entries(&o.dict)).collect()
 }
 unsafe fn body(out: *mut pbuf, dict: &BTreeMap<String, String>) {
     for (key, value) in dict {
@@ -513,6 +540,17 @@ impl Document {
     unsafe fn color_operations(c:*mut conv_ctx,value:&str,direct:bool,x:f64,y:f64) {
         if !direct {set_origin(c,x,y);}
         emit_raw(c,value.as_ptr().cast(),value.len());
+    }
+    /// The value of a resource category that refers to `objects` and has `own` entries. A name of its own
+    /// comes first; the objects stay as they are, because other pages and forms use them too.
+    pub unsafe fn resource_category(c: *mut conv_ctx, objects: *const ::core::ffi::c_char, own: &kvlist) -> std::ffi::CString {
+        let numbers = references(objects);
+        if own.n == 0 && numbers.len() < 2 {
+            return std::ffi::CStr::from_ptr(objects).to_owned();
+        }
+        let joined = pdfw_alloc((*c).pw);
+        (*(*c).document).joined_resources.push((joined, numbers, entries(own).collect()));
+        std::ffi::CString::new(format!("{joined} 0 R")).unwrap()
     }
     pub unsafe fn finish_version(c:*mut conv_ctx) {
         let actual=pdfw_effective_version((*c).pw);
@@ -1092,6 +1130,12 @@ impl Document {
         if font_map_duplicate_count((*(*c).w).fonts)>0&&(*(*c).document).backend.integer("pdfsuppresswarningdupmap")<=0{diagnostic(c,"duplicate-font-map","duplicate font map entry ignored; use replacement mode to override it");}
         pdf_threads::Threads::finish(c);
         let doc = &mut *(*c).document;
+        // The named objects are complete now.
+        for (joined, objects, own) in &doc.joined_resources {
+            let mut dict = named_entries(c, objects);
+            dict.extend(own.clone());
+            write_object(c, *joined, &dict);
+        }
         // Arrays are written after every page, including links ending on a
         // later page; page dictionaries already hold these stable references.
         for (page, object) in &doc.annotation_arrays {
@@ -1468,6 +1512,10 @@ pub unsafe fn object_stream(value: &[u8]) -> Option<(usize, &[u8])> {
     let rest = skip_ws(start.add(at + length), end).offset_from(start) as usize;
     value[rest..].starts_with(b"endstream").then_some((dict_end, data))
 }
+
+#[cfg(test)]
+#[path = "pdf_writer_tests.rs"]
+mod pdf_writer_tests;
 
 #[cfg(test)]
 mod tests {

@@ -2207,8 +2207,7 @@ unsafe extern "C" fn merge_resources(mut r: *mut resources, mut dict: *const ::c
                     v,
                 );
             } else {
-                free((*r).cat_ref[cat as usize] as *mut ::core::ffi::c_void);
-                (*r).cat_ref[cat as usize] = strdup(v);
+                pdf_document::add_reference(&raw mut (*r).cat_ref[cat as usize], v);
             }
         }
         i += 1;
@@ -5049,7 +5048,7 @@ unsafe extern "C" fn write_resources_body(
                     b,
                     b"/%s %s\0" as *const u8 as *const ::core::ffi::c_char,
                     cat_names[i as usize],
-                    (*r).cat_ref[i as usize],
+                    pdf_document::Document::resource_category(c, (*r).cat_ref[i as usize], &(*r).cat[i as usize]).as_ptr(),
                 );
             } else if (*r).cat[i as usize].n != 0 {
                 pbuf_printf(
@@ -6128,8 +6127,8 @@ pub unsafe extern "C" fn xdv2pdf_write(
                 if !(*c).targets[0 as ::core::ffi::c_int as usize].res.cat_ref[i_2 as usize]
                     .is_null()
                 {
-                    free((*c).page_res.cat_ref[i_2 as usize] as *mut ::core::ffi::c_void);
-                    (*c).page_res.cat_ref[i_2 as usize] = strdup(
+                    pdf_document::add_reference(
+                        &raw mut (*c).page_res.cat_ref[i_2 as usize],
                         (*c).targets[0 as ::core::ffi::c_int as usize].res.cat_ref[i_2 as usize],
                     );
                 }

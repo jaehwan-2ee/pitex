@@ -1,0 +1,85 @@
+// Pitex-authored PDF writer regression checks: small documents in, the finished file out (AGPL-3.0-or-later).
+use super::*;
+
+type Files = BTreeMap<&'static str, Vec<u8>>;
+
+unsafe extern "C" fn load(files: *mut ::core::ffi::c_void, name: *const ::core::ffi::c_char, _: xdv_res_kind) -> *mut tbuf {
+    extern "C" {
+        fn tbuf_from_copy(data: *const ::core::ffi::c_void, len: size_t) -> *mut tbuf;
+    }
+    let name = std::ffi::CStr::from_ptr(name).to_str().unwrap();
+    match (*files.cast::<Files>()).get(name) {
+        Some(data) => tbuf_from_copy(data.as_ptr().cast(), data.len() as size_t),
+        None => std::ptr::null_mut(),
+    }
+}
+fn special(text: &str) -> Vec<u8> {
+    [&[242], &(text.len() as u32).to_be_bytes()[..], text.as_bytes()].concat()
+}
+/// Selects the TeX font `name` at 10pt as font `k`.
+fn font(k: u8, name: &str) -> Vec<u8> {
+    let size = 655360u32.to_be_bytes();
+    [&[243, k, 0, 0, 0, 0], &size[..], &size, &[0, name.len() as u8], name.as_bytes(), &[171 + k]].concat()
+}
+/// The PDF of these pages with streams as they are, and the warnings.
+fn written(mag: u32, pages: &[Vec<Vec<u8>>], mut files: Files) -> (String, String) {
+    extern "C" {
+        fn xdv_index_new() -> *mut xdv_index;
+        fn xdv_index_free(x: *mut xdv_index);
+        fn xdv_index_update(x: *mut xdv_index, data: *const u8, len: size_t);
+    }
+    let mut xdv = [&[247, 7], &25400000u32.to_be_bytes()[..], &473628672u32.to_be_bytes(), &mag.to_be_bytes(), &[0]].concat();
+    for page in pages {
+        xdv.push(139);
+        xdv.extend([0; 40]);
+        xdv.extend((-1i32).to_be_bytes());
+        xdv.extend(special("pdf:pitexoutput 1 4 0"));
+        xdv.extend(page.concat());
+        xdv.push(140);
+    }
+    unsafe {
+        let index = xdv_index_new();
+        xdv_index_update(index, xdv.as_ptr(), xdv.len());
+        let writer = xdv2pdf_new(xdv_resolver { env: std::ptr::from_mut(&mut files).cast(), load: Some(load) });
+        let range = xdv_range { data: xdv.as_ptr(), len: xdv.len(), index, first: 0, count: pages.len() as _ };
+        let [mut pdf, mut warnings] = [(); 2].map(|_| pbuf { data: std::ptr::null_mut(), len: 0, cap: 0 });
+        assert_eq!(xdv2pdf_write(writer, &range, 1, &mut pdf, &mut warnings), 0);
+        let result = [&pdf, &warnings].map(|b| match b.len {
+            0 => String::new(),
+            len => std::slice::from_raw_parts(b.data, len).iter().map(|&b| b as char).collect(),
+        });
+        pbuf_free(&raw mut pdf);
+        pbuf_free(&raw mut warnings);
+        xdv2pdf_free(writer);
+        xdv_index_free(index);
+        result.into()
+    }
+}
+/// The object that follows `key` as a reference.
+fn object<'a>(pdf: &'a str, key: &str) -> &'a str {
+    let at = pdf.find(&format!("{key} ")).unwrap_or_else(|| panic!("no {key} in {pdf}")) + key.len() + 1;
+    let number = pdf[at..].split(' ').next().unwrap();
+    let body = pdf.split_once(&format!("\n{number} 0 obj")).unwrap_or_else(|| panic!("{key} {number} in {pdf}")).1;
+    body.split("endobj").next().unwrap()
+}
+
+#[test]
+fn a_resource_category_has_its_own_entries_and_those_of_an_object() {
+    for category in ["ColorSpace", "Pattern", "ExtGState", "Shading"] {
+        let own = special(&format!("pdf:put @resources <</{category} <</Own [/Own]/Both [/Page]>>>>"));
+        let named = special(&format!("pdf:put @resources <</{category} @many>>"));
+        // The document may write the object after the page that uses it.
+        let late = special("pdf:put @many <</Late [/Late]/Both [/Object]>>");
+        let first = vec![special("pdf:obj @many <</First [/First]>>"), named, own];
+        let (pdf, _) = written(1000, &[first, vec![late]], Files::new());
+        let entries = object(&pdf, &format!("/{category}"));
+        assert_eq!(pdf.matches(&format!("/{category} ")).count(), 1, "the pages share their resources: {pdf}");
+        for entry in ["/Own [/Own]", "/First [/First]", "/Late [/Late]", "/Both [/Page]"] {
+            assert_eq!(entries.matches(entry).count(), 1, "{category} {entry}: {entries}");
+        }
+        assert!(!entries.contains("/Object"), "{entries}");
+    }
+    // One object alone stays the one that the document wrote.
+    let page = vec![special("pdf:obj @many <</First [/First]>>"), special("pdf:put @resources <</ColorSpace @many>>")];
+    assert!(object(&written(1000, &[page], Files::new()).0, "/ColorSpace").contains("/First [/First]"));
+}
