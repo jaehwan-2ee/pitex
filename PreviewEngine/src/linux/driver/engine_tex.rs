@@ -1560,7 +1560,12 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                     tbuf_drop((*e).fs_data);
                                     (*e).fs_data = data;
                                     (*e).saved.level = FILE_READ;
+                                    let mut measured = (*e).fs_stat;
                                     stat(fs_path, &raw mut (*e).fs_stat);
+                                    // scan_entry does not look at a file that TeX has not opened again yet.
+                                    if !stat_same(&raw mut measured, &raw mut (*e).fs_stat) {
+                                        (*e).pic_cache.type_0 = -(1 as ::core::ffi::c_int);
+                                    }
                                     current_block_280 = 15004371738079956865;
                                 }
                             }
@@ -3191,6 +3196,36 @@ mod live_session_tests {
             assert_eq!(text(1, 0), "old text");
             assert_eq!((*(*s.eng).st.table.as_ptr().add(1)).read, ::core::ptr::null_mut());
             assert_eq!(txp_engine_get_status(s.eng), DOC_RUNNING);
+        }
+    }
+
+    #[test]
+    fn a_picture_that_changed_before_tex_came_to_it_is_measured_again() {
+        unsafe {
+            let s = Session::new();
+            let file = std::env::temp_dir().join(format!("pitex-measured-{}.png", std::process::id()));
+            let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+            let path = path.as_ptr() as *mut _;
+            let measured = || {
+                s.ask(query(Q_OPRD, C2RustUnnamed { open: C2RustUnnamed_9 { fid: 1, path, kind: TXP_KIND_PICT } }));
+                s.ask(query(Q_CLOS, C2RustUnnamed { clos: C2RustUnnamed_6 { fid: 1 } }));
+                while !s.received().is_empty() {}
+                s.ask(query(Q_GPIC, C2RustUnnamed { gpic: C2RustUnnamed_1 { path, type_0: 0, page: 0 } }));
+                s.received().starts_with(&A_GPIC.to_le_bytes())
+            };
+            std::fs::write(&file, "small").unwrap();
+            let before = log_snapshot((*s.eng).log);
+            assert!(!measured());
+            let cache = pic_cache { type_0: 0, page: 0, bounds: [0., 0., 10., 10.] };
+            s.ask(query(Q_SPIC, C2RustUnnamed { spic: C2RustUnnamed_0 { path, cache } }));
+            assert!(measured());
+            // An edit in front of the picture leads back to here; then the picture changes too.
+            log_rollback((*s.eng).log, before);
+            std::fs::write(&file, "larger").unwrap();
+            let e = txp_engine_find_file(s.eng, path);
+            assert_eq!(scan_entry(s.eng, e), -1, "TeX has not opened it again yet");
+            assert!(!measured());
+            std::fs::remove_file(&file).unwrap();
         }
     }
 
