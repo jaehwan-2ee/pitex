@@ -50,14 +50,9 @@ pub(super) fn names() -> impl Iterator<Item = &'static str> {
         .chain(IGNORED.iter().map(|(name, _)| *name))
         .chain(PAPERS.iter().map(|(name, _)| *name))
 }
-/// Operators that call procedures. When those fail, the operands are long gone.
-pub(super) fn runs_code(op: &str) -> bool {
-    matches!(
-        op,
-        "exec" | "if" | "ifelse" | "for" | "repeat" | "loop" | "forall" | "stopped" | "stop"
-            | "pathforall" | "eexec" | "kshow" | "cshow" | "resourceforall" | "uappend" | "ufill"
-            | "ueofill" | "ustroke" | "restore"
-    )
+/// The PostScript name that an error message begins with.
+pub(super) fn error_name(error: &str) -> &str {
+    error.split([':', ' ']).next().unwrap_or(error)
 }
 /// A number as Ghostscript prints it: whole, or with six significant digits.
 fn number_text(n: f64) -> String {
@@ -151,7 +146,7 @@ impl Interpreter {
     }
     /// `$error` after a program caught an error with `stopped`.
     pub(super) fn record_error(&self, error: &str) {
-        let name = error.split([':', ' ']).next().unwrap_or(error);
+        let name = error_name(error);
         if name == "stop" {
             return;
         }
@@ -746,6 +741,59 @@ mod tests {
         holds("{nosuchoperator} stopped $error /errorname get /undefined eq and");
         holds("errordict /undefined known");
         holds("{stop} stopped");
+    }
+    #[test]
+    fn handlers_of_the_program_run() {
+        let to = |error: &str, handler: &str| format!("errordict /{error} {{{handler}}} put ");
+        for (handler, program) in [
+            // Supermongo asks for the current point before there is one.
+            (to("nocurrentpoint", "pop 3 4 moveto currentpoint"), "currentpoint 4 eq exch 3 eq and"),
+            // The command lies on the operands.
+            (to("undefined", "type"), "nosuch /nametype eq"),
+            (to("typecheck", "type /operatortype eq exch (a) eq and exch 1 eq and"), "1 (a) add"),
+            (to("typecheck", "pop pop pop 5"), "/f {1 (a) add 5 eq} bind def f"),
+            (to("unmatchedmark", "pop 2 eq exch 1 eq and"), "1 2 ]"),
+            (to("rangecheck", "pop pop pop 9"), "[1 2] 7 get 9 eq"),
+            (to("undefined", "pop exit"), "{nosuch false} loop true"),
+            // `stopped` sees what no handler takes, and what a handler leaves.
+            (to("undefined", "pop 5"), "{nosuch 5 eq} stopped not and"),
+            (to("undefined", "pop 5"), "{1 (a) add} stopped 3 1 roll pop pop $error /errorname get /typecheck eq and"),
+            (to("undefined", "stop"), "{nosuch} stopped exch pop"),
+            (to("typecheck", "pop pop pop currentpoint"), "{1 (a) add} stopped $error /errorname get /nocurrentpoint eq and"),
+            // An error in a handler does not start a handler, a later one does.
+            (to("undefined", "pop nosuch"), "{nosuch} stopped"),
+            (to("undefined", "pop (a) 1 add") + &to("typecheck", "pop pop pop 5"), "{nosuch} stopped 3 1 roll pop pop 1 (a) add 5 eq and"),
+            // The error of a procedure is none of the operator that runs it.
+            (to("typecheck", "count exch pop"), "true {(a) 2 add} if 3 eq exch 2 eq and exch (a) eq and"),
+            (to("typecheck", "pop pop 1 eq"), "1 {2} if"),
+            ("errordict begin /undefined {pop 5} def end".into(), "nosuch 5 eq"),
+            // The interpreter's own handler is no handler of the program.
+            ("errordict /typecheck errordict /undefined get put".into(), "{1 (a) add} stopped 3 1 roll pop pop"),
+            ("save errordict /undefined {pop 5} put restore".into(), "{nosuch} stopped"),
+        ] {
+            holds(&format!("{handler} {program}"));
+        }
+    }
+    #[test]
+    fn handlers_cannot_run_on_after_a_limit() {
+        for program in [
+            "errordict /limitcheck {pop} put {} loop",
+            "errordict /undefined {pop} put {nosuch} loop",
+            "errordict /undefined {{} loop} put nosuch",
+            "errordict /undefined {pop nosuch} put errordict /limitcheck {pop nosuch} put {nosuch} loop",
+            "errordict /limitcheck {pop} put {{} loop} stopped",
+        ] {
+            let mut i = Interpreter::new();
+            i.budget = 100_000;
+            let error = i.execute_bytes(format!("{program} 0 0 9 9 rectfill").as_bytes()).unwrap_err();
+            assert!(i.fatal && error.contains("budget") || program.contains("pop nosuch"), "{program}: {error}");
+            assert!(i.output.is_empty(), "{program}");
+        }
+        // One figure's handler is gone in the next.
+        let mut i = Interpreter::new();
+        let mut draw = |program: &str| i.special("PSfile=\"f\"", 0., 0., |_| Some(program.as_bytes().to_vec()));
+        assert!(draw("errordict /undefined {pop} put nosuch 0 0 9 9 rectfill").unwrap().unwrap().contains("9.000000 9.000000 l"));
+        assert!(draw("nosuch 0 0 9 9 rectfill").unwrap_err().contains("nosuch"));
     }
     #[test]
     fn resources_are_kept_by_category() {

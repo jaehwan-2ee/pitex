@@ -679,6 +679,13 @@ pub struct Interpreter {
     prior_shadings: usize,
     /// Depth of `stopped`: only there does anybody see the operands an error leaves.
     catching: usize,
+    /// errordict, and whether the program ever wrote into it.
+    errors: Dict,
+    handlers: bool,
+    /// The error on its way to the next `stopped` has had its handler.
+    raised: bool,
+    /// A handler of the program runs. An error in it gets no other one.
+    handling: bool,
     /// Where the current file stood when it was closed.
     closed_at: Option<usize>,
     /// Width a Type 3 glyph procedure gave to setcachedevice or setcharwidth.
@@ -735,6 +742,10 @@ impl Interpreter {
             page: Page::default(),
             prior_shadings: 0,
             catching: 0,
+            errors: Default::default(),
+            handlers: false,
+            raised: false,
+            handling: false,
             closed_at: None,
             glyph_width: (0., 0.),
             glyph_path: None,
@@ -776,7 +787,8 @@ impl Interpreter {
         for op in operators::names() {
             s.system.borrow_mut().insert(op.into(), Value::Op(op.into()));
         }
-        for name in ["statusdict", "errordict", "$error", operators::RESOURCES, operators::INTERNAL] {
+        s.system.borrow_mut().insert("errordict".into(), Value::Dict(s.errors.clone()));
+        for name in ["statusdict", "$error", operators::RESOURCES, operators::INTERNAL] {
             s.system.borrow_mut().insert(name.into(), Value::Dict(Default::default()));
         }
         s.system.borrow_mut().extend([
@@ -799,11 +811,9 @@ impl Interpreter {
         if let Some(Value::Dict(error)) = s.system.borrow().get("$error") {
             error.borrow_mut().insert("newerror".into(), Value::Bool(false));
         }
-        if let Some(Value::Dict(handlers)) = s.system.borrow().get("errordict") {
-            handlers.borrow_mut().extend(
-                operators::ERRORS.split_whitespace().map(|e| (e.into(), Value::Proc(vec![Value::Op("stop")].into()))),
-            );
-        }
+        s.errors.borrow_mut().extend(
+            operators::ERRORS.split_whitespace().map(|e| (e.into(), Value::Proc(vec![Value::Op("stop")].into()))),
+        );
         let font_dir = Rc::new(RefCell::new(BTreeMap::new()));
         s.system.borrow_mut().insert("FontDirectory".into(), Value::Dict(font_dir.clone()));
         s.system.borrow_mut().insert("GlobalFontDirectory".into(), Value::Dict(font_dir.clone()));
@@ -1163,6 +1173,7 @@ impl Interpreter {
         }
         let previous_file = self.current_file.replace(file.clone());
         let previous_loader = self.loader.replace(erased);
+        (self.raised, self.handling) = (false, false);
         let mut guard = ExecGuard {
             interp: self,
             previous_file,
@@ -1359,8 +1370,11 @@ impl Interpreter {
     fn execute(&mut self, v: Value) -> Result<(), String> {
         self.tick()?;
         self.nested(|s| match v {
-            Value::Word(name) => s.resolve(&name).and_then(|found| s.execute(found)),
-            Value::Op(op) => s.operator(op),
+            Value::Word(name) => match s.resolve(&name) {
+                Ok(found) => s.execute(found),
+                Err(error) => s.handle(error, Value::Word(name)),
+            },
+            Value::Op(op) => s.run_operator(op),
             Value::Proc(p) => s.exec_procedure(&p),
             Value::String(Sequence { executable: true, .. }) | Value::File(File { executable: true, .. }) => s.run_text(&v),
             _ => {
@@ -1404,7 +1418,7 @@ impl Interpreter {
                 Value::Op(op) => {
                     let op = *op;
                     drop(tokens);
-                    self.tick().and_then(|()| self.operator(op))
+                    self.tick().and_then(|()| self.run_operator(op))
                 }
                 Value::Proc(p) => {
                     let p = Value::Proc(p.clone());
@@ -1412,9 +1426,12 @@ impl Interpreter {
                     self.push_procedure(p)
                 }
                 Value::Word(name) => {
-                    let found = self.resolve(name);
+                    let name = name.clone();
                     drop(tokens);
-                    found.and_then(|found| self.execute(found))
+                    match self.resolve(&name) {
+                        Ok(found) => self.execute(found),
+                        Err(error) => self.handle(error, Value::Word(name)),
+                    }
                 }
                 other => {
                     let other = other.clone();
@@ -1512,6 +1529,33 @@ impl Interpreter {
             other => other,
         })
     }
+    /// An operator that the program calls, not one that another operator is made of.
+    fn run_operator(&mut self, op: &'static str) -> Result<(), String> {
+        self.operator(op).or_else(|error| self.handle(error, Value::Op(op)))
+    }
+    /// Run the procedure that the program has put into errordict for an error; when
+    /// that returns, the program goes on. Without one the error is for `stopped`.
+    fn handle(&mut self, error: String, command: Value) -> Result<(), String> {
+        if std::mem::replace(&mut self.raised, true) || self.handling || self.fatal {
+            return Err(error);
+        }
+        let handler = self.errors.borrow().get(operators::error_name(&error)).cloned();
+        match handler {
+            None => return Err(error),
+            Some(Value::Proc(p)) if matches!(&p.borrow()[..], [Value::Op("stop")]) => return Err(error),
+            Some(handler) => {
+                self.stack.push(command);
+                (self.raised, self.handling) = (false, true);
+                let result = self.execute(handler);
+                (self.raised, self.handling) = (result.is_err(), false);
+                result
+            }
+        }
+    }
+    /// Where the topmost mark is.
+    fn mark(&self) -> Result<usize, String> {
+        self.stack.iter().rposition(|v| matches!(v, Value::Mark)).ok_or_else(|| "unmatchedmark".into())
+    }
     fn pop(&mut self) -> Result<Value, String> {
         self.stack.pop().ok_or_else(|| "stackunderflow".into())
     }
@@ -1597,6 +1641,7 @@ impl Interpreter {
         if self.graphics.color.is_empty() {
             if op == "S" || self.pattern_fill(op == "f*").is_err() {
                 self.page.patterns = true;
+                self.raised = false;
             }
             self.graphics.path.clear();
             self.graphics.point = None;
@@ -1740,14 +1785,15 @@ impl Interpreter {
     }
     fn operator(&mut self, op: &str) -> Result<(), String> {
         // An operator that fails puts its operands back, which programs
-        // that catch the error with `stopped` rely on.
-        let kept = (self.catching > 0 && !operators::runs_code(op)).then(|| {
+        // that catch the error or have a handler for it rely on.
+        let kept = (self.catching > 0 || self.handlers).then(|| {
             let at = self.stack.len().saturating_sub(12);
             (at, self.stack[at..].to_vec())
         });
         let result = self.dispatch(op);
         if let (Err(_), Some((at, operands))) = (&result, kept) {
-            if self.stack.len() >= at {
+            // The error of a procedure that the operator ran is not its own.
+            if self.stack.len() >= at && !self.raised {
                 self.stack.truncate(at);
                 self.stack.extend(operands);
             }
@@ -2008,26 +2054,11 @@ impl Interpreter {
                 }
             }
             "mark" | "[" | "<<" => self.stack.push(Value::Mark),
-            "cleartomark" => while !matches!(self.pop()?, Value::Mark) {},
-            "counttomark" => {
-                let n = self
-                    .stack
-                    .iter()
-                    .rev()
-                    .position(|v| matches!(v, Value::Mark))
-                    .ok_or("unmatchedmark")?;
-                self.pushnum(n as f64)?
-            }
+            "cleartomark" => self.stack.truncate(self.mark()?),
+            "counttomark" => self.pushnum((self.stack.len() - self.mark()? - 1) as f64)?,
             "]" | ">>" => {
-                let mut a = Vec::new();
-                loop {
-                    let v = self.pop()?;
-                    if matches!(v, Value::Mark) {
-                        break;
-                    }
-                    a.push(v)
-                }
-                a.reverse();
+                let a = self.stack.split_off(self.mark()? + 1);
+                self.stack.pop();
                 if op == "]" {
                     let value=Value::Array(a.clone().into());for item in a {self.vm.store(&value,&item)?;}self.stack.push(value)
                 } else {
@@ -2071,6 +2102,7 @@ impl Interpreter {
                 } else {
                     self.dicts.last().unwrap()
                 };
+                self.handlers |= Rc::ptr_eq(d, &self.errors);
                 self.vm.store(&Value::Dict(d.clone()),&v)?;
                 put(d, &key, v);
             }
@@ -2136,6 +2168,7 @@ impl Interpreter {
                 let destination=self.pop()?;self.vm.store(&destination,&v)?;
                 match destination {
                     Value::Dict(d) => {
+                        self.handlers |= Rc::ptr_eq(&d, &self.errors);
                         put(&d, &k.key()?, v);
                     }
                     Value::Array(a) | Value::Proc(a) => {
@@ -2474,6 +2507,7 @@ impl Interpreter {
                 if self.fatal || self.page.done {
                     return result;
                 }
+                self.raised = false;
                 if let Err(error) = &result {
                     self.record_error(error);
                 }
