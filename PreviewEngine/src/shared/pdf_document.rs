@@ -35,7 +35,8 @@ pub struct Document {
     names: BTreeMap<String, String>,
     name_trees: BTreeMap<String, BTreeMap<Vec<u8>, (String, String)>>,
     ctm: [f64; 6],
-    graphics_stack: Vec<([f64; 6], f64, f64)>,
+    graphics_stack: Vec<([f64; 6], f64, f64, i32)>,
+    text_mode: i32,
     outlines: Vec<Outline>,
     /// Set while the specials between the last page and the postamble run.
     pub after_last_page: bool,
@@ -45,6 +46,8 @@ pub struct Document {
     /// The open boxes that turn, scale or clip what is in them.
     boxes: Vec<PostscriptBox>,
     ps: PostscriptBox,
+    /// Resource categories made of the entries of some objects and entries of their own.
+    joined_resources: Vec<(i32, Vec<i32>, BTreeMap<String, String>)>,
 }
 /// What the page content around already has of the state of the PostScript interpreter.
 #[derive(Clone, Copy, Default)]
@@ -172,6 +175,31 @@ unsafe fn dictionary(value: &str) -> BTreeMap<String, String> {
     }
     dict
 }
+/// The object numbers of `5 0 R 9 0 R`.
+unsafe fn references(value: *const ::core::ffi::c_char) -> Vec<i32> {
+    let value = std::ffi::CStr::from_ptr(value).to_string_lossy();
+    value.split_ascii_whitespace().step_by(3).filter_map(|n| n.parse().ok()).collect()
+}
+/// Pages share their resources: one that names another object for a category adds it to those before.
+pub unsafe fn add_reference(all: *mut *mut ::core::ffi::c_char, value: *const ::core::ffi::c_char) {
+    let mut objects = if (*all).is_null() { Vec::new() } else { references(*all) };
+    for object in references(value) {
+        objects.retain(|o| *o != object);
+        objects.push(object);
+    }
+    free((*all).cast());
+    let text = objects.iter().map(|o| format!("{o} 0 R ")).collect::<String>();
+    *all = strdup(std::ffi::CString::new(if objects.is_empty() { "null" } else { text.trim() }).unwrap().as_ptr());
+}
+unsafe fn entries(list: &kvlist) -> impl Iterator<Item = (String, String)> + '_ {
+    let text = |s| std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+    (0..list.n as usize).map(move |i| &*list.items.add(i)).map(move |e| (text(e.key), text(e.value)))
+}
+/// The entries of the named objects with these numbers, as far as they are known now.
+unsafe fn named_entries(c: *mut conv_ctx, objects: &[i32]) -> BTreeMap<String, String> {
+    let named = || (0..(*c).nnamed as usize).map(|i| &*(*c).named.add(i));
+    objects.iter().flat_map(|number| named().filter(move |o| o.obj == *number)).flat_map(|o| entries(&o.dict)).collect()
+}
 unsafe fn body(out: *mut pbuf, dict: &BTreeMap<String, String>) {
     for (key, value) in dict {
         append(out, &format!("/{key} {value}\n"));
@@ -218,6 +246,7 @@ impl Document {
         let doc = &mut *(*c).document;
         doc.ctm = [1., 0., 0., 1., 0., 0.];
         doc.graphics_stack.clear();
+        doc.text_mode = 0;
         doc.tpic.reset();
         doc.boxes.clear();
         doc.ps = PostscriptBox::default();
@@ -232,12 +261,13 @@ impl Document {
     pub unsafe fn save(c: *mut conv_ctx) {
         let doc = &mut *(*c).document;
         let t = cur(c);
-        doc.graphics_stack.push((doc.ctm, (*t).literal_x, (*t).literal_y));
+        doc.graphics_stack.push((doc.ctm, (*t).literal_x, (*t).literal_y, doc.text_mode));
     }
     pub unsafe fn restore(c: *mut conv_ctx) {
         let doc = &mut *(*c).document;
-        if let Some((matrix, lx, ly)) = doc.graphics_stack.pop() {
+        if let Some((matrix, lx, ly, mode)) = doc.graphics_stack.pop() {
             doc.ctm = matrix;
+            doc.text_mode = mode;
             let t = cur(c);
             (*t).literal_x = lx;
             (*t).literal_y = ly;
@@ -276,6 +306,11 @@ impl Document {
             points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
         ]
     }
+    /// Does the text go into the clip path (`4 Tr` to `7 Tr`)? The clip is what one text object holds, and the
+    /// graphics state around it must stay, so nothing may end the object between two words.
+    pub unsafe fn text_clips(c: *mut conv_ctx) -> bool {
+        (*c).document.as_ref().is_some_and(|document| document.text_mode >= 4)
+    }
     pub unsafe fn track_raw(c: *mut conv_ctx, raw: *const ::core::ffi::c_char, len: usize) {
         let mut p = raw;
         let end = raw.add(len);
@@ -299,6 +334,7 @@ impl Document {
                 match word.as_str() {
                     "q" => Self::save(c),
                     "Q" => Self::restore(c),
+                    "Tr" => (*(*c).document).text_mode = operands.last().map_or(0, |mode| *mode as i32),
                     "cm" if operands.len() == 6 => {
                         Self::concat(c, operands[..].try_into().unwrap())
                     }
@@ -313,7 +349,7 @@ impl Document {
         if let Some(bytes)=pdf_string_bytes(&name) {
             let doc=&mut *(*c).document;
             if doc.destinations.contains_key(&bytes){if doc.backend.integer("pdfsuppresswarningdupdest")<=0{diagnostic(c,"duplicate-destination","duplicate destination ignored; the first definition is kept");}return;}
-            let margin=doc.backend.dimension("pdfdestmargin");
+            let margin=doc.backend.dimension("pdfdestmargin")*(*c).page_mag;
             let elements=pdf_array_elements(&value);
             if elements.len()==6&&elements[1]=="/FitR" {
                 if let Some(mut r)=elements[2..].iter().map(|s|s.parse::<f64>().ok()).collect::<Option<Vec<_>>>(){r[0]-=margin;r[1]-=margin;r[2]+=margin;r[3]+=margin;value=format!("[{} /FitR {} {} {} {}]",elements[0],r[0],r[1],r[2],r[3]);}
@@ -527,6 +563,17 @@ impl Document {
         if !direct {set_origin(c,x,y);}
         emit_raw(c,value.as_ptr().cast(),value.len());
     }
+    /// The value of a resource category that refers to `objects` and has `own` entries. A name of its own
+    /// comes first; the objects stay as they are, because other pages and forms use them too.
+    pub unsafe fn resource_category(c: *mut conv_ctx, objects: *const ::core::ffi::c_char, own: &kvlist) -> std::ffi::CString {
+        let numbers = references(objects);
+        if own.n == 0 && numbers.len() < 2 {
+            return std::ffi::CStr::from_ptr(objects).to_owned();
+        }
+        let joined = pdfw_alloc((*c).pw);
+        (*(*c).document).joined_resources.push((joined, numbers, entries(own).collect()));
+        std::ffi::CString::new(format!("{joined} 0 R")).unwrap()
+    }
     pub unsafe fn finish_version(c:*mut conv_ctx) {
         let actual=pdfw_effective_version((*c).pw);
         if let Some((major,minor))=(*(*c).document).version_request {
@@ -600,7 +647,8 @@ impl Document {
             "pitexorigin" => {
                 let values = raw.split_whitespace().filter_map(|s|s.parse::<i32>().ok()).collect::<Vec<_>>();
                 if values.len()>=2 {
-                    let scale = if values.get(2) == Some(&1) { (*c).mag } else { 1. };
+                    (*(*c).document).inclusion.pdftex = values.get(2) == Some(&1);
+                    let scale = if values.get(2) == Some(&1) { (*c).page_mag } else { 1. };
                     (*(*c).document).origin=Some([values[0] as f64 * 72. / 72.27 / 65536. * scale, values[1] as f64 * 72. / 72.27 / 65536. * scale]);
                 }
                 true
@@ -927,7 +975,6 @@ impl Document {
                 let ne = skip_value(ptr, end).offset_from(ptr) as usize;
                 if ne > 0 {
                     let name = raw[..ne].to_owned();
-                    let (x, y) = Self::point(c, x, y);
                     let value = substitute(c, raw[ne..].trim(), x, y);
                     Self::destination(c,name,value);
                 }
@@ -1105,6 +1152,12 @@ impl Document {
         if font_map_duplicate_count((*(*c).w).fonts)>0&&(*(*c).document).backend.integer("pdfsuppresswarningdupmap")<=0{diagnostic(c,"duplicate-font-map","duplicate font map entry ignored; use replacement mode to override it");}
         pdf_threads::Threads::finish(c);
         let doc = &mut *(*c).document;
+        // The named objects are complete now.
+        for (joined, objects, own) in &doc.joined_resources {
+            let mut dict = named_entries(c, objects);
+            dict.extend(own.clone());
+            write_object(c, *joined, &dict);
+        }
         // Arrays are written after every page, including links ending on a
         // later page; page dictionaries already hold these stable references.
         for (page, object) in &doc.annotation_arrays {
@@ -1483,6 +1536,10 @@ pub unsafe fn object_stream(value: &[u8]) -> Option<(usize, &[u8])> {
 }
 
 #[cfg(test)]
+#[path = "pdf_writer_tests.rs"]
+mod pdf_writer_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1543,7 +1600,7 @@ mod tests {
     fn page(steps: &[(&str, f64)]) -> String {
         unsafe {
             let mut c: conv_ctx = std::mem::zeroed();
-            (c.render, c.ntargets, c.mag, c.conv) = (true, 1, 1., 1.);
+            (c.render, c.ntargets, c.page_mag, c.conv) = (true, 1, 1., 1.);
             c.document = Box::into_raw(Box::new(Document { origin: Some([0., 0.]), ..Document::default() }));
             c.font_output = Box::into_raw(Box::new(font_output::State::default()));
             c.postscript = Box::into_raw(Box::new(crate::shared_postscript::Interpreter::new()));
@@ -1632,11 +1689,10 @@ mod tests {
         // The figure is missing here: what counts is the matrix around its drawing.
         unsafe {
             let mut c: conv_ctx = std::mem::zeroed();
-            c.mag = 2.;
             let figure = |c: &mut conv_ctx| { let m = drawing_matrix(c, true); [m.a, m.d, m.e, m.f] };
-            assert_eq!(figure(&mut c), [2., 2., 0., 0.]);
+            assert_eq!(figure(&mut c), [1., 1., 0., 0.]);
             (c.ps_has_mat, c.ps_mat) = (true, mat { a: 3., b: 0., c: 0., d: 3., e: 100., f: 50. });
-            assert_eq!(figure(&mut c), [6., 6., 100., 50.]);
+            assert_eq!(figure(&mut c), [3., 3., 100., 50.]);
         }
     }
     #[test]
@@ -1899,6 +1955,140 @@ const DVIPS_NAMED_COLORS: &[(&str, [f64; 4])] = &[
     ("White", [0.0, 0.0, 0.0, 0.0]),
 ];
 
+/// The paper of a document that names none, as xdvipdfmx reads it from `dvipdfmx.cfg`: `p letter` or
+/// `p 8.5in,11in`, `l` for landscape, `i FILE` for more settings.
+pub fn default_paper() -> (f64, f64) {
+    static PAPER: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    *PAPER.get_or_init(|| {
+        configured_paper(&|name| unsafe {
+            use crate::xetex_common_texlive_provider::{texlive_file_path, texlive_user_file};
+            use std::io::Read;
+            let name = std::ffi::CString::new(name).ok()?;
+            let path = texlive_user_file(&name, Some("other text files")).or_else(|| {
+                let path = texlive_file_path(name.as_ptr(), std::ptr::null_mut());
+                (!path.is_null()).then(|| std::ffi::CStr::from_ptr(path).to_owned())
+            })?;
+            // The document's folder may hold such a file too, of any size.
+            let mut text = Vec::new();
+            std::fs::File::open(path.to_str().ok()?).ok()?.take(1 << 20).read_to_end(&mut text).ok()?;
+            Some(String::from_utf8_lossy(&text).into_owned())
+        })
+    })
+}
+fn configured_paper(read: &dyn Fn(&str) -> Option<String>) -> (f64, f64) {
+    let (mut paper, mut landscape, mut files) = (paper_size("a4").unwrap(), false, 0);
+    // The settings still to read, the next one last.
+    let mut lines = vec!["i dvipdfmx.cfg".to_string()];
+    while let Some(line) = lines.pop() {
+        let line = line.trim();
+        let (option, value) = line.split_once(|b: char| b.is_ascii_whitespace()).unwrap_or((line, ""));
+        let value = value.trim();
+        let value = match value.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next(),
+            None => value.split_ascii_whitespace().next(),
+        }
+        .unwrap_or_default();
+        match option {
+            "p" => paper = paper_size(value).unwrap_or(paper),
+            "l" => landscape = true,
+            // A file may include itself.
+            "i" if files < 16 => {
+                files += 1;
+                lines.extend(read(value).unwrap_or_default().lines().rev().map(str::to_owned));
+            }
+            _ => {}
+        }
+    }
+    if landscape { (paper.1, paper.0) } else { paper }
+}
+fn paper_size(name: &str) -> Option<(f64, f64)> {
+    let name = name.to_ascii_lowercase();
+    // ISO sizes: each is half of the one before, in whole millimetres.
+    let first = match name.as_bytes().first()? {
+        b'a' => (841, 1189),
+        b'b' => (1000, 1414),
+        b'c' => (917, 1297),
+        _ => (0, 0),
+    };
+    if let Some(step) = name.get(1..).and_then(|step| step.parse::<u32>().ok()).filter(|step| first.0 > 0 && *step <= 10) {
+        let (width, height) = (0..step).fold(first, |(width, height), _| (height / 2, width));
+        return Some((width as f64 * 72. / 25.4, height as f64 * 72. / 25.4));
+    }
+    let known = match name.as_str() {
+        "letter" | "note" => (612., 792.),
+        "legal" => (612., 1008.),
+        "executive" => (522., 756.),
+        "halfletter" | "statement" => (396., 612.),
+        "halfexecutive" => (378., 522.),
+        "tabloid" | "11x17" => (792., 1224.),
+        "ledger" => (1224., 792.),
+        "folio" | "flsa" | "flse" => (612., 936.),
+        "quarto" => (610., 780.),
+        "10x14" => (720., 1008.),
+        "dl" => (311.81, 623.62),
+        "comm10" => (297., 684.),
+        "monarch" => (279., 540.),
+        _ => {
+            let (width, height) = name.split_once(',')?;
+            let length = |text: &str| read_dimension(text.trim()).map(|(length, _)| length).filter(|length| *length > 0.);
+            (length(width)?, length(height)?)
+        }
+    };
+    Some(known)
+}
+/// Operators of a colour of a `color` special. `spot` names a colour space, which must be one of this
+/// page or form: an unknown space would hide what is painted with it, so the current colour stays then.
+pub unsafe fn color_ops(c: *mut conv_ctx, start: *const ::core::ffi::c_char, end: *const ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
+    let raw = text(start, end.offset_from(start) as usize).replace('\0', " ");
+    let mut words = raw.split_ascii_whitespace();
+    if words.next() != Some("spot") {
+        return color_spec_ops(start, end);
+    }
+    let name = words.next().map_or("", |name| &name[..token_end(name)]);
+    let tint = words.next().and_then(|tint| tint.parse::<f64>().ok()).filter(|tint| tint.is_finite());
+    let resources = &(*cur(c)).res;
+    let space = CAT_COLORSPACE as usize;
+    let objects = resources.cat_ref[space];
+    let known = entries(&resources.cat[space]).any(|(key, _)| key == name)
+        || !objects.is_null() && named_entries(c, &references(objects)).contains_key(name);
+    let ops = match tint {
+        Some(tint) if known => format!("/{name} cs {tint} scn /{name} CS {tint} SCN\0"),
+        _ => {
+            diagnostic(c, "spot-color", &format!("the spot colour {name} is not defined on this page"));
+            return strdup(match (*c).old_depth {
+                0 => b"0 g 0 G\0".as_ptr().cast(),
+                depth => (*c).old_colors[depth as usize - 1].cast_const(),
+            });
+        }
+    };
+    strdup(ops.as_ptr().cast())
+}
+/// Operators of `pdf:bcolor` and `pdf:scolor`: one colour, or one to fill and one for lines.
+pub unsafe fn fill_and_line_ops(start: *const ::core::ffi::c_char, end: *const ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
+    let raw = text(start, end.offset_from(start) as usize).replace('\0', " ");
+    let ops = |color: &str| {
+        let color = std::ffi::CString::new(color.trim_matches(|b: char| b == '[' || b == ']' || b.is_ascii_whitespace())).unwrap();
+        let ops = color_spec_ops(color.as_ptr(), color.as_ptr().add(color.as_bytes().len()));
+        let found = (!ops.is_null()).then(|| std::ffi::CStr::from_ptr(ops).to_string_lossy().into_owned());
+        free(ops.cast());
+        found
+    };
+    let raw = raw.trim();
+    let word = raw.find(|b: char| !b.is_ascii_alphabetic()).unwrap_or(raw.len());
+    let (first, second) = raw.split_at(match &raw[..word] {
+        "" if raw.starts_with('[') => raw.find(']').map_or(raw.len(), |i| i + 1),
+        "" => raw.find(|b: char| b == '[' || b.is_ascii_alphabetic()).unwrap_or(raw.len()),
+        // Not dvipdfmx's, but a colour of the `color` special.
+        "rgb" | "cmyk" | "gray" | "hsb" => raw.len(),
+        name => name.len(),
+    });
+    let Some(first) = ops(first) else { return std::ptr::null_mut() };
+    // Each is the operands and the operator to fill, then the same for lines.
+    let half = |ops: &str| ops.find(|b: char| b.is_ascii_alphabetic() && b != 'e').map_or(ops.len(), |i| i + ops[i..].find(' ').unwrap_or(0));
+    let line = ops(second).unwrap_or_else(|| first.clone());
+    let both = format!("{}{}\0", &first[..half(&first)], &line[half(&line)..]);
+    strdup(both.as_ptr().cast())
+}
 pub fn named_color(name: &[u8]) -> Option<[f64; 4]> {
     DVIPS_NAMED_COLORS
         .iter()
@@ -1960,11 +2150,6 @@ pub fn pdf_header_slice(bytes: &[u8]) -> Option<(usize, usize)> {
     Some((off, bytes.len() - off))
 }
 
-unsafe fn postscript_matrix(c: *mut conv_ctx) -> [f64; 6] {
-    let [a, b, cc, d, e, f] = (*(*c).postscript).text_matrix();
-    [a, b, cc, d, e * (*c).mag, f * (*c).mag]
-}
-
 /// From the page as the interpreter knows it to the page content, where the matrix of
 /// the box around is in effect already.
 unsafe fn into_box(c: *mut conv_ctx) -> mat {
@@ -1973,15 +2158,14 @@ unsafe fn into_box(c: *mut conv_ctx) -> mat {
     mat { a, b, c: cc, d, e, f }
 }
 
-/// The same for what the interpreter draws, which does not know the magnification.
+/// The same for what the interpreter draws.
 /// Figures are drawn where TeX puts them and move with the text around.
 pub unsafe fn drawing_matrix(c: *mut conv_ctx, figure: bool) -> mat {
-    let m = match figure {
+    match figure {
         true if (*c).ps_has_mat => (*c).ps_mat,
         true => mat_translate(0., 0.),
         false => into_box(c),
-    };
-    mat_mul(mat { a: (*c).mag, b: 0., c: 0., d: (*c).mag, e: 0., f: 0. }, m)
+    }
 }
 
 /// A box that TeX turns, scales or clips begins.
@@ -2000,8 +2184,8 @@ pub unsafe fn transform_box(c: *mut conv_ctx, m: mat) {
         if (*c).ps_has_mat {
             emit_cm(c, (*c).ps_mat);
         }
-        (*(*c).postscript).transform([m.a, m.b, m.c, m.d, m.e / (*c).mag, m.f / (*c).mag]);
-        doc.ps.matrix = Some(postscript_matrix(c));
+        (*(*c).postscript).transform([m.a, m.b, m.c, m.d, m.e, m.f]);
+        doc.ps.matrix = Some((*(*c).postscript).text_matrix());
         inherit_postscript_matrix(c);
     }
     emit_cm(c, m);
@@ -2036,7 +2220,7 @@ pub unsafe fn clip_box(c: *mut conv_ctx) {
 /// TeX text, rules, and images behind a special inherit the matrix that it leaves,
 /// without an open `q ... Q` across other specials.
 pub unsafe fn inherit_postscript_matrix(c: *mut conv_ctx) {
-    let [a, b, cc, d, e, f] = postscript_matrix(c);
+    let [a, b, cc, d, e, f] = (*(*c).postscript).text_matrix();
     let m = mat_mul(mat { a, b, c: cc, d, e, f }, into_box(c));
     let old = if (*c).ps_has_mat { (*c).ps_mat } else { mat_translate(0., 0.) };
     let differs = |o: mat| {
@@ -2071,7 +2255,7 @@ pub unsafe fn tpic_special(c: *mut conv_ctx, text: &str, cx: f64, cy: f64) -> bo
     let mut words = text.split_whitespace();
     let Some(cmd) = words.next() else { return false };
     let nums: Vec<f64> = words.filter_map(|w| w.parse::<f64>().ok()).collect();
-    let unit = 72.0 / 1000.0 * (*c).mag;
+    let unit = 72.0 / 1000.0;
     let doc = &mut *(*c).document;
     match cmd {
         "pn" => {
@@ -2112,12 +2296,12 @@ pub unsafe fn tpic_special(c: *mut conv_ctx, text: &str, cx: f64, cy: f64) -> bo
             out.push_str(&format!("{lw:.4} w 1 J 1 j\n"));
             let dash_len = nums.first().copied().unwrap_or(0.0);
             if cmd == "da" || (cmd == "sp" && dash_len > 0.0) {
-                let d = dash_len.abs() * 72.0 * (*c).mag;
+                let d = dash_len.abs() * 72.0;
                 if d > 1e-4 {
                     out.push_str(&format!("[{d:.4} {d:.4}] 0 d\n"));
                 }
             } else if cmd == "dt" || (cmd == "sp" && dash_len < 0.0) {
-                let d = dash_len.abs() * 72.0 * (*c).mag;
+                let d = dash_len.abs() * 72.0;
                 if d > 1e-4 {
                     out.push_str(&format!("[0 {d:.4}] 0 d\n"));
                 }

@@ -16,6 +16,10 @@ pub struct State {
     last_glyph: Option<(f64, f64, f64)>,
     fallback: String,
     namespace: String,
+    /// The glyph of each character code of the TeX fonts whose map line names a TrueType or OpenType file,
+    /// by slot and by PDF font. They are written like the fonts of XeTeX, which glyph numbers address.
+    encoded_slots: BTreeMap<usize, [u16; 256]>,
+    encoded: BTreeMap<i32, [u16; 256]>,
 }
 unsafe fn append(out: *mut pbuf, text: &str) {
     pbuf_append(out, text.as_ptr().cast(), text.len());
@@ -45,6 +49,10 @@ pub unsafe fn namespace(c: *mut conv_ctx) -> String {
     state.namespace.clone()
 }
 pub unsafe fn allow_unicode(c: *mut conv_ctx, p: *mut pdf_font) -> bool {
+    // Without it nobody could tell the characters: such a font has no encoding with glyph names.
+    if (*(*c).font_output).encoded.contains_key(&(*p).obj) {
+        return true;
+    }
     (*(*c).document).backend.integer("pdfgentounicode") > 0
         && !(*(*c).font_output).no_unicode.contains(&(*p).font_id)
 }
@@ -67,12 +75,93 @@ pub unsafe fn attributes(c: *mut conv_ctx, p: *mut pdf_font, out: *mut pbuf) {
     append(out, text);
     free(rendered.cast());
 }
+/// Prepares a TeX font whose map line names a TrueType or OpenType file. False for other files, and for one
+/// that cannot be read.
+pub unsafe fn setup_encoded(c: *mut conv_ctx, s: *mut font_slot) -> bool {
+    let map = &*(*s).map;
+    let name = std::ffi::CStr::from_ptr(map.fontfile).to_bytes().to_ascii_lowercase();
+    if ![b".ttf", b".otf", b".ttc"].iter().any(|end| name.ends_with(*end)) || !(*(*s).tfm).ok {
+        return false;
+    }
+    let face = font_native((*(*c).w).fonts, map.fontfile, 0, (*c).warnings);
+    if !(*face).ok {
+        return false;
+    }
+    let encoding = if map.encfile.is_null() { std::ptr::null_mut() } else { font_enc((*(*c).w).fonts, map.encfile) };
+    let encoding = encoding.as_ref().filter(|encoding| encoding.ok);
+    let program = std::slice::from_raw_parts((*face).sfnt, (*face).sfnt_len);
+    let Some(glyphs) = font_subset::encoded_glyphs(program, encoding, &(*(*c).document).backend) else {
+        return false;
+    };
+    (*s).nf = face;
+    (*s).enc = encoding.map_or(std::ptr::null_mut(), |encoding| std::ptr::from_ref(encoding).cast_mut());
+    (*s).extend = if map.extend > 0. { map.extend } else { 1. };
+    (*s).slant = map.slant;
+    (*s).kind = FS_NATIVE;
+    (*(*c).font_output).encoded_slots.insert(s as usize, glyphs);
+    true
+}
+pub unsafe fn draw_encoded(c: *mut conv_ctx, s: *mut font_slot, code: usize, h: f64, v: f64) {
+    if (*s).tfm.is_null() || !(*(*s).tfm).exists[code] {
+        return;
+    }
+    let Some(glyph) = (*(*c).font_output).encoded_slots.get(&(s as usize)).map(|glyphs| glyphs[code]) else {
+        return;
+    };
+    let index = pdf_font_for(c, s);
+    let font = (*c).pfonts.offset(index as isize);
+    if (glyph as i32) < (*font).nused {
+        *(*font).used.offset(glyph as isize) = 1;
+    }
+    let width = glyph_width(c, font, glyph as i32);
+    let (x, y) = (X(c, h + (*s).letterspace / 2.), Y(c, v));
+    emit_glyph(c, index, (*s).size * (*c).conv, (*s).extend * (*c).expansion, (*s).slant, x, y, glyph.to_be_bytes().as_ptr(), 2, width);
+}
+/// The width of a glyph in thousandths: TeX's own for a font of the font map.
+pub unsafe fn glyph_width(c: *mut conv_ctx, p: *mut pdf_font, glyph: i32) -> f64 {
+    if let Some(glyphs) = (*(*c).font_output).encoded.get(&(*p).obj) {
+        let tfm = &*(*p).tfm;
+        if let Some(code) = (0..256).find(|&code| glyphs[code] as i32 == glyph && tfm.exists[code]) {
+            return tfm.width[code] as f64 / 1048.576;
+        }
+    }
+    native_advance((*p).nf, glyph) as f64 * 1000. / (*(*p).nf).units_per_em as f64
+}
+/// Writes the characters of a font of the font map, by the names of its encoding. False for other fonts.
+pub unsafe fn encoded_unicode(c: *mut conv_ctx, p: *mut pdf_font, object: i32) -> bool {
+    let Some(glyphs) = (*(*c).font_output).encoded.get(&(*p).obj) else {
+        return false;
+    };
+    let mut mappings = BTreeMap::new();
+    for (code, &glyph) in glyphs.iter().enumerate().filter(|(_, glyph)| **glyph != 0) {
+        if glyph as i32 >= (*p).nused || *(*p).used.offset(glyph as isize) == 0 {
+            continue;
+        }
+        let name = (*p).enc.as_ref().map(|encoding| encoding.glyph[code]).filter(|name| !name.is_null());
+        let named = name.and_then(|name| backend_options::glyph_unicode(&std::ffi::CStr::from_ptr(name).to_string_lossy(), &(*(*c).document).backend));
+        let own = || char::from_u32(*(*(*p).nf).to_unicode.offset(glyph as isize)).filter(|character| *character != '\0');
+        let value = named.or_else(|| Some(own()?.encode_utf16(&mut [0; 2]).iter().map(|unit| format!("{unit:04X}")).collect()));
+        if let Some(value) = value {
+            mappings.entry(glyph as usize).or_insert(value);
+        }
+    }
+    backend_options::write_unicode(c, object, 4, &mappings.into_iter().collect::<Vec<_>>());
+    true
+}
 pub unsafe fn mark_included(c: *mut conv_ctx, s: *mut font_slot, p: *mut pdf_font) {
+    if let Some(glyphs) = (*(*c).font_output).encoded_slots.get(&(s as usize)).filter(|_| (*s).kind == FS_NATIVE && !(*s).tfm.is_null()) {
+        (*(*c).font_output).encoded.insert((*p).obj, *glyphs);
+    }
     let Some(included) = (*(*c).font_output).included.get(&(*s).k) else {
         return;
     };
     for character in included {
-        if (*p).native {
+        if let Some(glyphs) = (*(*c).font_output).encoded.get(&(*p).obj) {
+            let glyph = glyphs.get(*character as usize).copied().unwrap_or(0);
+            if (glyph as i32) < (*p).nused {
+                *(*p).used.offset(glyph as isize) = 1;
+            }
+        } else if (*p).native {
             for glyph in 0..(*p).nused {
                 if *(*(*p).nf).to_unicode.offset(glyph as isize) == *character {
                     *(*p).used.offset(glyph as isize) = 1;
@@ -208,7 +297,7 @@ unsafe fn ensure_space_font(c: *mut conv_ctx) -> i32 {
     object
 }
 pub unsafe fn fake_space(c: *mut conv_ctx, x: f64, y: f64) {
-    if !(*c).render {
+    if !(*c).render || pdf_document::Document::text_clips(c) {
         return;
     }
     let fallback = (*(*c).font_output).fallback.clone();

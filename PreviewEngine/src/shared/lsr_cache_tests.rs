@@ -318,7 +318,7 @@ fn letter_case_is_ignored_as_kpathsea_does() {
     let r = root.display();
     // The lines of the other formats, of the installation and of texmf_casefold_search follow.
     let read = |tex: &str, value: &str| {
-        UserTrees::read(format!("{tex}{}{r}/pk//\n\n\n{value}", "\n".repeat(15)).as_bytes())
+        UserTrees::read(format!("{tex}{}{r}/pk//\n\n\n\n{value}", "\n".repeat(15)).as_bytes())
     };
     let trees = read(&format!(".:{r}/a:{r}/b"), "1");
     let other = |name: &str| trees.other_case(root.join(name).as_os_str().as_bytes());
