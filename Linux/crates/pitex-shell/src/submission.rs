@@ -55,7 +55,8 @@ pub fn strip_comments(source: &str) -> String {
 /// verbatim character (shortvrb, fancyvrb, listings), a command or environment
 /// that reads verbatim text (minted, newverbs, a `v` argument, `\endverbatim`
 /// in a definition), and a new catcode for `%` (R12M-06). The same list as
-/// `SubmissionBundle.swift`.
+/// `SubmissionBundle.swift`, without `\DeclareUrlCommand`: `TexCommentScan`
+/// reads the commands it makes.
 const PRINTED_PERCENT: &str = concat!(
     r"\\(?:(?:Make|Delete|Define|Undefine)ShortVerb|lst(?:Make|Delete)ShortInline|newmint(?:inline)?|(?:new|renew|provide)verbcommand|end(?:verbatim|Verbatim|alltt)|VerbatimEnvironment|dospecials|@sanitize)(?:[^a-zA-Z@]|$)",
     r"|\\@makeother\s*\{?\s*\\%",
@@ -190,44 +191,150 @@ fn may_print_percent<'a>(layout: &'a Layout, path_env: &str) -> Vec<&'a str> {
     layout.members.iter().filter(prints).map(|(name, _)| name.as_str()).collect()
 }
 
+/// One line of a source, as `strip_comments_with_declarations` reads it.
+struct ScannedLine<'a> {
+    bom: &'a str,
+    line: &'a str,
+    line_break: &'a str,
+    in_verbatim: bool,
+    comment: Option<usize>,
+    /// The groups open at the line's end when its comment is not text, and the
+    /// fewest open on it.
+    open: usize,
+    lowest: usize,
+}
+
+/// Scans `line`, reports each group brace TeX reads before its comment, and
+/// returns where that comment starts.
+fn scan_groups(scan: &mut language_core::TexCommentScan, line: &str, brace: &mut dyn FnMut(u8)) -> Option<usize> {
+    let mut printed = Vec::new();
+    let comment = scan.scan_line(line, &mut |span| printed.push(span));
+    let code = &line.as_bytes()[..comment.unwrap_or(line.len())];
+    let mut printed = printed.into_iter().peekable();
+    let mut i = 0;
+    while i < code.len() {
+        if let Some(span) = printed.next_if(|span| span.start <= i) {
+            i = i.max(span.end);
+            continue;
+        }
+        match code[i] {
+            b'\\' => i += 1,
+            b'{' | b'}' => brace(code[i]),
+            _ => {}
+        }
+        i += 1;
+    }
+    comment
+}
+
+/// Where the text behind the `%` at `line[at]` ends if TeX prints it: at the
+/// real comment or the line's end, once it closes groups that nothing else
+/// closes. Also returns how many it closes; `stray` such groups are open at `at`.
+fn printed_tail(scan: &language_core::TexCommentScan, line: &str, at: usize, stray: usize) -> Option<(usize, usize)> {
+    let (mut opened, mut closed) = (0usize, 0usize);
+    let mut at = at;
+    while stray > 0 {
+        let from = at + 1;
+        let next = scan_groups(&mut scan.clone(), &line[from..], &mut |brace| match brace {
+            b'{' => opened += 1,
+            _ if opened > 0 => opened -= 1,
+            _ => closed += 1,
+        });
+        at = next.map_or(line.len(), |next| from + next);
+        if opened < closed && closed - opened <= stray {
+            return Some((at, closed - opened));
+        }
+        next?;
+    }
+    None
+}
+
 /// `strip_comments` for a source of a paper that prints no other `%`
 /// (`may_print_percent`), with the verbatim environments its files declare.
+///
+/// A command no list knows may still print a `%`: `\own{80% rule}` cut at the
+/// `%` leaves a group open to the end of the source. So a comment stays when,
+/// as text, it closes a group that its paragraph opened and nothing else
+/// closes. A brace in an ordinary comment does not keep it: the text around it
+/// closes its own groups.
+/// shortcut: a cut that leaves the braces even goes unseen, as when the text
+/// behind the `%` also opens a group for the next line.
 fn strip_comments_with_declarations(source: &str, decl_lines: &[String]) -> String {
     let mut scan = language_core::TexCommentScan::default();
     for decl in decl_lines {
         let _ = scan.comment_start(decl);
     }
-    let mut out = String::with_capacity(source.len());
-    let mut at_top = true;
+    let declared = scan.clone();
+    let mut lines = Vec::new();
+    let mut open = 0usize;
     for (start, content_end, end) in tex_domain::line_end::lines_with_breaks(source) {
         let raw_line = &source[start..content_end];
-        let (bom, line) = if start == 0 {
-            match raw_line.strip_prefix('\u{feff}') {
-                Some(rest) => ("\u{feff}", rest),
-                None => ("", raw_line),
-            }
-        } else {
-            ("", raw_line)
-        };
+        let line = if start == 0 { raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line) } else { raw_line };
         let in_verbatim = scan.in_verbatim();
-        match scan.comment_start(line) {
+        let mut lowest = open;
+        let comment = scan_groups(&mut scan, line, &mut |brace| {
+            if brace == b'{' {
+                open += 1;
+            } else {
+                open = open.saturating_sub(1);
+                lowest = lowest.min(open);
+            }
+        });
+        lines.push(ScannedLine {
+            bom: &raw_line[..raw_line.len() - line.len()],
+            line,
+            line_break: &source[content_end..end],
+            in_verbatim,
+            comment,
+            open,
+            lowest,
+        });
+    }
+    // The groups open after each line that nothing behind it closes.
+    let mut never_closed = vec![open; lines.len()];
+    for i in (1..lines.len()).rev() {
+        never_closed[i - 1] = never_closed[i].min(lines[i].lowest);
+    }
+
+    let mut out = String::with_capacity(source.len());
+    let mut at_top = true;
+    // The groups the kept comments closed, and those open before the paragraph.
+    let (mut closed, mut outer) = (0usize, 0usize);
+    for (scanned, never_closed) in lines.iter().zip(never_closed) {
+        let ScannedLine { bom, line, line_break, in_verbatim, mut comment, open, lowest } = *scanned;
+        let blank = line.trim_matches([' ', '\t']).is_empty();
+        outer = outer.min(lowest.saturating_sub(closed));
+        while let Some(at) = comment {
+            let stray = never_closed.min(open - outer).saturating_sub(closed);
+            let Some((end, closes)) = printed_tail(&declared, line, at, stray) else { break };
+            closed += closes;
+            comment = (end < line.len()).then_some(end);
+        }
+        match comment {
             Some(at) if line[..at].trim_matches([' ', '\t']).is_empty() => {
                 if at_top && !in_verbatim && is_magic_comment(line) {
-                    out.push_str(&source[start..end]);
+                    out.push_str(bom);
+                    out.push_str(line);
+                    out.push_str(line_break);
                 }
             }
             Some(at) => {
                 out.push_str(bom);
                 out.push_str(&line[..=at]);
-                out.push_str(&source[content_end..end]);
+                out.push_str(line_break);
                 at_top = false;
             }
             None => {
-                out.push_str(&source[start..end]);
-                if in_verbatim || !line.trim_matches([' ', '\t']).is_empty() {
+                out.push_str(bom);
+                out.push_str(line);
+                out.push_str(line_break);
+                if in_verbatim || !blank {
                     at_top = false;
                 }
             }
+        }
+        if blank {
+            outer = open.saturating_sub(closed);
         }
     }
     out
@@ -248,22 +355,25 @@ fn comment_count(text: &str, decl_lines: &[String]) -> usize {
         .count()
 }
 
-/// Collects lines declaring custom verbatim environments across `.tex`, `.sty`,
+/// The commands that declare a verbatim environment or a command like `\url`.
+const VERBATIM_DECLARATIONS: &[&str] = &[
+    "\\lstnewenvironment",
+    "\\DefineVerbatimEnvironment",
+    "\\RecustomVerbatimEnvironment",
+    "\\newtcblisting",
+    "\\renewtcblisting",
+    "\\NewTCBListing",
+    "\\RenewTCBListing",
+    "\\ProvideTCBListing",
+    "\\DeclareTCBListing",
+    "\\newminted",
+    "\\DeclareUrlCommand",
+];
+
+/// Collects the lines with `VERBATIM_DECLARATIONS` across `.tex`, `.sty`,
 /// and `.cls` members of `layout` so comment stripping and inert-span checks in
-/// included files recognize environments declared in the preamble or local styles.
+/// included files recognize what the preamble or local styles declare.
 fn collect_verbatim_declarations(layout: &Layout) -> Vec<String> {
-    const DECL_CMDS: &[&str] = &[
-        "\\lstnewenvironment",
-        "\\DefineVerbatimEnvironment",
-        "\\RecustomVerbatimEnvironment",
-        "\\newtcblisting",
-        "\\renewtcblisting",
-        "\\NewTCBListing",
-        "\\RenewTCBListing",
-        "\\ProvideTCBListing",
-        "\\DeclareTCBListing",
-        "\\newminted",
-    ];
     let mut decls = Vec::new();
     for (name, target) in &layout.members {
         if !has_extension(Path::new(name), &["tex", "sty", "cls"]) {
@@ -271,7 +381,7 @@ fn collect_verbatim_declarations(layout: &Layout) -> Vec<String> {
         }
         let Ok(bytes) = read_file(target) else { continue };
         for line in source_text(bytes).lines() {
-            if DECL_CMDS.iter().any(|cmd| line.contains(cmd)) {
+            if VERBATIM_DECLARATIONS.iter().any(|cmd| line.contains(cmd)) {
                 decls.push(line.to_string());
             }
         }
@@ -2627,14 +2737,66 @@ fn without_unread_text(text: &str, is_main: bool, decl_lines: &[String]) -> (Str
     (out, kept)
 }
 
-/// Parses `fontspec` font-loading commands and `\defaultfontfeatures` in
-/// `source` outside comments/verbatim to return only explicitly referenced
-/// local font files under `Path=` and any macro-containing `Path=` / names (R19M-05).
-fn fontspec_fonts(source: &str, decl_lines: &[String]) -> (Vec<Vec<String>>, Vec<String>) {
-    if !source.contains("Path") && !source.contains("path") {
-        return (Vec::new(), Vec::new());
+/// The font files a source names, each as the paths it may have beside `main`.
+#[derive(Default)]
+struct NamedFonts {
+    /// Under a `Path=`: the paper needs them.
+    under_path: Vec<Vec<String>>,
+    /// Without one: TeX takes a file of that name beside `main`, and it may
+    /// just as well be a font of the system or of TeX's tree.
+    by_name: Vec<Vec<String>>,
+    /// A `Path=`, or a name under one, that holds a macro.
+    unresolved: Vec<String>,
+}
+
+const FONT_EXTS: &[&str] = &["otf", "ttf", "ttc", "otc"];
+
+/// The paths that TeX may read the font `name` in `dir` from.
+fn font_candidates(dir: &str, name: &str, ext: Option<&str>) -> Vec<String> {
+    let path = format!("{dir}{name}");
+    if has_extension(Path::new(name), FONT_EXTS) {
+        return vec![path];
+    }
+    match ext {
+        Some(ext) => vec![format!("{path}.{}", ext.trim_start_matches('.')), path],
+        None => std::iter::once(path.clone()).chain(FONT_EXTS.iter().map(|ext| format!("{path}.{ext}"))).collect(),
+    }
+}
+
+/// The file `candidate` names in `directory`, in `root`: the name as written,
+/// or the one that differs only in letter case, which TeX takes too.
+fn font_file(directory: &Path, candidate: &str, root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let written = crate::workspace_ops::lexical_normalize(&directory.join(candidate));
+    let inside = |path: PathBuf| {
+        let canon = std::fs::canonicalize(&path).map(standardize).ok()?;
+        (canon.is_file() && canon.starts_with(root)).then_some((path, canon))
+    };
+    inside(written.clone()).or_else(|| {
+        if !has_extension(&written, FONT_EXTS) {
+            return None;
+        }
+        let name = written.file_name()?.to_str()?;
+        let entry = std::fs::read_dir(written.parent()?)
+            .ok()?
+            .flatten()
+            .find(|entry| entry.file_name().to_str().is_some_and(|other| other.eq_ignore_ascii_case(name)))?;
+        inside(entry.path())
+    })
+}
+
+/// Parses the font-loading commands of `fontspec` and the packages built on it,
+/// `\defaultfontfeatures`, and the `"[file]"` of `\font` in `source` outside
+/// comments/verbatim to return only explicitly referenced local font files.
+fn named_fonts(source: &str, decl_lines: &[String]) -> NamedFonts {
+    let mut fonts = NamedFonts::default();
+    if !source.contains("font") && !source.contains("Font") {
+        return fonts;
     }
     let cleaned = blank_inert_with_declarations(source, decl_lines);
+    let bracketed =
+        regex::Regex::new(r#"(?:"|\\font\s*\\[A-Za-z@]+\s*=?)\s*(?:\[|file:)([^\[\]{}"\\\#:;,\r\n]+)"#).unwrap();
+    let mut by_name: Vec<Vec<String>> =
+        bracketed.captures_iter(&cleaned).map(|found| font_candidates("", found[1].trim(), None)).collect();
     let bytes = cleaned.as_bytes();
     let n = bytes.len();
 
@@ -2743,17 +2905,25 @@ fn fontspec_fonts(source: &str, decl_lines: &[String]) -> (Vec<Vec<String>>, Vec
         "setmainfont", "setsansfont", "setmonofont", "setromanfont", "setmathfont", "fontspec",
         "newfontfamily", "renewfontfamily", "providefontfamily",
         "newfontface", "renewfontface", "providefontface",
+        // xeCJK, xetexko and luatexko, luatexja-fontspec, babel.
+        "setCJKmainfont", "setCJKsansfont", "setCJKmonofont", "setCJKmathfont", "CJKfontspec",
+        "setCJKfamilyfont", "newCJKfontfamily",
+        "setmainhangulfont", "setsanshangulfont", "setmonohangulfont", "hangulfontspec",
+        "setmainhanjafont", "setsanshanjafont", "setmonohanjafont", "hanjafontspec",
+        "newhangulfontfamily", "newhangulfontface", "newhanjafontfamily", "newhanjafontface",
+        "setmainjfont", "setsansjfont", "setmonojfont", "jfontspec", "newjfontfamily", "newjfontface",
+        "babelfont",
     ];
+    // The commands with a macro or a family name before the font.
     const MACRO_FONT_CMDS: &[&str] = &[
         "newfontfamily", "renewfontfamily", "providefontfamily",
         "newfontface", "renewfontface", "providefontface",
+        "setCJKfamilyfont", "newCJKfontfamily", "newhangulfontfamily", "newhangulfontface",
+        "newhanjafontfamily", "newhanjafontface", "newjfontfamily", "newjfontface", "babelfont",
     ];
-    const FONT_EXTS: &[&str] = &["otf", "ttf", "ttc", "otc"];
 
     let mut default_path: Option<String> = None;
     let mut default_ext: Option<String> = None;
-    let mut referenced: Vec<Vec<String>> = Vec::new();
-    let mut unresolved: Vec<String> = Vec::new();
     let mut i = 0usize;
 
     while i < n {
@@ -2797,6 +2967,8 @@ fn fontspec_fonts(source: &str, decl_lines: &[String]) -> (Vec<Vec<String>>, Vec
             continue;
         }
         if MACRO_FONT_CMDS.contains(&cmd) {
+            // `\newCJKfontfamily[family]\macro` and `\babelfont[language]{family}`.
+            let _ = read_group(&mut p, b'[', b']');
             skip_ws(&mut p);
             if bytes.get(p) == Some(&b'{') {
                 let _ = read_group(&mut p, b'{', b'}');
@@ -2838,74 +3010,61 @@ fn fontspec_fonts(source: &str, decl_lines: &[String]) -> (Vec<Vec<String>>, Vec
                 variants.push(v);
             }
         }
-        let Some(raw_path) = path_opt.filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if raw_path.contains(['\\', '#']) {
-            if !unresolved.contains(&raw_path) {
-                unresolved.push(raw_path);
+        if let Some(raw_path) = path_opt.as_ref().filter(|path| path.contains(['\\', '#'])) {
+            if !fonts.unresolved.contains(raw_path) {
+                fonts.unresolved.push(raw_path.clone());
             }
             continue;
         }
-        if raw_path.starts_with('/')
-            || raw_path.starts_with('~')
-            || raw_path.as_bytes().get(1) == Some(&b':')
-        {
+        if path_opt.as_ref().is_some_and(|path| path.starts_with(['/', '~']) || path.as_bytes().get(1) == Some(&b':')) {
             continue;
         }
-        let dir = if raw_path.ends_with('/') {
-            raw_path
-        } else {
-            format!("{raw_path}/")
+        let dir = match &path_opt {
+            Some(path) if !path.ends_with('/') => format!("{path}/"),
+            Some(path) => path.clone(),
+            None => String::new(),
         };
-        let base_name = strip_outer_braces(&font_arg);
+        let font = strip_outer_braces(&font_arg);
+        // fontspec takes the extension off the name: `*` stands for the rest,
+        // and the other shapes have it too.
+        let (base_name, own_ext) = match font.rsplit_once('.') {
+            Some((base, ext)) if FONT_EXTS.iter().any(|known| ext.eq_ignore_ascii_case(known)) => (base, Some(ext)),
+            _ => (font.as_str(), None),
+        };
+        if path_opt.is_none() && ext_opt.is_none() {
+            ext_opt = own_ext.map(str::to_string);
+        }
         let mut names = Vec::new();
-        if !has_upright && !base_name.is_empty() {
-            names.push(base_name.clone());
+        if !has_upright && !font.is_empty() {
+            names.push(font.clone());
         }
         for v in variants {
-            let expanded = v.replace('*', &base_name);
+            let expanded = v.replace('*', base_name);
             if !expanded.is_empty() && !names.contains(&expanded) {
                 names.push(expanded);
             }
         }
+        let ext = ext_opt.as_deref().filter(|ext| !ext.contains(['\\', '#']));
         for name in names {
-            if name.contains(['\\', '#']) {
+            let by_macro = name.contains(['\\', '#']);
+            if path_opt.is_some() && by_macro {
                 let label = format!("{dir}{name}");
-                if !unresolved.contains(&label) {
-                    unresolved.push(label);
+                if !fonts.unresolved.contains(&label) {
+                    fonts.unresolved.push(label);
                 }
-                continue;
+            } else if path_opt.is_some() {
+                fonts.under_path.push(font_candidates(&dir, &name, ext));
+            } else if !by_macro {
+                by_name.push(font_candidates("", &name, ext));
             }
-            let has_font_ext = Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| FONT_EXTS.iter().any(|fe| e.eq_ignore_ascii_case(fe)));
-            let candidates = if has_font_ext {
-                vec![format!("{dir}{name}")]
-            } else if let Some(ext) = ext_opt
-                .as_deref()
-                .filter(|e| !e.is_empty() && !e.contains(['\\', '#']))
-            {
-                let dot = if ext.starts_with('.') {
-                    ext.to_string()
-                } else {
-                    format!(".{ext}")
-                };
-                vec![format!("{dir}{name}{dot}"), format!("{dir}{name}")]
-            } else {
-                vec![
-                    format!("{dir}{name}"),
-                    format!("{dir}{name}.otf"),
-                    format!("{dir}{name}.ttf"),
-                    format!("{dir}{name}.ttc"),
-                    format!("{dir}{name}.otc"),
-                ]
-            };
-            referenced.push(candidates);
         }
     }
-    (referenced, unresolved)
+    // Without a `Path=`, a file is only taken for a font by its extension.
+    fonts.by_name = by_name
+        .into_iter()
+        .map(|names| names.into_iter().filter(|name| has_extension(Path::new(name), FONT_EXTS)).collect())
+        .collect();
+    fonts
 }
 
 /// `.aux` files referenced by `xr` / `xr-hyper` / `zref-xr`
@@ -4073,7 +4232,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         inputs.files.push(path.clone());
     }
     let mut passed = recorded.passed.clone();
-    // R19M-05 (fontspec `Path=` referenced fonts) & R19M-09 (`xr` `\externaldocument` `.aux`).
+    // R19M-05 (fonts named by their file) & R19M-09 (`xr` `\externaldocument` `.aux`).
     {
         let root_canon = std::fs::canonicalize(root)
             .map(standardize)
@@ -4090,21 +4249,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
                     .unwrap_or_else(|_| standardize(src.clone()));
                 let active_for_decls = active_export_source(&source_text(bytes), src_canon == main_canon, &[]);
                 for line in active_for_decls.lines() {
-                    if [
-                        "\\lstnewenvironment",
-                        "\\DefineVerbatimEnvironment",
-                        "\\RecustomVerbatimEnvironment",
-                        "\\newtcblisting",
-                        "\\renewtcblisting",
-                        "\\NewTCBListing",
-                        "\\RenewTCBListing",
-                        "\\ProvideTCBListing",
-                        "\\DeclareTCBListing",
-                        "\\newminted",
-                    ]
-                    .iter()
-                    .any(|cmd| line.contains(cmd))
-                    {
+                    if VERBATIM_DECLARATIONS.iter().any(|cmd| line.contains(cmd)) {
                         decl_lines.push(line.to_string());
                     }
                 }
@@ -4123,29 +4268,21 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
                 .map(standardize)
                 .unwrap_or_else(|_| standardize(src.clone()));
             let active = active_export_source(&source_text(bytes), src_canon == main_canon, &decl_lines);
-            let (font_refs, font_unresolved) = fontspec_fonts(&active, &decl_lines);
-            for candidates in font_refs {
-                let mut found = None;
-                for cand in &candidates {
-                    let path = crate::workspace_ops::lexical_normalize(&main_dir.join(cand));
-                    if let Ok(canon) = std::fs::canonicalize(&path).map(standardize) {
-                        if canon.is_file() && canon.starts_with(&root_canon) {
-                            found = Some((path, canon));
-                            break;
-                        }
-                    }
-                }
+            let fonts = named_fonts(&active, &decl_lines);
+            let named = fonts.under_path.iter().map(|font| (font, true));
+            for (candidates, needed) in named.chain(fonts.by_name.iter().map(|font| (font, false))) {
+                let found = candidates.iter().find_map(|name| font_file(main_dir, name, &root_canon));
                 if let Some((path, canon)) = found {
                     if existing_canon.insert(canon) {
                         inputs.files.push(path);
                     }
-                } else if let Some(label) = candidates.first() {
+                } else if let Some(label) = candidates.first().filter(|_| needed) {
                     if !inputs.missing_figures.contains(label) {
                         inputs.missing_figures.push(label.clone());
                     }
                 }
             }
-            for label in font_unresolved {
+            for label in fonts.unresolved {
                 if !inputs.missing_figures.contains(&label) {
                     inputs.missing_figures.push(label);
                 }
@@ -4483,6 +4620,47 @@ mod tests {
                 "Biber .bbl must not be pasted into main.tex:\n{flat}"
             );
             assert!(flat.contains("\\bibliography{refs}"), "{flat}");
+        }
+    }
+
+    /// A command that no list knows and that prints a `%` keeps the rest of its
+    /// line; the comments around it go, whatever braces they hold.
+    #[test]
+    fn a_comment_that_closes_an_otherwise_open_group_is_text() {
+        for (source, stripped) in [
+            ("\\own{80% rule} text\n", "\\own{80% rule} text\n"),
+            ("\\own{80% rule} text % old }\n", "\\own{80% rule} text %\n"),
+            ("\\own{80% 70% rule} \\url{a%20b} % old\n", "\\own{80% 70% rule} \\url{a%20b} %\n"),
+            ("\\own{80% rule} \\verb|{%| \\path|a%b| % old\n", "\\own{80% rule} \\verb|{%| \\path|a%b| %\n"),
+            ("\\own{a% b} and \\own{c% d} % e\n", "\\own{a% b} and \\own{c% d} %\n"),
+            ("{\\bf \\own{80% rule}\nmore} % old\n", "{\\bf \\own{80% rule}\nmore} %\n"),
+            ("{\\bf \\own{80% rule}} % old\n", "{\\bf \\own{80% rule}} %\n"),
+            ("\\own{80%\n% rule} % old\n", "\\own{80%\n% rule} %\n"),
+            // Before and after it, comments with braces of their own.
+            (
+                "{\\bf a % old }\nb} % {\\it c\n% }\n\\own{80% x} % {\n\nd % }\n% e}\n",
+                "{\\bf a %\nb} %\n\\own{80% x} %\n\nd %\n",
+            ),
+            // Ordinary comments with a brace: the text closes its own groups.
+            ("a % old {\\bf text\nb % }\n% }\n", "a %\nb %\n"),
+            ("\\textbf{a % old}\nb}\n", "\\textbf{a %\nb}\n"),
+            ("\\abstract{\n% Old text.}\n\nNew text.}\n", "\\abstract{\n\nNew text.}\n"),
+            ("\\newcommand{\\a}{% \\old{x}}\n\n b}\n", "\\newcommand{\\a}{%\n\n b}\n"),
+            // An open group of another paragraph is not the comment's.
+            ("{\\small\n\na % old }\n", "{\\small\n\na %\n"),
+            // Escaped braces and percents, and printed ones, are no groups.
+            ("\\{ a % \\}\n", "\\{ a %\n"),
+            ("\\{ a % }\n", "\\{ a %\n"),
+            ("\\own{80\\% a} \\\\% old }\n", "\\own{80\\% a} \\\\%\n"),
+            ("\\own{80\\\\% \\} a}\n", "\\own{80\\\\% \\} a}\n"),
+            ("\\verb|{| a % old }\n", "\\verb|{| a %\n"),
+            ("\\begin{verbatim}\n{\n\\end{verbatim}\na % old }\n", "\\begin{verbatim}\n{\n\\end{verbatim}\na %\n"),
+            // The usual ones that no net is needed for.
+            ("\\index{80% rule} % note }\n", "\\index{80% rule} %\n"),
+            ("\\href\n{x.org/a%20b}{t} % note\n", "\\href\n{x.org/a%20b}{t} %\n"),
+        ] {
+            assert_eq!(strip_comments(source), stripped, "{source:?}");
+            assert_eq!(strip_comments(stripped), stripped, "not idempotent for {source:?}");
         }
     }
 
