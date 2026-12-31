@@ -43,8 +43,11 @@ from _common import (  # noqa: E402
 _CROSS_REFERENCE_FIELDS = ('crossref', 'xref')
 _RAW_CROSS_REFERENCE = re.compile(r'\b(crossref|xref)\s*=\s*(?=[{"]?([^{}"=]*))', re.IGNORECASE)
 _ENTRY_KEY = re.compile(r'@\s*\w+\s*[{(]\s*([^\s,{}]+)\s*,')
-# Fields in which only Biber looks for keys; they are not rewritten.
-_BIBER_KEYS = re.compile(r'\b(?:xdata|related|entryset)\s*=\s*[{"]?([^{}"=]*)', re.IGNORECASE)
+# Where only Biber looks for keys, these fields and `xdata=key-field-2` in any other; they are not rewritten.
+_BIBER_KEYS = re.compile(r'\b(?:xdata|related|entryset)\s*=\s*(?=[{"]?([^{}"=]*))', re.IGNORECASE)
+_XDATA_PART = re.compile(r'\bxdata=(\S+)', re.IGNORECASE)
+# A macro that nothing defines, as expand_value writes it. BibTeX and Biber read it as empty.
+_UNDEFINED = re.compile(r'\0[^?\0][^\0]*\0')
 _HTML_ENTITY = re.compile(r'\\?&\\?(#[0-9]+|#x[0-9a-f]+|[a-z][a-z0-9]*);', re.IGNORECASE)
 _AUTHOR_TOKEN = re.compile(r'\\[;&]|&#\w+;|[{};]| & ')
 _TEX = re.compile(r'[\\$^_~{}]')
@@ -265,19 +268,33 @@ def _cross_references(entry: Dict) -> List[tuple[str, str]]:
             found.append((match.group(1).lower(), match.group(2) if value is None else value))
     else:
         found = [(field, _text(entry, field)) for field in _CROSS_REFERENCE_FIELDS]
-    # Both BibTeX and Biber read a macro that nothing defines as empty.
     return [(field, key.strip()) for field, value in found
-            for key in re.sub(r'\0[^?\0][^\0]*\0', '', value).split(',') if key.strip()]
+            for key in _UNDEFINED.sub('', value).split(',') if key.strip()]
+
+
+def _biber_keys(entry: Dict) -> set[str]:
+    """Lowercased keys that only Biber looks for in an entry."""
+    raw, macros = entry.get('raw', ''), entry.get('macros') or {}
+    keys = []
+    for match in _BIBER_KEYS.finditer(raw):
+        value = expand_value(raw[match.end():], macros)
+        keys += _UNDEFINED.sub('', match.group(1) if value is None else value).split(',')
+    values = [raw, *(_text(entry, field) for field in entry.get('expr_fields') or ())]
+    for part in _XDATA_PART.findall(' '.join(values)):
+        # The key may have hyphens too, so every beginning can be the key.
+        words = part.split('-')
+        keys += ['-'.join(words[:end]) for end in range(1, len(words))]
+    return {key.strip().lower() for key in keys if key.strip()}
 
 
 def _unknown_reference(non_entries: List[str], entries: List[Dict]) -> str:
     """The first key or entry whose cross-reference only BibTeX or only Biber can follow."""
     named = set()
     for entry in entries:
-        for _, key in _cross_references(entry):
-            if '\0' in key:
-                return entry['key']
-            named.add(key.lower())
+        keys = {key.lower() for _, key in _cross_references(entry)}
+        if any('\0' in key for key in keys | _biber_keys(entry)):
+            return entry['key']
+        named |= keys
     # BibTeX reads an entry inside a comment, Biber does not.
     return next((key for block in non_entries for key in _ENTRY_KEY.findall(block) if key.lower() in named), '')
 
@@ -311,10 +328,12 @@ def _unsettled_keys(entries: List[Dict]) -> set[str]:
 
 
 def _pinned_keys(entries: List[Dict]) -> set[str]:
-    """Lowercased keys that must stay: unsettled ones and those used in text that is not rewritten."""
+    """Lowercased keys that must stay: unsettled ones, those used in text that is not rewritten, @xdata and @set."""
     pinned = _unsettled_keys(entries)
     for entry in entries:
-        pinned.update(key.strip().lower() for keys in _BIBER_KEYS.findall(entry.get('raw', '')) for key in keys.split(','))
+        pinned |= _biber_keys(entry)
+        if entry['type'] in ('xdata', 'set'):
+            pinned.add(entry['key'].lower())
         if entry.get('verbatim'):
             pinned.update([entry['key'].lower(), *(key.lower() for _, key in _cross_references(entry))])
         elif entry.get('repeated'):
@@ -640,8 +659,9 @@ class BibTeXFormatter:
         distinct papers get a letter suffix (b..z, aa..). Cross-references
         in ``crossref`` and ``xref`` are updated to match the new keys. An
         entry that is written back verbatim, one it refers to, and one that
-        BibTeX and Biber find under different entries keeps its key. So does
-        one in ``kept_keys``, the lowercased keys that text outside the entries uses.
+        BibTeX and Biber find under different entries keeps its key. So do
+        ``@xdata``, ``@set``, what only Biber looks for, and ``kept_keys``,
+        the lowercased keys that text outside the entries uses.
         """
         used: Dict[str, int] = {}
         pinned = _pinned_keys(entries) | kept_keys

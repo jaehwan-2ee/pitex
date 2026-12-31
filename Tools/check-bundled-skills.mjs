@@ -455,6 +455,22 @@ assert '@misc{Doe2020deepb,' in out and '@book{par,' in out, out
 for field in ('xdata={par}', 'related={x, par}', 'entryset = "par,x"'):
     out, _ = formatted('@misc{x, title={X}, ' + field + '}\\n' + par.replace('{par,', '{first,') + par, '--rekey', '--deduplicate')
     assert '@book{par,' in out, out
+# R21D-06: so do keys that Biber finds through a macro, a joined value or one field, and those of @xdata and @set.
+author = 'author={Roe, Ray}, title={Other work}, year={2001}'
+for text in ('@string{Shared = {pa}}\\n@misc{x, xdata = shared # "r"}', '@string{two = {x, par}}\\n@misc{x, RELATED = two}',
+             '@string{a = "pa"}\\n@string{a = a # "r"}\\n@set{x, entryset = "y," # a}', '@misc{x, publisher={xdata=par-publisher}}',
+             '@misc{x, author={Doe, Jane and xdata=par-author-2}}', '@string{ref = "XDATA=par"}\\n@misc{x, location = {London and } # ref # "-location-1"}'):
+    out, _ = formatted(text + '\\n@book{par, ' + author + '}\\n', '--rekey')
+    assert '@book{par,' in out and all(line in out for line in text.splitlines() if '@string' in line), out
+out, _ = formatted('@misc{x, author={xdata=my-par-2-author-1}}\\n' + ''.join('@book{' + key + ', ' + author + '}\\n' for key in ('my', 'my-par', 'my-par-2', 'other')), '--rekey')
+assert [entry['key'] for entry in _common.parse_bibtex(out)][1:] == ['my', 'my-par', 'my-par-2', 'Roe2001other'], out
+out, _ = formatted('@xdata{common, ' + author + '}\\n@set{both, entryset={x}, ' + author + '}\\n@misc{x, ' + author + '}\\n', '--rekey', '--deduplicate')
+assert '@xdata{common,' in out and '@set{both,' in out and '{x,' in out, out
+# A later definition is not the one that the entry uses; an undefined macro is empty; one that only BibTeX reads settles nothing.
+out, _ = formatted('@string{p = "one"}\\n@misc{x, xdata=p, related=jan}\\n@string{p = "two"}\\n@book{one, ' + author + '}\\n@book{two, ' + author + '}\\n', '--rekey')
+assert '@book{one,' in out and '@book{two,' not in out, out
+out, errors = formatted('@string{p = "one"}\\n@comment{@string{p = "two"}}\\n@misc{x, xdata=p}\\n@book{one, ' + author + '}\\n', '--rekey')
+assert '@book{one,' in out and 'differently' in errors, out
 # Every @string in a comment counts, a decomposed key is a key, Biber reads the last value of a repeated field.
 out, errors = formatted('@string{p = "New"}\\n@misc{b, note=p}\\n@comment{@string{o = "x"}\\n@string{p = "Old"}}\\n@misc{a, note=p}\\n', '--sort', 'key')
 assert 'not sorted' in errors, errors
@@ -534,7 +550,9 @@ assert not any(i.code == 'UNTAGGED_NUMERIC_CONTENT' for i in ac_issues)
 assert not any(i.code == 'UNRESOLVED_PLACEHOLDER' for i in lint_manuscript.lint_text('See [Additional file 1](extra.pdf).\\n', None))
 assert any(i.code == 'UNRESOLVED_PLACEHOLDER' for i in lint_manuscript.lint_text('See [add citation].\\n', None))
 `;
-    execFileSync(python, ['-B', '-c', pyScript, join(root, 'skills'), work], {
+    // A file, as Windows takes no command line of more than 32,767 characters.
+    await writeFile(join(work, 'check.py'), pyScript);
+    execFileSync(python, ['-B', join(work, 'check.py'), join(root, 'skills'), work], {
       stdio: 'pipe',
       env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
     });

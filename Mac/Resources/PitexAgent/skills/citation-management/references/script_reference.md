@@ -211,6 +211,8 @@ Format and clean BibTeX files.
   a dropped entry had another key, the pair `dropped -> kept` is printed: change its `\cite` commands
 - Follow `crossref` and `xref`, also through `@string` and `#`. Keys, copies or order that BibTeX and
   Biber read differently stay as they are, with a warning
+- `--rekey` leaves `@xdata`, `@set` and the entries that `xdata`, `related` or `entryset` name under
+  their keys
 - Keep what BibTeX cannot read (missing comma, no key) unchanged and warn about it
 - Validate syntax
 - Fix common errors
