@@ -122,3 +122,24 @@ fn a_colour_pair_paints_areas_and_lines() {
         assert_eq!(found.as_deref(), ops, "{spec}");
     }
 }
+
+#[test]
+fn magnification_scales_raw_operators_and_boxes_too() {
+    let page = || vec![
+        special("pdf:literal 1 2 30 40 re f"),
+        special("pdf:ann width 100bp height 50bp <</Type/Annot/Subtype/Square>>"),
+    ];
+    let size = |pdf: &str| {
+        let rect = pdf.split_once("/Rect").unwrap().1.split_once('[').unwrap().1.split(']').next().unwrap();
+        let r = rect.split_whitespace().map(|n| n.parse::<f64>().unwrap()).collect::<Vec<_>>();
+        ((r[2] - r[0]).round(), (r[3] - r[1]).round())
+    };
+    let (pdf, _) = written(2000, &[page()], Files::new());
+    let content = pdf.split_once("30 40 re f").unwrap().0.rsplit_once("stream\n").unwrap().1;
+    assert!(content.contains("2 0 0 2 0 0 cm"), "{content}");
+    assert_eq!(size(&pdf), (200., 100.));
+    let (pdf, _) = written(1000, &[page()], Files::new());
+    let content = pdf.split_once("30 40 re f").unwrap().0.rsplit_once("stream\n").unwrap().1;
+    assert!(!content.contains("2 0 0 2"), "{content}");
+    assert_eq!(size(&pdf), (100., 50.));
+}

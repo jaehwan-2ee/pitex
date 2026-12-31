@@ -327,7 +327,7 @@ impl Document {
         if let Some(bytes)=pdf_string_bytes(&name) {
             let doc=&mut *(*c).document;
             if doc.destinations.contains_key(&bytes){if doc.backend.integer("pdfsuppresswarningdupdest")<=0{diagnostic(c,"duplicate-destination","duplicate destination ignored; the first definition is kept");}return;}
-            let margin=doc.backend.dimension("pdfdestmargin");
+            let margin=doc.backend.dimension("pdfdestmargin")*(*c).page_mag;
             let elements=pdf_array_elements(&value);
             if elements.len()==6&&elements[1]=="/FitR" {
                 if let Some(mut r)=elements[2..].iter().map(|s|s.parse::<f64>().ok()).collect::<Option<Vec<_>>>(){r[0]-=margin;r[1]-=margin;r[2]+=margin;r[3]+=margin;value=format!("[{} /FitR {} {} {} {}]",elements[0],r[0],r[1],r[2],r[3]);}
@@ -625,7 +625,7 @@ impl Document {
             "pitexorigin" => {
                 let values = raw.split_whitespace().filter_map(|s|s.parse::<i32>().ok()).collect::<Vec<_>>();
                 if values.len()>=2 {
-                    let scale = if values.get(2) == Some(&1) { (*c).mag } else { 1. };
+                    let scale = if values.get(2) == Some(&1) { (*c).page_mag } else { 1. };
                     (*(*c).document).origin=Some([values[0] as f64 * 72. / 72.27 / 65536. * scale, values[1] as f64 * 72. / 72.27 / 65536. * scale]);
                 }
                 true
@@ -952,7 +952,6 @@ impl Document {
                 let ne = skip_value(ptr, end).offset_from(ptr) as usize;
                 if ne > 0 {
                     let name = raw[..ne].to_owned();
-                    let (x, y) = Self::point(c, x, y);
                     let value = substitute(c, raw[ne..].trim(), x, y);
                     Self::destination(c,name,value);
                 }
@@ -1982,7 +1981,7 @@ pub unsafe fn tpic_special(c: *mut conv_ctx, text: &str, cx: f64, cy: f64) -> bo
     let mut words = text.split_whitespace();
     let Some(cmd) = words.next() else { return false };
     let nums: Vec<f64> = words.filter_map(|w| w.parse::<f64>().ok()).collect();
-    let unit = 72.0 / 1000.0 * (*c).mag;
+    let unit = 72.0 / 1000.0;
     let doc = &mut *(*c).document;
     match cmd {
         "pn" => {
@@ -2023,12 +2022,12 @@ pub unsafe fn tpic_special(c: *mut conv_ctx, text: &str, cx: f64, cy: f64) -> bo
             out.push_str(&format!("{lw:.4} w 1 J 1 j\n"));
             let dash_len = nums.first().copied().unwrap_or(0.0);
             if cmd == "da" || (cmd == "sp" && dash_len > 0.0) {
-                let d = dash_len.abs() * 72.0 * (*c).mag;
+                let d = dash_len.abs() * 72.0;
                 if d > 1e-4 {
                     out.push_str(&format!("[{d:.4} {d:.4}] 0 d\n"));
                 }
             } else if cmd == "dt" || (cmd == "sp" && dash_len < 0.0) {
-                let d = dash_len.abs() * 72.0 * (*c).mag;
+                let d = dash_len.abs() * 72.0;
                 if d > 1e-4 {
                     out.push_str(&format!("[0 {d:.4}] 0 d\n"));
                 }

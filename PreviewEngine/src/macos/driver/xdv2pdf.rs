@@ -341,6 +341,8 @@ pub struct conv_ctx {
     pub this_page: i32,
     pub expansion: f64,
     pub postscript: *mut crate::shared_postscript::Interpreter,
+    pub page_mag: f64,
+    /// Always 1: the matrix of the page magnifies, for PostScript too.
     pub mag: f64,
     pub ps_mat: mat,
     pub ps_has_mat: bool,
@@ -1236,13 +1238,13 @@ unsafe extern "C" fn X(
     mut c: *mut conv_ctx,
     mut h: ::core::ffi::c_double,
 ) -> ::core::ffi::c_double {
-    return (*(*c).document).origin.unwrap_or([72.,72.])[0] + h * (*c).conv - (*c).ox;
+    return (*(*c).document).origin.unwrap_or([72.,72.])[0] / (*c).page_mag + h * (*c).conv - (*c).ox;
 }
 unsafe extern "C" fn Y(
     mut c: *mut conv_ctx,
     mut v: ::core::ffi::c_double,
 ) -> ::core::ffi::c_double {
-    return (*c).page_h - (*(*c).document).origin.unwrap_or([72.,72.])[1] - v * (*c).conv - (*c).oy;
+    return ((*c).page_h - (*(*c).document).origin.unwrap_or([72.,72.])[1]) / (*c).page_mag - v * (*c).conv - (*c).oy;
 }
 unsafe extern "C" fn emit_rule(
     mut c: *mut conv_ctx,
@@ -2101,7 +2103,7 @@ unsafe extern "C" fn subst_names(
                         5 as size_t,
                     ) == 0
                 {
-                    pbuf_real(&raw mut b, cpx);
+                    pbuf_real(&raw mut b, pdf_document::Document::point(c, cpx, cpy).0);
                 } else if len == 5 as size_t
                     && memcmp(
                         p as *const ::core::ffi::c_void,
@@ -2110,7 +2112,7 @@ unsafe extern "C" fn subst_names(
                         5 as size_t,
                     ) == 0
                 {
-                    pbuf_real(&raw mut b, cpy);
+                    pbuf_real(&raw mut b, pdf_document::Document::point(c, cpx, cpy).1);
                 } else if let Some(page) = pdf_document::Document::named_reference(c, &String::from_utf8_lossy(std::slice::from_raw_parts(p.cast::<u8>(),len))) {
                     pbuf_printf(&raw mut b,b"%d 0 R\0".as_ptr().cast(),page);
                 } else if len > 1 as size_t {
@@ -2219,6 +2221,7 @@ unsafe extern "C" fn parse_dimen_scaled(
     mut end: *const ::core::ffi::c_char,
     mut ok: *mut bool,
     mut mag: ::core::ffi::c_double,
+    mut true_mag: ::core::ffi::c_double,
 ) -> ::core::ffi::c_double {
     let mut p: *const ::core::ffi::c_char = skip_ws(*pp, end);
     let rem = if p < end { end.offset_from(p) as usize } else { 0 };
@@ -2237,7 +2240,7 @@ unsafe extern "C" fn parse_dimen_scaled(
     if end.offset_from(p) as ::core::ffi::c_long as size_t >= 4 as size_t
         && strncmp(p, b"true\0" as *const u8 as *const ::core::ffi::c_char, 4 as size_t) == 0
     {
-        scale = 1.0f64;
+        scale = true_mag;
         p = skip_ws(p.offset(4 as ::core::ffi::c_int as isize), end);
     }
     static mut units: [C2RustUnnamed_6; 9] = [
@@ -2303,7 +2306,7 @@ unsafe extern "C" fn parse_dimen(
     mut end: *const ::core::ffi::c_char,
     mut ok: *mut bool,
 ) -> ::core::ffi::c_double {
-    return parse_dimen_scaled(pp, end, ok, 1.0f64);
+    return parse_dimen_scaled(pp, end, ok, 1.0f64, 1.0f64);
 }
 unsafe extern "C" fn parse_paper_scaled(
     mut s: *const ::core::ffi::c_char,
@@ -2315,12 +2318,12 @@ unsafe extern "C" fn parse_paper_scaled(
     let mut ok1: bool = false;
     let mut ok2: bool = false;
     let mut p: *const ::core::ffi::c_char = s;
-    *w = parse_dimen_scaled(&raw mut p, end, &raw mut ok1, mag);
+    *w = parse_dimen_scaled(&raw mut p, end, &raw mut ok1, mag, 1.0f64);
     p = skip_ws(p, end);
     if p < end && *p as ::core::ffi::c_int == ',' as i32 {
         p = p.offset(1);
     }
-    *h = parse_dimen_scaled(&raw mut p, end, &raw mut ok2, mag);
+    *h = parse_dimen_scaled(&raw mut p, end, &raw mut ok2, mag, 1.0f64);
     return ok1 as ::core::ffi::c_int != 0 && ok2 as ::core::ffi::c_int != 0
         && *w > 0 as ::core::ffi::c_int as ::core::ffi::c_double
         && *h > 0 as ::core::ffi::c_int as ::core::ffi::c_double;
@@ -2373,7 +2376,7 @@ unsafe extern "C" fn page_size_prescan(
                     se,
                     &raw mut pw,
                     &raw mut ph,
-                    (*c).mag,
+                    (*c).page_mag,
                 ) {
                     w = pw;
                     (*c).default_w = w;
@@ -2414,7 +2417,7 @@ unsafe extern "C" fn page_size_prescan(
                             ) == 0
                         {
                             q = q.offset(5 as ::core::ffi::c_int as isize);
-                            pw_0 = parse_dimen_scaled(&raw mut q, se, &raw mut ok, (*c).mag);
+                            pw_0 = parse_dimen_scaled(&raw mut q, se, &raw mut ok, (*c).page_mag, 1.0f64);
                         } else if se.offset_from(q) as ::core::ffi::c_long as size_t >= 6 as size_t
                             && strncmp(
                                 q,
@@ -2423,7 +2426,7 @@ unsafe extern "C" fn page_size_prescan(
                             ) == 0
                         {
                             q = q.offset(6 as ::core::ffi::c_int as isize);
-                            ph_0 = parse_dimen_scaled(&raw mut q, se, &raw mut ok, (*c).mag);
+                            ph_0 = parse_dimen_scaled(&raw mut q, se, &raw mut ok, (*c).page_mag, 1.0f64);
                         } else {
                             while q < se
                                 && isspace(*q as ::core::ffi::c_uchar as ::core::ffi::c_int) == 0
@@ -3139,7 +3142,7 @@ unsafe extern "C" fn do_image(
         ) == 0
         {
             p = p.offset(5 as ::core::ffi::c_int as isize);
-            width = parse_dimen_scaled(&raw mut p, end, &raw mut ok, (*c).mag);
+            width = parse_dimen_scaled(&raw mut p, end, &raw mut ok, 1.0f64, 1.0f64 / (*c).page_mag);
         } else if strncmp(
             p,
             b"height\0" as *const u8 as *const ::core::ffi::c_char,
@@ -3147,7 +3150,7 @@ unsafe extern "C" fn do_image(
         ) == 0
         {
             p = p.offset(6 as ::core::ffi::c_int as isize);
-            height = parse_dimen_scaled(&raw mut p, end, &raw mut ok, (*c).mag);
+            height = parse_dimen_scaled(&raw mut p, end, &raw mut ok, 1.0f64, 1.0f64 / (*c).page_mag);
         } else if strncmp(
             p,
             b"bbox\0" as *const u8 as *const ::core::ffi::c_char,
@@ -3209,7 +3212,7 @@ unsafe extern "C" fn do_image(
     pdf_inclusion::used(c,ci,page,box_0);
     free(file as *mut ::core::ffi::c_void);
     let natural = if (*ci).pdf { (*u).bbox } else { [0., 0., (*u).w, (*u).h] };
-    let (mut place, part) = pdf_inclusion::image_placement(
+    let (place, part) = pdf_inclusion::image_placement(
         (*ci).pdf,
         natural,
         bbox,
@@ -3217,19 +3220,6 @@ unsafe extern "C" fn do_image(
         height,
         if have_matrix { Some(m) } else { None },
     );
-    if (have_matrix || (width <= 0. && height <= 0.)) && ((*c).mag - 1.0).abs() > 1e-9 {
-        place = mat_mul(
-            place,
-            mat {
-                a: (*c).mag,
-                b: 0.,
-                c: 0.,
-                d: (*c).mag,
-                e: 0.,
-                f: 0.,
-            },
-        );
-    }
     emit_q(c);
     if (*c).ps_has_mat {
         emit_cm(c, (*c).ps_mat);
@@ -4300,7 +4290,7 @@ unsafe extern "C" fn do_special(
                     ) == 0
                     {
                         r_1 = r_1.offset(5 as ::core::ffi::c_int as isize);
-                        w = parse_dimen_scaled(&raw mut r_1, end, &raw mut ok, (*c).mag);
+                        w = parse_dimen_scaled(&raw mut r_1, end, &raw mut ok, 1.0f64, 1.0f64 / (*c).page_mag);
                     } else if strncmp(
                         r_1,
                         b"height\0" as *const u8 as *const ::core::ffi::c_char,
@@ -4308,7 +4298,7 @@ unsafe extern "C" fn do_special(
                     ) == 0
                     {
                         r_1 = r_1.offset(6 as ::core::ffi::c_int as isize);
-                        hh = parse_dimen_scaled(&raw mut r_1, end, &raw mut ok, (*c).mag);
+                        hh = parse_dimen_scaled(&raw mut r_1, end, &raw mut ok, 1.0f64, 1.0f64 / (*c).page_mag);
                     } else if strncmp(
                         r_1,
                         b"depth\0" as *const u8 as *const ::core::ffi::c_char,
@@ -4316,7 +4306,7 @@ unsafe extern "C" fn do_special(
                     ) == 0
                     {
                         r_1 = r_1.offset(5 as ::core::ffi::c_int as isize);
-                        d = parse_dimen_scaled(&raw mut r_1, end, &raw mut ok, (*c).mag);
+                        d = parse_dimen_scaled(&raw mut r_1, end, &raw mut ok, 1.0f64, 1.0f64 / (*c).page_mag);
                     } else if strncmp(
                         r_1,
                         b"bbox\0" as *const u8 as *const ::core::ffi::c_char,
@@ -5866,12 +5856,10 @@ pub unsafe extern "C" fn xdv2pdf_write(
             if mag == 0 as uint32_t {
                 mag = 1000 as uint32_t;
             }
-            (*c).mag = mag as ::core::ffi::c_double / 1000.0f64;
+            (*c).page_mag = mag as ::core::ffi::c_double / 1000.0f64;
+            (*c).mag = 1.0f64;
             (*c).conv = num as ::core::ffi::c_double / den as ::core::ffi::c_double
-                * mag as ::core::ffi::c_double
-                / 1000.0f64
-                * 72.0f64
-                / 254000.0f64;
+                * 72.0f64 / 254000.0f64;
 
             let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
             while i < MAX_COLORSTACKS {
@@ -5983,6 +5971,9 @@ pub unsafe extern "C" fn xdv2pdf_write(
                         );
                         pbuf_putc(&raw mut (*t).content, '\n' as i32);
                     }
+                }
+                if (*c).page_mag != 1. {
+                    emit_cm(c, mat { a: (*c).page_mag, b: 0., c: 0., d: (*c).page_mag, e: 0., f: 0. });
                 }
                 interpret(c, st, pb, pe, 0 as ::core::ffi::c_int);
                 while (*c).ntargets > 1 as ::core::ffi::c_int {
