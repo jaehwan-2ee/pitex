@@ -4,6 +4,8 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 #[path = "postscript_fonts.rs"]
 mod fonts;
+#[path = "postscript_composite.rs"]
+mod composite;
 #[path = "postscript_images.rs"]
 mod images;
 #[path = "postscript_operators.rs"]
@@ -484,7 +486,8 @@ fn first_page(program: &[u8], epstopdf: bool) -> [f64; 4] {
     if epstopdf {
         let mut found = None;
         let header = lines.next().is_some_and(|l| l.starts_with('%'));
-        while let (true, None, Some(line)) = (header, found, lines.next()) {
+        while header && found.is_none() {
+            let Some(line) = lines.next() else { break };
             if line.trim().is_empty() {
                 continue;
             }
@@ -762,6 +765,8 @@ pub struct Interpreter {
     closed_at: Option<usize>,
     /// Width a Type 3 glyph procedure gave to setcachedevice or setcharwidth.
     glyph_width: (f64, f64),
+    /// The font of the string while cshow makes a font in it the current one.
+    root_font: Option<Dict>,
     /// Collects the shapes of Type 3 glyphs for charpath.
     glyph_path: Option<Vec<Segment>>,
     depth: usize,
@@ -774,8 +779,10 @@ pub struct Interpreter {
     headers: std::collections::BTreeSet<String>,
     random: u64,
     fonts: BTreeMap<String, Rc<fonts::Font>>,
-    /// Fonts without a file, and whether that needs no warning (any more).
-    missing_fonts: BTreeMap<String, bool>,
+    /// Fonts without a file.
+    missing_fonts: std::collections::BTreeSet<String>,
+    /// Those that text was set in Courier for, and whether that is reported.
+    unlike_fonts: BTreeMap<String, bool>,
     /// Outlines of the fonts that programs define, by the address of their glyphs.
     embedded: BTreeMap<usize, fonts::Embedded>,
     dvi_global: bool,
@@ -818,6 +825,7 @@ impl Interpreter {
             catching: 0,
             closed_at: None,
             glyph_width: (0., 0.),
+            root_font: None,
             glyph_path: None,
             depth: 0,
             held: 0,
@@ -828,7 +836,8 @@ impl Interpreter {
             headers: Default::default(),
             random: 1,
             fonts: BTreeMap::new(),
-            missing_fonts: BTreeMap::new(),
+            missing_fonts: Default::default(),
+            unlike_fonts: BTreeMap::new(),
             embedded: BTreeMap::new(),
             dvi_global: false,
             only_figures: true,
@@ -861,13 +870,23 @@ impl Interpreter {
         for name in ["statusdict", "errordict", "$error", operators::RESOURCES, operators::INTERNAL] {
             s.system.borrow_mut().insert(name.into(), Value::Dict(Default::default()));
         }
+        // Files for a printer have job commands around the program and in it.
+        for (name, program) in [("\u{4}", &b""[..]), ("\u{1b}", b""), ("@PJL", b"currentfile 1024 string readline pop pop")] {
+            let program = Reader { bytes: program, pos: 0, one: false }.values(None).unwrap();
+            s.system.borrow_mut().insert(name.into(), Value::Proc(program.into()));
+        }
+        if let Some(Value::Dict(resources)) = s.system.borrow().get(operators::RESOURCES) {
+            resources.borrow_mut().insert("ProcSet".into(), composite::procsets());
+        }
         s.system.borrow_mut().extend([
             ("systemdict".into(), Value::Dict(s.system.clone())),
             ("userdict".into(), Value::Dict(s.user.clone())),
             ("globaldict".into(), Value::Dict(s.global.clone())),
             ("languagelevel".into(), Value::Number(3.)),
             ("revision".into(), Value::Number(1000.)),
-            ("version".into(), Value::String(b"1.0".to_vec().into())),
+            // Programs of Adobe and Microsoft use what they expect from this version of
+            // PostScript; it is that of Ghostscript.
+            ("version".into(), Value::String(b"3010".to_vec().into())),
             ("product".into(), Value::String(PRODUCT.to_vec().into())),
         ]);
         if let Some(Value::Dict(status)) = s.system.borrow().get("statusdict") {
@@ -1299,25 +1318,24 @@ impl Interpreter {
     /// The font that stands for this name, and whether it is one like it.
     fn resolve_font(&mut self, name: &str) -> Result<(String, bool), String> {
         // Text ends a probe, and no font is needed until then.
-        if self.probing || !self.missing_fonts.contains_key(name) && self.load_font_by_name(name)? {
+        if self.probing || !self.missing_fonts.contains(name) && self.load_font_by_name(name)? {
             return Ok((name.into(), true));
         }
+        self.missing_fonts.insert(name.into());
         if let Some(alike) = fonts::substitute(name) {
             if self.load_font_by_name(alike)? {
-                self.missing_fonts.insert(name.into(), true);
                 return Ok((alike.into(), true));
             }
         }
         // Per Adobe PLRM §5.1 / Ghostscript, substitute Courier when an unknown font is requested.
         if name != "Courier" && self.load_font_by_name("Courier")? {
-            self.missing_fonts.entry(name.into()).or_insert(false);
             return Ok(("Courier".into(), false));
         }
         Err(format!("invalidfont: installed font {name} is unavailable"))
     }
     /// Once for each font that nothing like it stands for.
     fn report_missing_fonts(&mut self) -> Result<(), String> {
-        let missing = self.missing_fonts.iter_mut().filter(|(_, reported)| !**reported);
+        let missing = self.unlike_fonts.iter_mut().filter(|(_, reported)| !**reported);
         let names = missing.map(|(name, reported)| { *reported = true; name.as_str() }).collect::<Vec<_>>();
         if names.is_empty() { Ok(()) } else { Err(format!("font not found, Courier stands for it: {}", names.join(", "))) }
     }
@@ -1590,9 +1608,24 @@ impl Interpreter {
         self.vm.touch(&Value::Array(a.clone()));a.write()?;if a.borrow().len()<6{return Err("rangecheck: matrix destination".into());}
         a.borrow_mut()[..6].clone_from_slice(&m.map(Value::Number));Ok(())
     }
+    /// Text moves the current point away from the end of the path: a line behind it
+    /// starts a new part.
+    fn continue_path(&mut self) {
+        let end = match self.graphics.path.last() {
+            Some(Segment::Move(x, y) | Segment::Line(x, y)) => Some((*x, *y)),
+            Some(Segment::Curve(a)) => Some((a[4], a[5])),
+            Some(Segment::Close) => self.graphics.start,
+            None => return,
+        };
+        if let Some(point) = self.graphics.point.filter(|_| end != self.graphics.point) {
+            self.graphics.path.push(Segment::Move(point.0, point.1));
+            self.graphics.start = Some(point);
+        }
+    }
     fn move_to(&mut self, x: f64, y: f64, line: bool) {
         let (x, y) = transform(self.graphics.matrix, x, y);
         if line {
+            self.continue_path();
             self.graphics.path.push(Segment::Line(x, y))
         } else {
             self.graphics.path.push(Segment::Move(x, y));
@@ -1608,6 +1641,7 @@ impl Interpreter {
         let p = transform(self.graphics.matrix, a[0], a[1]);
         let q = transform(self.graphics.matrix, a[2], a[3]);
         let r = transform(self.graphics.matrix, a[4], a[5]);
+        self.continue_path();
         self.graphics
             .path
             .push(Segment::Curve([p.0, p.1, q.0, q.1, r.0, r.1]));
@@ -1804,7 +1838,10 @@ impl Interpreter {
                 let mut dict = font.map_or_else(BTreeMap::new, |font| font.entries());
                 dict.insert(fonts::INSTALLED.into(), Value::Name(resolved.as_str().into()));
                 // Programs see by the name whether they got another font.
-                dict.insert("FontName".into(), if alike { Value::Name(name) } else { Value::Name(resolved.as_str().into()) });
+                dict.insert("FontName".into(), if alike { Value::Name(name.clone()) } else { Value::Name(resolved.as_str().into()) });
+                if !alike {
+                    dict.insert(fonts::UNLIKE.into(), Value::Name(name));
+                }
                 dict.insert("FontType".into(), Value::Number(1.));
                 dict.insert(
                     "FontMatrix".into(),
@@ -1898,8 +1935,9 @@ impl Interpreter {
                 };
                 bytes.read()?;
                 let codes = bytes.borrow().to_vec();
+                let characters = self.characters(&codes)?;
                 let mut width = (0., 0.);
-                for w in self.widths(&codes)? {
+                for w in self.widths(&characters)? {
                     width.0 += w.0;
                     width.1 += w.1;
                 }
@@ -1922,16 +1960,16 @@ impl Interpreter {
                     (0., 0.)
                 };
                 let space = if op == "widthshow" || op == "awidthshow" {
-                    let code = self.num()? as u8;
+                    let code = self.num()? as u32;
                     let a = self.pair()?;
                     Some((code, a[0], a[1]))
                 } else {
                     None
                 };
                 let codes = bytes.borrow().to_vec();
-                let glyphs = codes.iter().copied().map(fonts::Glyph::Code).collect::<Vec<_>>();
-                self.text(&glyphs, path_only, &|i, width| {
-                    let space = space.filter(|s| s.0 == codes[i]).map_or((0., 0.), |s| (s.1, s.2));
+                let characters = self.characters(&codes)?;
+                self.text(&characters, path_only, &|i, width| {
+                    let space = space.filter(|s| s.0 == characters[i].code).map_or((0., 0.), |s| (s.1, s.2));
                     (width.0 + extra.0 + space.0, width.1 + extra.1 + space.1)
                 })?;
             }
@@ -3325,7 +3363,8 @@ mod tests {
     fn what_a_printer_driver_puts_before_a_figure_is_left_out() {
         let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 90 50\n%%EndComments\n0 0 5 5 rectfill showpage\n".to_vec();
         let dos = [&[0xc5, 0xd0, 0xd3, 0xc6, 30, 0, 0, 0, eps.len() as u8, 0, 0, 0][..], &[0; 18], &eps, b"picture"].concat();
-        for file in [eps.clone(), [b"\x04", &eps[..]].concat(), [b"\x1b%-12345X@PJL JOB\n@PJL ENTER LANGUAGE = POSTSCRIPT\n", &eps[..]].concat(), dos] {
+        for file in [eps.clone(), [b"\x04", &eps[..]].concat(), [b"\x1b%-12345X@PJL JOB\n@PJL ENTER LANGUAGE = POSTSCRIPT\n", &eps[..]].concat(), dos,
+            eps.iter().map(|b| *b as char).collect::<String>().replace("Comments\n", "Comments\n\x1b%-12345X@PJL SET X\n@PJL SET (\n\x04%!PS\n").into_bytes()] {
             assert_eq!(eps_page_size(&file), Some((90., 50.)));
             let drawn = Interpreter::new().special("PSfile=\"f\" clip epstopdf", 0., 0., |_| Some(file.clone()));
             assert!(drawn.unwrap().unwrap().contains("5.000000 5.000000 l"));
@@ -3521,7 +3560,8 @@ mod tests {
             });
             drawn.map(|out| out.unwrap()).map_err(|error| (error, i.take_partial()))
         };
-        assert!(show("Courier").unwrap().contains("100.000000 100.000000 l"));
+        // Naming a font is not using it: gnuplot names a Japanese one in every file.
+        assert!(show("Ryumin-Light-H findfont pop /Courier").unwrap().contains("100.000000 100.000000 l"));
         let (warning, drawn) = show("Tahoma").unwrap_err();
         assert!(warning.contains("Tahoma") && drawn.contains("100.000000 100.000000 l"), "{warning}");
         assert!(show("Tahoma").is_ok());

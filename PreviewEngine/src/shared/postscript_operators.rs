@@ -1,7 +1,7 @@
 // Original Pitex PostScript operators, from the Adobe PLRM: the ones that ask about or set up the
 // interpreter and its device, conversions, resources, and the less common show and path operators.
 // Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
-use super::fonts::Glyph;
+use super::fonts::{Character, Glyph};
 use super::*;
 
 /// Dictionaries of the interpreter's own, kept in systemdict.
@@ -43,7 +43,7 @@ const OPERATORS: &str = "currentscreen currentcolorscreen currenthalftone curren
     dictstack cleardictstack internaldict status flushfile eexec currenthsbcolor initgraphics \
     initmatrix gstate currentgstate setgstate clippath clipsave cliprestore reversepath uappend ufill ueofill ustroke \
     setcachedevice setcachedevice2 setcharwidth glyphshow xshow yshow xyshow kshow cshow rootfont \
-    identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
+    composefont identmatrix pdfmark findencoding findresource defineresource undefineresource resourcestatus resourceforall";
 pub(super) fn names() -> impl Iterator<Item = &'static str> {
     OPERATORS
         .split_whitespace()
@@ -194,7 +194,7 @@ impl Interpreter {
         path
     }
     /// A resource category as a dictionary; unknown categories are empty.
-    fn resource(&self, category: &str, key: &str) -> Result<Option<Value>, String> {
+    pub(super) fn resource(&self, category: &str, key: &str) -> Result<Option<Value>, String> {
         Ok(match category {
             "Font" => self.system_dict("FontDirectory")?.borrow().get(key).cloned(),
             "Encoding" if matches!(key, "StandardEncoding" | "ISOLatin1Encoding") => self.system.borrow().get(key).cloned(),
@@ -203,7 +203,7 @@ impl Interpreter {
             // The name that findcolorrendering gives.
             "ColorRendering" if key == "DefaultColorRendering" => Some(Value::Dict(Default::default())),
             "Filter" if images::is_supported_filter(key) => Some(Value::Name(key.into())),
-            "FontType" if matches!(key.trim_start_matches(OTHER_KEY), "1" | "3" | "42") => Some(Value::from_key(key)),
+            "FontType" if matches!(key.trim_start_matches(OTHER_KEY), "0" | "1" | "2" | "3" | "9" | "10" | "11" | "42") => Some(Value::from_key(key)),
             "ColorSpaceFamily"
                 if matches!(key, "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "CIEBasedA" | "CIEBasedABC"
                     | "CIEBasedDEF" | "CIEBasedDEFG" | "Indexed" | "Separation" | "DeviceN" | "Pattern") =>
@@ -213,7 +213,8 @@ impl Interpreter {
             _ => match self.system_dict(RESOURCES)?.borrow().get(category) {
                 Some(Value::Dict(entries)) => entries.borrow().get(key).cloned(),
                 _ => None,
-            },
+            }
+            .or_else(|| if category == "CMap" { composite::identity_cmap(key) } else { None }),
         })
     }
     fn code_string(&mut self) -> Result<Vec<u8>, String> {
@@ -546,19 +547,24 @@ impl Interpreter {
                 self.glyph_width = (a[0], a[1]);
             }
             "glyphshow" => {
-                let name = self.pop()?.name()?;
-                self.text(&[Glyph::Name(name)], false, &|_, width| width)?;
+                let glyph = match self.pop()? {
+                    Value::Number(cid) => Glyph::Cid(cid as u32),
+                    name => Glyph::Name(name.name()?),
+                };
+                let font = self.graphics.font.clone().ok_or("invalidfont: no currentfont")?;
+                let character = Character { font, parent: [1., 0., 0., 1., 0., 0.], glyph, code: 0, vertical: false };
+                self.text(&[character], false, &|_, width| width)?;
             }
             "xshow" | "yshow" | "xyshow" => {
                 let steps = self.pop()?;
                 let codes = self.code_string()?;
                 let steps = color::numbers(&steps)?;
                 let each = if op == "xyshow" { 2 } else { 1 };
-                if steps.len() < codes.len() * each {
+                let characters = self.characters(&codes)?;
+                if steps.len() < characters.len() * each {
                     return Err(format!("rangecheck: {op}"));
                 }
-                let glyphs = codes.into_iter().map(Glyph::Code).collect::<Vec<_>>();
-                self.text(&glyphs, false, &|i, _| match op {
+                self.text(&characters, false, &|i, _| match op {
                     "xshow" => (steps[i], 0.),
                     "yshow" => (0., steps[i]),
                     _ => (steps[2 * i], steps[2 * i + 1]),
@@ -568,7 +574,8 @@ impl Interpreter {
                 let codes = self.code_string()?;
                 let procedure = self.pop()?;
                 for (i, code) in codes.iter().enumerate() {
-                    self.text(&[Glyph::Code(*code)], false, &|_, width| width)?;
+                    let character = self.characters(&[*code])?;
+                    self.text(&character, false, &|_, width| width)?;
                     if let Some(next) = codes.get(i + 1) {
                         self.stack.extend([Value::Number(*code as f64), Value::Number(*next as f64)]);
                         self.execute(procedure.clone())?;
@@ -579,13 +586,35 @@ impl Interpreter {
             "cshow" => {
                 let codes = self.code_string()?;
                 let procedure = self.pop()?;
-                for (code, width) in codes.iter().zip(self.widths(&codes)?) {
-                    self.stack.extend([*code as f64, width.0, width.1].map(Value::Number));
-                    self.execute(procedure.clone())?;
+                let characters = self.characters(&codes)?;
+                let root = self.graphics.font.clone();
+                for (character, width) in characters.iter().zip(self.widths(&characters)?) {
+                    let code = match character.glyph {
+                        Glyph::Cid(cid) => cid,
+                        _ => character.code & 255,
+                    };
+                    self.stack.extend([code as f64, width.0, width.1].map(Value::Number));
+                    let outer = self.root_font.clone();
+                    if !root.as_ref().is_some_and(|root| Rc::ptr_eq(root, &character.font)) {
+                        // The program may show the character with this font as it is.
+                        self.stack.extend([Value::Dict(character.font.clone()), Value::Array(character.parent.map(Value::Number).to_vec().into())]);
+                        self.operator("makefont")?;
+                        self.operator("setfont")?;
+                        self.root_font.clone_from(&root);
+                    }
+                    let result = self.execute(procedure.clone());
+                    if self.root_font.is_some() {
+                        self.graphics.font.clone_from(&root);
+                        self.root_font = outer;
+                    }
+                    result?;
                     if std::mem::take(&mut self.exit) { break; }
                 }
             }
-            "rootfont" => self.operator("currentfont")?,
+            "rootfont" => match self.root_font.clone() {
+                Some(font) => self.stack.push(Value::Dict(font)),
+                None => self.operator("currentfont")?,
+            },
             "findencoding" => {
                 self.stack.push(Value::Name("Encoding".into()));
                 self.operator("findresource")?;
@@ -606,6 +635,9 @@ impl Interpreter {
                 }
                 let value = self.pop()?;
                 let key = self.pop()?.key()?;
+                if let ("CIDFont", Value::Dict(font)) = (&*category, &value) {
+                    self.complete_cid_font(font)?;
+                }
                 let resources = self.system_dict(RESOURCES)?;
                 let entries = resources
                     .borrow_mut()
@@ -666,7 +698,7 @@ impl Interpreter {
                     if std::mem::take(&mut self.exit) { break; }
                 }
             }
-            _ => return Err(format!("unsupported operator {op}")),
+            _ => self.composite_operator(op)?,
         }
         Ok(())
     }
