@@ -27,7 +27,7 @@ static mut DEFINITIONS: Vec<i32> = Vec::new();
 pub unsafe fn pending_definitions() -> Vec<i32> {
     std::mem::take(&mut DEFINITIONS)
 }
-unsafe fn request_definition(font: i32) {
+pub unsafe fn request_definition(font: i32) {
     if font > 0 && !DEFINITIONS.contains(&font) {
         DEFINITIONS.push(font);
     }

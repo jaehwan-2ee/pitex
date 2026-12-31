@@ -8,9 +8,6 @@ extern "C" {
     fn pitex_global_special_count() -> usize;
     fn pitex_global_special_at(index: usize) -> *const ::core::ffi::c_char;
     fn pitex_global_specials_clear();
-    fn pitex_pending_form_count() -> usize;
-    fn pitex_pending_form_at(index: usize) -> int32_t;
-    fn pitex_pending_forms_clear();
     fn pitex_output_parameter(name: *const ::core::ffi::c_char) -> int32_t;
     fn pitex_page_tokens(name: *const ::core::ffi::c_char) -> *mut ::core::ffi::c_char;
     fn pitex_page_tokens_free(value: *mut ::core::ffi::c_char);
@@ -162,6 +159,8 @@ extern "C" {
     fn tex_round(_: ::core::ffi::c_double) -> int32_t;
     fn synctex_sheet(mag: int32_t);
     fn synctex_teehs();
+    fn synctex_pdfxform();
+    fn synctex_mrofxfdp();
     fn synctex_vlist(this_box: int32_t);
     fn synctex_tsilv(this_box: int32_t);
     fn synctex_void_vlist(p: int32_t, this_box: int32_t);
@@ -494,6 +493,15 @@ pub unsafe extern "C" fn ship_out(mut p: int32_t) {
                 + (*mem.offset((p + 2 as int32_t) as isize)).b32.s1
                 + 2 as int32_t * cur_v_offset as int32_t) as scaled_t;
         }
+        // XDV has the forms in front of the page that places them, but \write and
+        // \pdfsavepos in them follow those of the page.
+        let page = crate::xetex_engine_xetex_xetex0::pitex_forms_wait().then(|| {
+            begin_part();
+            page_out(p);
+            let page = end_part();
+            ship_forms(std::mem::take(&mut PLACED_FORMS));
+            page
+        });
         if output_file_name == 0 as str_number {
             if job_name == 0 as str_number {
                 open_log_file();
@@ -615,7 +623,7 @@ pub unsafe extern "C" fn ship_out(mut p: int32_t) {
         pitex_page_tokens_free(glyphmap);
         }
         for font in crate::engine_fonts::pending_definitions() {
-            if !*font_used.offset(font as isize) {dvi_font_def(font);*font_used.offset(font as isize)=true;}
+            if !*font_used.offset(font as isize) {dvi_font_def(font);}
         }
         pitex_shipout_page_reference(total_pages+1);
         // Page-global objects must survive an unused/discarded TeX box.
@@ -626,25 +634,12 @@ pub unsafe extern "C" fn ship_out(mut p: int32_t) {
             for byte in text { dvi_out(*byte as eight_bits); }
         }
         pitex_global_specials_clear();
-        for index in 0..pitex_pending_form_count() {
-            let form = pitex_pending_form_at(index);
-            let saved_h = cur_h;
-            let saved_v = cur_v;
-            temp_ptr = form;
-            hlist_out();
-            cur_h = saved_h;
-            cur_v = saved_v;
-            flush_node_list(form);
-        }
-        pitex_pending_forms_clear();
-        cur_v = ((*mem.offset((p + 3 as int32_t) as isize)).b32.s1
-            + (*eqtb.offset((DIMEN_BASE + DIMEN_PAR__v_offset) as isize)).b32.s1)
-            as scaled_t;
-        temp_ptr = p;
-        if (*mem.offset(p as isize)).b16.s1 as ::core::ffi::c_int == VLIST_NODE {
-            vlist_out();
+        for byte in std::mem::take(&mut FORMS) { dvi_out(byte); }
+        if let Some(page) = page {
+            for byte in page { dvi_out(byte); }
         } else {
-            hlist_out();
+            page_out(p);
+            PLACED_FORMS.clear();
         }
         dvi_eop();
         cur_s = -(1 as ::core::ffi::c_int) as int32_t;
@@ -674,6 +669,77 @@ pub unsafe extern "C" fn ship_out(mut p: int32_t) {
     ttstub_output_flush(rust_stdout);
     flush_node_list(p);
     synctex_teehs();
+}
+/// Forms that are written, for the start of the next page: XDV has no place for them between
+/// pages. As in pdfTeX, TeX's memory does not hold their boxes any longer.
+static mut FORMS: Vec<u8> = Vec::new();
+/// Object numbers of the forms that the page, or the form being written, places.
+static mut PLACED_FORMS: Vec<int32_t> = Vec::new();
+/// Output that is collected instead of written, with the state of the file around it.
+static mut PARTS: Vec<(Vec<u8>, *mut eight_bits, [int32_t; 17])> = Vec::new();
+unsafe fn output_state() -> [*mut int32_t; 17] {
+    [&raw mut output_file_name, &raw mut dvi_limit, &raw mut dvi_ptr, &raw mut dvi_offset, &raw mut dvi_gone,
+        &raw mut down_ptr, &raw mut right_ptr, &raw mut dvi_h, &raw mut dvi_v, &raw mut dvi_f, &raw mut cur_s,
+        &raw mut cur_h, &raw mut cur_v, &raw mut cur_page_height, &raw mut temp_ptr, &raw mut cur_h_offset, &raw mut cur_v_offset]
+}
+unsafe fn begin_part() {
+    PARTS.push((Vec::new(), dvi_buf, output_state().map(|value| *value)));
+    initialize_shipout_variables();
+    dvi_h = 0 as scaled_t;
+    dvi_v = 0 as scaled_t;
+    dvi_f = FONT_BASE as internal_font_number;
+}
+unsafe fn end_part() -> Vec<u8> {
+    dvi_flush();
+    deinitialize_shipout_variables();
+    let (bytes, buffer, state) = PARTS.pop().unwrap();
+    dvi_buf = buffer;
+    for (value, saved) in output_state().into_iter().zip(state) { *value = saved; }
+    bytes
+}
+unsafe fn page_out(p: int32_t) {
+    cur_v = ((*mem.offset((p + 3 as int32_t) as isize)).b32.s1
+        + (*eqtb.offset((DIMEN_BASE + DIMEN_PAR__v_offset) as isize)).b32.s1)
+        as scaled_t;
+    temp_ptr = p;
+    if (*mem.offset(p as isize)).b16.s1 as ::core::ffi::c_int == VLIST_NODE {
+        vlist_out();
+    } else {
+        hlist_out();
+    }
+}
+/// Writes the forms among `placed` that wait, each behind those that it places.
+pub unsafe fn ship_forms(placed: Vec<int32_t>) {
+    let mut open = vec![(Vec::new(), placed.into_iter())];
+    while let Some((content, placed)) = open.last_mut() {
+        let Some(id) = placed.next() else {
+            FORMS.append(content);
+            open.pop();
+            continue;
+        };
+        if let Some((size, form)) = crate::xetex_engine_xetex_xetex0::pitex_take_form(id) {
+            let content = form_out(size, form);
+            open.push((content, std::mem::take(&mut PLACED_FORMS).into_iter()));
+        }
+    }
+}
+unsafe fn form_out([_, depth, height]: [int32_t; 3], form: int32_t) -> Vec<u8> {
+    // The origin of a form is its own corner; a page begins one inch in.
+    const ORIGIN: int32_t = -4736286;
+    begin_part();
+    cur_h = ORIGIN as scaled_t;
+    cur_v = (height + ORIGIN) as scaled_t;
+    dvi_h = cur_h;
+    dvi_v = cur_v;
+    cur_page_height = (height + depth) as scaled_t;
+    dvi_out(PUSH as eight_bits);
+    synctex_pdfxform();
+    temp_ptr = form;
+    hlist_out();
+    synctex_mrofxfdp();
+    dvi_out(POP as eight_bits);
+    flush_node_list(form);
+    end_part()
 }
 unsafe fn pitex_box_special(level:i32,kind:&str,node:i32,begin:bool) {
     let text=if begin {format!("pdf:boxbegin {} {} bbox 0pt {:.6}pt {:.6}pt {:.6}pt",level,kind,-((*mem.offset((node+2) as isize)).b32.s1 as f64/65536.0),(*mem.offset((node+1) as isize)).b32.s1 as f64/65536.0,(*mem.offset((node+3) as isize)).b32.s1 as f64/65536.0)}else{format!("pdf:boxend {}",level)};
@@ -1090,7 +1156,6 @@ unsafe extern "C" fn hlist_out() {
                     if f != dvi_f {
                         if !*font_used.offset(f as isize) {
                             dvi_font_def(f);
-                            *font_used.offset(f as isize) = true_0 != 0;
                         }
                         if f <= 64 as internal_font_number {
                             dvi_out(
@@ -1223,7 +1288,6 @@ unsafe extern "C" fn hlist_out() {
                                 if f != dvi_f {
                                     if !*font_used.offset(f as isize) {
                                         dvi_font_def(f);
-                                        *font_used.offset(f as isize) = true_0 != 0;
                                     }
                                     if f <= 64 as internal_font_number {
                                         dvi_out((f + 170 as internal_font_number) as eight_bits);
@@ -1831,7 +1895,6 @@ unsafe extern "C" fn vlist_out() {
                             if f != dvi_f {
                                 if !*font_used.offset(f as isize) {
                                     dvi_font_def(f);
-                                    *font_used.offset(f as isize) = true_0 != 0;
                                 }
                                 if f <= 64 as internal_font_number {
                                     dvi_out((f + 170 as internal_font_number) as eight_bits);
@@ -2502,6 +2565,12 @@ unsafe extern "C" fn dvi_native_font_def(mut f: internal_font_number) {
 unsafe extern "C" fn dvi_font_def(mut f: internal_font_number) {
     let mut k: pool_pointer = 0;
     let mut l: int32_t = 0;
+    if !PARTS.is_empty() {
+        // The page defines it in front of the specials that may name it.
+        crate::engine_fonts::request_definition(f);
+        return;
+    }
+    *font_used.offset(f as isize) = true;
     if *font_area.offset(f as isize) as ::core::ffi::c_uint == AAT_FONT_FLAG
         || *font_area.offset(f as isize) as ::core::ffi::c_uint == OTGR_FONT_FLAG
     {
@@ -2864,6 +2933,10 @@ unsafe extern "C" fn special_out(mut p: int32_t) {
         movement(cur_v - dvi_v, DOWN1 as eight_bits);
         dvi_v = cur_v;
     }
+    let form = (*mem.offset((p + 1 as int32_t) as isize)).b32.s0 - 1;
+    if form > 0 {
+        PLACED_FORMS.push(form);
+    }
     doing_special = true_0 != 0;
     old_setting = selector as ::core::ffi::c_uchar;
     selector = SELECTOR_NEW_STRING;
@@ -2881,7 +2954,7 @@ unsafe extern "C" fn special_out(mut p: int32_t) {
     }
     let start = *str_start.offset((str_ptr - TOO_BIG_CHAR as str_number) as isize);
     if crate::xetex_main_main::byte_characters
-        && (*mem.offset((p + 1 as int32_t) as isize)).b32.s0 != 1
+        && (*mem.offset((p + 1 as int32_t) as isize)).b32.s0 < 1
     {
         let bytes: Vec<u8> = (start..pool_ptr)
             .map(|i| *str_pool.offset(i as isize) as u8)
@@ -3141,6 +3214,8 @@ unsafe extern "C" fn pic_out(mut p: int32_t) {
 #[no_mangle]
 pub unsafe extern "C" fn finalize_dvi_file() {
     let mut k: ::core::ffi::c_uchar = 0;
+    // A fatal error ends the job inside a form or its page.
+    while !PARTS.is_empty() { end_part(); }
     while cur_s > -(1 as int32_t) {
         if cur_s > 0 as int32_t {
             dvi_out(POP as eight_bits);
@@ -3240,6 +3315,10 @@ pub unsafe extern "C" fn finalize_dvi_file() {
 }
 unsafe extern "C" fn write_to_dvi(mut a: int32_t, mut b: int32_t) {
     let mut n: int32_t = b - a + 1 as int32_t;
+    if let Some((bytes, ..)) = PARTS.last_mut() {
+        bytes.extend_from_slice(std::slice::from_raw_parts(dvi_buf.offset(a as isize), n as usize));
+        return;
+    }
     if ttstub_output_write(
         dvi_file,
         dvi_buf.offset(a as isize) as *mut eight_bits as *mut ::core::ffi::c_char,
@@ -3403,5 +3482,63 @@ mod page_size_tests {
             assert!(!page_size_is_default(width, height, true));
         }
         assert!(!page_size_is_default(100, 100, false));
+    }
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+    use crate::xetex_engine_xetex_xetex0 as tex;
+
+    /// A form around a rule of 3pt, or around another form.
+    unsafe fn form(id: int32_t, places: int32_t) -> usize {
+        let container = tex::new_null_box();
+        let content = if places == 0 {
+            let rule = tex::new_rule();
+            for (part, value) in (1..).zip([196608, 0, 196608]) { (*mem.offset((rule + part) as isize)).b32.s1 = value; }
+            rule
+        } else {
+            let text = std::ffi::CString::new(format!("pdf:uxobj @pitexform{places}")).unwrap();
+            let node = tex::pitex_special_node(text.as_ptr());
+            (*mem.offset((node + 1) as isize)).b32.s0 += places;
+            node
+        };
+        (*mem.offset((container + 5) as isize)).b32.s1 = content;
+        tex::PITEX_PDF_FORMS.push((id, [196608, 0, 196608], container));
+        container as usize
+    }
+
+    #[test]
+    fn a_form_is_written_once_behind_those_that_it_places_and_leaves_memory() {
+        let _memory = crate::engine_fonts::engine_memory::lock();
+        unsafe {
+            dvi_ptr = 77;
+            form(1, 0);
+            form(2, 1);
+            form(3, 0);
+            assert!(tex::pitex_forms_wait());
+            ship_forms(vec![2]);
+            let written = std::mem::take(&mut FORMS);
+            let rule = written.windows(9).position(|bytes| bytes == [SET_RULE as u8, 0, 3, 0, 0, 0, 3, 0, 0]);
+            let place = written.windows(9).position(|bytes| bytes == b"pitexform");
+            assert!(rule.unwrap() < place.unwrap());
+            assert_eq!((written[0], *written.last().unwrap()), (PUSH as u8, POP as u8));
+            assert_eq!(written.iter().filter(|&&byte| byte == SET_RULE as u8).count(), 1);
+            // The page around it goes on, and only the form that no one placed keeps its box.
+            assert_eq!(dvi_ptr, 77);
+            assert!(tex::pitex_take_form(1).is_none() && tex::pitex_take_form(2).is_none());
+            ship_forms(vec![1, 2]);
+            assert!(FORMS.is_empty());
+            let (size, unused) = tex::pitex_take_form(3).unwrap();
+            assert_eq!(size, [196608, 0, 196608]);
+            flush_node_list(unused);
+            // A thousand forms need no more of TeX's memory than one.
+            let reach = |forms: std::ops::Range<int32_t>| {
+                forms.map(|id| { let place = form(id, 0); ship_forms(vec![id]); place }).max().unwrap()
+            };
+            assert_eq!(reach(10..11), reach(11..1010));
+            FORMS.clear();
+            tex::PITEX_PDF_FORMS.clear();
+        }
     }
 }
