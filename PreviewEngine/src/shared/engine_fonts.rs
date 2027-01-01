@@ -208,14 +208,17 @@ pub unsafe fn spacing_configured(font: i32) -> bool {
     settings(font).codes.keys().any(|(k, _)| *k != 100)
 }
 pub unsafe fn clone_settings(source: i32, target: i32, letterspace: i32, native: bool) {
-    let mut cloned = settings(source).clone();
-    cloned.letterspace = letterspace;
-    cloned.expansion = None;
-    cloned.copied = true;
-    cloned.object = None;
-    // pdfTeX's \letterspacefont keeps ligatures and kerns unless asked for `nolig`.
-    cloned.no_ligatures = (native && letterspace != 0) || cloned.no_ligatures;
-    *settings(target) = cloned;
+    // pdfTeX starts both \pdfcopyfont and \letterspacefont with fresh character codes
+    // (\efcode=1000, \knbscode=0, ...); \letterspacefont keeps TFM ligatures unless `nolig`.
+    let no_ligatures = native && (letterspace != 0 || settings(source).no_ligatures);
+    *settings(target) = FontSettings {
+        codes: BTreeMap::new(),
+        expansion: None,
+        no_ligatures,
+        letterspace,
+        copied: true,
+        object: None,
+    };
 }
 pub unsafe fn letterspace(font: i32) -> i32 {
     settings(font).letterspace
@@ -343,30 +346,7 @@ pub unsafe fn spacing_list(mut head: i32, prepend: bool, append: bool, interword
     head
 }
 
-pub unsafe fn new_letterspaced_font(source: i32, amount: i32) -> i32 {
-    let name = *state::font_name.offset(source as isize);
-    let area = *state::font_area.offset(source as isize);
-    let native = area as u32 == tex::AAT_FONT_FLAG || area as u32 == tex::OTGR_FONT_FLAG;
-    // Bypass normal font-instance caching: each instance owns its native layout
-    // engine and TECkit mapping, so shutdown never releases a shared pointer twice.
-    let target = tex::read_font_info(
-        0,
-        name,
-        if native {
-            tex::EMPTY_STRING as i32
-        } else {
-            area
-        },
-        *state::font_size.offset(source as isize),
-    ) as i32;
-    if target == 0 {
-        return 0;
-    }
-    let delta = round_xn_over_d(em(source) as i64, amount as i64, 1000)
-        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    let total = letterspace(source).saturating_add(delta);
-    clone_settings(source, target, total, native);
-    request_definition(target);
+unsafe fn copy_font_parameters(source: i32, target: i32) {
     let count = *state::font_params.offset(source as isize);
     let end = *state::param_base.offset(target as isize) + count + 1;
     if end > state::font_mem_size {
@@ -396,6 +376,41 @@ pub unsafe fn new_letterspaced_font(source: i32, amount: i32) -> i32 {
     state::fmem_ptr = state::fmem_ptr.max(end);
     *state::hyphen_char.offset(target as isize) = *state::hyphen_char.offset(source as isize);
     *state::skew_char.offset(target as isize) = *state::skew_char.offset(source as isize);
+}
+
+unsafe fn new_font_copy(source: i32, amount: i32, copy_parameters: bool) -> i32 {
+    let name = *state::font_name.offset(source as isize);
+    let area = *state::font_area.offset(source as isize);
+    let native = area as u32 == tex::AAT_FONT_FLAG || area as u32 == tex::OTGR_FONT_FLAG;
+    // Bypass normal font-instance caching: each instance owns its native layout
+    // engine and TECkit mapping, so shutdown never releases a shared pointer twice.
+    let target = tex::read_font_info(
+        0,
+        name,
+        if native {
+            tex::EMPTY_STRING as i32
+        } else {
+            area
+        },
+        *state::font_size.offset(source as isize),
+    ) as i32;
+    if target == 0 {
+        return 0;
+    }
+    let quad = em(if native || copy_parameters { source } else { target });
+    let delta = round_xn_over_d(quad as i64, amount as i64, 1000)
+        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let total = letterspace(source).saturating_add(delta);
+    clone_settings(source, target, total, native);
+    if copy_parameters && !native {
+        settings(target).no_ligatures = settings(source).no_ligatures;
+    }
+    request_definition(target);
+    // TFM \letterspacefont keeps the parameters read_font_info loaded from the metric file;
+    // \pdfcopyfont and XeTeX native fonts (which have no metric file) copy from the base font.
+    if native || copy_parameters {
+        copy_font_parameters(source, target);
+    }
     if native {
         *state::font_letter_space.offset(target as isize) =
             (*state::font_letter_space.offset(source as isize)).saturating_add(delta);
@@ -426,6 +441,10 @@ pub unsafe fn new_letterspaced_font(source: i32, amount: i32) -> i32 {
     }
     target
 }
+
+pub unsafe fn new_letterspaced_font(source: i32, amount: i32) -> i32 {
+    new_font_copy(source, amount, false)
+}
 // pdfTeX defines \pdfcopyfont and \letterspacefont like \font, so they take \global.
 pub fn accepts_prefix(command: i32, code: i32) -> bool {
     command == tex::EXTENSION && matches!(code, 131 | 132)
@@ -445,13 +464,13 @@ pub unsafe fn define_font_copy(code: i32, global: bool) {
     let source = state::cur_val;
     let target = if code == 132 {
         tex::scan_int();
-        let target = new_letterspaced_font(source, state::cur_val);
+        let target = new_font_copy(source, state::cur_val, false);
         if tex::scan_keyword(b"nolig\0".as_ptr().cast()) {
             disable_ligatures(target);
         }
         target
     } else {
-        new_letterspaced_font(source, 0)
+        new_font_copy(source, 0, true)
     };
     define(target);
     name_font(control, target);
@@ -726,6 +745,28 @@ mod tests {
                 assert_eq!(parameter(std::ffi::CString::new(*name).unwrap().as_bytes_with_nul()), 1000 + value as i32, "{name}");
             }
             assert_eq!(parameter(b"nosuchparameter\0"), 0);
+        }
+    }
+
+    #[test]
+    fn cloned_font_settings_reset_character_codes_to_pdftex_defaults() {
+        let _memory = engine_memory::lock();
+        unsafe {
+            let (source, target_tfm, target_native) = (10, 11, 12);
+            set_code(100, source, b'A' as i32, 500);
+            set_code(103, source, b'A' as i32, 200);
+            set_code(102, source, b'A' as i32, 150);
+            settings(source).no_ligatures = true;
+            clone_settings(source, target_tfm, 20, false);
+            assert_eq!(code(100, target_tfm, b'A' as i32), 1000);
+            assert_eq!(code(103, target_tfm, b'A' as i32), 0);
+            assert_eq!(code(102, target_tfm, b'A' as i32), 0);
+            assert!(!ligatures_disabled(target_tfm));
+            assert_eq!(letterspace(target_tfm), 20);
+            clone_settings(source, target_native, 20, true);
+            assert_eq!(code(100, target_native, b'A' as i32), 1000);
+            assert_eq!(code(103, target_native, b'A' as i32), 0);
+            assert!(ligatures_disabled(target_native));
         }
     }
 }

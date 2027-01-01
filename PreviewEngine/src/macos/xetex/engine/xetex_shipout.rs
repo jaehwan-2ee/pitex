@@ -703,6 +703,19 @@ pub unsafe extern "C" fn ship_out(mut p: int32_t) {
         }
         pitex_page_tokens_free(glyphmap);
         }
+        let is_map_special = |text: &[u8]| {
+            text.starts_with(b"pdf:mapline ") || text.starts_with(b"pdf:mapfile ")
+        };
+        let emit_global_special = |text: &[u8]| {
+            dvi_out(XXX4 as eight_bits);
+            dvi_four(text.len() as int32_t);
+            for byte in text { dvi_out(*byte as eight_bits); }
+        };
+        // Font map entries must reach the writer before pending font definitions.
+        for index in 0..pitex_global_special_count() {
+            let text = std::ffi::CStr::from_ptr(pitex_global_special_at(index)).to_bytes();
+            if is_map_special(text) { emit_global_special(text); }
+        }
         for font in crate::engine_fonts::pending_definitions() {
             if !*font_used.offset(font as isize) {dvi_font_def(font);}
         }
@@ -710,9 +723,7 @@ pub unsafe extern "C" fn ship_out(mut p: int32_t) {
         // Page-global objects must survive an unused/discarded TeX box.
         for index in 0..pitex_global_special_count() {
             let text = std::ffi::CStr::from_ptr(pitex_global_special_at(index)).to_bytes();
-            dvi_out(XXX4 as eight_bits);
-            dvi_four(text.len() as int32_t);
-            for byte in text { dvi_out(*byte as eight_bits); }
+            if !is_map_special(text) { emit_global_special(text); }
         }
         pitex_global_specials_clear();
         for byte in std::mem::take(&mut FORMS) { dvi_out(byte); }
@@ -3130,6 +3141,12 @@ unsafe extern "C" fn pic_out(mut p: int32_t) {
     old_setting = selector as ::core::ffi::c_uchar;
     selector = SELECTOR_NEW_STRING;
     print_cstr(b"pdf:image \0" as *const u8 as *const ::core::ffi::c_char);
+    let resolution = (*mem.offset((p + 8 as int32_t) as isize)).b16.s0;
+    if resolution != 0 {
+        print_cstr(b"pitexresolution \0" as *const u8 as *const ::core::ffi::c_char);
+        print_int(resolution as int32_t);
+        print(' ' as i32);
+    }
     print_cstr(b"matrix \0" as *const u8 as *const ::core::ffi::c_char);
     print_scaled((*mem.offset((p + 5 as int32_t) as isize)).b32.s0 as scaled_t);
     print(' ' as i32);

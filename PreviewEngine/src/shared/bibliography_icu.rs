@@ -9,6 +9,15 @@ mod native {
     extern "C" {
         #[link_name = concat!("ucol_open_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
         fn col_open(locale: *const c_char, status: *mut i32) -> *mut c_void;
+        #[link_name = concat!("ucol_openRules_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
+        fn col_open_rules(
+            rules: *const u16,
+            rules_length: i32,
+            normalization_mode: i32,
+            strength: i32,
+            parse_error: *mut c_void,
+            status: *mut i32,
+        ) -> *mut c_void;
         #[link_name = concat!("ucol_close_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
         fn col_close(collator: *mut c_void);
         #[link_name = concat!("ucol_setAttribute_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
@@ -197,6 +206,62 @@ mod native {
         check(status)?;
         String::from_utf16(&result).map_err(|_| "Invalid Unicode normalization result".into())
     }
+    enum LocaleOverride {
+        Locale(&'static str),
+        Rules(&'static str),
+    }
+    // Biber sorts with Perl's Unicode::Collate::Locale, whose rules differ from
+    // newer CLDR/ICU for a handful of locales and legacy collation variants.
+    fn biber_collation_override(locale: &str, upper: bool) -> Option<LocaleOverride> {
+        let (base, keywords) = locale.split_once('@').unwrap_or((locale, ""));
+        let base = base.split('.').next().unwrap_or(base);
+        let mut parts = base.split(['_', '-']).filter(|part| !part.is_empty());
+        let lang = parts.next()?.to_ascii_lowercase();
+        let rest: Vec<String> = parts.map(|part| part.to_ascii_lowercase()).collect();
+        let collation = keywords
+            .split(';')
+            .find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                key.eq_ignore_ascii_case("collation")
+                    .then(|| value.to_ascii_lowercase())
+            })
+            .or_else(|| {
+                rest.iter()
+                    .find(|part| matches!(part.as_str(), "phonebook" | "traditional" | "reformed"))
+                    .cloned()
+            });
+        let region = rest
+            .first()
+            .filter(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+            .map(String::as_str);
+        match (lang.as_str(), region, collation.as_deref()) {
+            ("sv", _, Some("reformed")) => Some(LocaleOverride::Locale("sv")),
+            ("sv", _, None) => Some(LocaleOverride::Rules("[import sv]&V<<w<<<W")),
+            ("fi", _, Some("phonebook")) => Some(LocaleOverride::Rules("[import fi]&ð<<đ<<<Đ")),
+            ("fi", _, None) => Some(LocaleOverride::Rules("[import fi]&V<<w<<<W&ð<<đ<<<Đ")),
+            ("ca", _, None) => Some(LocaleOverride::Rules(if upper {
+                "&C<ch<<<Ch<<<cH<<<CH&L<ll<<<l·l<<<Ll<<<L·l<<<lL<<<l·L<<<LL<<<L·L"
+            } else {
+                "&C<ch<<<cH<<<Ch<<<CH&L<ll<<<l·l<<<lL<<<l·L<<<Ll<<<L·l<<<LL<<<L·L"
+            })),
+            ("gl", _, None) => Some(LocaleOverride::Locale("")),
+            ("sl", _, None) => Some(LocaleOverride::Rules("&C<č<<<Č&S<š<<<Š&Z<ž<<<Ž")),
+            ("lv", _, None) => Some(LocaleOverride::Rules(
+                "&[before 1]D<č<<<Č&[before 1]H<ģ<<<Ģ&[before 1]L<ķ<<<Ķ&[before 1]M<ļ<<<Ļ&[before 1]O<ņ<<<Ņ&[before 1]S<ŗ<<<Ŗ&[before 1]T<š<<<Š&[before 1]Ʒ<ž<<<Ž",
+            )),
+            ("da", _, None) => Some(LocaleOverride::Rules("[import da]&ä<<ę<<<Ę&ő<<œ<<<Œ")),
+            ("de", Some("at"), Some("phonebook")) => Some(LocaleOverride::Rules(
+                "&A<ä<<<Ä&O<ö<<<Ö&U<ü<<<Ü&ss<<<ß<<<ẞ",
+            )),
+            ("de", _, Some("phonebook")) => {
+                Some(LocaleOverride::Rules("&æ<<ä<<<Ä&œ<<ö<<<Ö&ue<<ü<<<Ü"))
+            }
+            ("es", _, Some("traditional")) => {
+                Some(LocaleOverride::Locale("es@collation=traditional"))
+            }
+            _ => None,
+        }
+    }
     pub(crate) struct Collator(*mut c_void);
     impl Drop for Collator {
         fn drop(&mut self) {
@@ -205,9 +270,32 @@ mod native {
     }
     impl Collator {
         pub(crate) fn new(locale: &str, case: bool, upper: bool) -> Result<Self, String> {
-            let locale = CString::new(locale).map_err(|_| "NUL in bibliography sorting locale")?;
             let mut status = 0;
-            let collator = unsafe { col_open(locale.as_ptr(), &mut status) };
+            let collator = match biber_collation_override(locale, upper) {
+                Some(LocaleOverride::Rules(rules)) => {
+                    let units = rules.encode_utf16().collect::<Vec<_>>();
+                    unsafe {
+                        col_open_rules(
+                            units.as_ptr(),
+                            units.len() as i32,
+                            17,
+                            if case { 2 } else { 1 },
+                            std::ptr::null_mut(),
+                            &mut status,
+                        )
+                    }
+                }
+                Some(LocaleOverride::Locale(mapped)) => {
+                    let locale =
+                        CString::new(mapped).map_err(|_| "NUL in bibliography sorting locale")?;
+                    unsafe { col_open(locale.as_ptr(), &mut status) }
+                }
+                None => {
+                    let locale =
+                        CString::new(locale).map_err(|_| "NUL in bibliography sorting locale")?;
+                    unsafe { col_open(locale.as_ptr(), &mut status) }
+                }
+            };
             check(status)?;
             if collator.is_null() {
                 return Err("ICU returned a null collator".into());
@@ -248,6 +336,12 @@ mod native {
                 );
             }
             key
+        }
+        /// Primary-level collation weight bytes (before the first 0x01/0x00 level separator).
+        pub(crate) fn primary_key(&self, text: &str) -> Vec<u8> {
+            let key = self.key(text);
+            let end = key.iter().position(|&b| b <= 1).unwrap_or(key.len());
+            key[..end].to_vec()
         }
     }
     struct Expression(*mut c_void);
@@ -700,6 +794,49 @@ mod native {
                 assert_eq!(out, bad, "malformed escape altered: {bad}");
             }
         }
+        #[test]
+        fn biber_locale_tailorings_and_primary_keys_match_biber() {
+            fn sort<'a>(locale: &str, mut items: Vec<&'a str>) -> Vec<&'a str> {
+                let col = Collator::new(locale, true, true).unwrap();
+                items.sort_by_key(|s| col.key(s));
+                items
+            }
+            // Swedish & Finnish merge V and W as one primary letter (unlike reformed Swedish).
+            assert_eq!(
+                sort("sv_SE", vec!["Vik", "Wahl", "Vonn", "Wennberg", "Urban", "Xu"]),
+                ["Urban", "Wahl", "Wennberg", "Vik", "Vonn", "Xu"]
+            );
+            assert_eq!(
+                sort("sv_SE_reformed", vec!["Vik", "Wahl", "Vonn", "Wennberg"]),
+                ["Vik", "Vonn", "Wahl", "Wennberg"]
+            );
+            assert_eq!(
+                sort("fi_FI", vec!["Vik", "Wahl", "Vonn", "Wennberg", "Đa", "Ða"]),
+                ["Ða", "Đa", "Wahl", "Wennberg", "Vik", "Vonn"]
+            );
+            // Catalan ch / ll, Galician root (no ñ tailoring), Slovene (no ć/đ), Latvian (y != i).
+            assert_eq!(sort("ca_ES", vec!["Ci", "Ch", "Cz", "Lz", "Ll", "L·l"]), ["Ci", "Cz", "Ch", "Lz", "Ll", "L·l"]);
+            assert_eq!(sort("gl_ES", vec!["Nz", "Ña", "Na"]), ["Na", "Ña", "Nz"]);
+            assert_eq!(sort("sl_SI", vec!["Cz", "Ća", "Ča", "Dz", "Đa"]), ["Ća", "Cz", "Ča", "Đa", "Dz"]);
+            assert_eq!(sort("lv_LV", vec!["Ia", "Ja", "Ya", "Za"]), ["Ia", "Ja", "Ya", "Za"]);
+            // Danish Ę after Ä and Œ after Ő.
+            assert_eq!(sort("da_DK", vec!["Ea", "Ęa", "Æa", "Äa", "Oe", "Œa", "Øa", "Őa", "Za"]), ["Ea", "Oe", "Za", "Æa", "Äa", "Ęa", "Øa", "Őa", "Œa"]);
+            // Explicit legacy variants: German phonebook (DE & AT) and Spanish traditional.
+            assert_eq!(sort("de_DE_phonebook", vec!["Af", "Äa", "Ae", "Æa", "Of", "Öa", "Oe", "Œa"]), ["Ae", "Æa", "Äa", "Af", "Oe", "Œa", "Öa", "Of"]);
+            assert_eq!(sort("de_AT_phonebook", vec!["Af", "Äa", "Ae"]), ["Ae", "Af", "Äa"]);
+            assert_eq!(sort("es_ES_traditional", vec!["Cz", "Ch", "Lz", "Ll", "Nz", "Ña"]), ["Cz", "Ch", "Lz", "Ll", "Nz", "Ña"]);
+
+            // Primary keys fold accents and case in en_US, while keeping language-specific letters distinct.
+            let en = Collator::new("en_US", true, true).unwrap();
+            assert_eq!(en.primary_key("A"), en.primary_key("a"));
+            assert_eq!(en.primary_key("A"), en.primary_key("Á"));
+            assert_eq!(en.primary_key("S"), en.primary_key("Š"));
+            let sv = Collator::new("sv_SE", true, true).unwrap();
+            assert_eq!(sv.primary_key("A"), sv.primary_key("Á"));
+            assert_ne!(sv.primary_key("A"), sv.primary_key("Å"));
+            assert_ne!(sv.primary_key("A"), sv.primary_key("Ä"));
+            assert_eq!(sv.primary_key("V"), sv.primary_key("W"));
+        }
     }
 }
 #[cfg(pitex_native_icu)]
@@ -713,6 +850,9 @@ impl Collator {
         Err("System ICU is unavailable for bibliography controls".into())
     }
     pub(super) fn key(&self, _: &str) -> Vec<u8> {
+        unreachable!("a collator cannot be created without ICU")
+    }
+    pub(super) fn primary_key(&self, _: &str) -> Vec<u8> {
         unreachable!("a collator cannot be created without ICU")
     }
 }

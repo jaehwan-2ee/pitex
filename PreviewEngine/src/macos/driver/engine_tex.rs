@@ -552,6 +552,9 @@ pub struct tex_engine {
     pub last_query: timespec,
     pub snapshot_barrier: ::core::ffi::c_int,
     pub barrier_pending: bool,
+    pub max_pass_tokens: ::core::ffi::c_int,
+    pub last_total_tokens: ::core::ffi::c_int,
+    pub written_paths: *mut ::core::ffi::c_void,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -585,6 +588,17 @@ pub struct process_t {
     pub pinned: bool,
 }
 const SNAPSHOT_TOKEN_INTERVAL: ::core::ffi::c_int = 100_000;
+const ADAPTIVE_COLD_DIVISOR: ::core::ffi::c_int = 32;
+const ADAPTIVE_KNOWN_DIVISOR: ::core::ffi::c_int = 64;
+
+fn snapshot_token_interval(
+    current_tokens: ::core::ffi::c_int,
+    last_total_tokens: ::core::ffi::c_int,
+) -> ::core::ffi::c_int {
+    let dynamic = (current_tokens.max(0) / ADAPTIVE_COLD_DIVISOR).max(SNAPSHOT_TOKEN_INTERVAL);
+    let known = (last_total_tokens.max(0) / ADAPTIVE_KNOWN_DIVISOR).max(SNAPSHOT_TOKEN_INTERVAL);
+    dynamic.max(known)
+}
 pub const MAX_PROCESS: C2RustUnnamed_22 = 32;
 pub type C2RustUnnamed_22 = ::core::ffi::c_uint;
 pub const __DARWIN_NULL: *mut ::core::ffi::c_void = ::core::ptr::null_mut::<::core::ffi::c_void>();
@@ -776,6 +790,7 @@ unsafe extern "C" fn prepare_process(mut self_0: *mut tex_engine) {
         (*p).fork_time = 0 as ::core::ffi::c_int;
         (*p).forked = false_0 != 0;
         (*p).pinned = false_0 != 0;
+        (*self_0).max_pass_tokens = 0 as ::core::ffi::c_int;
         (*self_0).root_pid = (*p).pid;
         if !channel_handshake((*self_0).c, (*p).fd) {
             fprintf(
@@ -922,6 +937,10 @@ pub unsafe extern "C" fn txp_engine_free(mut self_0: *mut tex_engine) {
     filesystem_free((*self_0).fs);
     log_free((*self_0).log);
     channel_free((*self_0).c);
+    if !(*self_0).written_paths.is_null() {
+        drop(Box::from_raw((*self_0).written_paths as *mut WrittenPathMap));
+        (*self_0).written_paths = ::core::ptr::null_mut();
+    }
     free((*self_0).trace as *mut ::core::ffi::c_void);
     free((*self_0).name as *mut ::core::ffi::c_void);
     free((*self_0).engine_path as *mut ::core::ffi::c_void);
@@ -1138,7 +1157,9 @@ unsafe extern "C" fn need_snapshot(
         }
         last_time = 0 as ::core::ffi::c_int;
     }
-    return eager || time.saturating_sub(last_time) > SNAPSHOT_TOKEN_INTERVAL;
+    return eager
+        || time.saturating_sub(last_time)
+            > snapshot_token_interval(time, (*self_0).last_total_tokens);
 }
 // Offset of the main file's first line-initial \begin{document} within [pos, pos+n), or -1.
 // The AUX file is first read there, so a checkpoint at that line lets an
@@ -1202,6 +1223,62 @@ unsafe fn canonical_c_path(raw: *const ::core::ffi::c_char) -> Option<std::ffi::
     let raw_str = std::ffi::CStr::from_ptr(raw).to_string_lossy();
     let canon = crate::embedded_aux::canonical_vfs_key_for_engine(raw_str.as_ref());
     std::ffi::CString::new(canon).ok()
+}
+type WrittenPathMap = std::collections::HashMap<usize, std::collections::BTreeSet<String>>;
+fn normalize_vfs_key(path: &str) -> &str {
+    match path.strip_prefix("./") {
+        Some(rest) => rest.trim_start_matches('/'),
+        None => path,
+    }
+}
+unsafe fn record_written_path(
+    self_0: *mut tex_engine,
+    e: *mut fileentry_t,
+    written: &str,
+) {
+    if e.is_null() || written.is_empty() {
+        return;
+    }
+    if (*self_0).written_paths.is_null() {
+        (*self_0).written_paths =
+            Box::into_raw(Box::new(WrittenPathMap::new())) as *mut ::core::ffi::c_void;
+    }
+    let map = &mut *((*self_0).written_paths as *mut WrittenPathMap);
+    map.entry(e as usize).or_default().insert(written.to_string());
+}
+unsafe fn clear_written_paths(self_0: *mut tex_engine) {
+    if !(*self_0).written_paths.is_null() {
+        let map = &mut *((*self_0).written_paths as *mut WrittenPathMap);
+        map.clear();
+    }
+}
+unsafe fn written_paths_retargeted(
+    self_0: *mut tex_engine,
+    e: *mut fileentry_t,
+) -> bool {
+    if (*self_0).written_paths.is_null() || e.is_null() || (*e).path.is_null() {
+        return false;
+    }
+    let map = &mut *((*self_0).written_paths as *mut WrittenPathMap);
+    let Some(paths) = map.get_mut(&(e as usize)) else {
+        return false;
+    };
+    let expected = std::ffi::CStr::from_ptr((*e).path).to_string_lossy();
+    let expected = normalize_vfs_key(expected.as_ref());
+    let mut changed = false;
+    paths.retain(|written| {
+        let resolved = crate::embedded_aux::canonical_vfs_key_for_engine(written);
+        if normalize_vfs_key(&resolved) != expected {
+            changed = true;
+            false
+        } else {
+            true
+        }
+    });
+    if paths.is_empty() {
+        map.remove(&(e as usize));
+    }
+    changed
 }
 /// A file in TEXINPUTS / format path segments ahead of `.` (CWD).
 unsafe fn user_tree_file_before_cwd(
@@ -1340,6 +1417,9 @@ unsafe fn keep_read_blocks(self_0: *mut tex_engine, e: *mut fileentry_t, time: :
     }
 }
 unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query_t) {
+    if (*q).time > (*self_0).max_pass_tokens {
+        (*self_0).max_pass_tokens = (*q).time;
+    }
     let mut p: *mut process_t = get_process(self_0);
     let mut a: answer_t = answer_t {
         tag: 0 as answer,
@@ -1365,6 +1445,8 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                 ::core::ptr::null::<::core::ffi::c_char>();
             let mut open_path_owned: Option<std::ffi::CString> = None;
             let mut open_path: *const ::core::ffi::c_char = (*q).c2rust_unnamed.open.path;
+            let mut raw_open_path: Option<String> = None;
+            let mut raw_ext_path: Option<String> = None;
             if (*q).tag as ::core::ffi::c_uint
                 == Q_OPRD as ::core::ffi::c_int as ::core::ffi::c_uint
             {
@@ -1373,6 +1455,13 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                     (*q).c2rust_unnamed.open.kind,
                 );
                 if !external_font {
+                    if !(*q).c2rust_unnamed.open.path.is_null() {
+                        raw_open_path = Some(
+                            std::ffi::CStr::from_ptr((*q).c2rust_unnamed.open.path)
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
                     open_path_owned = canonical_c_path((*q).c2rust_unnamed.open.path);
                     if let Some(ref c) = open_path_owned {
                         open_path = c.as_ptr();
@@ -1389,6 +1478,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                         (*q).c2rust_unnamed.open.path,
                         (*q).c2rust_unnamed.open.kind,
                     ) {
+                        raw_open_path = Some(found.to_string_lossy().into_owned());
                         open_path_owned = canonical_c_path(found.as_ptr()).or(Some(found));
                         open_path = open_path_owned.as_ref().unwrap().as_ptr();
                         e = filesystem_lookup((*self_0).fs, open_path);
@@ -1444,6 +1534,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                             || (!e_ext.is_null() && !entry_data(e_ext).is_null())
                                         {
                                             let fs_was_ext_ptr = fs_ext == ext_c.as_ptr();
+                                            raw_open_path = Some(with_ext);
                                             open_path_owned = Some(ext_c);
                                             open_path =
                                                 open_path_owned.as_ref().unwrap().as_ptr();
@@ -1454,6 +1545,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                                 fs_ext
                                             };
                                         } else {
+                                            raw_ext_path = Some(with_ext);
                                             ext_owned = Some(ext_c);
                                         }
                                     }
@@ -1473,6 +1565,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                     (*q).c2rust_unnamed.open.kind,
                                 )
                             }) {
+                                raw_open_path = Some(found.to_string_lossy().into_owned());
                                 open_path_owned = canonical_c_path(found.as_ptr()).or(Some(found));
                                 open_path = open_path_owned.as_ref().unwrap().as_ptr();
                                 e = filesystem_lookup((*self_0).fs, open_path);
@@ -1486,12 +1579,26 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                             if external_font {
                                 // The engine opens it itself: not a missing file for scan_entry.
                                 stat(open_path, &raw mut (*e).fs_stat);
+                            } else if let Some(ref raw) = raw_open_path {
+                                let e_path = std::ffi::CStr::from_ptr((*e).path).to_string_lossy();
+                                if normalize_vfs_key(raw) != normalize_vfs_key(e_path.as_ref()) {
+                                    record_written_path(self_0, e, raw);
+                                }
                             }
                             if let Some(ref ext_c) = ext_owned {
                                 let e_ext =
                                     filesystem_lookup_or_create((*self_0).fs, ext_c.as_ptr());
                                 log_fileentry((*self_0).log, e_ext);
                                 record_seen(self_0, e_ext, INT_MAX, (*q).time);
+                                if let Some(ref raw_ext) = raw_ext_path {
+                                    let e_ext_path =
+                                        std::ffi::CStr::from_ptr((*e_ext).path).to_string_lossy();
+                                    if normalize_vfs_key(raw_ext)
+                                        != normalize_vfs_key(e_ext_path.as_ref())
+                                    {
+                                        record_written_path(self_0, e_ext, raw_ext);
+                                    }
+                                }
                             }
                             a.tag = A_PASS;
                             channel_write_answer((*self_0).c, (*p).fd, &raw mut a);
@@ -1513,6 +1620,9 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                 _ => {
                     if e.is_null() {
                         e = filesystem_lookup_or_create((*self_0).fs, open_path);
+                    }
+                    if let Some(ref raw) = raw_open_path {
+                        record_written_path(self_0, e, raw);
                     }
                     log_filecell((*self_0).log, cell);
                     log_fileentry((*self_0).log, e);
@@ -1908,6 +2018,14 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             if !e_6.is_null()
                 && (*e_6).saved.level as ::core::ffi::c_uint
                     == FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
+                && !(*q).c2rust_unnamed.gpic.path.is_null()
+            {
+                let raw = std::ffi::CStr::from_ptr((*q).c2rust_unnamed.gpic.path).to_string_lossy();
+                record_written_path(self_0, e_6, raw.as_ref());
+            }
+            if !e_6.is_null()
+                && (*e_6).saved.level as ::core::ffi::c_uint
+                    == FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
                 && (*e_6).pic_cache.type_0 == (*q).c2rust_unnamed.gpic.type_0
                 && (*e_6).pic_cache.page == (*q).c2rust_unnamed.gpic.page
             {
@@ -1936,6 +2054,11 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                 && (*e_7).saved.level as ::core::ffi::c_uint
                     == FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
             {
+                if !(*q).c2rust_unnamed.spic.path.is_null() {
+                    let raw =
+                        std::ffi::CStr::from_ptr((*q).c2rust_unnamed.spic.path).to_string_lossy();
+                    record_written_path(self_0, e_7, raw.as_ref());
+                }
                 (*e_7).pic_cache = (*q).c2rust_unnamed.spic.cache;
             }
             a.tag = A_DONE;
@@ -2028,6 +2151,11 @@ unsafe extern "C" fn rollback_processes(
         );
     } else {
         xdv_index_reset((*self_0).dvi);
+    }
+    (*self_0).max_pass_tokens = if (*self_0).process_count > 0 as ::core::ffi::c_int {
+        (*get_process(self_0)).fork_time
+    } else {
+        0 as ::core::ffi::c_int
     };
 }
 unsafe extern "C" fn possible_fence(mut te: *mut trace_entry_t) -> bool {
@@ -2134,6 +2262,12 @@ pub unsafe extern "C" fn txp_engine_step(
         }
         if !read_query(self_0 as *mut tex_engine, (*self_0).c, &raw mut q) {
             (*get_process(self_0 as *mut tex_engine)).fd = -(1 as ::core::ffi::c_int);
+            if (*self_0).max_pass_tokens > 0 as ::core::ffi::c_int
+                && !(*self_0).dvi.is_null()
+                && xdv_index_output_started((*self_0).dvi)
+            {
+                (*self_0).last_total_tokens = (*self_0).max_pass_tokens;
+            }
             if (*self_0).process_count == 1 as ::core::ffi::c_int {
                 reap_root(self_0 as *mut tex_engine, false_0 != 0);
             }
@@ -2150,6 +2284,15 @@ unsafe extern "C" fn scan_entry(
     mut self_0: *mut tex_engine,
     mut e: *mut fileentry_t,
 ) -> ::core::ffi::c_int {
+    let active = (*e).seen >= 0 as ::core::ffi::c_int
+        || (*e).saved.level as ::core::ffi::c_uint
+            >= FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint;
+    let retargeted = if active {
+        written_paths_retargeted(self_0, e)
+    } else {
+        let _ = written_paths_retargeted(self_0, e);
+        false
+    };
     if missing_file_appeared(self_0, e) {
         return 0 as ::core::ffi::c_int;
     }
@@ -2158,7 +2301,11 @@ unsafe extern "C" fn scan_entry(
         || (*e).fs_stat.st_ino == 0 as __darwin_ino64_t
         || !(*e).edit_data.is_null()
     {
-        return -(1 as ::core::ffi::c_int);
+        return if retargeted {
+            0 as ::core::ffi::c_int
+        } else {
+            -(1 as ::core::ffi::c_int)
+        };
     }
     let mut st: stat = stat {
         st_dev: 0,
@@ -2210,15 +2357,27 @@ unsafe extern "C" fn scan_entry(
             );
             return 0 as ::core::ffi::c_int;
         }
-        return -(1 as ::core::ffi::c_int);
+        return if retargeted {
+            0 as ::core::ffi::c_int
+        } else {
+            -(1 as ::core::ffi::c_int)
+        };
     }
     if stat_same(&raw mut st, &raw mut (*e).fs_stat) {
-        return -(1 as ::core::ffi::c_int);
+        return if retargeted {
+            0 as ::core::ffi::c_int
+        } else {
+            -(1 as ::core::ffi::c_int)
+        };
     }
     (*e).fs_stat = st;
     let mut buf: *mut tbuf = tbuf_read_file(fs_path);
     if buf.is_null() {
-        return -(1 as ::core::ffi::c_int);
+        return if retargeted {
+            0 as ::core::ffi::c_int
+        } else {
+            -(1 as ::core::ffi::c_int)
+        };
     }
     let mut olen: ::core::ffi::c_int = if !(*e).fs_data.is_null() {
         (*(*e).fs_data).len as ::core::ffi::c_int
@@ -2236,7 +2395,11 @@ unsafe extern "C" fn scan_entry(
     }
     if i == len && olen == nlen {
         tbuf_drop(buf);
-        return -(1 as ::core::ffi::c_int);
+        return if retargeted {
+            0 as ::core::ffi::c_int
+        } else {
+            -(1 as ::core::ffi::c_int)
+        };
     }
     fprintf(
         __stderrp,
@@ -2249,7 +2412,7 @@ unsafe extern "C" fn scan_entry(
     // TeX took a picture's size from pic_cache, which `seen` does not show.
     let measured = (*e).pic_cache.type_0 != -(1 as ::core::ffi::c_int);
     (*e).pic_cache.type_0 = -(1 as ::core::ffi::c_int);
-    return if measured { 0 as ::core::ffi::c_int } else { i };
+    return if measured || retargeted { 0 as ::core::ffi::c_int } else { i };
 }
 pub const NOT_IN_TRANSACTION: ::core::ffi::c_int = -(2 as ::core::ffi::c_int);
 /// Rollback position before the first trace entry: no process is kept.
@@ -2434,6 +2597,7 @@ unsafe extern "C" fn is_system_output(mut path: *const ::core::ffi::c_char) -> b
         ) == 0 as ::core::ffi::c_int;
 }
 unsafe extern "C" fn reset_seen_for_respawn(mut self_0: *mut tex_engine) {
+    clear_written_paths(self_0);
     let mut e: *mut fileentry_t = ::core::ptr::null_mut::<fileentry_t>();
     let mut index: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     loop {
@@ -2949,6 +3113,65 @@ mod checkpoint_tests {
             assert_eq!(eng.fences[1].entry, &raw mut entries[3]);
         }
     }
+
+    #[test]
+    fn adaptive_snapshot_interval_preserves_short_docs_and_scales_for_long_docs() {
+        assert_eq!(snapshot_token_interval(0, 0), SNAPSHOT_TOKEN_INTERVAL);
+        assert_eq!(snapshot_token_interval(3_200_000, 0), SNAPSHOT_TOKEN_INTERVAL);
+        assert_eq!(snapshot_token_interval(1_000_000, 6_400_000), SNAPSHOT_TOKEN_INTERVAL);
+        assert_eq!(snapshot_token_interval(320_000_000, 0), 10_000_000);
+        assert_eq!(snapshot_token_interval(100_000, 320_000_000), 5_000_000);
+
+        let simulate = |total_tokens: i32, last_total_tokens: i32| -> usize {
+            unsafe {
+                let dvi = xdv_index_new();
+                let preamble: [u8; 15] = [247, 7, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 3, 232, 0];
+                xdv_index_update(dvi, preamble.as_ptr(), preamble.len());
+                let mut eng: tex_engine = std::mem::zeroed();
+                eng.dvi = dvi;
+                eng.snapshot_barrier = -1;
+                eng.fence_pos = -1;
+                eng.last_total_tokens = last_total_tokens;
+                eng.process_count = 1;
+                eng.processes[0] = proc_entry(1, false, 0);
+                let mut forks = 0usize;
+                let mut t = 0i32;
+                while t < total_tokens {
+                    t = t.saturating_add(50_000).min(total_tokens);
+                    let cur = (eng.process_count - 1) as usize;
+                    eng.processes[cur].trace_len += 1;
+                    if need_snapshot(&raw mut eng, t, false) {
+                        forks += 1;
+                        if eng.process_count == MAX_PROCESS as i32 {
+                            eng.processes[0] = eng.processes[cur - 1];
+                            eng.processes[1] = eng.processes[cur];
+                            eng.process_count = 2;
+                        }
+                        let next = eng.process_count as usize;
+                        eng.processes[next - 1].fork_time = t;
+                        eng.processes[next] = proc_entry(eng.processes[next - 1].trace_len, false, t);
+                        eng.process_count += 1;
+                    }
+                }
+                assert!(
+                    need_snapshot(&raw mut eng, total_tokens, true),
+                    "eager checkpoints must stay intact"
+                );
+                xdv_index_free(dvi);
+                forks
+            }
+        };
+
+        let cold_long = simulate(300_000_000, 0);
+        let warm_long = simulate(300_000_000, 300_000_000);
+        assert!(cold_long < 250, "cold long run should not fork thousands of times (got {cold_long})");
+        assert!(warm_long <= 80, "warm long run should take ~64 checkpoints (got {warm_long})");
+        assert_eq!(
+            simulate(1_000_000, 1_000_000),
+            simulate(1_000_000, 0),
+            "short docs must keep 100k token density"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3387,6 +3610,117 @@ mod live_session_tests {
             assert!(txp_engine_end_changes(s.eng));
             assert_eq!((*s.eng).process_count, 0);
             assert_eq!(((*main).seen, (*other).seen), (-1, -1));
+        }
+    }
+
+    #[test]
+    fn symlink_retarget_and_replacement_invalidate_cache_while_preserving_canonical_dedup() {
+        use std::os::unix::fs::symlink;
+        unsafe {
+            let root = std::env::temp_dir().join(format!(
+                "pitex-r22p08-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let versions = root.join("versions");
+            let run1 = root.join("run1");
+            let run2 = root.join("run2");
+            std::fs::create_dir_all(&versions).unwrap();
+            std::fs::create_dir_all(&run1).unwrap();
+            std::fs::create_dir_all(&run2).unwrap();
+            std::fs::write(versions.join("old.tex"), "old text").unwrap();
+            std::fs::write(versions.join("new.tex"), "new text").unwrap();
+            std::fs::write(versions.join("old.png"), "old png").unwrap();
+            std::fs::write(versions.join("new.png"), "new png").unwrap();
+            std::fs::write(run1.join("a.png"), "run1 fig").unwrap();
+            std::fs::write(run2.join("a.png"), "run2 fig").unwrap();
+            let part = root.join("part.tex");
+            let figure = root.join("figure.png");
+            let figs = root.join("figs");
+            symlink("versions/old.tex", &part).unwrap();
+            symlink("versions/old.png", &figure).unwrap();
+            symlink("run1", &figs).unwrap();
+
+            let c_str = |p: &std::path::Path| {
+                std::ffi::CString::new(p.to_str().unwrap()).unwrap()
+            };
+            let part_c = c_str(&part);
+            let old_tex_c = c_str(&versions.join("old.tex"));
+            let figure_c = c_str(&figure);
+            let figs_a_c = c_str(&figs.join("a.png"));
+
+            let s = Session::new();
+            let open_read = |fid, path: &std::ffi::CString, kind| {
+                s.ask(query(
+                    Q_OPRD,
+                    C2RustUnnamed {
+                        open: C2RustUnnamed_9 {
+                            fid,
+                            path: path.as_ptr() as *mut _,
+                            kind,
+                        },
+                    },
+                ));
+                while !s.received().is_empty() {}
+            };
+            let close_fid = |fid| {
+                s.ask(query(Q_CLOS, C2RustUnnamed { clos: C2RustUnnamed_6 { fid } }));
+                while !s.received().is_empty() {}
+            };
+
+            open_read(1, &part_c, TXP_KIND_TEX);
+            let e_via_link = (*s.eng).st.table[1].entry;
+            open_read(2, &old_tex_c, TXP_KIND_TEX);
+            let e_via_target = (*s.eng).st.table[2].entry;
+            assert_eq!(e_via_link, e_via_target, "symlink and target must share one canonical entry");
+            (*e_via_target).edit_data = tbuf_from_copy(b"unsaved".as_ptr().cast(), 7);
+            s.ask(read(1, 0, 100));
+            assert_eq!(s.received(), b"READ\x07\0\0\0unsaved");
+            close_fid(1);
+            close_fid(2);
+
+            open_read(1, &figure_c, TXP_KIND_PICT);
+            let e_fig = (*s.eng).st.table[1].entry;
+            close_fid(1);
+            open_read(1, &figs_a_c, TXP_KIND_PICT);
+            let e_dir_fig = (*s.eng).st.table[1].entry;
+            close_fid(1);
+
+            let trace_before = (*get_process(s.eng)).trace_len;
+            txp_engine_begin_changes(s.eng);
+            txp_engine_detect_changes(s.eng);
+            assert_eq!((*s.eng).rollback.trace_len, trace_before);
+            assert!(!txp_engine_end_changes(s.eng));
+
+            let relink = |link: &std::path::Path, target: &str| {
+                let tmp = link.with_extension("new");
+                let _ = std::fs::remove_file(&tmp);
+                symlink(target, &tmp).unwrap();
+                std::fs::rename(&tmp, link).unwrap();
+            };
+            relink(&part, "versions/new.tex");
+            crate::embedded_aux::forget_engine_keys();
+            assert_eq!(scan_entry(s.eng, e_via_link), 0);
+
+            relink(&figure, "versions/new.png");
+            crate::embedded_aux::forget_engine_keys();
+            assert_eq!(scan_entry(s.eng, e_fig), 0);
+
+            relink(&figs, "run2");
+            crate::embedded_aux::forget_engine_keys();
+            assert_eq!(scan_entry(s.eng, e_dir_fig), 0);
+
+            open_read(1, &part_c, TXP_KIND_TEX);
+            let e_new_link = (*s.eng).st.table[1].entry;
+            close_fid(1);
+            std::fs::rename(versions.join("new.tex"), &part).unwrap();
+            crate::embedded_aux::forget_engine_keys();
+            assert_eq!(scan_entry(s.eng, e_new_link), 0);
+
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }
