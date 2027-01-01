@@ -106,8 +106,9 @@ impl MultiCursorController {
     }
 
     /// While several carets are active, text the input method commits goes to
-    /// each of them. GtkTextView inserts it at its own caret only, so its
-    /// handler (connected with the view as data) stays blocked.
+    /// each of them. GtkTextView deletes its own selection at `preedit-start`
+    /// and inserts committed text at its own caret only, so both of its
+    /// handlers (connected with the view as data) stay blocked.
     fn own_commits(&self, own: bool) {
         use gtk4::glib::{gobject_ffi, translate::IntoGlib};
         let Some(input_method) = &self.input_method else { return };
@@ -119,17 +120,22 @@ impl MultiCursorController {
         } else {
             gobject_ffi::g_signal_handlers_unblock_matched
         };
-        let found = unsafe {
+        let im_type = gtk4::IMContext::static_type().into_glib();
+        let toggle_signal = |name: &[u8]| unsafe {
             toggle(
                 input_method.as_ptr().cast(),
                 gobject_ffi::G_SIGNAL_MATCH_ID | gobject_ffi::G_SIGNAL_MATCH_DATA,
-                gobject_ffi::g_signal_lookup(b"commit\0".as_ptr().cast(), gtk4::IMContext::static_type().into_glib()),
+                gobject_ffi::g_signal_lookup(name.as_ptr().cast(), im_type),
                 0,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 self.view.as_ptr().cast(),
             )
         };
+        let found = toggle_signal(b"commit\0");
+        if found > 0 {
+            toggle_signal(b"preedit-start\0");
+        }
         self.owns_commits.set(own && found > 0);
     }
 
@@ -414,6 +420,7 @@ mod tests {
         add_next_occurrence_and_edit_updates_all_carets_in_one_undo();
         a_caret_moved_elsewhere_drops_the_recorded_selections();
         crlf_line_endings_are_never_split_by_moves_or_deletes();
+        ime_composition_replaces_all_selected_occurrences();
     }
 
     fn add_next_occurrence_and_edit_updates_all_carets_in_one_undo() {
@@ -509,5 +516,53 @@ mod tests {
         assert!(mc.handle_key(gdk::Key::x, gdk::ModifierType::empty()));
         let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
         assert_eq!(text.as_str(), "f\r\nxoo\r\nf\r\nxoo");
+    }
+
+    /// R22D-10: starting an IME preedit with several selections keeps every
+    /// caret so committed syllables replace all of them, while an external edit
+    /// during composition still drops the extra carets.
+    fn ime_composition_replaces_all_selected_occurrences() {
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text("First line\nFirst text\n");
+        let view = sourceview5::View::with_buffer(&buffer);
+        let mc = MultiCursorController::new(view.clone(), buffer.clone());
+
+        buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(5));
+        mc.add_next_occurrence();
+        assert_eq!(mc.ranges(), vec![0..5, 11..16]);
+
+        let im = mc.input_method.as_ref().expect("view has an input method");
+        im.emit_by_name::<()>("preedit-start", &[]);
+        assert!(mc.is_multi(), "preedit-start must keep all carets");
+        assert_eq!(mc.ranges(), vec![0..5, 11..16]);
+
+        im.emit_by_name::<()>("commit", &[&"한"]);
+        im.emit_by_name::<()>("commit", &[&"글"]);
+        im.emit_by_name::<()>("preedit-end", &[]);
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(text.as_str(), "한글 line\n한글 text\n");
+        assert!(mc.is_multi());
+
+        // Single undo reverts each committed syllable cleanly.
+        buffer.undo();
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(text.as_str(), "한 line\n한 text\n");
+
+        // Guardrail: an external edit during composition drops extra carets and
+        // hands commits back to GtkTextView.
+        buffer.set_text("First line\nFirst text\n");
+        buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(5));
+        mc.add_next_occurrence();
+        assert!(mc.is_multi());
+        im.emit_by_name::<()>("preedit-start", &[]);
+        assert!(mc.is_multi());
+        let mut end = buffer.end_iter();
+        buffer.insert(&mut end, "!");
+        assert!(!mc.is_multi(), "external edit during preedit must drop extra carets");
+        assert!(!mc.owns_commits.get());
+
+        im.emit_by_name::<()>("commit", &[&"X"]);
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(text.as_str(), "First line\nX text\n!");
     }
 }

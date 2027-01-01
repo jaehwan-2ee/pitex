@@ -88,6 +88,20 @@ pub(crate) fn main_window() -> Option<gtk4::Window> {
     UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.clone().upcast()))
 }
 
+fn window_focus_widget() -> Option<gtk4::Widget> {
+    UI.with(|ui| {
+        ui.window
+            .borrow()
+            .as_ref()
+            .and_then(|w| gtk4::prelude::GtkWindowExt::focus(w))
+    })
+}
+
+fn widget_is_within(widget: &gtk4::Widget, ancestor: &impl IsA<gtk4::Widget>) -> bool {
+    let ancestor = ancestor.upcast_ref::<gtk4::Widget>();
+    widget == ancestor || widget.is_ancestor(ancestor)
+}
+
 /// Every widget the refresh logic touches, in one place (SwiftUI's
 /// `@Published` surface replaced by explicit handle updates).
 #[derive(Default)]
@@ -1667,6 +1681,29 @@ impl AppState {
             self.editor_split = Some(split.swapped(&active));
             self.sync_split_pane();
             self.place_caret(char_offset);
+            // When invoked from `split_click.connect_pressed`, `split_view`'s
+            // own GtkTextView press handler runs immediately after and grabs
+            // focus back onto the read-only passive view. Re-focus the active
+            // editor right after that press finishes unless focus moved
+            // intentionally outside the passive pane.
+            glib::idle_add_local_full(glib::Priority::HIGH, || {
+                let focus_on_passive = window_focus_widget().map_or(true, |focus| {
+                    UI.with(|ui| {
+                        ui.split_box
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|box_| widget_is_within(&focus, box_))
+                    })
+                });
+                if focus_on_passive {
+                    if let Some(state) = STATE.with(|s| s.borrow().clone()) {
+                        if let Ok(st) = state.try_borrow() {
+                            st.focus_active_editor();
+                        }
+                    }
+                }
+                glib::ControlFlow::Break
+            });
             return;
         }
         // Suspend editing on the outgoing document while the clicked document
@@ -1687,6 +1724,13 @@ impl AppState {
         }
         self.drain_side_effects();
         self.refresh_after_document_change();
+    }
+
+    /// Moves keyboard focus to the active editor view when one is attached.
+    fn focus_active_editor(&self) {
+        if let Some(editor) = &self.editor {
+            editor.view().grab_focus();
+        }
     }
 
     /// Focuses the editor, with the caret at `char_offset` and no fold over it.
@@ -3649,6 +3693,21 @@ impl AppState {
     }
 
     fn close_document_after_save(&mut self, url: PathBuf) {
+        let should_focus_editor = window_focus_widget().map_or(true, |focus| {
+            UI.with(|ui| {
+                let in_tabs = ui
+                    .tab_row
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|row| widget_is_within(&focus, row));
+                let in_editor = ui
+                    .editor_stack
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|stack| widget_is_within(&focus, stack));
+                in_tabs || in_editor
+            })
+        });
         let std_url = crate::model::standardize(url.clone());
         let closing = editor_feature::editor_split::EditorSplit::closing(
             &std_url,
@@ -3675,6 +3734,9 @@ impl AppState {
         self.closed_documents.push(url);
         if let Some(other) = promote {
             if self.model.active_document_url.as_deref() != Some(other.as_path()) {
+                if should_focus_editor {
+                    self.focus_next_editor = Some(other.clone());
+                }
                 if let Some(tx) = self.tx.clone() {
                     self.model.activate_document(other, tx);
                 }
@@ -3685,6 +3747,9 @@ impl AppState {
         self.drain_side_effects();
         self.refresh_after_document_change();
         self.sync_split_pane();
+        if should_focus_editor {
+            self.focus_active_editor();
+        }
         // The open-source set changed: refresh so the helper drops the
         // override and SyncTeX can rebind (no edit-revision bump).
         self.model.request_embedded_refresh(&self.store);
@@ -3714,12 +3779,14 @@ impl AppState {
         self.model.reload_active_document_from_disk();
         self.refresh_editor_from_session();
         self.refresh_after_document_change();
+        self.focus_active_editor();
     }
 
     pub fn resolve_conflict(&mut self, use_disk: bool) {
         self.model.resolve_conflict(use_disk);
         self.refresh_editor_from_session();
         self.refresh_after_document_change();
+        self.focus_active_editor();
     }
 
     /// `jumpTo(line:column:highlight:)` — reveal the position in the editor
@@ -7116,6 +7183,7 @@ impl AppState {
                 chip.add_controller(key_ctrl);
                 let close = gtk4::Button::from_icon_name("window-close-symbolic");
                 close.add_css_class("flat");
+                close.set_focus_on_click(false);
                 compat::initial_tooltip(&close, &tr(self.language, "editor.close"));
                 a11y(&close, "pitex.editor.tabClose", "editor.close");
                 let url3 = url.clone();
@@ -7445,6 +7513,7 @@ impl AppState {
         editor.view().scroll_mark_onscreen(&buf.get_insert());
         self.refresh_merge_conflict_banner(&resolved);
         self.refresh_after_document_change();
+        self.focus_active_editor();
     }
 
     pub fn refresh_blame_footer(&self) {
@@ -7733,6 +7802,7 @@ impl AppState {
                                 let mut st = state.borrow_mut();
                                 st.model.resolve_remote_conflict(path.clone(), false);
                                 st.refresh_remote_status();
+                                st.focus_active_editor();
                             }
                         });
                     }
@@ -7749,6 +7819,7 @@ impl AppState {
                                 let mut st = state.borrow_mut();
                                 st.model.resolve_remote_conflict(path.clone(), true);
                                 st.refresh_remote_status();
+                                st.focus_active_editor();
                             }
                         });
                     }
@@ -14264,13 +14335,20 @@ fn build_chrome(
     header.pack_end(&primary_btn);
 
     let find_btn = gtk4::Button::from_icon_name("edit-find-symbolic");
+    find_btn.set_focus_on_click(false);
     compat::initial_tooltip(&find_btn, &tr(lang, "editor.find"));
     a11y(&find_btn, "pitex.toolbar.find", "editor.find");
     {
         find_btn.connect_clicked(move |_| {
             UI.with(|ui| {
                 if let Some(bar) = ui.search_bar.borrow().as_ref() {
-                    bar.set_search_mode(!bar.is_search_mode());
+                    let open = !bar.is_search_mode();
+                    bar.set_search_mode(open);
+                    if open {
+                        if let Some(entry) = ui.search_entry.borrow().as_ref() {
+                            entry.grab_focus();
+                        }
+                    }
                 }
             });
         });
@@ -15609,6 +15687,35 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     ui.replace_row.replace(Some(replace_row));
     search_bar.set_child(Some(&search_box));
     search_bar.connect_entry(&entry);
+    let search_had_focus = Rc::new(Cell::new(false));
+    if let Some(window) = ui.window.borrow().as_ref() {
+        let had_focus = search_had_focus.clone();
+        let bar = search_bar.clone();
+        window.connect_focus_widget_notify(move |window| {
+            let in_bar = gtk4::prelude::GtkWindowExt::focus(window)
+                .is_some_and(|focus| widget_is_within(&focus, &bar));
+            if in_bar || bar.is_search_mode() {
+                had_focus.set(in_bar);
+            }
+        });
+    }
+    {
+        let search_keys = gtk4::EventControllerKey::new();
+        let bar = search_bar.clone();
+        let r = replace_entry.clone();
+        search_keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                r.set_text("");
+                bar.set_search_mode(false);
+                if let Some(state) = STATE.with(|s| s.borrow().clone()) {
+                    state.borrow().focus_active_editor();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        search_box.add_controller(search_keys);
+    }
     {
         let state = state.clone();
         entry.connect_search_changed(move |e| {
@@ -15654,15 +15761,26 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
         let r3 = replace_entry.clone();
         entry.connect_stop_search(move |_| {
             r3.set_text("");
+            if let Some(state) = STATE.with(|s| s.borrow().clone()) {
+                state.borrow().focus_active_editor();
+            }
         });
         let _ = state;
     }
     let query_entry = entry.clone();
     search_bar.connect_search_mode_enabled_notify(move |bar| {
+        let open = bar.is_search_mode();
+        let return_focus = !open
+            && (search_had_focus.replace(false)
+                || window_focus_widget().map_or(true, |focus| widget_is_within(&focus, bar)));
         if let Some(state) = STATE.with(|s| s.borrow().clone()) {
-            if let Some(search) = &state.borrow().search {
+            let st = state.borrow();
+            if let Some(search) = &st.search {
                 let query = query_entry.text();
-                search.set_query(if bar.is_search_mode() { &query } else { "" });
+                search.set_query(if open { &query } else { "" });
+            }
+            if return_focus {
+                st.focus_active_editor();
             }
         }
     });
@@ -15733,7 +15851,12 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     split_close.add_css_class("flat");
     {
         let state = state.clone();
-        split_close.connect_clicked(move |_| with_state_mut(&state, |s| s.toggle_split_editor()));
+        split_close.connect_clicked(move |_| {
+            with_state_mut(&state, |s| {
+                s.toggle_split_editor();
+                s.focus_active_editor();
+            });
+        });
     }
     split_bar.append(&split_header);
     split_bar.append(&split_close);
@@ -22779,6 +22902,7 @@ mod split_editor_tests {
         let _ = std::fs::remove_dir_all(&root);
 
         typing_edits_only_what_changed_in_the_passive_pane();
+        super::r22_focus_tests::r22d04_and_r22d06_editor_focus_returns_after_find_banners_tab_close_and_same_doc_split();
     }
 
     /// P2: a typing pause must not rewrite the passive pane. The pane takes
@@ -25825,6 +25949,206 @@ mod r14_app_ui_tests {
                 assert!(*cell.borrow(), "queued callback must run when STATE borrow is released");
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod r22_focus_tests {
+    use super::*;
+
+    fn find_button(root: &gtk4::Widget, name: Option<&str>) -> Option<gtk4::Button> {
+        if let Some(btn) = root.downcast_ref::<gtk4::Button>() {
+            if name.is_none() || name == Some(btn.widget_name().as_str()) {
+                return Some(btn.clone());
+            }
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = find_button(&widget, name) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    pub(super) fn r22d04_and_r22d06_editor_focus_returns_after_find_banners_tab_close_and_same_doc_split() {
+        let root = std::env::temp_dir().join(format!("pitex-r22-focus-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("main.tex");
+        let b = root.join("other.tex");
+        std::fs::write(&a, "\\section{Main}\nFirst line of text.\n").unwrap();
+        std::fs::write(&b, "\\section{Other}\nSecond document.\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.R22FocusTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "r22-focus-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        let context = glib::MainContext::default();
+        let pump = || {
+            while context.pending() {
+                context.iteration(false);
+            }
+        };
+        let drive = |label: &str, condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !condition() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+                pump();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        state.borrow_mut().open_selected(a.clone());
+        drive("project ready", &|| {
+            matches!(state.borrow().model.phase, WorkspacePhase::Ready) && state.borrow().editor.is_some()
+        });
+        let editor_is_focused = || {
+            state
+                .borrow()
+                .editor
+                .as_ref()
+                .is_some_and(|ed| ed.view().is_focus())
+        };
+
+        // R22D-04(a): closing the search bar via stop-search returns focus to the editor.
+        let search_bar = UI.with(|ui| ui.search_bar.borrow().clone().unwrap());
+        let search_entry = UI.with(|ui| ui.search_entry.borrow().clone().unwrap());
+        search_bar.set_search_mode(true);
+        search_entry.grab_focus();
+        pump();
+        assert!(
+            window_focus_widget().is_some_and(|f| widget_is_within(&f, &search_bar)),
+            "search bar should hold focus before closing"
+        );
+        search_entry.emit_by_name::<()>("stop-search", &[]);
+        pump();
+        assert!(!search_bar.is_search_mode(), "stop-search must close the search bar");
+        assert!(editor_is_focused(), "closing search bar from entry must return focus to editor");
+
+        // R22D-04(a) guardrail: closing search bar while focus is in the sidebar does not steal focus.
+        let sidebar_tree = UI.with(|ui| ui.workspace_list.borrow().clone().unwrap());
+        search_bar.set_search_mode(true);
+        search_entry.grab_focus();
+        pump();
+        sidebar_tree.grab_focus();
+        pump();
+        assert!(
+            window_focus_widget().is_some_and(|f| widget_is_within(&f, &sidebar_tree)),
+            "sidebar should hold focus before search bar closes"
+        );
+        search_bar.set_search_mode(false);
+        pump();
+        assert!(!search_bar.is_search_mode());
+        assert!(
+            window_focus_widget().is_some_and(|f| widget_is_within(&f, &sidebar_tree)),
+            "closing search bar must not steal focus from the sidebar"
+        );
+
+        // R22D-04(b): clicking merge-conflict banner button returns focus to the editor.
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            let conflict_text = "<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> branch\n";
+            buf.set_text(conflict_text);
+            state.borrow().refresh_merge_conflict_banner(conflict_text);
+        }
+        pump();
+        let merge_banner = UI.with(|ui| ui.merge_conflict_banner.borrow().clone().unwrap());
+        assert!(merge_banner.is_visible(), "merge conflict banner should be visible");
+        let merge_btn = find_button(merge_banner.upcast_ref(), None).expect("merge conflict action button");
+        merge_btn.grab_focus();
+        pump();
+        merge_btn.emit_clicked();
+        pump();
+        assert!(!merge_banner.is_visible(), "merge conflict banner should hide after resolution");
+        assert!(editor_is_focused(), "resolving merge conflict banner must return focus to editor");
+
+        // R22D-04(b): clicking external-change conflict banner button returns focus to the editor.
+        state.borrow_mut().save_action();
+        drive("clean before conflict", &|| {
+            state
+                .borrow()
+                .model
+                .document_snapshot
+                .as_ref()
+                .is_some_and(|s| s.save_state == DocumentSaveState::Clean)
+        });
+        std::fs::write(&a, "changed externally on disk\n").unwrap();
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buf.insert_at_cursor("local edit ");
+        }
+        state.borrow_mut().save_action();
+        let conflict_banner = UI.with(|ui| ui.conflict_banner.borrow().clone().unwrap());
+        drive("external conflict banner visible", &|| conflict_banner.is_visible());
+        let keep_mine = find_button(conflict_banner.upcast_ref(), Some("pitex.conflict.keepMine"))
+            .expect("conflict banner Keep Mine button");
+        keep_mine.grab_focus();
+        pump();
+        keep_mine.emit_clicked();
+        pump();
+        assert!(!conflict_banner.is_visible(), "external conflict banner should hide after Keep Mine");
+        assert!(editor_is_focused(), "answering external conflict banner must return focus to editor");
+        // Restore clean state on main.tex so tab close below does not open an unsaved prompt.
+        state.borrow_mut().save_action();
+        drive("main.tex saved clean", &|| {
+            state
+                .borrow()
+                .model
+                .document_snapshot
+                .as_ref()
+                .is_some_and(|s| s.save_state == DocumentSaveState::Clean)
+        });
+
+        // R22D-04(c): tab close buttons keep keyboard focusability without stealing focus on click,
+        // and closing a tab returns focus to the remaining active editor.
+        state.borrow_mut().activate_document(b.clone());
+        drive("other.tex active", &|| {
+            state.borrow().model.active_document_url.as_deref()
+                == Some(crate::model::standardize(b.clone()).as_path())
+        });
+        let tab_row = UI.with(|ui| ui.tab_row.borrow().clone().unwrap());
+        let close_btn = find_button(tab_row.upcast_ref(), Some("pitex.editor.tabClose"))
+            .expect("tab close button");
+        assert!(!close_btn.gets_focus_on_click(), "mouse click on tab close must not steal focus");
+        assert!(close_btn.is_focusable(), "tab close button must remain keyboard-focusable");
+        close_btn.grab_focus();
+        pump();
+        close_btn.emit_clicked();
+        drive("one tab left", &|| state.borrow().model.open_documents.len() == 1);
+        pump();
+        assert!(editor_is_focused(), "closing a tab must return focus to the active editor");
+
+        // R22D-06: clicking the passive pane with the same document in both panes transfers
+        // focus back to the active editor even after split_view's press handler grabs focus.
+        state.borrow_mut().toggle_split_editor();
+        assert!(state.borrow().editor_split.is_some());
+        let split_view = UI.with(|ui| ui.split_view.borrow().clone().unwrap());
+        state.borrow_mut().focus_passive_pane_at(Some(5));
+        // Mirror GtkTextView's built-in press handler stealing focus right after connect_pressed.
+        split_view.grab_focus();
+        assert!(split_view.is_focus(), "simulated press handler should focus passive split_view");
+        pump();
+        assert!(editor_is_focused(), "deferred focus transfer must move focus from split_view to active editor");
+
+        // R22D-06 guardrail: if focus moved outside the passive pane before idle runs, keep it there.
+        state.borrow_mut().focus_passive_pane_at(Some(3));
+        sidebar_tree.grab_focus();
+        pump();
+        assert!(
+            window_focus_widget().is_some_and(|f| widget_is_within(&f, &sidebar_tree)),
+            "deferred split focus must not steal focus from the sidebar"
+        );
+
+        state.borrow_mut().toggle_split_editor();
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
