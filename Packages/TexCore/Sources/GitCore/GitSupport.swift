@@ -939,10 +939,11 @@ public enum GitSupport {
         return args
     }
     /// A staged row ignores work inside a submodule, which resetting its gitlink does not touch.
-    /// Discarding a new name is `git rm -f`, which deletes the submodule's folder: that work counts.
+    /// Discarding a new name or a type change deletes the submodule's folder: that work counts.
     private static func submoduleArgs(_ change: GitChange) -> [String] {
         guard change.staged else { return [] }
-        return ["--ignore-submodules=" + ([.added, .copied, .renamed].contains(change.kind) ? "none" : "dirty")]
+        let mode = [GitChangeKind.added, .copied, .renamed, .typeChanged].contains(change.kind) ? "none" : "dirty"
+        return ["--ignore-submodules=\(mode)"]
     }
     /// Snapshot status for binding a Discard confirmation to the exact files
     /// present when the prompt opened (`--untracked-files=all` expands folder rows).
@@ -1133,6 +1134,192 @@ public enum GitSupport {
     public static func rowChangedSincePromptMessage(_ path: String) -> String {
         "Cannot discard '\(path)': it changed after the confirmation opened. Check the list again; nothing was changed."
     }
+    /// Parent directory prefixes of a repository-relative path, shallowest to deepest
+    /// (e.g. `"a/b/c.tex"` -> `["a", "a/b"]`, `"main.tex"` -> `[]`, `"dir/"` -> `[]`).
+    public static func ancestorPaths(of path: String) -> [String] {
+        var trimmed = Substring(path)
+        while trimmed.last == "/" {
+            trimmed = trimmed.dropLast()
+        }
+        let parts = trimmed.split(separator: "/")
+        guard parts.count > 1 else { return [] }
+        var result: [String] = []
+        result.reserveCapacity(parts.count - 1)
+        var current = ""
+        for part in parts.dropLast() {
+            if !current.isEmpty { current += "/" }
+            current += part
+            result.append(current)
+        }
+        return result
+    }
+
+    /// Whether `ls-files --stage -z` output holds `path` as a submodule (mode `160000`).
+    public static func listsSubmodule(_ indexOutput: String, path: String) -> Bool {
+        let target = path.utf8
+        for entry in indexOutput.utf8.split(separator: 0, omittingEmptySubsequences: true) {
+            guard let tab = entry.firstIndex(of: 0x09) else { continue }
+            let entryPath = entry[entry.index(after: tab)...]
+            if entryPath.elementsEqual(target), entry[..<tab].starts(with: "160000 ".utf8) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Whether Discard of a staged submodule row only resets the commit it records,
+    /// leaving the files inside its folder untouched.
+    public static func resetsRecordedCommit(_ change: GitChange, probe: String) -> Bool {
+        guard change.kind == .modified else { return false }
+        let target = change.path.utf8
+        var fields = probe.utf8.split(separator: 0, omittingEmptySubsequences: true).makeIterator()
+        while let field = fields.next() {
+            guard field.count > 3 else { continue }
+            var it = field.makeIterator()
+            guard let xByte = it.next(), let yByte = it.next(), it.next() == 0x20 else { continue }
+            let entryPath = field.dropFirst(3)
+            if xByte == 0x52 || xByte == 0x43 || yByte == 0x52 || yByte == 0x43 {
+                _ = fields.next()
+            }
+            if entryPath.elementsEqual(target), yByte == 0x54 {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Exits with 0 when deleting the submodule folder at `path` loses nothing: it
+    /// is missing or empty, or its repository has no changes and no untracked files,
+    /// even when `status.showUntrackedFiles=no`. Without `keepsHistory` the repository
+    /// must also use a gitfile (`-f "$p/.git"`) so embedded `.git` history is not lost.
+    public static func submoduleWorkArgs(_ path: String, keepsHistory: Bool) -> [String] {
+        let alias =
+            #"alias.pitex-submodule-work=!f() { shift; unset $(git rev-parse --local-env-vars); "#
+            + #"p=$2; case $p in -*) p="./$p" ;; esac; "#
+            + #"if [ -L "$p" ] || [ ! -d "$p" ]; then exit 0; "#
+            + #"elif [ "$1" "$p/.git" ]; then "#
+            + #"s=$(git --no-optional-locks -C "$p" status --porcelain --untracked-files=all --ignore-submodules=none); "#
+            + #"else s=$(ls -A -- "$p"); fi && [ -z "$s" ]; }; f"#
+        let repository = keepsHistory ? "-e" : "-f"
+        return ["-c", alias, "pitex-submodule-work", "--", repository, path]
+    }
+
+    public static func submoduleWorkRefusalMessage(_ path: String) -> String {
+        "Cannot change '\(path)': the submodule's folder holds work that would be lost. Commit, move or remove it there first; nothing was changed."
+    }
+
+    /// Checks repository-relative ancestor paths on a remote host via a one-shot
+    /// git alias without following symlinks, printing each offending non-directory
+    /// path NUL-terminated.
+    public static func ancestorCheckArgs(_ ancestors: [String]) -> [String] {
+        let alias =
+            #"alias.pitex-ancestors=!f() { shift; for p in "$@"; do q=$p; case $p in -*) q="./$p" ;; esac; "#
+            + #"if [ -L "$q" ] || { [ -e "$q" ] && [ ! -d "$q" ]; }; then printf '%s\0' "$p"; fi; done; }; f"#
+        return ["-c", alias, "pitex-ancestors", "--"] + ancestors
+    }
+
+    /// Refuses when any parent directory of the row's paths is currently a regular
+    /// file, symlink, or other non-directory in the worktree (R22D-07). Missing
+    /// parents are allowed so Git can still recreate them.
+    public static func nonDirectoryAncestorRefusal(
+        _ change: GitChange,
+        in root: URL,
+        isRemote: Bool,
+        run: (_ arguments: [String]) async -> GitCommandResult
+    ) async -> String? {
+        let names = [change.originalPath, change.path].compactMap { $0 }
+        if isRemote {
+            var uniqueAncestors: [String] = []
+            var ownerByAncestor: [Data: String] = [:]
+            for name in names {
+                for ancestor in ancestorPaths(of: name) {
+                    let key = Data(ancestor.utf8)
+                    if ownerByAncestor[key] == nil {
+                        ownerByAncestor[key] = name
+                        uniqueAncestors.append(ancestor)
+                    }
+                }
+            }
+            guard !uniqueAncestors.isEmpty else { return nil }
+            let result = await run(ancestorCheckArgs(uniqueAncestors))
+            guard result.code == 0 else {
+                let detail = result.errorText
+                return detail.isEmpty ? "Remote ancestor check failed with status \(result.code)" : detail
+            }
+            if let first = result.stdout.utf8.split(separator: 0, omittingEmptySubsequences: true).first {
+                let offending = String(decoding: first, as: UTF8.self)
+                let ownerName = ownerByAncestor[Data(first)] ?? change.path
+                return "Cannot change '\(ownerName)': '\(offending)' is in its place. Move it first; nothing was changed."
+            }
+            return nil
+        }
+        let rootPath = root.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        for name in names {
+            for ancestor in ancestorPaths(of: name) {
+                var info = stat()
+                if lstat(prefix + ancestor, &info) == 0 {
+                    if (info.st_mode & S_IFMT) != S_IFDIR {
+                        return "Cannot change '\(name)': '\(ancestor)' is in its place. Move it first; nothing was changed."
+                    }
+                } else {
+                    let err = errno
+                    if err == ENOENT { break }
+                    return "Cannot change '\(name)': could not inspect '\(ancestor)' (\(String(cString: strerror(err)))); nothing was changed."
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Full preflight guard before Discard runs: checks row validity, non-directory
+    /// ancestors (R22D-07), submodule work (R22D-02), unstaged worktree edits,
+    /// and nested repositories under untracked folder rows.
+    public static func discardPreflight(
+        _ change: GitChange,
+        in root: URL,
+        isRemote: Bool,
+        run: (_ arguments: [String]) async -> GitCommandResult
+    ) async -> String? {
+        let probe = await run(rowProbeArgs(change))
+        guard probe.code == 0 else { return probe.errorText }
+        if let refusal = rowRefusal(change, probe: probe.stdout, rewritesWorktree: false) {
+            return refusal
+        }
+        if let refusal = await nonDirectoryAncestorRefusal(change, in: root, isRemote: isRemote, run: run) {
+            return refusal
+        }
+        var skipsUnstagedEditCheck = false
+        if change.staged, change.kind != .deleted {
+            let index = await run(snapshotIndexArgs(change))
+            guard index.code == 0 else { return index.errorText }
+            if listsSubmodule(index.stdout, path: change.path) {
+                if resetsRecordedCommit(change, probe: probe.stdout) {
+                    skipsUnstagedEditCheck = true
+                } else {
+                    let work = await run(submoduleWorkArgs(change.path, keepsHistory: change.kind != .typeChanged))
+                    if work.code != 0 {
+                        if work.code < 0, !work.errorText.isEmpty {
+                            return work.errorText
+                        }
+                        return submoduleWorkRefusalMessage(change.path)
+                    }
+                }
+            }
+        }
+        if !skipsUnstagedEditCheck, let refusal = rowRefusal(change, probe: probe.stdout, rewritesWorktree: true) {
+            return refusal
+        }
+        if change.kind == .untracked, change.path.hasSuffix("/") {
+            let snap = await run(snapshotStatusArgs(change))
+            guard snap.code == 0 else { return snap.errorText }
+            if let refusal = nestedRepositoryRefusal(change, snapshotStatus: snap.stdout) {
+                return refusal
+            }
+        }
+        return nil
+    }
+
     /// Refuses a row action when `probe` shows the row no longer describes its
     /// names: the status letter differs, or anything is listed under a file
     /// row's name, so a folder now stands there and Git would act on every
@@ -1141,16 +1328,22 @@ public enum GitSupport {
     /// refusal leaves the index and the files alone. With `rewritesWorktree`
     /// (Discard of a staged row) the file must also hold nothing beyond the
     /// staged change: an unstaged edit there, shown or new since the list was
-    /// shown, would be erased with it. A file deleted since holds nothing.
+    /// shown, would be erased with it, and no present worktree entry may sit
+    /// at one of the path's parent directories. A file deleted since holds nothing.
     public static func rowRefusal(_ change: GitChange, probe: String, rewritesWorktree: Bool = false) -> String? {
         let changed = "'\(change.path)' changed since the list was shown. Refresh and try again."
         let names = [change.originalPath, change.path].compactMap { $0 }
+        var ancestorsByName: [(name: String, ancestors: [String])] = []
+        if rewritesWorktree {
+            ancestorsByName = names.map { (name: $0, ancestors: ancestorPaths(of: $0)) }
+        }
         var shown = false
         var fields = probe.utf8.split(separator: 0).makeIterator()
         while let field = fields.next() {
             guard field.count > 3 else { continue }
             let code = String(decoding: field.prefix(2), as: UTF8.self)
-            let entry = String(decoding: field.dropFirst(3), as: UTF8.self)
+            let entryBytes = field.dropFirst(3)
+            let entry = String(decoding: entryBytes, as: UTF8.self)
             let hasOrigin = code.first == "R" || code.first == "C" || code.last == "R" || code.last == "C"
             let original = hasOrigin
                 ? fields.next().map { String(decoding: $0, as: UTF8.self) } : nil
@@ -1161,6 +1354,17 @@ public enum GitSupport {
             }
             if let name = names.first(where: { entry.utf8.starts(with: ($0 + "/").utf8) }) {
                 return "Cannot change '\(name)': a folder is now at that path. Refresh and use the folder's own row."
+            }
+            if rewritesWorktree {
+                let x = code.first
+                let y = code.last
+                let absent = (y == "D" && x != "U") || (x == "D" && y == " ")
+                if !absent,
+                   let match = ancestorsByName.first(where: { pair in
+                       pair.ancestors.contains { entryBytes.elementsEqual($0.utf8) }
+                   }) {
+                    return "Cannot change '\(match.name)': '\(entry)' is in its place. Move it first; nothing was changed."
+                }
             }
             let columnHasOrigin = change.staged
                 ? (code.first == "R" || code.first == "C")
@@ -1195,10 +1399,15 @@ public enum GitSupport {
     }
     /// Unstaged tracked discard; staged and untracked paths need
     /// `discardStagedArgs`/`cleanArgs` instead.
-    public static func discardArgs(_ path: String) -> [String] { ["checkout", "--", literalPathspec(path)] }
+    public static func discardArgs(_ path: String) -> [String] {
+        ["checkout", "--no-recurse-submodules", "--", literalPathspec(path)]
+    }
     /// Staged discard — restores index+worktree from HEAD (fails for paths
-    /// added since the last commit; those use `removeFileArgs`).
-    public static func discardStagedArgs(_ path: String) -> [String] { ["checkout", "HEAD", "--", literalPathspec(path)] }
+    /// added since the last commit; those use `removeFileArgs`). With the user's
+    /// `submodule.recurse` it would also erase edits inside a submodule.
+    public static func discardStagedArgs(_ path: String) -> [String] {
+        ["checkout", "--no-recurse-submodules", "HEAD", "--", literalPathspec(path)]
+    }
     /// Staged-new discard — drops index entry and the worktree file.
     public static func removeFileArgs(_ path: String) -> [String] { ["rm", "-f", "--", literalPathspec(path)] }
     /// `-d` removes an untracked directory now that status shows `?? dir/`

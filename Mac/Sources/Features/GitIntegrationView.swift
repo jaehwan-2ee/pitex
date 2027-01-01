@@ -899,17 +899,11 @@ extension WorkspaceModel {
             } else {
                 expectedSnapshot = nil
             }
-            let probe = await GitRunner.run(GitSupport.rowProbeArgs(change), in: root, remote: remoteSync)
-            guard probe.code == 0 else { return probe.errorText }
-            if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout, rewritesWorktree: true) {
+            if let refusal = await GitSupport.discardPreflight(
+                change, in: root, isRemote: remoteSync != nil,
+                run: { await GitRunner.run($0, in: root, remote: remoteSync) }
+            ) {
                 return refusal
-            }
-            if change.kind == .untracked, change.path.hasSuffix("/") {
-                let snap = await GitRunner.run(GitSupport.snapshotStatusArgs(change), in: root, remote: remoteSync)
-                guard snap.code == 0 else { return snap.errorText }
-                if let refusal = GitSupport.nestedRepositoryRefusal(change, snapshotStatus: snap.stdout) {
-                    return refusal
-                }
             }
             if let expectedSnapshot {
                 switch await GitRunner.rowSnapshot(change, in: root, remote: remoteSync) {

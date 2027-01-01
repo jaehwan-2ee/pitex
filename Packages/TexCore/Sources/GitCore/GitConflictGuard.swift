@@ -34,6 +34,9 @@ extension GitSupport {
         }
         // These steps change the index only.
         if recordsSubmodule(steps) || steps == [unstageNoHeadArgs(change.path)] { return .run(steps, copy: nil) }
+        if let refusal = await nonDirectoryAncestorRefusal(change, in: root, isRemote: isRemote, run: run) {
+            return .refused(refusal)
+        }
         let state = await run(untouchedConflictArgs(change.path)).stdout
         // Checkout would delete the folder with all the work in it. `git rm` refuses a folder in the place of a file.
         if state == "folder\n", steps.first?.first == "checkout" {
