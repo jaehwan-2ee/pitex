@@ -478,7 +478,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/images.rs",
-   "sha256": "081164f8568e8674f179c893d38a29914967306253b87fa9233dfa1d91e05bf9",
+   "sha256": "cb0a0b666ebaa4685bdaa74385bb540430fa21c5e2d537dbb7523e6b66f2ef36",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/images.c",
@@ -635,7 +635,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/shared/pitex_buf.rs",
-   "sha256": "17dcb9b4391da26997b224a694ab034f9396e24afc20efc5153dd536ecc723a4",
+   "sha256": "714bfdd7f0eeb97cabad3fc8a5179a526723491b34a4a7563a91e5f52cf47079",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "shared/pitex_buf.c",
@@ -1087,7 +1087,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/images.rs",
-   "sha256": "6926b76d78013dbf71de107a8a666d8f8c62aa97b0f1cac512ac0363d853bbc8",
+   "sha256": "a2810e1107a28fab9c8964be245143dccf91efd1d421229ebf8881f01ff4c2bd",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/images.c",
@@ -1244,7 +1244,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/shared/pitex_buf.rs",
-   "sha256": "b47091a2d5c8d307286b75458b69530f07847ce75d9874b784edff2f00db43fe",
+   "sha256": "118c06b304f4cf3745f643cf2403566934b536c6a1f62a9b1d9ad965d8f2fbf1",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "shared/pitex_buf.c",

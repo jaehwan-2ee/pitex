@@ -350,6 +350,12 @@ extern "C" {
         data: *const ::core::ffi::c_uchar,
         len: size_t,
     ) -> ::core::ffi::c_int;
+    fn pbuf_validate_png_idat(
+        data: *const ::core::ffi::c_uchar,
+        len: size_t,
+        row_bytes: size_t,
+        height: size_t,
+    ) -> ::core::ffi::c_int;
     fn snprintf(
         __str: *mut ::core::ffi::c_char,
         __size: size_t,
@@ -1572,18 +1578,9 @@ unsafe extern "C" fn png_encode(
     };
     let comp_method = *d.offset(26 as isize);
     let filter_method = *d.offset(27 as isize);
-    let expected_raw = (w as usize)
+    let row_bytes = (w as usize)
         .checked_mul(channels as usize)
-        .and_then(|s| s.checked_add(1))
-        .and_then(|r| r.checked_mul(h as usize));
-    let zlib_hdr_ok = idat.len >= 6 && {
-        let cmf = *idat.data;
-        let flg = *idat.data.offset(1);
-        (cmf & 0x0f) == 8
-            && (cmf >> 4) <= 7
-            && ((cmf as u16) * 256 + (flg as u16)) % 31 == 0
-            && (flg & 0x20) == 0
-    };
+        .and_then(|s| s.checked_add(1));
     if bd == 8
         && (ct == 0 || ct == 2)
         && interlace == 0
@@ -1591,10 +1588,15 @@ unsafe extern "C" fn png_encode(
         && filter_method == 0
         && !has_trns
         && (exponent - 1.0).abs() <= 1e-10
-        && idat_crc_ok
-        && zlib_hdr_ok
-        && expected_raw.is_some_and(|exp| idat.len >= exp / 1032)
     {
+        if !idat_crc_ok
+            || row_bytes.is_none_or(|rb| {
+                pbuf_validate_png_idat(idat.data, idat.len, rb, h as size_t) != 0
+            })
+        {
+            pbuf_free(&raw mut idat);
+            return -(1 as ::core::ffi::c_int);
+        }
         (*img).data = idat;
         (*img).width = w as ::core::ffi::c_int;
         (*img).height = h as ::core::ffi::c_int;
@@ -2416,6 +2418,135 @@ mod r14_tests {
             );
             image_free(&raw mut img);
             pbuf_free(&raw mut warn);
+        }
+    }
+
+    unsafe fn make_png_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let crc = zlib_crc32(&out[4..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    unsafe fn zlib_pack(raw: &[u8]) -> Vec<u8> {
+        let mut packed = pbuf {
+            data: ::core::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        assert_eq!(pbuf_deflate(&raw mut packed, raw.as_ptr(), raw.len(), 6), 0);
+        let out = std::slice::from_raw_parts(packed.data, packed.len).to_vec();
+        pbuf_free(&raw mut packed);
+        out
+    }
+
+    unsafe fn build_rgb8_png(w: u32, h: u32, idat_payload: &[u8], with_iend: bool) -> Vec<u8> {
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&make_png_chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&make_png_chunk(b"IDAT", idat_payload));
+        if with_iend {
+            png.extend_from_slice(&make_png_chunk(b"IEND", &[]));
+        }
+        png
+    }
+
+    #[test]
+    fn png_direct_idat_validates_stream_rows_filters_and_preserves_valid_bytes() {
+        unsafe {
+            let w: u32 = 80;
+            let h: u32 = 80;
+            let mut row = Vec::with_capacity(1 + (w as usize) * 3);
+            row.push(0);
+            for _ in 0..w {
+                row.extend_from_slice(&[0xff, 0x00, 0x00]);
+            }
+            let valid_raw = row.repeat(h as usize);
+            let valid_packed = zlib_pack(&valid_raw);
+
+            let run_load = |png: &[u8]| -> (i32, String, Vec<u8>, String) {
+                let mut warn = pbuf {
+                    data: ::core::ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                };
+                let mut img: pdf_image = ::core::mem::zeroed();
+                let name = b"f.png\0".as_ptr().cast();
+                let rc = image_encode(png.as_ptr(), png.len(), name, &raw mut img, &raw mut warn);
+                let warn_text = if warn.len > 0 {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(warn.data, warn.len))
+                        .into_owned()
+                } else {
+                    String::new()
+                };
+                let stream_bytes = if img.data.len > 0 {
+                    std::slice::from_raw_parts(img.data.data, img.data.len).to_vec()
+                } else {
+                    Vec::new()
+                };
+                let dict_text = std::ffi::CStr::from_ptr(img.dict.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                image_free(&raw mut img);
+                pbuf_free(&raw mut warn);
+                (rc, warn_text, stream_bytes, dict_text)
+            };
+
+            // Valid 80x80 RGB PNG succeeds, warns nothing, and reuses original IDAT bytes directly.
+            let valid_png = build_rgb8_png(w, h, &valid_packed, true);
+            let (rc, warn, bytes, dict) = run_load(&valid_png);
+            assert_eq!(rc, 0);
+            assert!(warn.is_empty(), "unexpected warning: {warn}");
+            assert_eq!(bytes, valid_packed);
+            assert!(dict.contains("/Predictor 15"));
+
+            // Truncated zlib stream inside valid IDAT + IEND must be rejected with decode warning.
+            let trunc_zlib_png = build_rgb8_png(w, h, &valid_packed[..valid_packed.len() / 2], true);
+            let (rc, warn, _, _) = run_load(&trunc_zlib_png);
+            assert_eq!(rc, -1);
+            assert!(warn.contains("could not decode image: f.png"), "warn={warn}");
+
+            // Complete zlib stream containing only 35 of 80 declared rows must be rejected.
+            let short_packed = zlib_pack(&row.repeat(35));
+            let short_rows_png = build_rgb8_png(w, h, &short_packed, true);
+            let (rc, warn, _, _) = run_load(&short_rows_png);
+            assert_eq!(rc, -1);
+            assert!(warn.contains("could not decode image: f.png"), "warn={warn}");
+
+            // Missing IEND (truncated container) must be rejected.
+            let no_iend_png = build_rgb8_png(w, h, &valid_packed, false);
+            let (rc, warn, _, _) = run_load(&no_iend_png);
+            assert_eq!(rc, -1);
+            assert!(warn.contains("could not decode image: f.png"), "warn={warn}");
+
+            // Invalid row filter byte (> 4) must be rejected.
+            let mut bad_filter_raw = valid_raw.clone();
+            bad_filter_raw[row.len() * 10] = 5;
+            let bad_filter_png = build_rgb8_png(w, h, &zlib_pack(&bad_filter_raw), true);
+            let (rc, warn, _, _) = run_load(&bad_filter_png);
+            assert_eq!(rc, -1);
+            assert!(warn.contains("could not decode image: f.png"), "warn={warn}");
+
+            // Extra decoded row (> height * row_bytes) must be rejected.
+            let extra_row_png = build_rgb8_png(w, h, &zlib_pack(&row.repeat((h + 1) as usize)), true);
+            let (rc, warn, _, _) = run_load(&extra_row_png);
+            assert_eq!(rc, -1);
+            assert!(warn.contains("could not decode image: f.png"), "warn={warn}");
+
+            // Corrupt zlib Adler-32 checksum inside valid IDAT chunk must be rejected.
+            let mut bad_adler = valid_packed.clone();
+            *bad_adler.last_mut().unwrap() ^= 0xff;
+            let bad_adler_png = build_rgb8_png(w, h, &bad_adler, true);
+            let (rc, warn, _, _) = run_load(&bad_adler_png);
+            assert_eq!(rc, -1);
+            assert!(warn.contains("could not decode image: f.png"), "warn={warn}");
         }
     }
 }

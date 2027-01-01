@@ -364,3 +364,109 @@ pub unsafe extern "C" fn pbuf_inflate(
         -(1 as ::core::ffi::c_int)
     };
 }
+#[no_mangle]
+pub unsafe extern "C" fn pbuf_validate_png_idat(
+    data: *const ::core::ffi::c_uchar,
+    len: size_t,
+    row_bytes: size_t,
+    height: size_t,
+) -> ::core::ffi::c_int {
+    let Some(expected) = row_bytes.checked_mul(height) else {
+        return -(1 as ::core::ffi::c_int);
+    };
+    if data.is_null()
+        || len == 0
+        || row_bytes == 0
+        || height == 0
+        || expected > ((1 as size_t) << 30)
+    {
+        return -(1 as ::core::ffi::c_int);
+    }
+    let mut zs: z_stream = z_stream_s {
+        next_in: ::core::ptr::null_mut::<Bytef>(),
+        avail_in: 0,
+        total_in: 0,
+        next_out: ::core::ptr::null_mut::<Bytef>(),
+        avail_out: 0,
+        total_out: 0,
+        msg: ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        state: ::core::ptr::null_mut::<internal_state>(),
+        zalloc: None,
+        zfree: None,
+        opaque: ::core::ptr::null_mut::<::core::ffi::c_void>(),
+        data_type: 0,
+        adler: 0,
+        reserved: 0,
+    };
+    memset(
+        &raw mut zs as *mut ::core::ffi::c_void,
+        0 as ::core::ffi::c_int,
+        ::core::mem::size_of::<z_stream>() as size_t,
+    );
+    if inflateInit_(
+        &raw mut zs,
+        ZLIB_VERSION.as_ptr(),
+        ::core::mem::size_of::<z_stream>() as ::core::ffi::c_int,
+    ) != Z_OK
+    {
+        return -(1 as ::core::ffi::c_int);
+    }
+    let mut in_ptr = data;
+    let mut in_rem = len;
+    let mut scratch = [0u8; 32768];
+    let mut total_decoded: size_t = 0;
+    let mut row_pos: size_t = 0;
+    let mut r: ::core::ffi::c_int = Z_OK;
+    while r == Z_OK {
+        if zs.avail_in == 0 && in_rem > 0 {
+            let chunk = in_rem.min(uInt::MAX as size_t);
+            zs.next_in = in_ptr as *mut Bytef;
+            zs.avail_in = chunk as uInt;
+            in_ptr = in_ptr.add(chunk);
+            in_rem -= chunk;
+        }
+        zs.next_out = scratch.as_mut_ptr() as *mut Bytef;
+        zs.avail_out = scratch.len() as uInt;
+        r = inflate(&raw mut zs, Z_NO_FLUSH);
+        let produced = scratch.len() - zs.avail_out as usize;
+        let Some(next_total) = total_decoded.checked_add(produced) else {
+            inflateEnd(&raw mut zs);
+            return -(1 as ::core::ffi::c_int);
+        };
+        if next_total > expected {
+            inflateEnd(&raw mut zs);
+            return -(1 as ::core::ffi::c_int);
+        }
+        total_decoded = next_total;
+        let mut i = 0usize;
+        while i < produced {
+            if row_pos == 0 {
+                if scratch[i] > 4 {
+                    inflateEnd(&raw mut zs);
+                    return -(1 as ::core::ffi::c_int);
+                }
+                row_pos = 1;
+                i += 1;
+            } else {
+                let skip = (row_bytes - row_pos).min(produced - i);
+                i += skip;
+                row_pos += skip;
+                if row_pos == row_bytes {
+                    row_pos = 0;
+                }
+            }
+        }
+        if r == Z_STREAM_END {
+            break;
+        }
+        if r != Z_OK {
+            break;
+        }
+    }
+    inflateEnd(&raw mut zs);
+    if r == Z_STREAM_END && total_decoded == expected && row_pos == 0 {
+        0 as ::core::ffi::c_int
+    } else {
+        -(1 as ::core::ffi::c_int)
+    }
+}
