@@ -197,15 +197,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         ("biblatex-sourcemap",r"\usepackage[backend=biber,style=authoryear]{biblatex}\DeclareSourcemap{\maps[datatype=bibtex,overwrite]{\map{\step[fieldsource=title,match=\regexp{^Unsaved},replace={Mapped}]}\map{\step[fieldset=keywords,fieldvalue={keep}]}}}\addbibresource{refs.bib}",r"\textcite{doe}.\printbibliography[keyword=keep]"),
         ("biblatex-custom-label",r"\usepackage[backend=biber,style=alphabetic]{biblatex}\DeclareLabelalphaTemplate{\labelelement{\field[strwidth=2]{labelname}}\labelelement{\literal{-}}\labelelement{\field[strwidth=4,strside=right]{year}}}\addbibresource{refs.bib}",r"\autocite{doe}.\printbibliography"),
         ("biblatex-mixed",r"\PassOptionsToPackage{backend=biber,style=authoryear}{biblatex}\usepackage{babel,biblatex,xcolor}\addbibresource{refs.bib}",r"\textcite{doe}.\printbibliography"),
-        ("microtype-local-class","",r"\typeout{MixedExpansion=\the\PitexFontExpansion}\parbox{4cm}{Several words check font expansion loaded through a project document class.}"),
-        ("microtype-mixed",r"\PassOptionsToPackage{expansion=true}{microtype}\usepackage{babel,microtype,xcolor}",r"\typeout{MixedExpansion=\the\PitexFontExpansion}\parbox{4cm}{Several words exercise the native expansion pass while compiling a mixed package list.}"),
+        ("microtype-local-class","",r"\typeout{MixedExpansion=\the\pdfadjustspacing}\parbox{4cm}{Several words check font expansion loaded through a project document class.}"),
+        ("microtype-mixed",r"\PassOptionsToPackage{expansion=true}{microtype}\usepackage{babel,microtype,xcolor}",r"\typeout{MixedExpansion=\the\pdfadjustspacing}\parbox{4cm}{Several words exercise the native expansion pass while compiling a mixed package list.}"),
         ("natbib",r"\usepackage[authoryear]{natbib}",r"\citet{doe}.\bibliographystyle{plainnat}\bibliography{refs}"),
         ("minted",r"\usepackage{minted}\newminted[pycode]{python}{linenos}\newmintinline[py]{python}{style=default}","\\begin{pycode}[autogobble]\n    def f():\n        return 41 # CodeMarkerOne\n\\end{pycode}\n\\py|print(\"InlineMarker\")|\n\\inputminted{rust}{code.rs}"),
     ] {
         preview_regression::check_interrupt()?;
         let root=work.join(name);fs::create_dir(&root)?;let out=root.join("preview");fs::create_dir(&out)?;
         let main=root.join("main.tex");let bib=root.join("refs.bib");let code=root.join("code.rs");
-        let source=format!("\\documentclass{{{}}}\n{preamble}\n\\begin{{document}}AuxMarkerOriginal.\n{body}\n\\end{{document}}\n",if name=="microtype-local-class"{"pitexlocal"}else{"article"});
+        let source=format!("{}\\documentclass{{{}}}\n{preamble}\n\\begin{{document}}AuxMarkerOriginal.\n{body}\n\\end{{document}}\n",if name.starts_with("microtype"){"% !TEX program = pdflatex\n"}else{""},if name=="microtype-local-class"{"pitexlocal"}else{"article"});
         if name=="microtype-local-class" {fs::write(root.join("pitexlocal.cls"),r"\NeedsTeXFormat{LaTeX2e}\ProvidesClass{pitexlocal}\LoadClass{article}\PassOptionsToPackage{expansion=true}{microtype}\RequirePackage{babel,microtype,xcolor}")?;}
 
         let bibliography=if name=="biblatex-refsections"||name=="biblatex-custom-sorting" {"@article{doe,author={Jane Doe},title={Original Title},journal={Journal},year={2025}}\n@article{second,author={John Smith},title={Earlier Section Title},journal={Journal},year={2024}}"}else if name=="biblatex-disambiguation" {"@article{doe,author={Jane Doe},title={Original Title},journal={Journal},year={2025}}\n@article{second,author={Jane Doe},title={Zeta Title},journal={Journal},year={2025}}"}else{"@article{doe,author={Jane Doe},title={Original Title},journal={Journal},year={2025}}"};

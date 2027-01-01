@@ -13,6 +13,8 @@ mod native {
         fn col_close(collator: *mut c_void);
         #[link_name = concat!("ucol_setAttribute_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
         fn col_attribute(collator: *mut c_void, attribute: i32, value: i32, status: *mut i32);
+        #[link_name = concat!("ucol_setReorderCodes_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
+        fn col_reorder(collator: *mut c_void, codes: *const i32, length: i32, status: *mut i32);
         #[link_name = concat!("ucol_getSortKey_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
         fn col_key(
             collator: *const c_void,
@@ -67,6 +69,28 @@ mod native {
             capacity: i32,
             status: *mut i32,
         ) -> i32;
+        #[link_name = concat!("ucnv_open_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
+        fn conv_open(name: *const c_char, status: *mut i32) -> *mut c_void;
+        #[link_name = concat!("ucnv_close_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
+        fn conv_close(converter: *mut c_void);
+        #[link_name = concat!("ucnv_toUChars_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
+        fn conv_decode(
+            converter: *mut c_void,
+            destination: *mut u16,
+            capacity: i32,
+            source: *const c_char,
+            length: i32,
+            status: *mut i32,
+        ) -> i32;
+        #[link_name = concat!("ucnv_fromUChars_", env!("PITEX_PREVIEW_ICU_MAJOR"))]
+        fn conv_encode(
+            converter: *mut c_void,
+            destination: *mut c_char,
+            capacity: i32,
+            source: *const u16,
+            length: i32,
+            status: *mut i32,
+        ) -> i32;
     }
     fn check(status: i32) -> Result<(), String> {
         if status <= 0 {
@@ -78,6 +102,52 @@ mod native {
                     .into_owned()
             })
         }
+    }
+    struct Converter(*mut c_void);
+    impl Drop for Converter {
+        fn drop(&mut self) {
+            unsafe { conv_close(self.0) }
+        }
+    }
+    impl Converter {
+        fn new(encoding: &str) -> Option<Self> {
+            // A plain name, never a path or a converter option.
+            if encoding.is_empty() || !encoding.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return None;
+            }
+            let name = CString::new(encoding).ok()?;
+            let mut status = 0;
+            let converter = unsafe { conv_open(name.as_ptr(), &mut status) };
+            (status <= 0 && !converter.is_null()).then_some(Self(converter))
+        }
+        fn decode(&self, bytes: &[u8]) -> Option<String> {
+            let length = i32::try_from(bytes.len()).ok()?;
+            // No character set has a byte that stands for more than two units.
+            let mut units = vec![0u16; bytes.len() * 2 + 1];
+            let capacity = i32::try_from(units.len()).ok()?;
+            let mut status = 0;
+            let length = unsafe { conv_decode(self.0, units.as_mut_ptr(), capacity, bytes.as_ptr().cast(), length, &mut status) };
+            check(status).ok()?;
+            units.truncate(usize::try_from(length).ok()?);
+            String::from_utf16(&units).ok()
+        }
+    }
+    /// The text of a file in another encoding than UTF-8.
+    pub(crate) fn decode(bytes: &[u8], encoding: &str) -> Option<String> {
+        Converter::new(encoding)?.decode(bytes)
+    }
+    /// The bytes of a text in an encoding that has all its characters.
+    pub(crate) fn encode(text: &str, encoding: &str) -> Option<Vec<u8>> {
+        let converter = Converter::new(encoding)?;
+        let units = text.encode_utf16().collect::<Vec<_>>();
+        let mut bytes = vec![0u8; units.len() * 8 + 1];
+        let mut status = 0;
+        let (length, capacity) = (i32::try_from(units.len()).ok()?, i32::try_from(bytes.len()).ok()?);
+        let length = unsafe { conv_encode(converter.0, bytes.as_mut_ptr().cast(), capacity, units.as_ptr(), length, &mut status) };
+        check(status).ok()?;
+        bytes.truncate(usize::try_from(length).ok()?);
+        // ICU writes a substitute for what the encoding lacks.
+        (converter.decode(&bytes)? == text).then_some(bytes)
     }
     // The documented bibliography interchange normalizes input to NFD and
     // UTF-8 output to NFC. In particular \p{L} excludes decomposed accent marks.
@@ -149,6 +219,9 @@ mod native {
                 col_attribute(collator, 4, 17, &mut status);
                 col_attribute(collator, 2, if upper { 25 } else { 24 }, &mut status);
                 col_attribute(collator, 5, if case { 2 } else { 1 }, &mut status);
+                // UCOL_REORDER_CODE_NONE=103. ICU puts the script of the language
+                // first, Biber the Latin letters.
+                col_reorder(collator, &103, 1, &mut status);
             }
             check(status)?;
             Ok(result)
@@ -191,6 +264,7 @@ mod native {
         let mut chars = pattern.chars().peekable();
         let mut class = false;
         let mut quoted = false;
+        let (mut depth, mut alternatives) = (0, false);
         while let Some(c) = chars.next() {
             if c == '\\' {
                 let Some(next) = chars.next() else {
@@ -201,6 +275,11 @@ mod native {
                     quoted = true;
                 } else if quoted && next == 'E' {
                     quoted = false;
+                }
+                if !class && !quoted && next == 'K' && depth == 0 && !alternatives {
+                    // The match starts here; what is in front of it stays.
+                    out = format!("(?<={out})");
+                    continue;
                 }
                 if !class && !quoted && (next == 'g' || next == 'k') && chars.peek() == Some(&'{') {
                     chars.next();
@@ -243,6 +322,13 @@ mod native {
                 class = true;
             } else if c == ']' {
                 class = false;
+            } else if !class {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    '|' => alternatives |= depth == 0,
+                    _ => {}
+                }
             }
             out.push(c);
             if !class && c == '(' && chars.peek() == Some(&'?') {
@@ -554,6 +640,20 @@ mod native {
             );
         }
         #[test]
+        fn a_match_can_start_behind_text_that_stays() {
+            assert_eq!(regex(r"(?:\A|[^{])\K\.([^\d}])", "v. {.x} .5", false, Some("$1")).unwrap(), (true, Some("v {.x} .5".into())));
+            assert!(regex(r"x|a\Kb", "ab", false, None).is_err());
+        }
+        #[test]
+        fn encodings_take_only_the_characters_they_have() {
+            assert_eq!(decode(b"M\xfcller \xb9", "iso-8859-2").unwrap(), "Müller š");
+            assert_eq!(encode("Müller š", "iso-8859-2").unwrap(), b"M\xfcller \xb9");
+            assert_eq!(encode("Müller š", "latin1"), None);
+            for name in ["", "nothing", "../latin1", "latin1,swaplfnl"] {
+                assert_eq!(decode(b"a", name), None, "{name}");
+            }
+        }
+        #[test]
         fn captures_follow_perl_list_matches() {
             assert_eq!(captures("(a)(x)?|b", "ab", false).unwrap(), ["a", "", "", ""]);
             assert_eq!(captures("[a-c]", "abd", false).unwrap(), ["a", "b"]);
@@ -574,6 +674,10 @@ mod native {
             assert_eq!(english.key("Alpha"), english.key("alpha"));
             let swedish = Collator::new("sv_SE", true, true).unwrap();
             assert!(swedish.key("Z") < swedish.key("Å"));
+            for (locale, letter) in [("zh@collation=pinyin", "大"), ("ru_RU", "Б")] {
+                let collator = Collator::new(locale, true, true).unwrap();
+                assert!(collator.key("Z") < collator.key(letter), "{locale}");
+            }
             let upper = Collator::new("en_US", true, true).unwrap();
             let lower = Collator::new("en_US", true, false).unwrap();
             assert!(upper.key("Alpha") < upper.key("alpha"));
@@ -599,7 +703,7 @@ mod native {
     }
 }
 #[cfg(pitex_native_icu)]
-pub(super) use native::{captures, normalize, regex, Collator};
+pub(super) use native::{captures, decode, encode, normalize, regex, Collator};
 
 #[cfg(not(pitex_native_icu))]
 pub(super) struct Collator;
@@ -615,6 +719,14 @@ impl Collator {
 #[cfg(not(pitex_native_icu))]
 pub(super) fn normalize(_: &str, _: bool) -> Result<String, String> {
     Err("System ICU is unavailable for bibliography normalization".into())
+}
+#[cfg(not(pitex_native_icu))]
+pub(super) fn decode(_: &[u8], _: &str) -> Option<String> {
+    None
+}
+#[cfg(not(pitex_native_icu))]
+pub(super) fn encode(_: &str, _: &str) -> Option<Vec<u8>> {
+    None
 }
 #[cfg(not(pitex_native_icu))]
 pub(super) fn regex(

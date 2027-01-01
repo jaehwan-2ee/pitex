@@ -1,6 +1,8 @@
 // Original Pitex PostScript image and stream operators, from the Adobe PLRM.
 // Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
+#[path = "ccitt.rs"]
+mod ccitt;
 pub fn recognizes(op: &str) -> bool {
     matches!(
         op,
@@ -48,6 +50,7 @@ pub(super) fn is_supported_filter(name: &str) -> bool {
             | "ASCII85Decode"
             | "RunLengthDecode"
             | "FlateDecode"
+            | "CCITTFaxDecode"
             | "DCTDecode"
             | "LZWDecode"
             | "SubFileDecode"
@@ -55,12 +58,32 @@ pub(super) fn is_supported_filter(name: &str) -> bool {
     )
 }
 pub(super) fn decode(input: &[u8], name: &str) -> Result<(Vec<u8>, usize), String> {
-    decode_parameters(input, name, &BTreeMap::new())
+    decode_parameters(input, name, &Entries::default())
+}
+/// The number of components of a JPEG and the colour transform that Adobe's marker names.
+fn jpeg_components(data: &[u8]) -> (u8, Option<u8>) {
+    let (mut components, mut transform, mut at) = (0, None, 2);
+    while let Some(&[mark, kind, high, low]) = data.get(at..at + 4) {
+        if mark != 0xFF || kind == 0xFF {
+            at += 1;
+            continue;
+        }
+        let body = &data[at + 4..];
+        match kind {
+            0xC4 | 0xC8 | 0xCC => {}
+            0xC0..=0xCF => components = body.get(5).copied().unwrap_or(0),
+            0xEE if body.starts_with(b"Adobe") => transform = body.get(11).copied(),
+            0xDA => break,
+            _ => {}
+        }
+        at += 2 + usize::from(u16::from_be_bytes([high, low]));
+    }
+    (components, transform)
 }
 fn decode_parameters(
     input: &[u8],
     name: &str,
-    parameters: &BTreeMap<String, Value>,
+    parameters: &Entries,
 ) -> Result<(Vec<u8>, usize), String> {
     let error = || format!("ioerror: {name}");
     match name {
@@ -72,7 +95,7 @@ fn decode_parameters(
                     consumed = i + 1;
                     break;
                 }
-                if b.is_ascii_whitespace() {
+                if b.is_ascii_whitespace() || *b == 0 {
                     continue;
                 }
                 digits.push((*b as char).to_digit(16).ok_or_else(error)? as u8);
@@ -92,14 +115,12 @@ fn decode_parameters(
             while i < input.len() {
                 let b = input[i];
                 i += 1;
-                if b.is_ascii_whitespace() {
+                if b.is_ascii_whitespace() || b == 0 {
                     continue;
                 }
                 if b == b'~' {
-                    if input.get(i) != Some(&b'>') {
-                        return Err(error());
-                    }
-                    i += 1;
+                    i += input[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+                    i += usize::from(input.get(i) == Some(&b'>'));
                     break;
                 }
                 if b == b'z' && group.is_empty() {
@@ -143,13 +164,11 @@ fn decode_parameters(
                     break;
                 }
                 if n < 128 {
-                    let count = n as usize + 1;
-                    out.extend_from_slice(input.get(i..i + count).ok_or_else(error)?);
+                    let count = (n as usize + 1).min(input.len() - i);
+                    out.extend_from_slice(&input[i..i + count]);
                     i += count;
-                } else {
-                    out.extend(
-                        std::iter::repeat(*input.get(i).ok_or_else(error)?).take(257 - n as usize),
-                    );
+                } else if let Some(byte) = input.get(i) {
+                    out.extend(std::iter::repeat(*byte).take(257 - n as usize));
                     i += 1;
                 }
                 if out.len() > 128 * 1024 * 1024 {
@@ -174,7 +193,8 @@ fn decode_parameters(
                 let mut used = input.len() as libc::c_ulong;
                 let result =
                     unsafe { uncompress2(out.as_mut_ptr(), &mut count, input.as_ptr(), &mut used) };
-                if result == 0 {
+                // Data that end early have given something and are used up.
+                if result == 0 || result == -3 && count > 0 && used as usize == input.len() {
                     out.truncate(count as usize);
                     return Ok((out, used as usize));
                 }
@@ -185,23 +205,38 @@ fn decode_parameters(
             }
             Err("limitcheck: decoded stream".into())
         }
+        "CCITTFaxDecode" => ccitt::decode(input, parameters),
         "DCTDecode" => {
             let prefix = input.iter().take_while(|b| b.is_ascii_whitespace()).count();
             let mut cursor = std::io::Cursor::new(&input[prefix..]);
-            let result = {
-                let mut decoder = jpeg_decoder::Decoder::new(&mut cursor);
+            let (components, adobe) = jpeg_components(&input[prefix..]);
+            // The marker goes before the parameter, and both before the usual coding.
+            let transformed = match (adobe, parameters.get("ColorTransform").and_then(|v| v.number().ok())) {
+                (Some(transform), _) => transform != 0,
+                (None, Some(transform)) => transform != 0.,
+                (None, None) => components == 3,
+            };
+            let mut result = {
+                use {jpeg_decoder::ColorTransform::*, std::io::Read};
+                // Behind data that end early the rest of the picture is empty.
+                let mut decoder = jpeg_decoder::Decoder::new((&mut cursor).chain(&b"\xFF\xD9"[..]));
                 decoder.set_max_decoding_buffer_size(128 * 1024 * 1024);
-                if parameters
-                    .get("ColorTransform")
-                    .and_then(|v| v.number().ok())
-                    == Some(0.)
-                {
-                    decoder.set_color_transform(jpeg_decoder::ColorTransform::None);
-                }
+                decoder.set_color_transform(match (components, transformed) {
+                    (1, _) => Grayscale,
+                    (3, true) => YCbCr,
+                    (3, false) => RGB,
+                    (4, true) => YCCK,
+                    (4, false) => CMYK,
+                    _ => return Err(error()),
+                });
                 decoder
                     .decode()
                     .map_err(|e| format!("ioerror: DCTDecode {e}"))?
             };
+            // The decoder gives the four inks inverted.
+            if components == 4 {
+                result.iter_mut().for_each(|v| *v = !*v);
+            }
             Ok((result, prefix + cursor.position() as usize))
         }
         "LZWDecode" => {
@@ -296,7 +331,7 @@ fn decode_parameters(
 }
 fn undo_predictor(
     mut bytes: Vec<u8>,
-    parameters: &BTreeMap<String, Value>,
+    parameters: &Entries,
 ) -> Result<Vec<u8>, String> {
     let number = |key: &str, default: usize| {
         parameters
@@ -399,12 +434,36 @@ struct SourceBuffer {
     pending: Vec<u8>,
     initialized: bool,
 }
+/// What a filter makes of the rest of its source, which goes on behind the data.
+fn filtered(source: &Value, name: &str, parameters: &Entries) -> Result<Vec<u8>, String> {
+    let (data, used) = match source {
+        // The rest of a file can be long: it is read in place.
+        Value::File(file) => {
+            let file = file.borrow();
+            decode_parameters(&file.0[file.1..], name, parameters)?
+        }
+        Value::String(string) => decode_parameters(&string.borrow(), name, parameters)?,
+        _ => return Err("typecheck: filter source".into()),
+    };
+    let data = undo_predictor(data, parameters)?;
+    if let Value::File(file) = source {
+        file.borrow_mut().1 += used;
+    }
+    Ok(data)
+}
 pub(super) fn sample(data: &[u8], bit: usize, bits: usize) -> u32 {
+    if bits == 8 && bit % 8 == 0 {
+        return data[bit / 8].into();
+    }
     (0..bits).fold(0, |value, i| {
         (value << 1) | ((data[(bit + i) / 8] >> (7 - (bit + i) % 8)) & 1) as u32
     })
 }
 fn store_sample(data: &mut [u8], bit: usize, bits: usize, value: u32) {
+    if bits == 8 && bit % 8 == 0 {
+        data[bit / 8] = value as u8;
+        return;
+    }
     for i in 0..bits {
         data[(bit + i) / 8] |= (((value >> (bits - 1 - i)) & 1) as u8) << (7 - (bit + i) % 8);
     }
@@ -417,8 +476,8 @@ fn dimensions(
 ) -> Result<(usize, usize), String> {
     if width == 0
         || height == 0
-        || width > 30000
-        || height > 30000
+        || width > 65535
+        || height > 65535
         || !matches!(bits, 1 | 2 | 4 | 8 | 12 | 16)
         || components == 0
         || components > 32
@@ -466,20 +525,34 @@ struct Image {
     interpolate: bool,
 }
 impl Interpreter {
+    /// The next bytes of a source; fewer when its data end. A source without any data is an error.
     fn image_row(&mut self, source: &mut SourceBuffer, length: usize) -> Result<Vec<u8>, String> {
-        if let Value::File(_) = &source.value {
-            return self.image_source(&source.value, length);
+        let row = self.source_bytes(source, length)?;
+        if row.is_empty() && !source.initialized {
+            return Err("ioerror: image source without data".into());
         }
-        if let Value::String(data) = &source.value {
-            if !source.initialized {
-                data.read()?;
-                source.pending = data.borrow().to_vec();
-                source.initialized = true;
-            }
+        source.initialized = true;
+        Ok(row)
+    }
+    fn source_bytes(&mut self, source: &mut SourceBuffer, length: usize) -> Result<Vec<u8>, String> {
+        if let Value::File(file) = &source.value {
+            self.vm.read(&source.value)?;
+            self.materialize_file(file)?;
+            let mut file = file.borrow_mut();
+            let end = file.1.saturating_add(length).min(file.0.len());
+            let result = file.0[file.1..end].to_vec();
+            file.1 = end;
+            return Ok(result);
         }
         while source.pending.len() < length {
-            if matches!(source.value, Value::String(_)) {
-                return Err("ioerror: image source exhausted".into());
+            if let Value::String(data) = &source.value {
+                // A string that is too short begins again.
+                data.read()?;
+                if data.borrow().is_empty() {
+                    break;
+                }
+                source.pending.extend(data.borrow().iter());
+                continue;
             }
             self.execute(source.value.clone())?;
             let value = self.pop()?;
@@ -488,15 +561,14 @@ impl Interpreter {
             };
             data.read()?;
             if data.borrow().is_empty() {
-                return Err("ioerror: empty image source".into());
+                break;
             }
             source.pending.extend(data.borrow().iter());
         }
-        Ok(source.pending.drain(..length).collect())
+        Ok(source.pending.drain(..length.min(source.pending.len())).collect())
     }
-    /// The samples. When the data ends early, the image keeps the rows that
-    /// are complete, and the error comes with them.
-    fn image_samples(&mut self, image: &mut Image, components: usize) -> Result<(Vec<u8>, Result<(), String>), String> {
+    /// The samples. When the data end early, the image keeps the rows that are complete.
+    fn image_samples(&mut self, image: &mut Image, components: usize) -> Result<Vec<u8>, String> {
         let (row, length) = dimensions(image.width, image.height, image.bits, components)?;
         if image.sources.len() != 1 && image.sources.len() != components {
             return Err("rangecheck: image sources".into());
@@ -512,37 +584,34 @@ impl Interpreter {
             })
             .collect::<Vec<_>>();
         let mut result = vec![0; length];
+        let part = if sources.len() == 1 { row } else { (image.width * image.bits + 7) / 8 };
         for y in 0..image.height {
-            let read = (|| {
-                if sources.len() == 1 {
-                    let bytes = self.image_row(&mut sources[0], row)?;
-                    result[y * row..(y + 1) * row].copy_from_slice(&bytes);
-                } else {
-                    let plane_row = (image.width * image.bits + 7) / 8;
-                    for (c, source) in sources.iter_mut().enumerate() {
-                        let plane = self.image_row(source, plane_row)?;
-                        for x in 0..image.width {
-                            store_sample(
-                                &mut result,
-                                y * row * 8 + (x * components + c) * image.bits,
-                                image.bits,
-                                sample(&plane, x * image.bits, image.bits),
-                            );
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = read {
-                if y == 0 {
-                    return Err(error);
-                }
+            self.check_time()?;
+            let mut planes = Vec::new();
+            for source in &mut sources {
+                planes.push(self.image_row(source, part)?);
+            }
+            if planes.iter().any(|plane| plane.len() < part) {
                 image.height = y;
                 result.truncate(y * row);
-                return Ok((result, Err(error)));
+                break;
+            }
+            if let [bytes] = &planes[..] {
+                result[y * row..(y + 1) * row].copy_from_slice(bytes);
+                continue;
+            }
+            for (c, plane) in planes.iter().enumerate() {
+                for x in 0..image.width {
+                    store_sample(
+                        &mut result,
+                        y * row * 8 + (x * components + c) * image.bits,
+                        image.bits,
+                        sample(plane, x * image.bits, image.bits),
+                    );
+                }
             }
         }
-        Ok((result, Ok(())))
+        Ok(result)
     }
     fn image_dictionary(&self, value: &Value, mask: bool) -> Result<Image, String> {
         let Value::Dict(dict) = value else {
@@ -580,38 +649,19 @@ impl Interpreter {
                 .unwrap_or(false),
         })
     }
-    fn image_begin(&mut self, placement: [f64; 6]) {
+    pub(super) fn image_begin(&mut self, placement: [f64; 6]) {
         self.output += "q\n";
         for (path, even) in &self.graphics.clips {
-            self.output += &format_path(path, self.page.unit);
+            self.output += &format_path(path, UNIT);
             self.output += if *even { "W* n\n" } else { "W n\n" };
         }
-        if self.graphics.fill_alpha != 1. || self.graphics.stroke_alpha != 1. {
-            let key = self
-                .alphas
-                .iter()
-                .find(|(_, a, b)| {
-                    *a == self.graphics.fill_alpha && *b == self.graphics.stroke_alpha
-                })
-                .map(|(key, _, _)| key.clone())
-                .unwrap_or_else(|| {
-                    let key = format!("PSTalpha{}", self.alphas.len());
-                    self.alphas.push((
-                        key.clone(),
-                        self.graphics.fill_alpha,
-                        self.graphics.stroke_alpha,
-                    ));
-                    key
-                });
-            self.output += &format!("/{key} gs\n");
-        }
-        let unit = self.page.unit;
+        self.write_states();
         self.output += &format!(
             "{}\n{} cm\n",
             self.graphics.color,
             placement
                 .iter()
-                .map(|v| format!("{:.6}", v * unit))
+                .map(|v| format!("{:.6}", v * UNIT))
                 .collect::<Vec<_>>()
                 .join(" ")
         );
@@ -634,7 +684,7 @@ impl Interpreter {
     }
     pub(super) fn materialize_file(&mut self, file: &File) -> Result<(), String> {
         let key = Rc::as_ptr(&file.data) as usize;
-        let Some(pending) = self.pending_filters.remove(&key) else {
+        let Some(mut pending) = self.pending_filters.remove(&key) else {
             return Ok(());
         };
         if !pending.target.ptr_eq(&Rc::downgrade(&file.data)) {
@@ -643,19 +693,11 @@ impl Interpreter {
         if let Value::File(src_file) = &pending.source {
             self.nested(|s| s.materialize_file(src_file))?;
         }
-        let (input, start) = match &pending.source {
-            Value::File(src_file) => {
-                let f = src_file.borrow();
-                (f.0[f.1..].to_vec(), f.1)
-            }
-            Value::String(s) => (s.borrow().to_vec(), 0),
-            _ => return Err("typecheck: filter source".into()),
-        };
-        let (data, used) = decode_parameters(&input, &pending.name, &pending.parameters)?;
-        let data = undo_predictor(data, &pending.parameters)?;
-        if let Value::File(src_file) = pending.source {
-            src_file.borrow_mut().1 = start + used;
+        if let Value::Proc(_) = pending.source {
+            pending.source = self.procedure_data(pending.source)?;
         }
+        self.check_time()?;
+        let data = filtered(&pending.source, &pending.name, &pending.parameters)?;
         *file.borrow_mut() = (data, 0);
         Ok(())
     }
@@ -675,7 +717,7 @@ impl Interpreter {
         }
     }
     /// Read all of the source now, through the filters of the dictionary, into a file of its own.
-    fn reusable_stream(&mut self, mut source: Value, parameters: &BTreeMap<String, Value>) -> Result<(), String> {
+    fn reusable_stream(&mut self, mut source: Value, parameters: &Entries) -> Result<(), String> {
         let list = |key: &str| match parameters.get(key) {
             Some(Value::Array(a)) => a.borrow().to_vec(),
             Some(value) => vec![value.clone()],
@@ -692,47 +734,12 @@ impl Interpreter {
         if let Value::File(file) = &source {
             self.materialize_file(file)?;
         }
+        if let Value::Proc(_) = source {
+            source = self.procedure_data(source)?;
+        }
         let data = bytes(&source)?;
         self.stack.push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
         Ok(())
-    }
-    fn image_source(&mut self, value: &Value, length: usize) -> Result<Vec<u8>, String> {
-        if let Value::File(file) = value {
-            self.vm.read(value)?;
-            self.materialize_file(file)?;
-            let mut file = file.borrow_mut();
-            let end = file.1.checked_add(length).ok_or("limitcheck: image")?;
-            let result = file
-                .0
-                .get(file.1..end)
-                .ok_or("ioerror: image source exhausted")?
-                .to_vec();
-            file.1 = end;
-            return Ok(result);
-        }
-        if let Value::String(data) = value {
-            data.read()?;
-            let data = data.borrow();
-            return data
-                .get(..length)
-                .map(<[u8]>::to_vec)
-                .ok_or("ioerror: image source exhausted".into());
-        }
-        let mut out = Vec::new();
-        while out.len() < length {
-            self.execute(value.clone())?;
-            let result = self.pop()?;
-            if !matches!(result, Value::String(_)) {
-                return Err("typecheck: procedure image source must return a string".into());
-            }
-            let data = bytes(&result)?;
-            if data.is_empty() {
-                return Err("ioerror: empty image source".into());
-            }
-            out.extend(data);
-        }
-        out.truncate(length);
-        Ok(out)
     }
     fn emit_image(
         &mut self,
@@ -756,8 +763,11 @@ impl Interpreter {
             decode: decode_values.clone(),
             interpolate,
         };
-        let (data, end) = self.image_samples(&mut image, components)?;
+        let data = self.image_samples(&mut image, components)?;
         let height = image.height;
+        if height == 0 {
+            return Ok(());
+        }
         let (data, bits) = normalize_12(data, width, height, components, bits);
         let placement = self.image_placement(&image)?;
         if mask.is_some() && self.graphics.color.is_empty() {
@@ -801,7 +811,7 @@ impl Interpreter {
             self.output.push(HEX[byte as usize & 15] as char);
         }
         self.output += ">\nEI\nQ\n";
-        end
+        Ok(())
     }
     fn named_image(
         &mut self,
@@ -860,7 +870,7 @@ impl Interpreter {
         self.output += &format!("/{name} Do\nQ\n");
         Ok(())
     }
-    fn masked_image(&mut self, dict: &BTreeMap<String, Value>) -> Result<(), String> {
+    fn masked_image(&mut self, dict: &Entries) -> Result<(), String> {
         let get = |key: &str| {
             dict.get(key)
                 .ok_or_else(|| format!("undefined: Image {key}"))
@@ -869,9 +879,11 @@ impl Interpreter {
         if kind == 4 {
             let mut image =
                 self.image_dictionary(&Value::Dict(Rc::new(RefCell::new(dict.clone()))), false)?;
-            let (data, end) = self.image_samples(&mut image, self.graphics.image_components)?;
-            end?;
+            let data = self.image_samples(&mut image, self.graphics.image_components)?;
             let keys = color::numbers(get("MaskColor")?)?;
+            if image.height == 0 {
+                return Ok(());
+            }
             return self.named_image(&image, data, None, Some(keys));
         }
         let mut image = self.image_dictionary(get("DataDict")?, false)?;
@@ -897,6 +909,8 @@ impl Interpreter {
             return Err("typecheck: mask placement does not align with image".into());
         }
         let (mut color, mut masked) = (vec![0; color_length], vec![0; mask_length]);
+        // The rows of the image and of the mask that are complete.
+        let (mut rows, mut mask_rows) = (image.height, mask.height);
         match interleave {
             1 => {
                 if image.sources.len() != 1
@@ -914,7 +928,9 @@ impl Interpreter {
                     initialized: false,
                 };
                 let data = self.image_row(&mut source, length)?;
-                for y in 0..image.height {
+                rows = data.len() / row;
+                mask_rows = rows;
+                for y in 0..rows {
                     for x in 0..image.width {
                         let bit = y * row * 8 + x * (components + 1) * image.bits;
                         let value = sample(&data, bit, image.bits);
@@ -943,30 +959,37 @@ impl Interpreter {
                     initialized: false,
                 };
                 let blocks = image.height.min(mask.height);
-                let image_rows = image.height / blocks;
-                let mask_rows = mask.height / blocks;
+                let (mask_part, part) = (mask_length / blocks, color_length / blocks);
                 for block in 0..blocks {
-                    let bytes = self.image_row(&mut source, mask_rows * mask_row)?;
-                    masked[block * mask_rows * mask_row..(block + 1) * mask_rows * mask_row]
-                        .copy_from_slice(&bytes);
-                    let bytes = self.image_row(&mut source, image_rows * color_row)?;
-                    color[block * image_rows * color_row..(block + 1) * image_rows * color_row]
-                        .copy_from_slice(&bytes);
+                    let bytes = self.image_row(&mut source, mask_part + part)?;
+                    if bytes.len() < mask_part + part {
+                        rows = image.height / blocks * block;
+                        mask_rows = mask.height / blocks * block;
+                        break;
+                    }
+                    let (mask, image) = bytes.split_at(mask_part);
+                    masked[block * mask_part..(block + 1) * mask_part].copy_from_slice(mask);
+                    color[block * part..(block + 1) * part].copy_from_slice(image);
                 }
             }
             3 => {
                 if mask.bits != 1 || mask.sources.len() != 1 {
                     return Err("typecheck: separate mask".into());
                 }
-                let (data, end) = self.image_samples(&mut mask, 1)?;
-                end?;
-                masked = data;
-                let (data, end) = self.image_samples(&mut image, components)?;
-                end?;
-                color = data;
+                let (height, mask_height) = (image.height, mask.height);
+                let data = self.image_samples(&mut mask, 1)?;
+                masked[..data.len()].copy_from_slice(&data);
+                let data = self.image_samples(&mut image, components)?;
+                color[..data.len()].copy_from_slice(&data);
+                rows = std::mem::replace(&mut image.height, height);
+                mask_rows = std::mem::replace(&mut mask.height, mask_height);
             }
             _ => return Err("rangecheck: InterleaveType".into()),
         }
+        // Where data are missing, the mask hides the image.
+        let shown = mask_rows.min(rows * mask.height / image.height);
+        let hidden = if mask.decode.as_ref().is_some_and(|d| d.first() == Some(&1.)) { 0 } else { 0xFF };
+        masked[shown * mask_row..].fill(hidden);
         mask.bits = 1;
         self.named_image(&image, color, Some((mask, masked)), None)
     }
@@ -1031,24 +1054,22 @@ impl Interpreter {
                     let value = dict.borrow().clone();
                     value
                 } else {
-                    BTreeMap::new()
+                    Entries::default()
                 };
                 if name == "SubFileDecode" && !parameters.contains_key("EODCount") {
                     let end = self.pop()?;
                     parameters.insert("EODCount".into(), self.pop()?);
                     parameters.insert("EODString".into(), end);
                 }
-                let mut source = self.pop()?;
+                let source = self.pop()?;
                 self.vm.read(&source)?;
                 if !is_supported_filter(&name) {
                     return Err(format!("undefined: filter {name}"));
                 }
                 self.check_time()?;
-                if matches!(source, Value::Proc(_)) {
-                    source = self.procedure_data(source)?;
-                }
                 if name == "ReusableStreamDecode" {
-                    return self.reusable_stream(source, &parameters);
+                    // Its own filters may be of this kind, too.
+                    return self.nested(|s| s.reusable_stream(source, &parameters));
                 }
                 let defer = match &source {
                     Value::File(src) => {
@@ -1059,6 +1080,8 @@ impl Interpreter {
                                 .pending_filters
                                 .contains_key(&(Rc::as_ptr(&src.data) as usize))
                     }
+                    // It may find what it reads on the stack when the data are wanted.
+                    Value::Proc(_) => true,
                     _ => false,
                 };
                 if defer {
@@ -1075,19 +1098,7 @@ impl Interpreter {
                     );
                     self.stack.push(Value::File(file));
                 } else {
-                    let (input, start) = match &source {
-                        Value::File(file) => {
-                            let f = file.borrow();
-                            (f.0[f.1..].to_vec(), f.1)
-                        }
-                        Value::String(s) => (s.borrow().to_vec(), 0),
-                        _ => return Err("typecheck: filter source".into()),
-                    };
-                    let (data, used) = decode_parameters(&input, &name, &parameters)?;
-                    let data = undo_predictor(data, &parameters)?;
-                    if let Value::File(file) = source {
-                        file.borrow_mut().1 = start + used;
-                    }
+                    let data = filtered(&source, &name, &parameters)?;
                     self.stack
                         .push(Value::File(Rc::new(RefCell::new((data, 0))).into()));
                 }
@@ -1130,20 +1141,16 @@ impl Interpreter {
                         while length < target.len() && *at < data.len() {
                             let b = data[*at];
                             *at += 1;
-                            if b.is_ascii_whitespace() {
+                            // Everything else, such as a % before each line, is skipped.
+                            let Some(digit) = (b as char).to_digit(16).map(|d| d as u8) else {
                                 continue;
-                            }
-                            let digit = (b as char).to_digit(16).ok_or("ioerror: readhexstring")? as u8;
+                            };
                             if let Some(high) = high.take() {
                                 target[length] = high * 16 + digit;
                                 length += 1;
                             } else {
                                 high = Some(digit);
                             }
-                        }
-                        if let Some(high) = high {
-                            target[length] = high * 16;
-                            length += 1;
                         }
                     }
                 }
@@ -1221,6 +1228,8 @@ impl Interpreter {
                         .push(Value::Number((file.0.len() - file.1) as f64)),
                 }
             }
+            // The first mark; its data may be long.
+            "image" | "imagemask" | "colorimage" if self.probing => return self.fatal("page size found"),
             "image" | "imagemask" if matches!(self.stack.last(), Some(Value::Dict(_))) => {
                 let Value::Dict(dict) = self.pop()? else {
                     unreachable!()
@@ -1472,15 +1481,60 @@ mod regression_tests {
     }
     #[test]
     fn cut_off_image_data_gives_the_rows_there_are() {
-        let mut i = Interpreter::new();
-        let error = i.special("pst: 3 3 scale 2 3 8 [2 0 0 -3 0 3] <00408010> image", 0., 0., |_| None).unwrap_err();
-        assert!(error.contains("ioerror"), "{error}");
-        let out = i.take_partial();
-        assert!(out.contains("/W 2 /H 2 ") && out.contains("ID\n00408010>\nEI\nQ\n"), "{out}");
+        let run = |program: &str| {
+            let mut i = Interpreter::new();
+            let result = i.special(&format!("pst: 3 3 scale {program} 0 0 1 1 rectfill"), 0., 0., |_| None);
+            (result.map(Option::unwrap), i)
+        };
+        let end = "3.000000 3.000000 l";
+        for (program, shown) in [
+            ("2 3 8 [2 0 0 -3 0 3] (0040801020>) /ASCIIHexDecode filter image", "/W 2 /H 2 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n00408010>"),
+            ("/f (0040801020>) /ASCIIHexDecode filter def 2 3 8 [2 0 0 -3 0 3] {f 3 string readstring pop} image", "/H 2 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n00408010>"),
+            ("16 3 false [16 0 0 -3 0 3] (FF0080FF10>) /ASCIIHexDecode filter imagemask", "/W 16 /H 2 /BPC 1 /F /ASCIIHexDecode /IM true /D [0 1] ID\nFF0080FF>"),
+            ("1 3 8 [1 0 0 -3 0 3] (102030405060>) /ASCIIHexDecode filter (1121>) /ASCIIHexDecode filter (122232>) /ASCIIHexDecode filter true 3 colorimage", "/W 1 /H 2 /BPC 8 /F /ASCIIHexDecode /CS /DeviceRGB /D [0 1 0 1 0 1] ID\n101112202122>"),
+            // The filter itself has too little.
+            ("2 3 8 [2 0 0 -3 0 3] (07004080) /ASCIIHexDecode filter /RunLengthDecode filter image", "/H 1 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n0040>"),
+            ("2 3 8 [2 0 0 -3 0 3] (78016370106850) /ASCIIHexDecode filter /FlateDecode filter image", "/H 2 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n00401080>"),
+            // A string begins again.
+            ("2 3 8 [2 0 0 -3 0 3] <00408010> image", "/H 3 /BPC 8 /F /ASCIIHexDecode /CS /DeviceGray /D [0 1] ID\n004080100040>"),
+        ] {
+            let out = run(program).0.unwrap();
+            assert!(out.contains(shown) && out.contains(end), "{program}: {out}");
+        }
+        // The rows stay where they were.
+        let out = run("2 3 8 [2 0 0 -3 0 3] (0040801020>) /ASCIIHexDecode filter image").0.unwrap();
         assert!(out.contains("3.000000 0.000000 0.000000 2.000000 0.000000 1.000000 cm"), "{out}");
-        // Nothing of an image whose first row is missing.
-        assert!(i.special("pst: 2 3 8 [2 0 0 -3 0 3] <00> image", 0., 0., |_| None).is_err());
-        assert_eq!(i.take_partial(), "");
+        // Not one row: no image, but the program goes on.
+        let out = run("2 3 8 [2 0 0 -3 0 3] (40>) /ASCIIHexDecode filter image").0.unwrap();
+        assert!(!out.contains("BI ") && out.contains(end), "{out}");
+        for nothing in ["()", "() /ASCIIHexDecode filter", "{()}"] {
+            let (result, mut i) = run(&format!("2 3 8 [2 0 0 -3 0 3] {nothing} image"));
+            assert!(result.unwrap_err().contains("ioerror"), "{nothing}");
+            assert_eq!(i.take_partial(), "");
+        }
+    }
+    #[test]
+    fn a_masked_image_with_cut_off_data_ends_early() {
+        let image = |kind: u8, bits: u8, data: &str, mask: &str| {
+            let program = format!(
+                "pst: /DeviceGray setcolorspace << /ImageType 3 /InterleaveType {kind} \
+                /DataDict << /ImageType 1 /Width 2 /Height 3 /BitsPerComponent 8 /ImageMatrix [2 0 0 3 0 0] /Decode [0 1] /DataSource {data} >> \
+                /MaskDict << /ImageType 1 /Width 2 /Height 3 /BitsPerComponent {bits} /ImageMatrix [2 0 0 3 0 0] /Decode [{mask} >> >> image"
+            );
+            let mut i = Interpreter::new();
+            i.special(&program, 0., 0., |_| None).unwrap();
+            i.shadings.last().unwrap().objects.iter().map(|object| object.data.clone().unwrap()).collect::<Vec<_>>()
+        };
+        // Below the last whole row the mask lets nothing through.
+        assert_eq!(image(1, 8, "(00100120 013001>) /ASCIIHexDecode filter", "0 1]"), [vec![0x40, 0xFF, 0xFF], vec![0x10, 0x20, 0, 0, 0, 0]]);
+        assert_eq!(image(2, 1, "(001020 00304050>) /ASCIIHexDecode filter", "1 0]"), [vec![0, 0, 0], vec![0x10, 0x20, 0x30, 0x40, 0, 0]]);
+        assert_eq!(image(3, 1, "(102030>) /ASCIIHexDecode filter", "0 1] /DataSource <00>"), [vec![0, 0xFF, 0xFF], vec![0x10, 0x20, 0, 0, 0, 0]]);
+    }
+    #[test]
+    fn a_palette_of_asymptote_is_one_row_of_32766_samples() {
+        let program = "/s 32766 string def 32766 1 8 [32766 0 0 1 0 0] {s} image 0 0 9 9 rectfill";
+        let drawn = Interpreter::new().special("PSfile=\"f\"", 0., 0., |_| Some(program.as_bytes().to_vec())).unwrap().unwrap();
+        assert!(drawn.contains("9.000000 9.000000 l"));
     }
     #[test]
     fn sub_file_and_reusable_streams_read_what_they_should() {
@@ -1494,6 +1548,8 @@ mod regression_tests {
             "/s 9 string def currentfile 0 (%END) /SubFileDecode filter s readstring\n12 34%END\npop (12 34) eq {MARK} if",
             "currentfile << /EODCount 2 /EODString (;) >> /SubFileDecode filter 9 string readstring\na;b;\npop (a;b;) eq {MARK} if",
             "(abcdef) 3 () /SubFileDecode filter 9 string readstring pop (abc) eq {MARK} if",
+            // A procedure is asked for data when they are wanted, not before.
+            "{next} /ASCIIHexDecode filter /next {(4142>) /next {()} def} def 2 string readstring pop (AB) eq {MARK} if",
             // A reusable stream holds all of its data at once and can be read twice.
             "/r currentfile /ASCIIHexDecode filter /ReusableStreamDecode filter\n4142> def /s 2 string def r s readstring pop pop r 0 setfileposition r s readstring pop (AB) eq {MARK} if",
             "/r (4142>) << /Filter [/ASCIIHexDecode] >> /ReusableStreamDecode filter def r 2 string readstring pop (AB) eq {MARK} if",
@@ -1505,6 +1561,90 @@ mod regression_tests {
             let out = run(&program.replace("MARK", mark));
             assert!(out.contains("16.000000 18.000000 l"), "{program}: {out}");
         }
+    }
+    #[test]
+    fn a_fax_coded_image_is_drawn_and_the_program_goes_on() {
+        let program = b"/DeviceGray setcolorspace << /ImageType 1 /Width 24 /Height 5 /BitsPerComponent 1 /ImageMatrix [24 0 0 5 0 0] /Decode [0 1] \
+            /DataSource currentfile << /K -1 /Columns 24 >> /CCITTFaxDecode filter >> image\n\
+            \x36\xC9\x1E\xAE\x4D\x40\xB9\x50\x1B\x98\x8F\x35\x00\x10\x01\n7 8 9 10 rectfill";
+        let mut i = Interpreter::new();
+        let out = i.special("PSfile=\"f\"", 0., 0., |_| Some(program.to_vec())).unwrap().unwrap();
+        assert!(out.contains("ID\nF0FFF3F1FFF1000000FFFFFFE3F0FE>"), "{out}");
+        assert!(out.contains("16.000000 18.000000 l"), "{out}");
+    }
+    #[test]
+    fn hex_strings_skip_what_is_no_digit() {
+        let run = |program: &str| {
+            let mut i = Interpreter::new();
+            i.special("PSfile=\"f\"", 0., 0., |_| Some(program.as_bytes().to_vec())).map(Option::unwrap)
+        };
+        for program in [
+            // Digits of one byte may stand on two lines.
+            "/s 3 string def currentfile s readhexstring\n%41 4\n%2zz43 pop (ABC) eq {7 8 9 10 rectfill} if",
+            // The end of the data ends the string; half a byte does not count.
+            "/f (%41 42 4) 0 () /SubFileDecode filter def f 9 string readhexstring not {(AB) eq {7 8 9 10 rectfill} if} if",
+        ] {
+            let out = run(program).unwrap();
+            assert!(out.contains("16.000000 18.000000 l"), "{program}: {out}");
+        }
+        // The filter for the same digits is strict.
+        assert!(run("(41zz42>) /ASCIIHexDecode filter 9 string readstring").unwrap_err().contains("ioerror"));
+    }
+    /// A JPEG of one pixel; each sample is at least 64 away from 128. `marker` is the transform of Adobe's marker.
+    fn jpeg(samples: &[u8], marker: Option<u8>) -> Vec<u8> {
+        let count = samples.len() as u8;
+        let mut data = b"\xFF\xD8".to_vec();
+        if let Some(transform) = marker {
+            data.extend(b"\xFF\xEE\0\x0EAdobe\0\x64\0\0\0\0");
+            data.push(transform);
+        }
+        data.extend(b"\xFF\xDB\0\x43\0");
+        data.extend([1; 64]);
+        data.extend([0xFF, 0xC0, 0, 8 + 3 * count, 8, 0, 1, 0, 1, count]);
+        (1..=count).for_each(|id| data.extend([id, 0x11, 0]));
+        // One code for a difference of ten bits, and one for the end of the block.
+        for (table, symbol) in [(0, 10), (0x10, 0)] {
+            data.extend([0xFF, 0xC4, 0, 20, table, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, symbol]);
+        }
+        data.extend([0xFF, 0xDA, 0, 6 + 2 * count, count]);
+        (1..=count).for_each(|id| data.extend([id, 0]));
+        data.extend([0, 63, 0]);
+        let bits = samples.iter().map(|v| {
+            let level = (i32::from(*v) - 128) * 8;
+            format!("0{:010b}0", if level < 0 { level + 1023 } else { level })
+        });
+        let bits = bits.collect::<String>() + "1111111";
+        data.extend(bits.as_bytes().chunks_exact(8).map(|byte| byte.iter().fold(0, |v, b| v * 2 + (b - b'0'))));
+        data.extend([0xFF, 0xD9]);
+        data
+    }
+    #[test]
+    fn jpeg_samples_are_those_of_the_filter() {
+        let samples = [200, 40, 220, 30];
+        let (rgb, cmyk) = ([255, 165, 44], [0, 90, 211, 30]);
+        for (count, marker, parameter, wanted) in [
+            // Three components are YCbCr, four are plain, and either can be told otherwise.
+            (3, None, None, &rgb[..]),
+            (3, None, Some(0.), &samples[..3]),
+            (4, None, None, &samples[..]),
+            (4, None, Some(1.), &cmyk[..]),
+            // Adobe's marker decides alone.
+            (3, Some(0), Some(1.), &samples[..3]),
+            (3, Some(1), Some(0.), &rgb[..]),
+            (4, Some(0), Some(1.), &samples[..]),
+            (4, Some(2), None, &cmyk[..]),
+            (1, None, Some(1.), &samples[..1]),
+        ] {
+            let parameters = parameter.map(|v| ("ColorTransform".to_string(), Value::Number(v))).into_iter().collect();
+            let mut data = jpeg(&samples[..count], marker);
+            let length = data.len();
+            data.extend(b"\nshowpage");
+            assert_eq!(decode_parameters(&data, "DCTDecode", &parameters).unwrap(), (wanted.to_vec(), length), "{count} {marker:?} {parameter:?}");
+            // The end mark may be missing.
+            assert_eq!(decode_parameters(&data[..length - 2], "DCTDecode", &parameters).unwrap().0, wanted);
+        }
+        // No other number of components has colours.
+        assert!(decode(&jpeg(&samples[..2], None), "DCTDecode").is_err());
     }
     #[test]
     fn a_long_end_mark_is_refused() {

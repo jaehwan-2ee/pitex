@@ -233,6 +233,7 @@ impl Threads {
             }
             "threadmargin" | "linkmargin" | "annotmargin" => {
                 if let Some((value, _)) = read_dimension(raw) {
+                    let value = value * (*c).page_mag;
                     let state = &mut (*(*c).document).threads;
                     match command {
                         "threadmargin" => state.margin = value,

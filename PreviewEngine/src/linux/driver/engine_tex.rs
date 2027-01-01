@@ -507,6 +507,12 @@ pub type fileentry_t = fileentry_s;
 pub struct filecell_s {
     pub snap: mark_t,
     pub entry: *mut fileentry_t,
+    /// What TeX has read ahead of a file that was written anew since, up to `read_end`.
+    pub read: *mut tbuf,
+    pub read_end: ::core::ffi::c_int,
+    /// Where the last read began, -1 before the first one.
+    pub read_pos: ::core::ffi::c_int,
+    pub writes: bool,
 }
 pub type filecell_t = filecell_s;
 #[derive(Copy, Clone)]
@@ -662,11 +668,6 @@ unsafe extern "C" fn exec_xelatex_generic(
         b"%d\0" as *const u8 as *const ::core::ffi::c_char,
         sockets[1 as ::core::ffi::c_int as usize],
     );
-    setenv(
-        b"TEXPRESSO_FD\0" as *const u8 as *const ::core::ffi::c_char,
-        &raw mut buf as *mut ::core::ffi::c_char,
-        1 as ::core::ffi::c_int,
-    );
     let mut pid: pid_t = fork() as pid_t;
     if pid == -(1 as ::core::ffi::c_int) {
         perror(b"exec_xelatex fork\0" as *const u8 as *const ::core::ffi::c_char);
@@ -676,6 +677,12 @@ unsafe extern "C" fn exec_xelatex_generic(
     }
     if pid == 0 as ::core::ffi::c_int {
         close(sockets[0 as ::core::ffi::c_int as usize]);
+        // Here, not before the fork: other threads read the environment of this process.
+        setenv(
+            b"TEXPRESSO_FD\0" as *const u8 as *const ::core::ffi::c_char,
+            &raw mut buf as *mut ::core::ffi::c_char,
+            1 as ::core::ffi::c_int,
+        );
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         dup2(STDERR_FILENO, STDOUT_FILENO);
         execv(
@@ -1241,6 +1248,10 @@ unsafe fn project_file_in_other_case(
 }
 /// True when a file that TeX asked for and did not find is there now.
 unsafe fn missing_file_appeared(self_0: *mut tex_engine, e: *mut fileentry_t) -> bool {
+    if (*e).seen == INT_MAX && (*e).saved.level == FILE_READ && !(*e).fs_data.is_null() {
+        // It came between two places of one run: TeX missed it at the first and read it at the second.
+        return (*e).edit_data.is_null();
+    }
     if (*e).seen != INT_MAX || (*e).fs_stat.st_ino != 0 || !entry_data(e).is_null() {
         return false;
     }
@@ -1273,6 +1284,53 @@ unsafe fn drop_passed_fences(
         && (*self_0).fences[(*self_0).fence_pos as usize].position < pos
     {
         (*self_0).fence_pos -= 1;
+    }
+}
+/// The C library reads and writes the files of TeX in such blocks.
+const STDIO_BLOCK: ::core::ffi::c_int = 4096;
+/// The text that an open file has at `pos`, and its length. As on a disk, a text that
+/// replaced the one TeX was reading shows only behind the block TeX already has, and
+/// a file that is still open for writing shows only the blocks that are full.
+unsafe fn text_at(
+    self_0: *mut tex_engine,
+    cell: *mut filecell_t,
+    pos: ::core::ffi::c_int,
+) -> (*mut tbuf, ::core::ffi::c_int) {
+    if pos < (*cell).read_end {
+        return ((*cell).read, (*cell).read_end);
+    }
+    let e = (*cell).entry;
+    if e.is_null() || ((*e).saved.level as ::core::ffi::c_uint) < FILE_READ as ::core::ffi::c_uint {
+        return (::core::ptr::null_mut(), 0);
+    }
+    let data = entry_data(e);
+    if data.is_null() {
+        return (data, 0);
+    }
+    let mut len = (*data).len as ::core::ffi::c_int;
+    let table = &*(&raw const (*self_0).st.table);
+    if len > 0 && table.iter().any(|other| other.writes && other.entry == e) {
+        len = (len - 1) / STDIO_BLOCK * STDIO_BLOCK;
+    }
+    (data, len)
+}
+/// `e` is about to be written anew: its open inputs keep the block they have read.
+unsafe fn keep_read_blocks(self_0: *mut tex_engine, e: *mut fileentry_t, time: ::core::ffi::c_int) {
+    for fid in 0..MAX_FILES as usize {
+        let cell = (&raw mut (*self_0).st.table as *mut filecell_t).add(fid);
+        if (*cell).entry != e || (*cell).writes || (*cell).read_pos < (*cell).read_end {
+            continue;
+        }
+        let (data, len) = text_at(self_0, cell, (*cell).read_pos);
+        log_filecell((*self_0).log, cell);
+        tbuf_keep(data);
+        tbuf_drop((*cell).read);
+        (*cell).read = data;
+        (*cell).read_end = len.min(((*cell).read_pos / STDIO_BLOCK + 1) * STDIO_BLOCK);
+        // An edit of this block must lead back to a point before the text was kept.
+        if (*e).seen < (*cell).read_end {
+            record_seen(self_0, e, (*cell).read_end, time);
+        }
     }
 }
 unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query_t) {
@@ -1453,6 +1511,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                     log_filecell((*self_0).log, cell);
                     log_fileentry((*self_0).log, e);
                     (*cell).entry = e;
+                    (*cell).read_pos = -1;
                     if (*e).seen < 0 as ::core::ffi::c_int {
                         record_seen(self_0, e, 0 as ::core::ffi::c_int, (*q).time);
                     }
@@ -1506,7 +1565,12 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                     tbuf_drop((*e).fs_data);
                                     (*e).fs_data = data;
                                     (*e).saved.level = FILE_READ;
+                                    let mut measured = (*e).fs_stat;
                                     stat(fs_path, &raw mut (*e).fs_stat);
+                                    // scan_entry does not look at a file that TeX has not opened again yet.
+                                    if !stat_same(&raw mut measured, &raw mut (*e).fs_stat) {
+                                        (*e).pic_cache.type_0 = -(1 as ::core::ffi::c_int);
+                                    }
                                     current_block_280 = 15004371738079956865;
                                 }
                             }
@@ -1514,6 +1578,9 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                             current_block_280 = 15004371738079956865;
                         }
                     } else {
+                        keep_read_blocks(self_0, e, (*q).time);
+                        (*cell).writes = true_0 != 0;
+                        tbuf_drop((*e).saved.data);
                         (*e).saved.data = tbuf_new(1024 as size_t);
                         (*e).saved.level = level;
                         current_block_280 = 15004371738079956865;
@@ -1617,30 +1684,21 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             if !valid_fid((*q).c2rust_unnamed.read.fid) {
                 return stop_broken_process(self_0, q);
             }
-            let mut e_0: *mut fileentry_t = (*self_0)
-                .st
-                .table[(*q).c2rust_unnamed.read.fid as usize]
-                .entry;
-            let mut data_0: *mut tbuf = if e_0.is_null()
-                || ((*e_0).saved.level as ::core::ffi::c_uint)
-                    < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
-            {
-                ::core::ptr::null_mut::<tbuf>()
-            } else {
-                entry_data(e_0)
-            };
+            let mut cell_1: *mut filecell_t = (&raw mut (*self_0).st.table
+                as *mut filecell_t)
+                .offset((*q).c2rust_unnamed.read.fid as isize) as *mut filecell_t;
+            let mut e_0: *mut fileentry_t = (*cell_1).entry;
+            let (data_0, len_0) = text_at(self_0, cell_1, (*q).c2rust_unnamed.read.pos);
             if data_0.is_null()
                 || (*q).c2rust_unnamed.read.size < 0
                 || (*q).c2rust_unnamed.read.pos < 0
-                || (*q).c2rust_unnamed.read.pos > (*data_0).len as ::core::ffi::c_int
+                || (*q).c2rust_unnamed.read.pos > len_0 && (*cell_1).read.is_null()
             {
                 return stop_broken_process(self_0, q);
             }
             let mut n_0: ssize_t = (*q).c2rust_unnamed.read.size as ssize_t;
-            if n_0 > (*data_0).len as ssize_t - (*q).c2rust_unnamed.read.pos as ssize_t {
-                n_0 = (*data_0).len.wrapping_sub((*q).c2rust_unnamed.read.pos as size_t)
-                    as ssize_t;
-            }
+            // A text written over the one TeX was reading can end before this place.
+            n_0 = n_0.min((len_0 as ssize_t - (*q).c2rust_unnamed.read.pos as ssize_t).max(0));
             let avail_n: ssize_t = n_0;
             drop_passed_fences(self_0, e_0, (*q).c2rust_unnamed.read.pos);
             let mut fork_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
@@ -1686,6 +1744,8 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                         as *const ::core::ffi::c_void,
                     n_0 as size_t,
                 );
+                log_filecell((*self_0).log, cell_1);
+                (*cell_1).read_pos = (*q).c2rust_unnamed.read.pos;
                 a.tag = A_READ;
                 a.c2rust_unnamed.read.size = n_0 as ::core::ffi::c_int;
             }
@@ -1753,6 +1813,10 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             }
             log_filecell((*self_0).log, cell_0);
             (*cell_0).entry = ::core::ptr::null_mut::<fileentry_t>();
+            tbuf_drop((*cell_0).read);
+            (*cell_0).read = ::core::ptr::null_mut::<tbuf>();
+            (*cell_0).read_end = 0;
+            (*cell_0).writes = false;
             if (*self_0).st.stdout.entry == e_2 {
                 log_filecell((*self_0).log, &raw mut (*self_0).st.stdout);
                 (*self_0).st.stdout.entry = ::core::ptr::null_mut::<fileentry_t>();
@@ -1768,19 +1832,21 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             if !valid_fid((*q).c2rust_unnamed.clos.fid) {
                 return stop_broken_process(self_0, q);
             }
-            let mut e_3: *mut fileentry_t = (*self_0)
-                .st
-                .table[(*q).c2rust_unnamed.clos.fid as usize]
-                .entry;
-            if e_3.is_null()
-                || ((*e_3).saved.level as ::core::ffi::c_uint)
-                    < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
-                || entry_data(e_3).is_null()
-            {
+            let mut cell_2: *mut filecell_t = (&raw mut (*self_0).st.table
+                as *mut filecell_t)
+                .offset((*q).c2rust_unnamed.clos.fid as isize) as *mut filecell_t;
+            let (data_1, len_1) = text_at(self_0, cell_2, INT_MAX);
+            if data_1.is_null() {
                 return stop_broken_process(self_0, q);
             }
+            let e_3: *mut fileentry_t = (*cell_2).entry;
+            // Any change of the file can change its size, so TeX has seen it all.
+            if len_1 > (*e_3).seen {
+                log_fileentry((*self_0).log, e_3);
+                record_seen(self_0, e_3, len_1, (*q).time);
+            }
             a.tag = A_SIZE;
-            a.c2rust_unnamed.size.size = (*entry_data(e_3)).len as uint32_t;
+            a.c2rust_unnamed.size.size = len_1 as uint32_t;
             channel_write_answer((*self_0).c, (*p).fd, &raw mut a);
         }
         1296651341 => {
@@ -2258,6 +2324,8 @@ unsafe extern "C" fn rollback_end(
     }
     return true_0 != 0;
 }
+/// Takes in one report of what TeX has read; false when there was one. The text TeX has
+/// used is known only once it waits for an answer: its next reports can be under way.
 unsafe extern "C" fn process_pending_messages(mut self_0: *mut tex_engine) -> bool {
     if (*self_0).rollback.flush != 0 {
         return 1 as ::core::ffi::c_int != 0;
@@ -2266,7 +2334,6 @@ unsafe extern "C" fn process_pending_messages(mut self_0: *mut tex_engine) -> bo
     if (*p).fd == -(1 as ::core::ffi::c_int) {
         return 1 as ::core::ffi::c_int != 0;
     }
-    let mut nothing_seen: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
     if !channel_has_pending_query((*self_0).c, (*p).fd, 10 as ::core::ffi::c_int) {
         fprintf(
             stderr,
@@ -2292,7 +2359,7 @@ unsafe extern "C" fn process_pending_messages(mut self_0: *mut tex_engine) -> bo
                     (*p).fd = -(1 as ::core::ffi::c_int);
                 } else {
                     answer_query(self_0, &raw mut q);
-                    nothing_seen = 0 as ::core::ffi::c_int;
+                    return false_0 != 0;
                 }
             }
             // The engine is gone.
@@ -2301,7 +2368,7 @@ unsafe extern "C" fn process_pending_messages(mut self_0: *mut tex_engine) -> bo
         }
     }
     (*self_0).rollback.flush = 1 as ::core::ffi::c_int;
-    return nothing_seen != 0;
+    return true_0 != 0;
 }
 unsafe extern "C" fn rollback_add_change(
     mut self_0: *mut tex_engine,
@@ -2313,7 +2380,7 @@ unsafe extern "C" fn rollback_add_change(
         return;
     }
     drop_fences_behind_change(self_0, e, changed);
-    if (*e).seen < changed && trace_len == (*get_process(self_0)).trace_len {
+    while (*e).seen < changed && trace_len == (*get_process(self_0)).trace_len {
         if process_pending_messages(self_0) {
             return;
         }
@@ -2900,6 +2967,21 @@ mod command_line_tests {
     use super::*;
 
     #[test]
+    fn only_the_engine_gets_the_variables_that_are_for_it() {
+        let script = c"[ $TEXPRESSO_FD -gt 2 ] && [ -n \"$PATH\" ]";
+        let mut args = [c"/bin/sh", c"-c", script].map(|arg| arg.as_ptr().cast_mut()).to_vec();
+        args.push(::core::ptr::null_mut());
+        let (mut fd, mut status) = (-1, -1);
+        unsafe {
+            let pid = exec_xelatex_generic(args.as_mut_ptr(), &raw mut fd);
+            assert_eq!(waitpid(pid, &raw mut status, 0), pid);
+            close(fd);
+        }
+        assert_eq!(status, 0);
+        assert_eq!(std::env::var_os("TEXPRESSO_FD"), None);
+    }
+
+    #[test]
     fn a_main_file_that_starts_with_a_hyphen_is_not_an_option() {
         let argument = |name: &std::ffi::CStr| unsafe { file_argument(name.as_ptr()) };
         assert_eq!(argument(c"-draft.tex").as_c_str(), c"./-draft.tex");
@@ -2929,6 +3011,14 @@ mod disk_change_tests {
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), -1);
             std::fs::write(&file, "one two").unwrap();
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 0);
+            // TeX can read it before the next scan, behind the place where it was missing.
+            entry.saved.level = FILE_READ;
+            entry.fs_data = tbuf_read_file(path.as_ptr());
+            stat(path.as_ptr(), &raw mut entry.fs_stat);
+            assert_eq!(scan_entry(&raw mut eng, &raw mut entry), 0);
+            tbuf_drop(entry.fs_data);
+            entry.fs_data = ::core::ptr::null_mut();
+            entry.saved.level = FILE_NONE;
             // A font that the engine opens itself was there all along.
             stat(path.as_ptr(), &raw mut entry.fs_stat);
             assert_eq!(scan_entry(&raw mut eng, &raw mut entry), -1);
@@ -3098,6 +3188,135 @@ mod live_session_tests {
             assert_eq!((*s.eng).fence_pos, 0);
             assert_eq!((*main).seen, 16);
             assert_eq!(txp_engine_get_status(s.eng), DOC_RUNNING);
+        }
+    }
+
+    #[test]
+    fn a_file_written_anew_keeps_its_old_text_for_the_input_that_reads_it() {
+        unsafe {
+            let s = Session::new();
+            let part = s.open(c"part.tex", 1, "old text", 0);
+            let open = |tag, fid| s.ask(query(tag, C2RustUnnamed {
+                open: C2RustUnnamed_9 { fid, path: c"part.tex".as_ptr() as *mut _, kind: TXP_KIND_TEX },
+            }));
+            let write = |fid, text: &str| s.ask(query(Q_APND, C2RustUnnamed {
+                apnd: C2RustUnnamed_7 { fid, size: text.len() as libc::c_int, buf: text.as_ptr() as *mut _ },
+            }));
+            let close = |fid| s.ask(query(Q_CLOS, C2RustUnnamed { clos: C2RustUnnamed_6 { fid } }));
+            let text = |fid, pos| {
+                s.received();
+                s.ask(read(fid, pos, 100));
+                String::from_utf8(s.received()[8..].to_vec()).unwrap()
+            };
+            assert_eq!(text(1, 0), "old text");
+            let before = log_snapshot((*s.eng).log);
+            open(Q_OPWR, 2);
+            // An edit of the old text must lead back to a point before it was kept.
+            assert_eq!((*part).seen, 8);
+            write(2, "new");
+            open(Q_OPRD, 3);
+            assert_eq!(text(3, 0), "", "the C library has not written an open block yet");
+            close(2);
+            assert_eq!((text(1, 4), text(3, 0)), ("text".to_string(), "new".to_string()));
+            let between = log_snapshot((*s.eng).log);
+            open(Q_OPWR, 2);
+            write(2, "a text that is longer");
+            close(2);
+            assert_eq!((text(1, 4), text(3, 1)), ("text".to_string(), "ew".to_string()));
+            assert_eq!(text(1, 8), "hat is longer", "behind its block an input sees what the file holds now");
+            log_rollback((*s.eng).log, between);
+            assert_eq!((text(1, 4), text(3, 0)), ("text".to_string(), "new".to_string()));
+            assert_eq!(text(1, 8), "");
+            log_rollback((*s.eng).log, before);
+            assert_eq!(text(1, 0), "old text");
+            assert_eq!((*(*s.eng).st.table.as_ptr().add(1)).read, ::core::ptr::null_mut());
+            assert_eq!(txp_engine_get_status(s.eng), DOC_RUNNING);
+        }
+    }
+
+    #[test]
+    fn a_change_finds_all_that_tex_has_read_before_it_waits() {
+        unsafe {
+            let s = Session::new();
+            let main = s.open(c"main.tex", 0, "0123456789", 1);
+            let report = |pos| [Q_SEEN, 0, 0, pos].map(u32::to_ne_bytes).concat();
+            let waits = [Q_CLOS, 0, 0].map(u32::to_ne_bytes).concat();
+            let sent = [report(3), report(8), waits].concat();
+            assert_eq!(libc::write(s.peer, sent.as_ptr().cast(), sent.len()), sent.len() as isize);
+            txp_engine_begin_changes(s.eng);
+            txp_engine_notify_file_changes(s.eng, main, 5);
+            assert!((*main).seen < 5, "{}", (*main).seen);
+            assert!((*s.eng).rollback.trace_len < (*get_process(s.eng)).trace_len);
+        }
+    }
+
+    #[test]
+    fn any_change_of_a_file_leads_back_behind_the_question_for_its_size() {
+        unsafe {
+            let s = Session::new();
+            let part = s.open(c"part.pdf", 1, "0123456789", 0);
+            s.ask(query(Q_SIZE, C2RustUnnamed { size: C2RustUnnamed_5 { fid: 1 } }));
+            assert_eq!(s.received(), b"SIZE\x0a\0\0\0");
+            txp_engine_begin_changes(s.eng);
+            txp_engine_notify_file_changes(s.eng, part, 9);
+            assert!((*part).seen < 9, "{}", (*part).seen);
+        }
+    }
+
+    #[test]
+    fn a_picture_that_changed_before_tex_came_to_it_is_measured_again() {
+        unsafe {
+            let s = Session::new();
+            let file = std::env::temp_dir().join(format!("pitex-measured-{}.png", std::process::id()));
+            let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+            let path = path.as_ptr() as *mut _;
+            let measured = || {
+                s.ask(query(Q_OPRD, C2RustUnnamed { open: C2RustUnnamed_9 { fid: 1, path, kind: TXP_KIND_PICT } }));
+                s.ask(query(Q_CLOS, C2RustUnnamed { clos: C2RustUnnamed_6 { fid: 1 } }));
+                while !s.received().is_empty() {}
+                s.ask(query(Q_GPIC, C2RustUnnamed { gpic: C2RustUnnamed_1 { path, type_0: 0, page: 0 } }));
+                s.received().starts_with(&A_GPIC.to_le_bytes())
+            };
+            std::fs::write(&file, "small").unwrap();
+            let before = log_snapshot((*s.eng).log);
+            assert!(!measured());
+            let cache = pic_cache { type_0: 0, page: 0, bounds: [0., 0., 10., 10.] };
+            s.ask(query(Q_SPIC, C2RustUnnamed { spic: C2RustUnnamed_0 { path, cache } }));
+            assert!(measured());
+            // An edit in front of the picture leads back to here; then the picture changes too.
+            log_rollback((*s.eng).log, before);
+            std::fs::write(&file, "larger").unwrap();
+            let e = txp_engine_find_file(s.eng, path);
+            assert_eq!(scan_entry(s.eng, e), -1, "TeX has not opened it again yet");
+            assert!(!measured());
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_written_many_times_keeps_only_the_texts_in_use() {
+        unsafe {
+            let s = Session::new();
+            let part = s.open(c"part.tex", 1, "old text", 0);
+            s.ask(read(1, 0, 100));
+            let first = tbuf_keep((*part).edit_data);
+            let mut last = ::core::ptr::null_mut::<tbuf>();
+            for _ in 0..100 {
+                s.ask(query(Q_OPWR, C2RustUnnamed {
+                    open: C2RustUnnamed_9 { fid: 2, path: c"part.tex".as_ptr() as *mut _, kind: TXP_KIND_TEX },
+                }));
+                s.ask(query(Q_CLOS, C2RustUnnamed { clos: C2RustUnnamed_6 { fid: 2 } }));
+                if !last.is_null() {
+                    assert_eq!((*last).refs, 1, "only this test holds the text before");
+                    tbuf_drop(last);
+                }
+                last = tbuf_keep((*part).saved.data);
+                s.received();
+            }
+            tbuf_drop(last);
+            // The entry, the open input and this test.
+            assert_eq!((*first).refs, 3);
+            tbuf_drop(first);
         }
     }
 

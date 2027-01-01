@@ -190,6 +190,12 @@ pub type fileentry_t = fileentry_s;
 pub struct filecell_s {
     pub snap: mark_t,
     pub entry: *mut fileentry_t,
+    /// What TeX has read ahead of a file that was written anew since, up to `read_end`.
+    pub read: *mut tbuf,
+    pub read_end: ::core::ffi::c_int,
+    /// Where the last read began, -1 before the first one.
+    pub read_pos: ::core::ffi::c_int,
+    pub writes: bool,
 }
 pub type filecell_t = filecell_s;
 #[derive(Copy, Clone)]
@@ -293,6 +299,7 @@ pub unsafe extern "C" fn log_fileentry(mut log: *mut log_t, mut entry: *mut file
 #[no_mangle]
 pub unsafe extern "C" fn log_filecell(mut log: *mut log_t, mut cell: *mut filecell_t) {
     if (*cell).snap != (*log).snap {
+        tbuf_keep((*cell).read);
         tbuf_append(
             (*log).data,
             cell as *const ::core::ffi::c_void,
@@ -373,6 +380,7 @@ unsafe extern "C" fn log_pop(mut log: *mut log_t) {
                 &raw mut cell as *mut ::core::ffi::c_void,
                 ::core::mem::size_of::<*mut filecell_t>() as size_t,
             );
+            tbuf_drop((*cell).read);
             pop_value(
                 (*log).data,
                 cell as *mut ::core::ffi::c_void,

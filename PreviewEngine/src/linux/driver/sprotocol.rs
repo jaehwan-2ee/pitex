@@ -1351,7 +1351,9 @@ mod sprotocol_tests {
             // The dropped descriptor was the last other writer of the pipe.
             libc::close(pipe[1]);
             let mut byte = 0u8;
-            assert_eq!(libc::fcntl(pipe[0], libc::F_SETFL, libc::O_NONBLOCK), 0);
+            // A child that another test starts meanwhile holds it until it ends.
+            let mut end = libc::pollfd { fd: pipe[0], events: libc::POLLIN, revents: 0 };
+            assert_eq!(libc::poll(&raw mut end, 1, 20_000), 1);
             assert_eq!(libc::read(pipe[0], (&raw mut byte).cast(), 1), 0);
 
             send_checkpoint(fds[1], pipe[0]);

@@ -206,7 +206,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         let out = root.join("preview");
         fs::create_dir(&out)?;
         let main = root.join("main.tex");
-        let source = format!("\\documentclass{{article}}\n\\usepackage[paperwidth=12cm,paperheight=12cm,margin=12mm]{{geometry}}\n\\pagestyle{{empty}}\n{preamble}\n\\begin{{document}}\nPrimitiveMarker0.\n\n{body}\n\\end{{document}}\n");
+        // Only pdfTeX expands fonts for microtype.
+        let program = if name == "expansion" { "% !TEX program = pdflatex\n" } else { "" };
+        let source = format!("{program}\\documentclass{{article}}\n\\usepackage[paperwidth=12cm,paperheight=12cm,margin=12mm]{{geometry}}\n\\pagestyle{{empty}}\n{preamble}\n\\begin{{document}}\nPrimitiveMarker0.\n\n{body}\n\\end{{document}}\n");
         fs::write(root.join("probe.dat"), b"abcdef\n")?;
         fs::write(
             root.join("custom.map"),
