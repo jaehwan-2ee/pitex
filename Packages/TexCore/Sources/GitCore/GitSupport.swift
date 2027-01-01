@@ -2152,11 +2152,13 @@ public enum GitSupport {
     /// Accept Ours/Theirs: checks out the chosen version and stages it, or removes
     /// the file when that side deleted it. Of a submodule it records the chosen
     /// commit and leaves the folder alone: checkout does nothing there, and add
-    /// would record the commit that is checked out (R21D-15). Returns `nil` if `unmergedOutput`
+    /// would record the commit that is checked out (R21D-15). A deleted submodule leaves the index
+    /// only: `git rm` would delete its folder with the work in it. Returns `nil` if `unmergedOutput`
     /// does not show `path` in conflict, so an empty listing never reads as a deletion.
     public static func resolveConflictSteps(_ path: String, ours: Bool, unmergedOutput: String) -> [[String]]? {
         let wanted: UInt8 = ours ? 0x32 : 0x33
         var isUnmerged = false
+        var hasSubmodule = false
         var chosen: [Substring.UTF8View]?
         for entry in unmergedOutput.utf8.split(separator: 0, omittingEmptySubsequences: true) {
             guard let tab = entry.firstIndex(of: 0x09) else { return nil }
@@ -2164,12 +2166,13 @@ public enum GitSupport {
             if entryPath.elementsEqual(path.utf8) {
                 guard let stage = entry[..<tab].last, stage >= 0x31 && stage <= 0x33 else { return nil }
                 isUnmerged = true
+                if entry.starts(with: "160000 ".utf8) { hasSubmodule = true }
                 if stage == wanted { chosen = entry[..<tab].split(separator: 0x20) }
             }
         }
         guard isUnmerged else { return nil }
         guard let chosen else {
-            return [["rm", "--", literalPathspec(path)]]
+            return [hasSubmodule ? unstageNoHeadArgs(path) : ["rm", "--", literalPathspec(path)]]
         }
         if chosen.count == 3, chosen[0].elementsEqual("160000".utf8) {
             // The path is all that follows the second comma, taken from the top folder.

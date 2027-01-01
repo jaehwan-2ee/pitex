@@ -32,15 +32,12 @@ extension GitSupport {
         guard let steps = resolveConflictSteps(change.path, ours: ours, unmergedOutput: unmerged.stdout) else {
             return .refused(changed)
         }
-        if recordsSubmodule(steps) { return .run(steps, copy: nil) }
+        // These steps change the index only.
+        if recordsSubmodule(steps) || steps == [unstageNoHeadArgs(change.path)] { return .run(steps, copy: nil) }
         let state = await run(untouchedConflictArgs(change.path)).stdout
-        if state == "folder\n" {
-            // Checkout would delete the folder with all the work in it.
-            if steps.first?.first == "checkout" {
-                return .refused("'\(change.path)' is a folder that is not empty, and the version to accept is a file. Move the folder away first; nothing was changed.")
-            }
-            // So would `git rm` when our side has no version of the submodule, which Git compares its folder with.
-            if ours { return .run([["rm", "--cached", "--", literalPathspec(change.path)]], copy: nil) }
+        // Checkout would delete the folder with all the work in it. `git rm` refuses a folder in the place of a file.
+        if state == "folder\n", steps.first?.first == "checkout" {
+            return .refused("'\(change.path)' is a folder that is not empty, and the version to accept is a file. Move the folder away first; nothing was changed.")
         }
         if asked == nil, !state.isEmpty { return .run(steps, copy: nil) }
         // Read before the snapshot is compared, so the copy is of the text that was asked about.
