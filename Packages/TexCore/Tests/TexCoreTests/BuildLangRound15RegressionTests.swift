@@ -119,6 +119,40 @@ final class BuildLangRound15RegressionTests: XCTestCase {
         XCTAssertEqual(absolute.inputs, ["/srv/shared.dat", "/srv/x.tex"])
     }
 
+    /// R21D-05: a copied project keeps the recorder of the original, whose folder still exists.
+    func testTeXRecorderOfACopiedProjectNamesTheFilesOfTheCopy() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("r21d05-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: base) }
+        for folder in ["orig/paper/data", "orig/common", "copy/paper", "temp/tools", "copy/paper/v2", "copy/paper/figures"] {
+            try fm.createDirectory(at: base.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        try fm.createSymbolicLink(at: base.appendingPathComponent("link"), withDestinationURL: base.appendingPathComponent("copy/paper"))
+        let place = base.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        for (what, main, fls, expected) in [
+            ("a copy", "copy/paper", "PWD $orig/paper\nINPUT main.tex\nINPUT ./data/one.tex\nINPUT $orig/paper/two.tex\nINPUT ../common/x.tex\nINPUT $orig/common/y.tex\nINPUT ../../z.tex\nINPUT $temp/t.tex",
+             ["copy/paper/main.tex", "copy/paper/data/one.tex", "copy/paper/two.tex", "copy/common/x.tex", "copy/common/y.tex", "z.tex", "temp/t.tex"]),
+            ("a copy, built from the project folder", "copy/paper", "PWD $orig\nINPUT paper/main.tex\nINPUT common/x.tex",
+             ["copy/paper/main.tex", "copy/common/x.tex"]),
+            ("a copy inside the project", "copy/paper/v2", "PWD $copy/paper\nINPUT ./main.tex\nINPUT ./data/one.tex\nINPUT ../common/x.tex",
+             ["copy/paper/v2/main.tex", "copy/paper/v2/data/one.tex", "copy/common/x.tex"]),
+            ("a copy, with a tool in a subfolder", "copy/paper", "PWD $orig/paper\nINPUT main.tex\nPWD $orig/paper/data\nINPUT one.tex\nINPUT ../two.tex",
+             ["copy/paper/main.tex", "copy/paper/data/one.tex", "copy/paper/two.tex"]),
+            ("the project through a link", "copy/paper", "PWD $link\nINPUT main.tex\nINPUT $link/two.tex\nINPUT ../common/x.tex",
+             ["copy/paper/main.tex", "copy/paper/two.tex", "copy/common/x.tex"]),
+            ("the project folder", "copy/paper", "PWD $copy\nINPUT ./paper/main.tex\nINPUT common/x.tex",
+             ["copy/paper/main.tex", "copy/common/x.tex"]),
+            ("a temporary folder", "copy/paper", "PWD $temp\nINPUT $link/main.tex\nINPUT made.tex\nINPUT ../orig/common/x.tex",
+             ["link/main.tex", "temp/made.tex", "orig/common/x.tex"]),
+            ("a tool in a subfolder", "copy/paper", "PWD $copy/paper\nINPUT main.tex\nPWD $copy/paper/figures\nINPUT plot.tex\nPWD $temp\nINPUT made.tex",
+             ["copy/paper/main.tex", "copy/paper/figures/plot.tex", "temp/made.tex"]),
+        ] {
+            let recorder = TeXRecorder(fls.replacingOccurrences(of: "$", with: place), workingDirectory: base.appendingPathComponent(main),
+                                       projectRoot: base.appendingPathComponent("copy"))
+            XCTAssertEqual(recorder.inputs, expected.map { place + $0 }, what)
+        }
+    }
+
     // MARK: - R15M-65
 
     func testProjectSearchFreeSpacingClassesAndExpandingFoldScalars() throws {

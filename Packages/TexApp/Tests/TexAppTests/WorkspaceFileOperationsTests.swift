@@ -1832,6 +1832,68 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(stillNaming("Text.", rename), [])
     }
 
+    /// R21D-07: no figure moves, but each name in the main file now starts from another folder.
+    func testMovedMainFileListsTheNamesItLeft() {
+        let main = [("main.tex", "src/main.tex", false)], files: Set = ["img/a.png", "img/b.png", "top.png", "data/run.csv"]
+        for body in ["\\plotone{img/a.png}", "\\plotone{img/a}", "\\plotone{top}", "\\plottwo{img/x}{img/a}", "\\psfig{file=img/a.png,width=2cm}", "\\epsfbox{./img/a.png}",
+                     "\\epsfbox img/a.png", "\\FigureFile(80mm,50mm){img/a.png}", "\\mbox{\\fig{0.5}{img/a.png}}", "\\special{psfile=img/a.png hscale=50}", "\\load{data/run.csv}",
+                     "\\includegraphics{img/fig-\\n}"] {
+            XCTAssertEqual(stillNaming(body, main, existing: files), ["src/main.tex:4"], body)
+        }
+        // A command or a folder of the paper: only where it names the folder.
+        XCTAssertEqual(stillNaming("\\get{part}", preamble: "\\newcommand{\\get}[1]{\\input{#1}}", main, files: ["part.tex": ""]), ["src/main.tex:4"])
+        for preamble in ["\\newcommand{\\fig}[1]{\\includegraphics{img/#1}}", "\\newcommand{\\figs}{img}", "\\def\\figs{img/}", "\\newcommand\\figs{./img}"] {
+            XCTAssertEqual(stillNaming("\\fig{a}\\includegraphics{\\figs/a.png}", preamble: preamble, main), ["src/main.tex:2"], preamble)
+        }
+        XCTAssertEqual(stillNaming("\\input{ch/one}", preamble: "\\def\\figs{img}", main, files: ["ch/one.tex": "\\includegraphics{{\\figs}/a}"]), ["src/main.tex:2"])
+        // A chapter that stays, a file that no edit reaches, and a chapter that leaves its `\\import` folder.
+        XCTAssertEqual(stillNaming("\\input{ch/one}", main, files: ["ch/one.tex": "\\plotone{img/a}\n"]), ["ch/one.tex:1"])
+        XCTAssertEqual(stillNaming("", main, other: ["own.clo": "\\def\\logo{\\includegraphics{img/a}}\n"]), ["own.clo:1"])
+        XCTAssertEqual(stillNaming("\\import{ch/}{one}", [("ch/one.tex", "parts/one.tex", false)], existing: ["ch/img/c.png"], files: ["ch/one.tex": "\\plotone{img/c}\n"]),
+                       ["parts/one.tex:1"])
+        // The macro prints another argument, or the same one too, and hands the name to a command as well.
+        for macro in ["\\newcommand{\\panel}[2]{\\begin{overpic}{#1}\\put(5,5){\\textbf{#2}}\\end{overpic}}", "\\newcommand{\\panel}[2]{\\attachfile{#1}\\texttt{#1}}",
+                      "\\def\\panel#1#2{\\special{psfile=#1}\\textit{#2}}", "\\newcommand{\\both}[2]{\\adjustimage{}{#1}\\emph{#2}}\\newcommand{\\panel}[2]{\\both{#1}{#2}}"] {
+            XCTAssertEqual(stillNaming("\\panel{img/a.png}{(a)}", preamble: macro, main), ["src/main.tex:4"], macro)
+        }
+        // A file of another kind is not what the name read; the project's copy of a file that TeX may have too counts.
+        XCTAssertEqual(stillNaming("\\plotone{top}", main, existing: files, files: ["src/top.tex": ""]), ["src/main.tex:4"])
+        XCTAssertEqual(stillNaming("\\plotone{example-image}", main, existing: ["example-image.png"]), ["src/main.tex:4"])
+        // These look in no `\\graphicspath`.
+        for body in ["\\pgfimage[width=2cm]{img/a}", "\\pgfdeclareimage{logo}{img/a}", "\\epsfbox{img/a.png}", "\\epsffile{img/a.png}", "\\pgfimage{img/\\n}"] {
+            XCTAssertEqual(stillNaming(body, preamble: "\\graphicspath{{./}}", main), ["src/main.tex:4"], body)
+        }
+        XCTAssertEqual(stillNaming("\\pic{img/a}", preamble: "\\graphicspath{{./}}\\newcommand{\\pic}[2][1cm]{\\pgfimage[width=#1]{#2}}", main), ["src/main.tex:4"])
+        XCTAssertEqual(stillNaming("\\load{part.tex}\\plotone{top}", preamble: "\\graphicspath{{./}}", main, existing: files, files: ["part.tex": ""]), ["src/main.tex:4"])
+    }
+
+    func testMovedMainFileListsNoOtherNames() {
+        let main = [("main.tex", "src/main.tex", false)], files: Set = ["img/a.png", "img/b.png", "top.png", "data/run.csv"]
+        for body in ["\\includegraphics{img/a}", "\\plotone{img/missing.png}", "\\plotone{example-image-a}", "\\url{img/a.png}", "\\href{https://example.org/img/a.png}{a}",
+                     "\\label{img/a}\\ref{img/a}\\cite{img/a}", "% \\plotone{img/a.png}", "\\verb|img/a.png|", "\\begin{verbatim}\nimg/a.png\n\\end{verbatim}",
+                     "The script reads data/run.csv, top.png, and img/ here.", "\\begin{itemize}\\item data/run.csv has it.\\end{itemize}", "\\texttt{img/a.png} and \\emph{top.png}",
+                     "\\footnote{Drawn from data/run.csv in img/.}", "$\\mathbf{a}/\\hat{b}$ \\section{top} \\textbf{img}"] {
+            XCTAssertEqual(stillNaming(body, main, existing: files), [], body)
+        }
+        for macro in ["{\\texttt{#1}}", "{\\texttt{#1}\\index{#1}\\label{#1}}", "{\\mono{#1}}\\newcommand{\\mono}[1]{\\texttt{#1}}"] {
+            XCTAssertEqual(stillNaming("\\code{img/a.png}", preamble: "\\newcommand{\\code}[1]" + macro, main), [], macro)
+        }
+        // A word that is a folder's name too, in a macro that starts no path.
+        XCTAssertEqual(stillNaming("\\appendixname~A", preamble: "\\renewcommand{\\appendixname}{Appendix}", main, existing: ["Appendix/a.tex"]), [])
+        // Still found: in a `\\graphicspath` folder, beside the renamed main file, or moved along with it.
+        XCTAssertEqual(stillNaming("\\plotone{a}", preamble: "\\graphicspath{{img/}}", main), [])
+        XCTAssertEqual(stillNaming("\\plotone{img/a}", [("main.tex", "paper.tex", false)]), [])
+        for preamble in ["\\usepackage{epsfig}", "\\newcommand{\\epsfbox}[1]{\\includegraphics{#1}}"] {
+            XCTAssertEqual(stillNaming("\\epsfbox{img/a.png}", preamble: preamble + "\\graphicspath{{./}}", main), [], preamble)
+        }
+        // Another file of the project, or a folder, with that name: it is found.
+        XCTAssertEqual(stillNaming("\\plotone{img/a}\\fig{a}", preamble: "\\newcommand{\\fig}[1]{\\includegraphics{img/#1}}", main, existing: files.union(["src/img/a.png"])), [])
+        XCTAssertEqual(stillNaming("\\plotone{img/a}\\load{img/}", preamble: "\\def\\figs{img}", main + [("img", "src/img", true)]), [])
+        let paper = "\\documentclass{article}\n\\def\\figs{img}\n\\begin{document}\n\\plotone{img/a}\n\\end{document}\n"
+        XCTAssertEqual(TeXReferencePlan(files: ["p/main.tex": paper], moves: [("p", "old/p", true)], existingPaths: ["p/main.tex", "p/img/a.png"],
+                                        buildRootDirectory: "p", buildSourcePath: "p/main.tex").unwritableNotice, nil)
+    }
+
     /// The list is short, and what is on it is only listed.
     func testReferencePlanNoticeNamesPlacesAndEditsNone() {
         var files = ["main.tex": "\\documentclass{article}\n\\begin{document}\n" + String(repeating: "\\plotone{img/a}\n", count: 9) + "\\end{document}\n"]
@@ -1842,7 +1904,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         )
         XCTAssertEqual(plan.updates, [])
         XCTAssertEqual(plan.unreadable, [])
-        XCTAssertEqual(plan.unwritableNotice, "Check these places, which may still use the old name and were not changed: ch1.tex (line 1), "
+        XCTAssertEqual(plan.unwritableNotice, "Check these places, which may still use the old name or path and were not changed: ch1.tex (line 1), "
             + "ch2.tex (line 1), ch3.tex (line 1), ch4.tex (line 1), ch5.tex (line 1) and 4 more.")
         XCTAssertEqual(plan.stillNaming.last { $0.file == "main.tex" }?.lines, Array(3...11))
         XCTAssertNil(plan.restricted(to: []).unwritableNotice)

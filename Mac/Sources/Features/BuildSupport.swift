@@ -511,7 +511,12 @@ struct TeXProjectResolver {
                 cursor += 1
                 // The folder the file really lies in: a linked folder cannot nest names without end.
                 let lookup = directories + [canonical(file).deletingLastPathComponent()]
-                let original = example == nil ? sourceInfo(file) : Self.parseFileInfo(file: file, text: example ?? "")
+                var original = example == nil ? sourceInfo(file) : Self.parseFileInfo(file: file, text: example ?? "")
+                // R21D-02: a file may be named behind a `%` that TeX prints.
+                if let source = original?.snapshot.source,
+                   let code = SubmissionBundle.blankingPrintedPercents(source, verbatimEnvironments: declaredVerbatim) {
+                    original = Self.parseFileInfo(file: file, text: code)
+                }
                 // Blank custom verbatim blocks before computing inactiveBranches
                 // so `\iffalse` inside custom verbatim never drops active chapters,
                 // and links inside custom verbatim never trigger missing warnings.
@@ -663,6 +668,7 @@ struct TeXProjectResolver {
         )
         var read = Set<String>()
         var recorded: (inputs: [URL], missing: [URL]) = ([], [])
+        var outside: [(name: String, file: URL)] = []
         if let url = recorder.recorder, let data = try? RegularFile.read(url, maxBytes: WorkspaceModel.maxTextBytes) {
             let fls = String(decoding: data, as: UTF8.self)
             let projectRecorded = SubmissionBundle.recordedProjectInputs(
@@ -678,6 +684,9 @@ struct TeXProjectResolver {
                 recorded = projectRecorded
                 recorded.inputs.removeAll { fileSet.contains($0) }
                 recorded.inputs.forEach(push)
+                outside = SubmissionBundle.recordedOutsideInputs(
+                    fls, root: root, workingDirectory: base, recorder: url, onDevice: onDevice
+                )
             }
         }
         if followsExamples, recorder.state == .used, sources.contains(where: { $0.isExample }) {
@@ -723,20 +732,23 @@ struct TeXProjectResolver {
                     missing.append(graphic.name)
                 }
             }
-            // R19M-05: bundle only explicitly referenced local `fontspec` `Path=` font files.
+            // R19M-05: bundle only explicitly referenced local `fontspec` font files. Without `Path=`
+            // a name that is not here may be a font of the system or of TeX (R21D-03).
             let fontspec = SubmissionBundle.fontspecFonts(in: info.snapshot.source, verbatimEnvironments: declaredVerbatim)
-            for candidates in fontspec.referenced {
+            for (candidates, isRequired) in fontspec.referenced.map({ ($0, true) }) + fontspec.beside.map({ ($0, false) }) {
                 var foundFont: URL? = nil
+                var outside: String? = nil
                 for candidate in candidates {
-                    if let target = namedTarget(candidate, ext: (candidate as NSString).pathExtension, in: [base]),
-                       canonical(target).path.hasPrefix(rootPath) {
+                    guard let target = namedTarget(candidate, ext: (candidate as NSString).pathExtension, in: [base]) else { continue }
+                    if canonical(target).path.hasPrefix(rootPath) {
                         foundFont = target
                         break
                     }
+                    outside = candidate
                 }
                 if let foundFont {
                     push(foundFont)
-                } else if let label = candidates.first, !missing.contains(label) {
+                } else if let label = isRequired ? candidates.first : outside, !missing.contains(label) {
                     missing.append(label)
                 }
             }
@@ -753,6 +765,16 @@ struct TeXProjectResolver {
                     missing.append(auxName)
                 }
             }
+        }
+        // R21D-05: the paper's own files outside the project cannot ship, so the export names them, once.
+        let found = outside.isEmpty ? [] : Set(files.map { canonical($0) })
+        for (name, file) in outside where !found.contains(canonical(file)) {
+            let paths = [file.path, file.deletingPathExtension().path]
+            let isReported = missing.contains { known in
+                let tail = known.split(separator: "/").drop { $0 == "." || $0 == ".." }.joined(separator: "/")
+                return paths.contains { $0.hasSuffix("/" + tail) }
+            }
+            if !isReported { missing.append(name) }
         }
         if let url = recorder.recorder {
             let unusable = SubmissionBundle.unusableToolOutputs(recorded, recorder: url, files: files, root: root, mainDirectory: base)

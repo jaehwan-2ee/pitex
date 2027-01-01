@@ -13,7 +13,7 @@ import re
 from typing import Optional, List
 from urllib.parse import quote, unquote
 
-from _common import check_output, citation_key, parse_bibtex, render_entry, write_output
+from _common import check_output, citation_key, new_entries, parse_bibtex, render_entry, write_output
 
 class DOIConverter:
     """Convert DOIs to BibTeX through their registration agency."""
@@ -190,8 +190,10 @@ def main():
         sys.exit(1)
     
     # Format output
+    written = bibtex_entries
     if args.format == 'bibtex':
-        output = '\n\n'.join(bibtex_entries) + '\n'
+        written = new_entries(bibtex_entries, args.output)
+        output = '\n\n'.join(written) + '\n'
     else:  # json
         output = json.dumps({
             'count': len(bibtex_entries),
@@ -201,7 +203,7 @@ def main():
     # Write output
     if args.output:
         write_output(args.output, output, append=args.append)
-        print(f'Successfully wrote {len(bibtex_entries)} entries to {args.output}', file=sys.stderr)
+        print(f'Successfully wrote {len(written)} entries to {args.output}', file=sys.stderr)
     else:
         print(output)
     

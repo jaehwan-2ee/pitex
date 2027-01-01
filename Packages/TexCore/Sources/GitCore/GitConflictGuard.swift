@@ -32,7 +32,14 @@ extension GitSupport {
         guard let steps = resolveConflictSteps(change.path, ours: ours, unmergedOutput: unmerged.stdout) else {
             return .refused(changed)
         }
-        if asked == nil, await run(untouchedConflictArgs(change.path)).stdout == "untouched\n" { return .run(steps, copy: nil) }
+        // These steps change the index only.
+        if recordsSubmodule(steps) || steps == [unstageNoHeadArgs(change.path)] { return .run(steps, copy: nil) }
+        let state = await run(untouchedConflictArgs(change.path)).stdout
+        // Checkout would delete the folder with all the work in it. `git rm` refuses a folder in the place of a file.
+        if state == "folder\n", steps.first?.first == "checkout" {
+            return .refused("'\(change.path)' is a folder that is not empty, and the version to accept is a file. Move the folder away first; nothing was changed.")
+        }
+        if asked == nil, !state.isEmpty { return .run(steps, copy: nil) }
         // Read before the snapshot is compared, so the copy is of the text that was asked about.
         let text = asked == nil ? nil : await run(fileBytesArgs(change.path))
         let snapshot: String
@@ -53,7 +60,8 @@ extension GitSupport {
     }
 
     /// Prints `untouched` when the worktree file is what Git wrote for this
-    /// conflict, and nothing when it is not or that cannot be decided. The
+    /// conflict, `folder` when a folder with something in it is there, and
+    /// nothing when it is not or that cannot be decided. The
     /// merge is repeated from the three index stages, in each conflict style,
     /// so Git itself applies attributes, line endings and filters. That runs
     /// in a private folder with its own HEAD, index and object store: the
@@ -65,6 +73,7 @@ extension GitSupport {
     static func untouchedConflictArgs(_ path: String) -> [String] {
         let alias = #"""
             alias.pitex-untouched=!f() { shift; p=$1; \#
+            [ -d "./$p" ] && [ ! -L "./$p" ] && [ -n "$(ls -A "./$p" 2>&1)" ] && { echo folder; return; }; \#
             [ -f "./$p" ] && [ ! -L "./$p" ] || { echo untouched; return; }; \#
             t=$(mktemp -d "${TMPDIR:-/tmp}/pitex-conflict.XXXXXX") || return 1; trap 'rm -rf -- "$t"' 0; trap 'exit 1' 1 2 15; \#
             top=$PWD; tab=$(printf '\t'); \#

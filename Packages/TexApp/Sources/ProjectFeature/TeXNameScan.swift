@@ -14,6 +14,12 @@ struct TeXNameScan {
         let precedesMacro: Bool
         /// It is all of an argument, a list item or a key's value, not one word of a text.
         let isWhole: Bool
+        /// The command right before a word that stands in no argument of it: `\epsfbox img/a.png`.
+        let precedingCommand: String?
+        /// It stands in braces or brackets.
+        let isInGroup: Bool
+        /// The macro whose definition it stands in.
+        let definedMacro: String?
     }
 
     /// The names to look for, in lower case when the volume folds it.
@@ -72,6 +78,8 @@ struct TeXNameScan {
     /// The macros the source defines whose text gives a parameter to a command, with that command,
     /// and whether the parameter is only a part of the name: `img/#1`.
     private(set) var calls: [(macro: String, command: String, isPart: Bool)] = []
+    /// The macros that a slash follows, as if they name a folder: `\figs/a.png`, `{\figs}/a.png`.
+    private(set) var folderMacros: Set<String> = []
 
     init(_ source: String, for wanted: Wanted) {
         var source = source
@@ -121,7 +129,9 @@ struct TeXNameScan {
             let isWhole = (follows || (before >= 0 && "{[,=\"".utf8.contains(bytes[before]))) && (after == bytes.count || "}],\"".utf8.contains(bytes[after]))
             names.append(Name(
                 text: text(range), utf16Offset: range.lowerBound - surplus, line: line, command: (groups.last?.command?.name).map(text),
-                followsMacro: follows, precedesMacro: precedesMacro, isWhole: isWhole
+                followsMacro: follows, precedesMacro: precedesMacro, isWhole: isWhole,
+                precedingCommand: follows ? (command?.name).map(text) : nil, isInGroup: !groups.isEmpty,
+                definedMacro: macro.map(text)
             ))
         }
         /// The rest of an argument as one name, for a name with a space in it.
@@ -175,6 +185,9 @@ struct TeXNameScan {
                 }
                 while index < bytes.count, bytes[index] == 32 { index += 1 }
                 macroEnd = index
+                var next = index
+                while next < bytes.count, bytes[next] == 125 { next += 1 }
+                if next < bytes.count, bytes[next] == 47 { folderMacros.insert(text(name)) }
                 if !groups.isEmpty { noteRest(from: index) }
                 continue
             case 35: // #

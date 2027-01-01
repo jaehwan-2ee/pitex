@@ -1233,7 +1233,28 @@ final class SubmissionBundleTests: XCTestCase {
         let prefix = root.resolvingSymlinksInPath().path + "/"
         XCTAssertEqual(result.inputs.map { String($0.path.dropFirst(prefix.count)) }.sorted(), ["figs/plot.pdf", "main.tex", "sections/intro.tex"])
         XCTAssertTrue(SubmissionBundle.recordedInputs(fls, root: root, onDevice: true).contains(root.appendingPathComponent("main.tex").standardizedFileURL.path))
-        XCTAssertEqual(SubmissionBundle.recordedProjectInputs(fls, root: root).inputs, [], "a local build elsewhere is not this project's")
+        // R21D-05: without a device it is a copy of a project that was built, whose original is still here.
+        XCTAssertEqual(SubmissionBundle.recordedProjectInputs(fls, root: root).inputs, result.inputs)
+    }
+
+    /// R21D-05: a file outside the project that the paper reads by a relative path cannot ship, so the export
+    /// must name it, also for a copy, an SSH project and a live build. TeX's own files have whole paths.
+    func testARecorderTellsWhichOfThePapersFilesLieOutsideTheProject() throws {
+        let base = try project([("orig/paper/main.tex", ""), ("orig/common/x.tex", ""), ("copy/main.tex", "")])
+        let paper = base.appendingPathComponent("orig/paper"), copy = base.appendingPathComponent("copy")
+        func outside(_ pwd: String, root: URL, main: URL? = nil, recorder: String = "main.fls", onDevice: Bool = false) -> [String] {
+            let fls = "PWD \(pwd)\nINPUT /usr/share/texlive/article.cls\nINPUT main.tex\nOUTPUT main.pdf\nINPUT ../common/x.tex\nINPUT ./../common/x.tex\n"
+                + "INPUT ../common/x.aux\nOUTPUT ../made.tex\nINPUT ../made.tex\nINPUT ../build/main.bbl\nINPUT ./gone.tex\nINPUT ../../plot.pdf\n"
+            return SubmissionBundle.recordedOutsideInputs(
+                fls, root: root, workingDirectory: main, recorder: (main ?? root).appendingPathComponent(recorder), onDevice: onDevice
+            ).map(\.name)
+        }
+        let both = ["../common/x.tex", "../../plot.pdf"]
+        XCTAssertEqual(outside(paper.path, root: paper), both)
+        XCTAssertEqual(outside(paper.path, root: paper, recorder: ".pitex-live/main/main.fls"), both)
+        XCTAssertEqual(outside(paper.path, root: copy), both, "a copy without the shared folder")
+        XCTAssertEqual(outside("/pitex-no-such-device/paper", root: copy, onDevice: true), both)
+        XCTAssertEqual(outside(paper.path, root: base.appendingPathComponent("orig"), main: paper), ["../../plot.pdf"], "the shared folder is in the project")
     }
 
     /// R12M-25: the data files and figures pgfplots and datatool read are
@@ -2111,6 +2132,7 @@ final class SubmissionBundleTests: XCTestCase {
             ["local/MyMono.otf"],
         ])
         XCTAssertEqual(fonts.unresolved, ["\\fontdir/"])
+        XCTAssertFalse(fonts.beside.joined().contains { $0.hasPrefix("My") }, "\(fonts.beside)")
 
         let xrSource = """
         \\externaldocument{supp}
@@ -2120,6 +2142,54 @@ final class SubmissionBundleTests: XCTestCase {
         % \\externaldocument{commented}
         """
         XCTAssertEqual(SubmissionBundle.externalDocuments(in: xrSource), ["supp.aux", "sub/appendix.aux", "zdoc.aux"])
+    }
+
+    /// R21D-03: TeX opens a font file by its name beside the main file without a `Path=` too. A
+    /// name nobody has there is a font of the system or of TeX, so it is not one that must exist.
+    func testFontFilesNamedWithoutAPathAreLookedUpBesideMain() {
+        let present: Set = ["Paper-Regular.otf", "Paper-Bold.otf", "Paper-SC.otf", "Other.ttc", "My Paper.TTF", "./fonts/Sub.otf", "Regular.otf", "note.otf"]
+        for (source, expected) in [
+            ("\\setmainfont{Paper-Regular.otf}[BoldFont = Paper-Bold.otf]", ["Paper-Bold.otf", "Paper-Regular.otf"]),
+            ("\\setmainfont[Extension=.otf, UprightFont=*-Regular, BoldFont={*-Bold}, ItalicFont=*-Italic]{Paper}", ["Paper-Bold.otf", "Paper-Regular.otf"]),
+            ("\\setmainfont{Paper}[%\n  UprightFont = *-Regular.otf, % a note\n  UprightFeatures={SmallCapsFont=*-SC.otf}]", ["Paper-Regular.otf", "Paper-SC.otf"]),
+            ("\\newfontfamily\\x{Paper-Regular}[Extension=.otf, FontFace={bx}{n}{Paper-Bold}]", ["Paper-Bold.otf", "Paper-Regular.otf"]),
+            ("\\defaultfontfeatures{Extension=.otf}\\setsansfont{Paper-Bold}", ["Paper-Bold.otf"]),
+            ("\\defaultfontfeatures[Paper]{Extension=.otf,UprightFont=*-Regular}\\newfontface{\\x}{Paper}", ["Paper-Regular.otf"]),
+            ("\\defaultfontfeatures+{Extension=.otf, BoldFont=*-Bold}\\setmainfont{Paper}", ["Paper-Bold.otf"]),
+            ("\\setmainfont{Paper-Regular}\\font\\x=\"Paper-Bold\"\\font\\y=Other.ttc \\y", ["Other.ttc", "Paper-Bold.otf", "Paper-Regular.otf"]),
+            ("\\setCJKmainfont[BoldFont=*-Bold.otf]{Paper}\\setmathrm{My Paper.TTF}", ["My Paper.TTF", "Paper-Bold.otf"]),
+            ("\\font\\x=\"[Paper-Regular.otf]:mapping=tex-text;+smcp\" at 10pt", ["Paper-Regular.otf"]),
+            ("\\font\\x=[Paper-Regular] at 10pt \\font\\y={file:Paper-Bold.otf:-liga}", ["Paper-Bold.otf", "Paper-Regular.otf"]),
+            ("\\font\\x=file:Paper-Regular.otf at 11pt \\font\\y={Paper-Bold} at 9pt \\font\\z=file:Paper-SC at 9pt", ["Paper-Bold.otf", "Paper-Regular.otf", "Paper-SC.otf"]),
+            ("\\font \\x = \"[./fonts/Sub.otf]/OT\"\\font\\y=\"[Other.ttc:1]\"", ["./fonts/Sub.otf", "Other.ttc"]),
+            ("\\DeclareFontShape{TU}{p}{m}{n}{<->\"[Paper-Regular.otf]\"}{}", ["Paper-Regular.otf"]),
+            // Fonts that are not here, macros, comments, and names in other places.
+            ("\\setmainfont{Latin Modern Roman}\\setsansfont{lmroman10-regular.otf}\\font\\x=cmr10", []),
+            ("\\newcommand\\f[1]{\\setmainfont{#1.otf}}\\setmainfont{\\dir/Paper-Regular.otf}% \\setmainfont{note.otf}", []),
+            // A name in the text is no font, also behind a delimiter or a font switch.
+            ("The file note.otf is here, \\verb|note.otf| too.", []),
+            ("\\setmainfont{Arial}\\texttt{note.otf} We tried a, note.otf and\nnote.otf. {\\normalfont{note.otf} \\fontsize{9}{9}\\selectfont{a, note.otf}}", []),
+            // The other arguments and commands that name a font.
+            ("\\babelfont[greek]{rm}[Scale=1]{Paper-Regular.otf}\\setCJKfamilyfont{x}{Paper-Bold.otf}\\setboldmathrm{Paper-SC.otf}", ["Paper-Bold.otf", "Paper-Regular.otf", "Paper-SC.otf"]),
+            ("\\IfFontExistsTF{Paper-Regular.otf}{a, note.otf}{}\\setmainfont{[Paper-Bold.otf]}", ["Paper-Bold.otf", "Paper-Regular.otf"]),
+            // LuaLaTeX finds each of them by its name alone.
+            ("\\setmainfont{Paper-Regular}[BoldFont=Paper-Bold, UprightFeatures={SmallCapsFont=Paper-SC}]", ["Paper-Bold.otf", "Paper-Regular.otf", "Paper-SC.otf"]),
+        ] {
+            let fonts = SubmissionBundle.fontspecFonts(in: source)
+            let found = fonts.beside.compactMap { $0.first { present.contains($0) } }
+            XCTAssertEqual(Set(found).sorted(), expected, "\(source): \(fonts.beside)")
+            XCTAssertEqual(fonts.referenced, [], source)
+            XCTAssertEqual(fonts.unresolved, [], source)
+        }
+        XCTAssertEqual(SubmissionBundle.fontspecFonts(in: "\\fontsize{10}{12}\\selectfont Text\n").beside, [])
+        // One long name without a delimiter is read once.
+        XCTAssertEqual(SubmissionBundle.fontspecFonts(in: "\\setmathrm{" + String(repeating: "word ", count: 100_000) + ".otf}").beside.count, 1)
+        // A font named with a `Path=` and without one is two files.
+        for source in ["\\setmainfont{Paper.otf}\\newfontfamily\\x{Paper.otf}[Path=fonts/]", "\\newfontfamily\\x[Path=fonts/]{Paper.otf}\\setmainfont{Paper.otf}"] {
+            let fonts = SubmissionBundle.fontspecFonts(in: source)
+            XCTAssertEqual(fonts.referenced, [["fonts/Paper.otf"]], source)
+            XCTAssertEqual(fonts.beside, [["Paper.otf"]], source)
+        }
     }
 
     /// R19M-06, R19M-08, R19M-42, R19L-40, MS-01: uninlined `.tex` files ship beside
@@ -2481,6 +2551,98 @@ final class SubmissionBundleTests: XCTestCase {
         // Behind the end of the paper nothing changes a meaning.
         XCTAssertEqual(try bundle([("main.tex", "\\begin{document}\nA % note\n\\end{document}\n" + change)]).texts["main.tex"],
                        "\\begin{document}\nA %\n\\end{document}\n")
+    }
+
+    /// R21D-02: TeX prints a `%` in these arguments, wherever they start and end; behind them,
+    /// and in the arguments that only look alike, it still starts a comment.
+    func testTextBehindAPrintedPercentStays() {
+        let unclosed = String(repeating: "\\url{\n\\href[\n\\index{\n", count: 10_000)
+        let cases: [(String, String)] = [
+            ("\\bibitem{a} \\href\n  {https://x.org/?a=1%26b=2}\n  {A} % drop\n", "\\bibitem{a} \\href\n  {https://x.org/?a=1%26b=2}\n  {A} %\n"),
+            ("\\href % drop\n% drop\n[page=2,\n pdfnewwindow] % drop\n{https://x.org/a%20b}{A}\n", "\\href %\n[page=2,\n pdfnewwindow] %\n{https://x.org/a%20b}{A}\n"),
+            ("\\href{https://x.org/\\}%20b}{A} % drop\r\n", "\\href{https://x.org/\\}%20b}{A} %\r\n"),
+            ("\\url\n{https://x.org/a%20b\n%20c} % drop\n", "\\url\n{https://x.org/a%20b\n%20c} %\n"),
+            ("\\index{80% rule}\\glossary{5% off} text % drop\n", "\\index{80% rule}\\glossary{5% off} text %\n"),
+            ("\\index[names]{100% {\\bf x}|see{y}}% drop\n", "\\index[names]{100% {\\bf x}|see{y}}%\n"),
+            ("\\index{rule} text % drop }\n", "\\index{rule} text %\n"),
+            ("\\psfrag{N 80% F}[l][l]{$N$ % drop\n}\n\\psfrag*{% x}{x}% drop\n", "\\psfrag{N 80% F}[l][l]{$N$ %\n}\n\\psfrag*{% x}{x}%\n"),
+            ("\\hyperref{https://x.org/a%20b}{}{}{text % drop\n} % drop\n", "\\hyperref{https://x.org/a%20b}{}{}{text %\n} %\n"),
+            ("\\hyperref[sec:a]{text % drop\n} % drop\n", "\\hyperref[sec:a]{text %\n} %\n"),
+            ("\\path[draw] % drop\n  (0,0) node {a % drop\n};\n\\path\n  (0,0) -- (1,1); % drop\n", "\\path[draw] %\n  (0,0) node {a %\n};\n\\path\n  (0,0) -- (1,1); %\n"),
+            // A blank line ends the paragraph, and with it an argument that is not closed.
+            ("\\index{open\n\nnext} % drop\n\\indexes{a % drop\n}\n", "\\index{open\n\nnext} %\n\\indexes{a %\n}\n"),
+            ("\\path\n {[draw] (0,0) -- (1,1) % drop\n };\n", "\\path\n {[draw] (0,0) -- (1,1) %\n };\n"),
+            // A command that is being defined takes no argument there.
+            ("\\renewcommand*\\index[1]{% drop\n x}\\def\\url#1{% drop\n#1}\\newcommand\n\\doi[1]{% drop\n#1}\n", "\\renewcommand*\\index[1]{%\n x}\\def\\url#1{%\n#1}\\newcommand\n\\doi[1]{%\n#1}\n"),
+            ("\\let\\old=\\index\n{\\small % drop\n}\\let\\a\\b \\index{80% rule} % drop\n", "\\let\\old=\\index\n{\\small %\n}\\let\\a\\b \\index{80% rule} %\n"),
+            (unclosed, unclosed),
+        ]
+        for (input, expected) in cases {
+            let stripped = SubmissionBundle.stripComments(input)
+            XCTAssertEqual(stripped, expected, String(input.prefix(200)))
+            XCTAssertEqual(SubmissionBundle.stripComments(stripped), stripped, String(input.prefix(200)))
+        }
+        // Many comments that stay, and many options in one another, are read once.
+        let long = "{\n" + String(repeating: "\\x{80% rule}\n", count: 100_000)
+        XCTAssertEqual(SubmissionBundle.stripComments(long, kept: {}), long)
+        let nested = String(repeating: "\\index[", count: 20_000) + "]"
+        XCTAssertEqual(SubmissionBundle.stripComments(nested), nested)
+    }
+
+    /// R21D-02: a printed `%` hides no file named behind its argument on the same line.
+    func testAScanSeesTheTextBehindAPrintedPercent() {
+        for (source, seen) in [
+            ("\\index{80% rule}\\input{ch}\n", "\\index{80      }\\input{ch}\n"),
+            ("\\href\n  {https://x.org/a%20é\nb}{A}\\input{ch} % \\input{no}\n", "\\href\n  {https://x.org/a   é\nb}{A}\\input{ch} % \\input{no}\n"),
+            ("\\section{A\\index{b % \\input{no}\n}}\n", "\\section{A\\index{b             \n}}\n"),
+            ("\\verb|\\index{80% rule}| % \\index{80% rule}\n", nil),
+        ] as [(String, String?)] {
+            XCTAssertEqual(SubmissionBundle.blankingPrintedPercents(source), seen, source)
+        }
+    }
+
+    /// R21D-02: a command nobody knows may print its `%` too. When the text lacks the brace that a
+    /// comment closes, the comment stays and counts; comments of a text with even braces go.
+    func testACommentThatHoldsAMissingBraceStays() throws {
+        let macro = "\\newcommand{\\a}[1]{% old: \\b{#1}}\n  \\c{#1}% \\end{b}}\n\n  {\\d}%}\n}\n% \\begin{foo}{\n"
+        let macroStripped = "\\newcommand{\\a}[1]{%\n  \\c{#1}%\n\n  {\\d}%\n}\n"
+        for (source, shipped, kept) in [
+            ("Private % note\n\\mycmd{80% rule} more\n% note }\n\nMore % } note\n", "Private %\n\\mycmd{80% rule} more\n% note }\n\nMore %\n", 2),
+            ("{\\small\n\n\\mycmd{80% rule}\n} % note\n", "{\\small\n\n\\mycmd{80% rule}\n} %\n", 1),
+            ("\\mycmd{a%20b}{%\n  text % note\n}\n", "\\mycmd{a%20b}{%\n  text %\n}\n", 1),
+            ("\\mycmd{80% \\{rule\\}}\n\\{ % \\}\n", "\\mycmd{80% \\{rule\\}}\n\\{ %\n", 1),
+            (macro, macroStripped, 0),
+            // Removing a line with as many braces of each kind loses none.
+            ("\\two{\n a\n% }{ note\n b\n}{c}\n", "\\two{\n a\n b\n}{c}\n", 0),
+            ("\\mycmd{80% a}{b\n}\n", "\\mycmd{80% a}{b\n}\n", 1),
+            // TeX may see a comment in an argument that another command has read, and in TikZ's `\path {`.
+            ("\\section{A\\index{b % note\n}}\n", "\\section{A\\index{b % note\n}}\n", 1),
+            ("\\footnote{\\url\n{https://x.org/% note\na\\%b\n%\nc}}\n", "\\footnote{\\url\n{https://x.org/% note\na\\%b\n%\nc}}\n", 1),
+            ("\\path {(0,0) % note\n };\n", "\\path {(0,0) % note\n };\n", 1),
+            ("\\index{80% rule\nb}{\\url{https://x.org/a%20b} \\index{80% rule}\n}\n", "\\index{80% rule\nb}{\\url{https://x.org/a%20b} \\index{80% rule}\n}\n", 0),
+            ("\\{ {a} % } note\n\\verb|{| % } note\n{b \\{ % \\} note\n}\n", "\\{ {a} %\n\\verb|{| %\n{b \\{ %\n}\n", 0),
+        ] {
+            let result = try bundle([("main.tex", "\\input{ch}\n"), ("ch.tex", source)])
+            XCTAssertEqual(result.texts["ch.tex"], shipped, source)
+            XCTAssertEqual(result.changes.keptComments, kept, source)
+        }
+        // A commented-out bibliography is taken out before latexpand runs; the other comments of the file stay.
+        let text = "\\mycmd{80% rule}\n%\\bibliography{old}\n\\bibliography{refs}\n"
+        let root = try project([("main.tex", text), ("main.bbl", "\\begin{thebibliography}{1}\\end{thebibliography}\n")])
+        let main = root.appendingPathComponent("main.tex")
+        for (source, shipped, kept) in [
+            (text, "\\mycmd{80% rule}\n\\bibliography{refs}\n", 1),
+            ("{\\bf a % } \\bibliography{old}\n" + text, "{\\bf a %\n\\mycmd{80%\n\\bibliography{refs}\n", 0),
+        ] {
+            try Data(source.utf8).write(to: main)
+            let flattened = try XCTUnwrap(SubmissionBundle.flatten(
+                root: root, main: main, files: [main], bbl: root.appendingPathComponent("main.bbl"), path: try fakeLatexpand("/bin/cat main.tex", in: root)
+            ))
+            var changes = SubmissionBundle.TextChanges()
+            let entries = try SubmissionBundle.bundleEntries(root: root, main: main, files: [main], flattened: flattened, bbl: nil, changed: { changes = $0 })
+            XCTAssertEqual(entries.map { String(decoding: bytes($0.content), as: UTF8.self) }, [shipped])
+            XCTAssertEqual(changes.keptComments, kept)
+        }
     }
 
     /// R20D-17: `dir/../file` opens only where `dir` is, so the bundle holds it, empty.

@@ -6834,11 +6834,10 @@ final class WorkspaceModel: ObservableObject {
             let name = url.lastPathComponent
             if name.hasPrefix(".") || values?.isHidden == true,
                !(Self.projectConfigFileNames.contains(name) && values?.isDirectory == false) {
-                if values?.isDirectory != false { enumerator.skipDescendants() }
+                enumerator.skipDescendants(of: url)
                 continue
             }
             if values?.isSymbolicLink == true {
-                enumerator.skipDescendants()
                 var info = stat()
                 if stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG {
                     Self.recordDiscovered(

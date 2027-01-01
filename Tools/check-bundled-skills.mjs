@@ -455,6 +455,22 @@ assert '@misc{Doe2020deepb,' in out and '@book{par,' in out, out
 for field in ('xdata={par}', 'related={x, par}', 'entryset = "par,x"'):
     out, _ = formatted('@misc{x, title={X}, ' + field + '}\\n' + par.replace('{par,', '{first,') + par, '--rekey', '--deduplicate')
     assert '@book{par,' in out, out
+# R21D-06: so do keys that Biber finds through a macro, a joined value or one field, and those of @xdata and @set.
+author = 'author={Roe, Ray}, title={Other work}, year={2001}'
+for text in ('@string{Shared = {pa}}\\n@misc{x, xdata = shared # "r"}', '@string{two = {x, par}}\\n@misc{x, RELATED = two}',
+             '@string{a = "pa"}\\n@string{a = a # "r"}\\n@set{x, entryset = "y," # a}', '@misc{x, publisher={xdata=par-publisher}}',
+             '@misc{x, author={Doe, Jane and xdata=par-author-2}}', '@string{ref = "XDATA=par"}\\n@misc{x, location = {London and } # ref # "-location-1"}'):
+    out, _ = formatted(text + '\\n@book{par, ' + author + '}\\n', '--rekey')
+    assert '@book{par,' in out and all(line in out for line in text.splitlines() if '@string' in line), out
+out, _ = formatted('@misc{x, author={xdata=my-par-2-author-1}}\\n' + ''.join('@book{' + key + ', ' + author + '}\\n' for key in ('my', 'my-par', 'my-par-2', 'other')), '--rekey')
+assert [entry['key'] for entry in _common.parse_bibtex(out)][1:] == ['my', 'my-par', 'my-par-2', 'Roe2001other'], out
+out, _ = formatted('@xdata{common, ' + author + '}\\n@set{both, entryset={x}, ' + author + '}\\n@misc{x, ' + author + '}\\n', '--rekey', '--deduplicate')
+assert '@xdata{common,' in out and '@set{both,' in out and '{x,' in out, out
+# A later definition is not the one that the entry uses; an undefined macro is empty; one that only BibTeX reads settles nothing.
+out, _ = formatted('@string{p = "one"}\\n@misc{x, xdata=p, related=jan}\\n@string{p = "two"}\\n@book{one, ' + author + '}\\n@book{two, ' + author + '}\\n', '--rekey')
+assert '@book{one,' in out and '@book{two,' not in out, out
+out, errors = formatted('@string{p = "one"}\\n@comment{@string{p = "two"}}\\n@misc{x, xdata=p}\\n@book{one, ' + author + '}\\n', '--rekey')
+assert '@book{one,' in out and 'differently' in errors, out
 # Every @string in a comment counts, a decomposed key is a key, Biber reads the last value of a repeated field.
 out, errors = formatted('@string{p = "New"}\\n@misc{b, note=p}\\n@comment{@string{o = "x"}\\n@string{p = "Old"}}\\n@misc{a, note=p}\\n', '--sort', 'key')
 assert 'not sorted' in errors, errors
@@ -485,6 +501,101 @@ out, errors = formatted('@misc{b, title={B}, month=jan}\\n@string{jan = "January
 assert 'not sorted' in errors and out.index('{b,') < out.index('@string') < out.index('{a,'), out
 out, errors = formatted(B1 + B1, '--deduplicate')
 assert out.count('@incollection') == 1 and '->' not in errors, out
+
+# R21D-04: a script that adds entries leaves out a work that is there and gives another one a key of its own.
+def record(title, author='Smith, Jane', doi='', year='2020', **more):
+    return dict(title=title, authors=author, doi=doi, year=year, journal='J', venue='J', type='article', entry_type='article', **more)
+found = []
+class Offline:
+    def __init__(self, *_, **__): pass
+    def search(self, *_, **__): return found
+    def fetch_metadata(self, records): return records
+    def doi_to_bibtex(self, doi): return next(ext.metadata_to_bibtex(r) for r in found if r['doi'] == doi)
+    def convert_multiple(self, dois, delay): return [self.doi_to_bibtex(doi) for doi in dois]
+    def extract_record(self, title): return next(dict(r, bibtex=ext.metadata_to_bibtex(r)) for r in found if r['title'] == title)
+for module, name in ((search_pubmed, 'PubMedSearcher'), (search_openalex, 'OpenAlexSearcher'), (search_google_scholar, 'GoogleScholarSearcher'),
+                     (doi_to_bibtex, 'DOIConverter'), (extract_metadata, 'MetadataExtractor')):
+    offline = type(name, (Offline,), {'metadata_to_bibtex': lambda self, r, render=getattr(module, name): getattr(render, 'metadata_to_bibtex')(self, r)})
+    setattr(module, name, offline)
+search_google_scholar.SCHOLARLY_AVAILABLE = True
+extract_metadata.time = types.SimpleNamespace(sleep=lambda _: None)
+def add(module, *records, output=bib20):
+    found[:] = records
+    query = {doi_to_bibtex: [r['doi'] for r in records], extract_metadata: [part for r in records for part in ('--doi', r['title'])]}
+    code, out, errors = run(module, *query.get(module, ['q']), '--format', 'bibtex', *(['--output', output, '--append'] if output else []))
+    assert code == 0, errors
+    text = bib20.read_text(encoding='utf-8') if output else out
+    return [entry['key'] for entry in _common.parse_bibtex(text)], errors
+graphs, trees = record('Learning graphs', doi='10.1/graphs', pages='1-5'), record('Learning trees', 'Smith, John', '10.1/trees')
+for module, _ in commands:
+    bib20.unlink(missing_ok=True)
+    assert add(module, graphs, trees, graphs)[0] == ['Smith2020learning', 'Smith2020learninga'], module
+    before = bib20.read_bytes(), bib20.stat().st_mtime_ns
+    keys, errors = add(module, trees, graphs)
+    assert before == (bib20.read_bytes(), bib20.stat().st_mtime_ns) and errors.index('Cite Smith2020learninga (already') < errors.index('Cite Smith2020learning (already'), errors
+    assert 'rote 0 ' in errors, errors
+    keys, errors = add(module, record('Learning rivers', 'Smith, Jo', '10.1/rivers'))
+    assert keys[2:] == ['Smith2020learningb'] and 'Cite Smith2020learningb (Smith2020learning is taken)' in errors and bib20.read_bytes().startswith(before[0]), errors
+    assert add(module, graphs, trees, graphs, output=None)[0] == ['Smith2020learning', 'Smith2020learninga'], module
+def appended(text, new, module=doi_to_bibtex):
+    bib20.write_bytes(text.encode('utf-8'))
+    keys, errors = add(module, new)
+    assert bib20.read_bytes().startswith(text.encode('utf-8')), text
+    return keys, errors
+# The same DOI in any spelling, also through a macro, with the same title is the same work, however databases word the rest.
+for doi in ('{https://doi.org/10.1/GRAPHS}', '"DOI: 10.1/graphs"', 'pre # "/graphs"', '{{10.1/graphs}}', '{10.1/graphs.}', '{www.doi.org/10.1/graphs}', '{doi.org/10.1%2Fgraphs}'):
+    for rest in ('title={Learning Graphs}', 'title={{Learning graphs}}, author={Smith, J.}, year=2019, note={read}, ids={old}', 'title={Learning graphs}, author={Roe, Ray}, pages={7}',
+                 'author={Smith, J.}, note={read}', 'keywords={read}'):
+        keys, errors = appended('@string{Pre = "10.1"}\\r\\n@misc{mine, doi=' + doi + ', ' + rest + '}\\r\\n', graphs)
+        assert keys == ['mine'] and 'Cite mine (already there' in errors, errors
+for entry in ('@article{mine, title={Learning graphs, part II}', '@article{mine, title={Learning graphs}, subtitle={Part II}', '@article{mine, title={Learning graphs}, chapter=2',
+              '@article{mine, author={Roe, Ray}', '@xdata{mine, title={Learning graphs}', '@set{mine, entryset={x}, title={Learning graphs}'):
+    keys, errors = appended(entry + ', doi={10.1/graphs}}\\n', graphs)
+    assert keys == ['mine', 'Smith2020learning'] and 'Shared DOI 10.1/graphs: Smith2020learning added beside mine' in errors, errors
+for doi in (r'10.1/a\\_b', r'10.1/a{\\_}b', 'https://doi.org/10.1/a%5fb'):
+    assert appended('@misc{mine, title={Learning graphs}, doi={' + doi + '}}\\n', record('Learning graphs', doi='10.1/a_b'))[0] == ['mine'], doi
+for old, new in ((r'Fl{\\"u}sse, Ma{\\ss} und S{\\o}ren: {\\it E.~coli} {\\textendash} CO\\textsubscript{2}--fixation', 'Flüsse, Maß und Søren: <i>E. coli</i> – CO<sub>2</sub>-Fixation'),
+                 (r'Learning graphs}, subtitle={A review', 'Learning graphs: a review')):
+    assert appended('@article{mine, doi={10.1/graphs}, title={' + old + '}}\\n', record(new, doi='10.1/graphs'))[0] == ['mine'], old
+assert len(appended(r'@article{mine, doi={10.1/graphs}, title={The $\\alpha$ decay}}', record(r'The $\\beta$ decay', doi='10.1/graphs'))[0]) == 2
+# An entry whose key cites another one, for BibTeX or Biber, is not named: the work gets a key that cites it.
+again = '@article{Smith2020learning, title={Learning graphs}, doi={10.1/graphs}}\\n'
+for text in ('@article{smith2020LEARNING, title={Learning trees}, doi={10.1/trees}}\\n' + again, '@misc{x, ids={Smith2020learning}, title={Learning trees}}\\n' + again,
+             '%@misc{Smith2020learning, title={Learning trees}}\\n' + again, '@comment{@misc{Smith2020learning, title={Learning trees}}}\\n' + again):
+    keys, errors = appended(text, graphs)
+    assert keys[-1] == 'Smith2020learninga' and 'Cite Smith2020learninga (Smith2020learning is taken)' in errors and 'Shared DOI' in errors, errors
+    text = bib20.read_bytes()
+    assert 'Cite Smith2020learninga (already' in add(doi_to_bibtex, graphs)[1] and bib20.read_bytes() == text, text
+# An old copy in a comment behind the entry hides nothing.
+assert appended(again + '@comment{the preprint: @misc{Smith2020learning, title={Learning graphs}, year=2019}}\\n', graphs)[0] == ['Smith2020learning']
+# A key is taken in any case, as an alias, and where only BibTeX or only the author can read its entry.
+other = 'title={Another}, author={Roe, Ray}, year=2020'
+for text in ('@misc{smith2020LEARNING, ' + other + '}\\n', '@misc{x, ids={y, Smith2020learning}, ' + other + '}\\n', '@comment{@misc{Smith2020learning, ' + other + '}}\\n',
+             '%@misc{Smith2020learning, title={Learning graphs}, doi={10.1/graphs}}\\n', '@misc{Smith2020learning, title={Learning graphs} doi={10.1/graphs}}\\n'):
+    keys, errors = appended(text, graphs)
+    assert keys[-1] == 'Smith2020learninga' and 'Cite Smith2020learninga' in errors, text
+assert appended('@string{Smith2020learning = "x"}\\n@preamble{"Smith2020learning"}\\n', graphs)[0] == ['Smith2020learning']
+# Without a DOI, one search added twice is there already; the same title in another journal or type is another work.
+plain = record('Learning graphs')
+copy = 'title={Learning graphs}, author={Smith, Jane}, year=2020'
+assert appended('@article{Smith2020learning, ' + copy + ', journal={J}, keywords={read}}\\n', plain, search_google_scholar)[0] == ['Smith2020learning']
+for text in ('@inproceedings{Smith2020learning, ' + copy + ', booktitle={J}}\\n', '@article{Smith2020learning, ' + copy + ', journaltitle={K}}\\n',
+             '@article{Smith2020learning, title={Learning graphs}, author={Smith, Jane}, journal={J}}\\n', '@article{Smith2020learning, ' + copy + ', journal={J}, doi={10.1/graphs}}\\n'):
+    assert appended(text, plain, search_google_scholar)[0] == ['Smith2020learning', 'Smith2020learninga'], text
+# The copy may have another key, from the author or from --rekey.
+for key in ('mine', 'Smith2020learningb'):
+    assert appended('@article{' + key + ', ' + copy + ', journal={J}}\\n', plain, search_google_scholar)[0] == [key], key
+# Records with one title and year are other works when only their identifier differs, and a second search adds none of them.
+for module, one, two in ((search_openalex, dict(openalex_id='https://openalex.org/W1'), dict(openalex_id='https://openalex.org/W2')), (search_pubmed, dict(pmid='1'), dict(pmid='2')),
+                         (search_google_scholar, dict(url='https://a.org/1'), dict(url='https://a.org/2')), (extract_metadata, dict(isbn='1'), dict(isbn='2')), (search_openalex, {}, dict(openalex_id='https://openalex.org/W2'))):
+    records = [dict(record('Data Management Plan', ''), **more) for more in (one, two)]
+    if module is extract_metadata:
+        records = [_common.render_entry('book', 'unknown2020data', dict(title='Data Management Plan', year='2020', **more)) for more in (one, two)]
+        assert len(_common.new_entries(records + records)) == 2, more
+        continue
+    bib20.unlink()
+    for _ in range(2):
+        assert add(module, *records)[0] == ['unknown2020data', 'unknown2020dataa'], module
 
 # R19M-50 & R19M-51: case-insensitive !TeX root, only pick roots that include target, replace non-UTF8.
 sys.path.insert(0, str(skills / 'latex-compile/scripts'))
@@ -534,7 +645,9 @@ assert not any(i.code == 'UNTAGGED_NUMERIC_CONTENT' for i in ac_issues)
 assert not any(i.code == 'UNRESOLVED_PLACEHOLDER' for i in lint_manuscript.lint_text('See [Additional file 1](extra.pdf).\\n', None))
 assert any(i.code == 'UNRESOLVED_PLACEHOLDER' for i in lint_manuscript.lint_text('See [add citation].\\n', None))
 `;
-    execFileSync(python, ['-B', '-c', pyScript, join(root, 'skills'), work], {
+    // A file, as Windows takes no command line of more than 32,767 characters.
+    await writeFile(join(work, 'check.py'), pyScript);
+    execFileSync(python, ['-B', join(work, 'check.py'), join(root, 'skills'), work], {
       stdio: 'pipe',
       env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
     });
