@@ -50,8 +50,9 @@ struct Shared {
     /// Text inserted since the last paint: GTK inserts it untagged, even
     /// where it equals what it replaced (retyping, undo).
     inserted: RefCell<Option<(gtk4::TextMark, gtk4::TextMark)>>,
-    /// The only spans holding decoration tags; the marks move with edits.
-    tagged: RefCell<Vec<(gtk4::TextMark, gtk4::TextMark)>>,
+    /// The only spans holding decoration tags, by `Layer`; the marks move
+    /// with edits.
+    tagged: [RefCell<Vec<(gtk4::TextMark, gtk4::TextMark)>>; 2],
     retag_queued: Cell<bool>,
     retagging: Cell<bool>,
     /// The editor and every view showing its buffer (the minimap), with
@@ -85,12 +86,25 @@ struct Shared {
 
 type Handler = (gtk4::glib::WeakRef<gtk4::glib::Object>, gtk4::glib::SignalHandlerId);
 
-/// Paints tag layers (syntax colors, spelling) over ranges of the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    /// Syntax colors: tags that set nothing but a color, which moves no text.
+    Colors,
+    /// Spelling marks: an underline, set or removed, makes GTK lay the line
+    /// out again.
+    Marks,
+}
+
+impl Layer {
+    const ALL: [Layer; 2] = [Layer::Colors, Layer::Marks];
+}
+
+/// Paints tag layers over ranges of the text.
 pub trait SpanPainter {
-    /// Tags bytes `range` of `text`; its own tags there were cleared.
-    fn paint(&self, buffer: &gtk4::TextBuffer, text: &DocumentText, range: Range<usize>);
-    /// Removes its own tags in `start..end`.
-    fn clear(&self, buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter);
+    /// Tags bytes `range` of `text`; the layer's tags there were cleared.
+    fn paint(&self, layer: Layer, buffer: &gtk4::TextBuffer, text: &DocumentText, range: Range<usize>);
+    /// Removes the layer's tags in `start..end`.
+    fn clear(&self, layer: Layer, buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter);
 }
 
 /// The parts of the sorted, disjoint `spans` that `minus` (sorted,
@@ -119,12 +133,16 @@ fn subtract(spans: &[(i32, i32)], minus: &[(i32, i32)]) -> Vec<(i32, i32)> {
 struct DecorationPainter(Vec<EditorDecoration>);
 
 impl SpanPainter for DecorationPainter {
-    fn paint(&self, buffer: &gtk4::TextBuffer, text: &DocumentText, range: Range<usize>) {
-        GtkEditorAdapter::paint_decorations(buffer, text, &self.0, range);
+    fn paint(&self, layer: Layer, buffer: &gtk4::TextBuffer, text: &DocumentText, range: Range<usize>) {
+        if layer == Layer::Colors {
+            GtkEditorAdapter::paint_decorations(buffer, text, &self.0, range);
+        }
     }
 
-    fn clear(&self, buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter) {
-        GtkEditorAdapter::clear_decorations(buffer, start, end);
+    fn clear(&self, layer: Layer, buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter) {
+        if layer == Layer::Colors {
+            GtkEditorAdapter::clear_decorations(buffer, start, end);
+        }
     }
 }
 
@@ -211,7 +229,7 @@ impl GtkEditorAdapter {
             committed: RefCell::new(snapshot.clone()),
             painter: RefCell::new(None),
             inserted: RefCell::new(None),
-            tagged: RefCell::new(Vec::new()),
+            tagged: Default::default(),
             retag_queued: Cell::new(false),
             retagging: Cell::new(false),
             views: RefCell::new(Vec::new()),
@@ -296,17 +314,17 @@ impl GtkEditorAdapter {
                         Self::schedule_retag(&shared);
                     }
                 };
-                // Tag on value-changed directly so a minimap scroll driven inside a
-                // frame tick is already tagged before GTK paints that frame.
+                // Color on value-changed directly so a minimap scroll driven inside a
+                // frame tick is already colored before GTK paints that frame. GTK also
+                // scrolls while it lays out the lines a view shows, and ends the
+                // process when a line needs that again by the end of it: the marks
+                // wait for the queued pass.
                 let on_scroll = {
                     let weak = weak.clone();
                     move |_: &gtk4::Adjustment| {
                         let Some(shared) = weak.upgrade() else { return };
-                        if shared.retagging.get() {
-                            Self::schedule_retag(&shared);
-                            return;
-                        }
-                        Self::retag(&shared);
+                        Self::schedule_retag(&shared);
+                        Self::retag(&shared, &[Layer::Colors]);
                     }
                 };
                 let Some(handlers) = handlers.upgrade() else { return };
@@ -335,7 +353,7 @@ impl GtkEditorAdapter {
         gtk4::glib::idle_add_local_full(gtk4::glib::Priority::HIGH_IDLE, move || {
             if let Some(shared) = weak.upgrade() {
                 shared.retag_queued.set(false);
-                Self::retag(&shared);
+                Self::retag(&shared, &Layer::ALL);
             }
             gtk4::glib::ControlFlow::Break
         });
@@ -750,7 +768,6 @@ impl GtkEditorAdapter {
             return; // stale decoration revision — dropped, matching checked()
         }
         let text = &committed.text;
-        let tagged = Self::tagged_spans(&self.buffer, shared);
         let buffer = self.buffer.upcast_ref::<gtk4::TextBuffer>();
         let previous = shared.painter.borrow_mut().replace((revision, painter.clone()));
         let inserted = shared.inserted.borrow_mut().take().map(|(start, end)| {
@@ -759,30 +776,35 @@ impl GtkEditorAdapter {
             buffer.delete_mark(&end);
             range
         });
-        match changed {
-            Some(changed) if previous.is_some() && !tagged.is_empty() => {
-                let changed = (text.byte_to_char(changed.start) as i32, text.byte_to_char(changed.end) as i32);
-                for (from, to) in [Some(changed), inserted].into_iter().flatten() {
-                    for &(start, end) in &tagged {
-                        let (from, to) = (from.max(start), to.min(end));
-                        if from < to {
-                            Self::paint_span(&painter, buffer, text, from, to);
+        let changed = changed
+            .filter(|_| previous.is_some())
+            .map(|changed| (text.byte_to_char(changed.start) as i32, text.byte_to_char(changed.end) as i32));
+        for layer in Layer::ALL {
+            let tagged = Self::tagged_spans(buffer, shared, layer);
+            match changed {
+                Some(changed) if !tagged.is_empty() => {
+                    for (from, to) in [Some(changed), inserted].into_iter().flatten() {
+                        for &(start, end) in &tagged {
+                            let (from, to) = (from.max(start), to.min(end));
+                            if from < to {
+                                Self::paint_span(&painter, layer, buffer, text, from, to);
+                            }
                         }
                     }
                 }
-            }
-            _ => {
-                let (start, end) = buffer.bounds();
-                painter.clear(buffer, &start, &end);
-                let spans = Self::wanted_spans(shared, TAGGED_MARGIN_LINES);
-                for &(start, end) in &spans {
-                    Self::paint_span(&painter, buffer, text, start, end);
+                _ => {
+                    let (start, end) = buffer.bounds();
+                    painter.clear(layer, buffer, &start, &end);
+                    let spans = Self::wanted_spans(shared, TAGGED_MARGIN_LINES);
+                    for &(start, end) in &spans {
+                        Self::paint_span(&painter, layer, buffer, text, start, end);
+                    }
+                    Self::set_tagged_spans(buffer, shared, layer, &spans);
                 }
-                Self::set_tagged_spans(buffer, shared, &spans);
             }
         }
         drop(committed);
-        Self::retag(shared);
+        Self::retag(shared, &Layer::ALL);
     }
 
     /// Widens the inserted range to cover chars `start..end`.
@@ -806,15 +828,22 @@ impl GtkEditorAdapter {
         }
     }
 
-    fn paint_span(painter: &Rc<dyn SpanPainter>, buffer: &gtk4::TextBuffer, text: &DocumentText, start: i32, end: i32) {
-        painter.clear(buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
-        painter.paint(buffer, text, text.char_to_byte(start as usize)..text.char_to_byte(end as usize));
+    fn paint_span(
+        painter: &Rc<dyn SpanPainter>,
+        layer: Layer,
+        buffer: &gtk4::TextBuffer,
+        text: &DocumentText,
+        start: i32,
+        end: i32,
+    ) {
+        painter.clear(layer, buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+        painter.paint(layer, buffer, text, text.char_to_byte(start as usize)..text.char_to_byte(end as usize));
     }
 
-    /// Moves the tagged spans to the lines the views show once those leave
-    /// them. Waits for the next highlight while the painter describes an
-    /// older revision.
-    fn retag(shared: &Shared) {
+    /// Moves the tagged spans of `layers` to the lines the views show once
+    /// those leave them. Waits for the next highlight while the painter
+    /// describes an older revision.
+    fn retag(shared: &Shared, layers: &[Layer]) {
         if shared.retagging.replace(true) {
             return;
         }
@@ -826,26 +855,28 @@ impl GtkEditorAdapter {
         }
         let _reset = Reset(&shared.retagging);
         let Some(buffer) = Self::live_views(shared).first().map(|view| view.buffer()) else { return };
-        let tagged = Self::tagged_spans(&buffer, shared);
         let shown = Self::wanted_spans(shared, 0);
-        if shown.iter().all(|&(start, end)| tagged.iter().any(|&(from, to)| from <= start && end <= to)) {
-            return;
+        for &layer in layers {
+            let tagged = Self::tagged_spans(&buffer, shared, layer);
+            if shown.iter().all(|&(start, end)| tagged.iter().any(|&(from, to)| from <= start && end <= to)) {
+                continue;
+            }
+            let committed = shared.committed.borrow();
+            let Some((revision, painter)) = shared.painter.borrow().clone() else { return };
+            if revision != committed.revision {
+                return;
+            }
+            // The tags where old and new spans overlap stand: clear only what
+            // the views left and paint only what they reached.
+            let spans = Self::wanted_spans(shared, TAGGED_MARGIN_LINES);
+            for (start, end) in subtract(&tagged, &spans) {
+                painter.clear(layer, &buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+            }
+            for (start, end) in subtract(&spans, &tagged) {
+                Self::paint_span(&painter, layer, &buffer, &committed.text, start, end);
+            }
+            Self::set_tagged_spans(&buffer, shared, layer, &spans);
         }
-        let committed = shared.committed.borrow();
-        let Some((revision, painter)) = shared.painter.borrow().clone() else { return };
-        if revision != committed.revision {
-            return;
-        }
-        // The tags where old and new spans overlap stand: clear only what
-        // the views left and paint only what they reached.
-        let spans = Self::wanted_spans(shared, TAGGED_MARGIN_LINES);
-        for (start, end) in subtract(&tagged, &spans) {
-            painter.clear(&buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
-        }
-        for (start, end) in subtract(&spans, &tagged) {
-            Self::paint_span(&painter, &buffer, &committed.text, start, end);
-        }
-        Self::set_tagged_spans(&buffer, shared, &spans);
     }
 
     fn live_views(shared: &Shared) -> Vec<sourceview5::View> {
@@ -881,15 +912,15 @@ impl GtkEditorAdapter {
         merged
     }
 
-    fn tagged_spans(buffer: &impl IsA<gtk4::TextBuffer>, shared: &Shared) -> Vec<(i32, i32)> {
+    fn tagged_spans(buffer: &impl IsA<gtk4::TextBuffer>, shared: &Shared, layer: Layer) -> Vec<(i32, i32)> {
         let buffer = buffer.as_ref();
         let offset = |mark: &gtk4::TextMark| buffer.iter_at_mark(mark).offset();
-        shared.tagged.borrow().iter().map(|(start, end)| (offset(start), offset(end))).collect()
+        shared.tagged[layer as usize].borrow().iter().map(|(start, end)| (offset(start), offset(end))).collect()
     }
 
-    fn set_tagged_spans(buffer: &impl IsA<gtk4::TextBuffer>, shared: &Shared, spans: &[(i32, i32)]) {
+    fn set_tagged_spans(buffer: &impl IsA<gtk4::TextBuffer>, shared: &Shared, layer: Layer, spans: &[(i32, i32)]) {
         let buffer = buffer.as_ref();
-        let mut tagged = shared.tagged.borrow_mut();
+        let mut tagged = shared.tagged[layer as usize].borrow_mut();
         for (start, end) in tagged.drain(..) {
             buffer.delete_mark(&start);
             buffer.delete_mark(&end);
@@ -960,7 +991,7 @@ impl Drop for GtkEditorAdapter {
         for id in self.buffer_handlers.drain(..) {
             self.buffer.disconnect(id);
         }
-        for (start, end) in self.shared.tagged.take().into_iter().chain(self.shared.inserted.take()) {
+        for (start, end) in self.shared.tagged.iter().flat_map(RefCell::take).chain(self.shared.inserted.take()) {
             self.buffer.delete_mark(&start);
             self.buffer.delete_mark(&end);
         }
@@ -1065,5 +1096,165 @@ mod mount_tests {
             .buffer()
             .insert(&mut adapter.buffer().end_iter(), "!");
         assert_eq!(state.borrow().text, "fine!");
+
+        only_colors_change_inside_a_scroll();
+        another_text_a_few_pixels_down_gets_its_marks();
+    }
+
+    /// Colors and underlines all it is given, and notes the layers it is
+    /// asked for.
+    #[derive(Default)]
+    struct Noting(RefCell<Vec<Layer>>);
+
+    impl Noting {
+        fn tag(layer: Layer, buffer: &gtk4::TextBuffer) -> gtk4::TextTag {
+            let table = buffer.tag_table();
+            let name = format!("noting.{layer:?}");
+            table.lookup(&name).unwrap_or_else(|| {
+                let tag = gtk4::TextTag::new(Some(&name));
+                match layer {
+                    Layer::Colors => tag.set_foreground(Some("red")),
+                    Layer::Marks => tag.set_underline(gtk4::pango::Underline::Error),
+                }
+                table.add(&tag);
+                tag
+            })
+        }
+
+        /// The chars of `buffer` with the layer's tag.
+        fn spans(layer: Layer, buffer: &gtk4::TextBuffer) -> Vec<(i32, i32)> {
+            let tag = Self::tag(layer, buffer);
+            let (mut spans, mut at) = (Vec::new(), buffer.start_iter());
+            while at.has_tag(&tag) || at.forward_to_tag_toggle(Some(&tag)) {
+                let start = at.offset();
+                at.forward_to_tag_toggle(Some(&tag));
+                spans.push((start, at.offset()));
+            }
+            spans
+        }
+    }
+
+    impl SpanPainter for Noting {
+        fn paint(&self, layer: Layer, buffer: &gtk4::TextBuffer, text: &DocumentText, range: Range<usize>) {
+            self.0.borrow_mut().push(layer);
+            let at = |byte| buffer.iter_at_offset(text.byte_to_char(byte) as i32);
+            buffer.apply_tag(&Self::tag(layer, buffer), &at(range.start), &at(range.end));
+        }
+
+        fn clear(&self, layer: Layer, buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter) {
+            self.0.borrow_mut().push(layer);
+            buffer.remove_tag(&Self::tag(layer, buffer), start, end);
+        }
+    }
+
+    fn settle() {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < until {
+            gtk4::glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// GTK scrolls while it lays out the lines a view shows, and a mark set or
+    /// removed then ends the process. The marks follow the colors later, none
+    /// left out and none left behind, whatever comes in between. Called by the
+    /// test above, since GTK runs on one thread per process.
+    fn only_colors_change_inside_a_scroll() {
+        let (_, client) = session(&"Some words on a line.\n".repeat(5_000));
+        let adapter = GtkEditorAdapter::make(client);
+        let (view, buffer) = (adapter.view(), adapter.buffer());
+        let scroller = gtk4::ScrolledWindow::builder().child(view).build();
+        let window = gtk4::Window::builder().default_width(600).default_height(400).child(&scroller).build();
+        window.present();
+        let painter = Rc::new(Noting::default());
+        let highlight = |changed| adapter.apply_highlight(adapter.committed_revision(), painter.clone(), changed);
+        highlight(None);
+        // GTK measures the lines out of sight bit by bit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let whole = loop {
+            settle();
+            let (whole, line) = (view.vadjustment().unwrap().upper(), view.line_yrange(&buffer.start_iter()).1);
+            if line > 0 && whole >= f64::from(line * 5_000) {
+                break whole;
+            }
+            assert!(std::time::Instant::now() < deadline, "{whole} pixels, {line} for a line");
+        };
+        let scroll = |to: f64| {
+            painter.0.take();
+            view.vadjustment().unwrap().set_value(whole * to);
+            let asked = painter.0.take();
+            assert!(asked.contains(&Layer::Colors), "the lines are colored before the next frame");
+            assert!(!asked.contains(&Layer::Marks), "a mark changed inside the scroll");
+        };
+        let steps: [(&str, &dyn Fn()); 5] = [
+            ("a scroll", &|| scroll(0.5)),
+            ("a scroll back at once", &|| {
+                scroll(0.9);
+                scroll(0.4);
+            }),
+            ("an edit right after a scroll", &|| {
+                scroll(0.7);
+                let line = view.line_at_y(view.visible_rect().y()).0;
+                let at = line.offset() as usize;
+                buffer.insert(&mut buffer.iter_at_line(line.line() + 2).unwrap(), "new ");
+                highlight(Some(at..at + 60));
+            }),
+            ("an edit whose highlight comes later", &|| {
+                buffer.insert(&mut buffer.start_iter(), "new ");
+                view.vadjustment().unwrap().set_value(0.0);
+                settle();
+                highlight(Some(0..4));
+            }),
+            ("a new highlight right after a scroll", &|| {
+                scroll(0.3);
+                highlight(None);
+            }),
+        ];
+        for (step, run) in steps {
+            run();
+            settle();
+            let rect = view.visible_rect();
+            let (top, bottom) = (view.line_at_y(rect.y()).0.offset(), view.line_at_y(rect.y() + rect.height()).0.offset());
+            for layer in Layer::ALL {
+                let spans = Noting::spans(layer, buffer.upcast_ref());
+                assert!(
+                    matches!(spans[..], [(start, end)] if start <= top && bottom < end && end - start < buffer.char_count() / 4),
+                    "{step}: {layer:?} on {spans:?}, shown are {top} to {bottom}"
+                );
+            }
+        }
+        window.destroy();
+    }
+
+    /// The minimap keeps its scroll value when it gets another text, and GTK
+    /// corrects a value of less than a pixel only after it has laid out the
+    /// lines there.
+    fn another_text_a_few_pixels_down_gets_its_marks() {
+        let scroller = gtk4::ScrolledWindow::builder().hexpand(true).build();
+        let map = sourceview5::Map::new();
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        row.append(&scroller);
+        row.append(&map);
+        let window = gtk4::Window::builder().default_width(1100).default_height(800).child(&row).build();
+        window.present();
+        let show = || {
+            let adapter = GtkEditorAdapter::make(session(&"Some words on a line.\n".repeat(601)).1);
+            map.set_property("view", None::<sourceview5::View>);
+            scroller.set_child(Some(adapter.view()));
+            sourceview5::prelude::MapExt::set_view(&map, adapter.view());
+            adapter.track_view(&map);
+            adapter.apply_highlight(0, Rc::new(Noting::default()), None);
+            adapter
+        };
+        for pixels in [1.0, 5.0, 10.0, 20.0] {
+            let first = show();
+            settle();
+            first.view().vadjustment().unwrap().set_value(pixels);
+            settle();
+            let second = show();
+            settle();
+            assert!(!Noting::spans(Layer::Marks, second.buffer().upcast_ref()).is_empty());
+        }
+        window.destroy();
     }
 }

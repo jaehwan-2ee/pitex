@@ -1790,7 +1790,6 @@ impl AppState {
 
     fn detach_vim_mode(&self) {
         if let Some((im, ctrl)) = self.vim_im.borrow_mut().take() {
-            ctrl.set_im_context(None::<&gtk4::IMContext>);
             im.set_client_widget(None::<&gtk4::Widget>);
             if let Some(editor) = &self.editor {
                 editor.view().remove_controller(&ctrl);
@@ -1846,31 +1845,27 @@ impl AppState {
         });
         im.connect_execute_command(|_, command| {
             let cmd = command.trim().trim_start_matches(':');
+            // Vim goes on with the Return that ran the command, and closing a
+            // tab takes Vim from the view: close it right after that key.
+            let after_key = |close: fn(&mut AppState)| {
+                glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                    with_app_state_mut(close);
+                    glib::ControlFlow::Break
+                });
+                true
+            };
             match cmd {
                 "w" | "write" => {
                     with_app_state_mut(|st| st.save_action());
                     true
                 }
-                "q" | "quit" => {
-                    with_app_state_mut(|st| st.close_tab_action());
-                    true
-                }
-                "q!" | "quit!" => {
-                    with_app_state_mut(|st| st.force_close_tab_action());
-                    true
-                }
-                "wq" | "wq!" | "x" | "x!" => {
-                    with_app_state_mut(|st| st.save_and_close_tab_action());
-                    true
-                }
+                "q" | "quit" => after_key(AppState::close_tab_action),
+                "q!" | "quit!" => after_key(AppState::force_close_tab_action),
+                "wq" | "wq!" | "x" | "x!" => after_key(AppState::save_and_close_tab_action),
                 _ => false,
             }
         });
-        let ctrl = gtk4::EventControllerKey::new();
-        ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        view.add_controller(ctrl.clone());
-        ctrl.set_im_context(Some(&im));
-        im.set_client_widget(Some(view));
+        let ctrl = crate::vim::attach(view, &im);
         *self.vim_status.borrow_mut() = "NORMAL".to_owned();
         *self.vim_im.borrow_mut() = Some((im, ctrl));
     }
@@ -2528,26 +2523,13 @@ impl AppState {
                 return;
             }
             let Some(view) = view.upgrade() else { return };
-            let (bx, by) = view.window_to_buffer_coords(
-                gtk4::TextWindowType::Widget,
-                x as i32,
-                y as i32,
-            );
-            let iter = view.iter_at_location(bx, by).or_else(|| {
-                let (mut iter, _top) = view.line_at_y(by);
-                if !iter.ends_line() {
-                    iter.forward_to_line_end();
-                }
-                Some(iter)
-            });
-            if let Some(iter) = iter {
-                let line = iter.line() as usize + 1;
-                let mut start = iter;
-                start.set_line_offset(0);
-                let col_text = view.buffer().text(&start, &iter, true);
-                let column = crate::model::utf16_len(col_text.as_str());
-                with_app_state_mut(move |s| s.sync_forward_at(line, column));
-            }
+            let iter = iter_at_point(&view, x, y);
+            let line = iter.line() as usize + 1;
+            let mut start = iter;
+            start.set_line_offset(0);
+            let col_text = view.buffer().text(&start, &iter, true);
+            let column = crate::model::utf16_len(col_text.as_str());
+            with_app_state_mut(move |s| s.sync_forward_at(line, column));
         });
         editor.view().add_controller(click);
         // Capture-phase Alt+Click adds/removes a secondary caret before
@@ -2564,21 +2546,8 @@ impl AppState {
                 }
                 let Some(view) = view_weak.upgrade() else { return };
                 let Some(mc) = mc.upgrade() else { return };
-                let (bx, by) = view.window_to_buffer_coords(
-                    gtk4::TextWindowType::Widget,
-                    x as i32,
-                    y as i32,
-                );
-                if let Some(iter) = view.iter_at_location(bx, by).or_else(|| {
-                    let (mut iter, _top) = view.line_at_y(by);
-                    if !iter.ends_line() {
-                        iter.forward_to_line_end();
-                    }
-                    Some(iter)
-                }) {
-                    gesture.set_state(gtk4::EventSequenceState::Claimed);
-                    mc.toggle_caret_at(iter.offset().max(0) as usize);
-                }
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                mc.toggle_caret_at(iter_at_point(&view, x, y).offset().max(0) as usize);
             });
             editor.view().add_controller(alt_click);
         }
@@ -2620,6 +2589,8 @@ impl AppState {
         crate::workspace_tree::install_editor_image_paste(editor.view());
         if cfg!(windows) {
             install_paste_line_break(editor.view());
+        } else {
+            forget_middle_click(editor.view());
         }
 
         // Track selection → editor_selection + agent attachment chip.
@@ -5262,13 +5233,20 @@ impl AppState {
     }
 
     /// Vim `:q!` / `:quit!` — force-close the active tab without prompting to
-    /// save locally or uploading on SSH (R15L-82).
+    /// save locally or uploading on SSH (R15L-82). While the other pane shows
+    /// the same document only the split ends, and the edits stay.
     pub fn force_close_tab_action(&mut self) {
         let Some(url) = self.model.active_document_url.clone() else {
             self.close_after_save();
             self.record_recovery();
             return;
         };
+        if self.editor_split.as_ref().is_some_and(|split| split.shows_twice(&url)) {
+            self.toggle_split_editor();
+            // The editor moves to the left when it was the pane on the right.
+            self.place_caret(None);
+            return;
+        }
         if let Some(root) = self.model.project_url.clone() {
             let target_url = crate::model::standardize(url.clone());
             cancel_autosaves(|armed| {
@@ -7528,6 +7506,11 @@ impl AppState {
             || self.queued_remote_save.as_ref().is_some_and(RemoteSaveAction::closes_workspace)
     }
 
+    /// A Save pressed during an upload or a remote build has written nothing yet.
+    pub(crate) fn remote_save_is_queued(&self) -> bool {
+        self.queued_remote_save.is_some()
+    }
+
     /// Persist/upload is authorized only by a manual action or forced close.
     /// Closing freezes input and stops project processes before the snapshot.
     fn begin_remote_save(&mut self, action: RemoteSaveAction) {
@@ -7730,7 +7713,7 @@ impl AppState {
                 while let Some(child) = rows.first_child() {
                     rows.remove(&child);
                 }
-                for path in &remote.conflicts {
+                for path in remote.conflicts.keys() {
                     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                     row.set_margin_start(24);
                     let name = gtk4::Label::new(Some(path));
@@ -9763,6 +9746,9 @@ impl AppState {
             WorkspaceMessage::GitReplacedKept(path) => {
                 self.toast(&tr1(self.language, "git.resolve_copy_kept", &path.display().to_string()));
             }
+            WorkspaceMessage::GitSubmoduleChosen(path) => {
+                self.toast(&tr1(self.language, "git.resolve_submodule", &path));
+            }
             WorkspaceMessage::GitSuggestFinished { context, result } => {
                 if context != self.model.git_context() { return; }
                 let started = self.git_suggest_started_message.borrow_mut().take();
@@ -11355,8 +11341,7 @@ pub(crate) fn key_controllers(view: &impl IsA<gtk4::Widget>) -> impl Iterator<It
 /// Vim is on and waits for a command. Its NORMAL, VISUAL and REPLACE modes
 /// draw the overwrite caret, INSERT does not.
 fn vim_takes_keys(view: &sourceview5::View) -> bool {
-    view.overwrites()
-        && key_controllers(view).any(|keys| keys.im_context().is_some_and(|im| im.is::<sourceview5::VimIMContext>()))
+    view.overwrites() && crate::vim::is_attached(view)
 }
 
 /// Offers the key press to the input method composing in `view`. False when it
@@ -11518,13 +11503,17 @@ fn completion_popup_flag(view: &sourceview5::View) -> Rc<Cell<bool>> {
 /// The document's own line break (`tex_domain::line_end::line_break`), read
 /// where its first line ends.
 pub(crate) fn document_line_break(buffer: &gtk4::TextBuffer) -> &'static str {
-    let mut end = buffer.start_iter();
+    line_break_after(buffer.start_iter())
+}
+
+/// The line break that ends the line of `end`, LF for the last line.
+pub(crate) fn line_break_after(mut end: gtk4::TextIter) -> &'static str {
     if !end.ends_line() {
         end.forward_to_line_end();
     }
     let mut next = end;
     next.forward_line();
-    tex_domain::line_end::line_break(&buffer.text(&end, &next, true))
+    tex_domain::line_end::line_break(&end.slice(&next))
 }
 
 /// Gives the newline a Return key types the document's own line break.
@@ -11546,13 +11535,19 @@ fn connect_newline_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<bool>>) -> g
 /// The place in the text a click at `x`, `y` of the view means.
 pub(crate) fn iter_at_point(view: &sourceview5::View, x: f64, y: f64) -> gtk4::TextIter {
     let (x, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
-    view.iter_at_location(x, y).unwrap_or_else(|| {
-        let (mut end, _top) = view.line_at_y(y);
-        if !end.ends_line() {
-            end.forward_to_line_end();
+    crate::fold::iter_at_location(view, x, y).unwrap_or_else(|| crate::fold::line_end_at(view, y))
+}
+
+/// Before 4.16 GTK keeps the place of a middle click that found nothing to
+/// paste, and the next paste would go there instead of to the caret. A middle
+/// click that does paste does not send this signal.
+fn forget_middle_click(view: &sourceview5::View) {
+    view.connect_paste_clipboard(|view| {
+        let buffer = view.buffer();
+        if let Some(mark) = buffer.mark("gtk_paste_point_override") {
+            buffer.delete_mark(&mark);
         }
-        end
-    })
+    });
 }
 
 /// R12W-11: on Windows GTK turns every line break of copied text into LF, so
@@ -13774,6 +13769,54 @@ fn leave_launch_folder() {
     }
 }
 
+/// Takes one more reference of each drag that ends. GTK's Win32 code gives up
+/// one that it never took: the drag is then freed while its icon still moves
+/// back, and the app ends with it. An emission hook runs before all handlers,
+/// and one of these two signals always comes before GTK gives up the
+/// reference. A cancelled drag emits `cancel` twice.
+///
+/// shortcut: every drag gets the reference, whatever GTK the app runs with.
+/// Remove this once the bundled GTK has no `g_clear_object
+/// (&ddd->src_object->drag)` in `do_drag_drop_response` any more
+/// (gdk/win32/gdkdrag-win32.c, still there in 4.24.2): each drag would then
+/// stay in memory, and the icon of a cancelled one on the screen.
+#[cfg(any(windows, test))]
+fn keep_ended_drags_alive(drag_type: glib::Type) {
+    use glib::ffi::{gboolean, gpointer, GTRUE};
+    use glib::{gobject_ffi, translate::IntoGlib};
+
+    unsafe extern "C" fn keep(
+        _hint: *mut gobject_ffi::GSignalInvocationHint,
+        _count: std::ffi::c_uint,
+        values: *const gobject_ffi::GValue,
+        _data: gpointer,
+    ) -> gboolean {
+        let key = b"pitex-kept-drag\0".as_ptr().cast();
+        // SAFETY: GLib passes the emitting object as the first value and holds
+        // it during the call; `key` is NUL-terminated.
+        unsafe {
+            let drag = gobject_ffi::g_value_get_object(values);
+            if !drag.is_null() && gobject_ffi::g_object_get_data(drag, key).is_null() {
+                gobject_ffi::g_object_set_data(drag, key, drag.cast());
+                gobject_ffi::g_object_ref(drag);
+            }
+        }
+        // The hook stays for the next drag.
+        GTRUE
+    }
+
+    // SAFETY: the names are NUL-terminated, and `keep` has no data to outlive.
+    // The class exists only once it was asked for, and its signals with it.
+    // This reference is never given up, so they stay valid.
+    unsafe {
+        gobject_ffi::g_type_class_ref(drag_type.into_glib());
+        for name in [&b"cancel\0"[..], b"dnd-finished\0"] {
+            let signal = gobject_ffi::g_signal_lookup(name.as_ptr().cast(), drag_type.into_glib());
+            gobject_ffi::g_signal_add_emission_hook(signal, 0, Some(keep), std::ptr::null_mut(), None);
+        }
+    }
+}
+
 /// Registers internal CLI flags on `app` so GLib's option parser accepts
 /// `--new-window` even on Windows where `g_application_run` reads
 /// `g_win32_get_command_line()` directly instead of the filtered `args` slice
@@ -13814,6 +13857,8 @@ pub fn run(app_version: &str) -> i32 {
         .flags(flags)
         .build();
     register_application_options(&app);
+    #[cfg(windows)]
+    app.connect_startup(|_| keep_ended_drags_alive(gdk::Drag::static_type()));
     app.connect_shutdown(|_| shut_down());
     connect_workspace_open_events(&app, app_version);
     app.run_with_args(&args).value()
@@ -15662,6 +15707,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     let minimap = sourceview5::Map::new();
     minimap.set_visible(state.borrow().store.minimap());
     crate::fold::withhold_primary(minimap.upcast_ref());
+    crate::fold::lay_out_before_click(minimap.upcast_ref());
     a11y(&minimap, "pitex.minimap", "editor.title");
     ui.minimap.replace(Some(minimap.clone()));
     editor_row.append(&minimap);
@@ -15704,22 +15750,8 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
         let state = state.clone();
         let split_view_for_click = split_view.clone();
         split_click.connect_pressed(move |_, _, x, y| {
-            let (bx, by) = split_view_for_click.window_to_buffer_coords(
-                gtk4::TextWindowType::Widget,
-                x as i32,
-                y as i32,
-            );
-            let char_offset = split_view_for_click
-                .iter_at_location(bx, by)
-                .or_else(|| {
-                    let (mut iter, _) = split_view_for_click.line_at_y(by);
-                    if !iter.ends_line() {
-                        iter.forward_to_line_end();
-                    }
-                    Some(iter)
-                })
-                .map(|iter| iter.offset().max(0) as usize);
-            with_state_mut(&state, move |s| s.focus_passive_pane_at(char_offset));
+            let char_offset = iter_at_point(&split_view_for_click, x, y).offset().max(0) as usize;
+            with_state_mut(&state, move |s| s.focus_passive_pane_at(Some(char_offset)));
         });
     }
     split_view.add_controller(split_click);
@@ -17119,7 +17151,7 @@ for line in sys.stdin:
 /// ordinary parallel run that need GTK or that context must not start on
 /// threads of their own (R16L-06).
 #[cfg(test)]
-fn on_shared_gtk_thread(test: impl FnOnce() + Send + 'static) {
+pub(crate) fn on_shared_gtk_thread(test: impl FnOnce() + Send + 'static) {
     type Job = Box<dyn FnOnce() + Send>;
     static JOBS: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
     let jobs = JOBS.get_or_init(|| {
@@ -19122,6 +19154,7 @@ mod remote_save_lifecycle_tests {
 
         a_project_with_a_conflict_opens_with_the_banner(&state, &root);
         a_queued_save_builds_the_document_it_was_pressed_in(&state, &root);
+        a_duplicate_on_the_device_holds_the_saved_text(&state, &root);
         closing_during_a_build_frees_the_next_project(&state, &root);
         closing_before_the_reply_of_a_save_leaves_the_window_working(&state, &root);
 
@@ -19142,12 +19175,70 @@ mod remote_save_lifecycle_tests {
         std::fs::write(mirror.root().join("main.tex"), "mine\n").unwrap();
         std::fs::write(root.join("conflict/main.tex"), "theirs\n").unwrap();
         open_mirror(state, &mirror);
-        assert_eq!(state.borrow().model.remote.as_ref().unwrap().conflicts, ["main.tex"]);
+        assert_eq!(state.borrow().model.remote.as_ref().unwrap().conflicts.keys().collect::<Vec<_>>(), ["main.tex"]);
         assert!(banner(), "the conflict can be settled from the window");
         state.borrow_mut().model.resolve_remote_conflict("main.tex".into(), false);
         drive_until("settled", || state.borrow().model.remote.as_ref().unwrap().conflicts.is_empty());
         state.borrow_mut().close_action();
         drive_until("closed again", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
+    }
+
+    fn a_duplicate_on_the_device_holds_the_saved_text(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
+        let mirror = local_device(root, "copies", &[("notes.md", "start\n"), ("paper.tex", "\\documentclass{article}\n")], 0.1);
+        let device = root.join("copies");
+        open_mirror(state, &mirror);
+        let show = |name: &str| {
+            let url = mirror.root().join(name);
+            state.borrow_mut().activate_document(url.clone());
+            drive_until(name, || {
+                let st = state.borrow();
+                st.model.active_document_url.as_ref() == Some(&url) && !st.model.is_activating()
+            });
+        };
+        let duplicate = |name: &str| {
+            LAST_TOAST.take();
+            state.borrow_mut().workspace_duplicate_entries(&[name.to_string()]);
+        };
+        let settled = || drive_until("the save and the copy end", || idle(state) && !state.borrow().file_op_running());
+        show("notes.md");
+        edit(state, "saved\n");
+        save();
+        duplicate("notes.md");
+        settled();
+        assert_eq!(read(device.join("notes copy.md")), "start\nsaved\n");
+
+        // The upload ends in a conflict: the device has other text.
+        std::fs::write(device.join("notes.md"), "theirs\n").unwrap();
+        edit(state, "mine\n");
+        save();
+        duplicate("notes.md");
+        settled();
+        assert!(LAST_TOAST.with_borrow(|toast| toast.contains("notes.md")));
+        assert!(!device.join("notes copy 2.md").exists());
+        state.borrow_mut().model.resolve_remote_conflict("notes.md".into(), false);
+        drive_until("settled", || state.borrow().model.remote.as_ref().unwrap().conflicts.is_empty());
+
+        // A Save pressed during a build waits for its end.
+        state.borrow_mut().model.build_command_text =
+            "echo {file} >> built.log; while [ ! -e go ]; do sleep 0.02; done; printf '%%PDF' > {filename}.pdf".into();
+        show("paper.tex");
+        edit(state, "% one\n");
+        save();
+        drive_until("the build runs", || device.join("built.log").exists());
+        edit(state, "% two\n");
+        save();
+        duplicate("paper.tex");
+        assert!(!state.borrow().file_op_running());
+        assert!(LAST_TOAST.with_borrow(|toast| toast.contains("Wait for the current file operation")));
+        duplicate("notes copy.md");
+        drive_until("a file without edits is copied meanwhile", || device.join("notes copy copy.md").exists());
+        std::fs::write(device.join("go"), "").unwrap();
+        settled();
+        duplicate("paper.tex");
+        settled();
+        assert!(read(device.join("paper copy.tex")).ends_with("% two\n"));
+        state.borrow_mut().close_action();
+        drive_until("closed", || matches!(state.borrow().model.phase, WorkspacePhase::NoProject));
     }
 
     fn a_queued_save_builds_the_document_it_was_pressed_in(state: &Rc<RefCell<AppState>>, root: &std::path::Path) {
@@ -22368,6 +22459,8 @@ mod git_panel_tests {
             let copy = copies().remove(0);
             assert_eq!(std::fs::read_to_string(&copy).unwrap(), newer);
             assert_eq!(LAST_TOAST.take(), tr1(lang, "git.resolve_copy_kept", &copy.display().to_string()));
+            state.borrow_mut().dispatch(WorkspaceMessage::GitSubmoduleChosen("lib".into()));
+            assert_eq!(LAST_TOAST.take(), tr1(lang, "git.resolve_submodule", "lib"));
             #[cfg(unix)]
             assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&kept_folder).unwrap().permissions()) & 0o777, 0o700);
             let left = document_session_core::Orphans::find(&crate::buffer_recovery::recovery_base(), None);
@@ -22496,6 +22589,10 @@ mod vim_mode_tests {
     #[test]
     #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
     fn vim_im_context_attaches_executes_write_and_detaches_cleanly() {
+        on_shared_gtk_thread(attach_execute_write_and_detach);
+    }
+
+    fn attach_execute_write_and_detach() {
         let root = std::env::temp_dir().join(format!("pitex-vim-test-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let main = root.join("main.tex");
@@ -23038,6 +23135,7 @@ mod fold_multi_cursor_tests {
         return_on_item_lines_with_several_carets_reaches_each_one();
         a_minute_tick_keeps_the_commit_rows();
         save_right_after_a_key_writes_that_key();
+        a_duplicate_waits_for_the_save_before_it();
         a_tab_switch_and_a_rename_keep_undo_caret_scroll_and_folds();
         a_rename_shows_what_another_program_wrote_just_before_it();
         a_rename_does_not_take_the_apps_own_save_for_an_outside_change();
@@ -23059,6 +23157,311 @@ mod fold_multi_cursor_tests {
         own_colors_show_as_custom_in_the_theme_row();
         the_tab_width_row_names_the_chosen_width();
         the_first_window_leaves_room_for_the_preview();
+        the_pointer_over_a_new_fold_finds_no_hidden_text();
+        #[cfg(target_os = "linux")]
+        clicks_right_after_a_fold_land_in_shown_text();
+        #[cfg(target_os = "linux")]
+        a_drag_out_of_the_window_after_a_fold_selects_shown_text();
+        #[cfg(target_os = "linux")]
+        a_paste_goes_to_the_caret_after_a_middle_click_without_text();
+        force_quit_ends_one_of_two_panes_on_a_document();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait(milliseconds: u64) {
+        let start = std::time::Instant::now();
+        drive_until("time passes", || start.elapsed() >= Duration::from_millis(milliseconds));
+    }
+
+    /// Folded, the first sections have shown text behind them.
+    const FOLDED: &str = "Before the first section.\n\\section{One}\nThe first words of the part.\nMore words.\n\\section{Two}\nThe last words of the text.\n\\section{Part Three}\nThe end.\n";
+
+    /// A place inside the character at `line` and `column`, in the view.
+    fn place_of(view: &sourceview5::View, line: i32, column: i32) -> (f64, f64) {
+        let at = view.iter_location(&view.buffer().iter_at_line_offset(line, column).unwrap());
+        let (x, y) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, at.x() + at.width() / 4, at.y() + at.height() / 2);
+        (f64::from(x), f64::from(y))
+    }
+
+    /// Waits until GTK has laid out that the folds hide line 2, or that they
+    /// show it.
+    fn laid_out(view: &sourceview5::View, hidden: bool) {
+        drive_until("the folds are laid out", || {
+            (view.line_yrange(&view.buffer().iter_at_line(2).unwrap()).1 == 0) == hidden
+        });
+    }
+
+    /// GTK lays out a fold a little after it is made. Before that it finds the
+    /// hidden lines at their old places, and ends the process when it is asked
+    /// for a character there.
+    fn the_pointer_over_a_new_fold_finds_no_hidden_text() {
+        let (state, root) = open("PointerOverFold", FOLDED);
+        let view = editor(&state).view().clone();
+        laid_out(&view, false);
+        let fold = state.borrow().fold.clone().unwrap();
+        let controllers = view.observe_controllers();
+        let motions: Vec<_> =
+            (0..controllers.n_items()).filter_map(|i| controllers.item(i).and_downcast::<gtk4::EventControllerMotion>()).collect();
+        let under = |(x, y): (f64, f64)| crate::reference_hover::character_at(&view, &motions[0], x, y);
+        let clicked = |(x, y): (f64, f64)| {
+            let at = iter_at_point(&view, x, y);
+            (at.line(), at.line_offset())
+        };
+        let offset = |line: i32, column: i32| Some(view.buffer().iter_at_line_offset(line, column).unwrap().offset() as usize);
+        let (shown, body, last) = (place_of(&view, 0, 7), place_of(&view, 2, 4), place_of(&view, 5, 4));
+        assert_eq!((under(shown), under(body)), (offset(0, 7), offset(2, 4)));
+        assert_eq!((clicked(shown), clicked(body)), ((0, 7), (2, 4)));
+
+        fold.set_all_folded(true);
+        assert_eq!(under(shown), offset(0, 7), "a shown line answers as before");
+        assert_eq!(clicked(shown), (0, 7));
+        for hidden in [body, last] {
+            assert_eq!(under(hidden), None);
+            for motion in &motions {
+                motion.emit_by_name::<()>("motion", &[&hidden.0, &hidden.1]);
+            }
+        }
+        assert_eq!(clicked(body), (1, 13), "the end of the heading above");
+        assert_eq!(clicked(last), (4, 13));
+        laid_out(&view, true);
+        assert_eq!(under(place_of(&view, 6, 4)), offset(6, 4), "the lines below the folds have moved up");
+        assert_eq!(clicked(place_of(&view, 6, 4)), (6, 4));
+        fold.set_all_folded(false);
+        laid_out(&view, false);
+        assert_eq!(under(place_of(&view, 2, 4)), offset(2, 4));
+
+        // Hidden text that an outside edit joins to its heading hides the end
+        // of that line until the folds are read again.
+        fold.toggle(1);
+        let buffer = editor(&state).buffer().clone();
+        buffer.place_cursor(&buffer.start_iter());
+        buffer.delete(&mut buffer.iter_at_line_offset(1, 13).unwrap(), &mut buffer.iter_at_line(2).unwrap());
+        assert_eq!(clicked(place_of(&view, 1, 2)), (1, 13));
+        assert_eq!(caret_line(&state), 0);
+        close(state, root);
+    }
+
+    /// The X window named `name`, and `at`, a point of `widget`, in it.
+    #[cfg(target_os = "linux")]
+    fn on_screen(name: &str, widget: &impl IsA<gtk4::Widget>, at: (f64, f64)) -> [String; 3] {
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        let xid = super::navigation_tests::x_window(window.upcast_ref(), name);
+        let at = widget.compute_point(&window, &gtk4::graphene::Point::new(at.0 as f32, at.1 as f32)).unwrap();
+        [xid, at.x().round().to_string(), at.y().round().to_string()]
+    }
+
+    /// Closes the question about unsaved text that an earlier test's window
+    /// asks: it keeps the mouse from every other window.
+    #[cfg(target_os = "linux")]
+    fn end_dialogs() {
+        let windows = gtk4::Window::list_toplevels().into_iter().filter_map(|window| window.downcast::<gtk4::Window>().ok());
+        windows.filter(|window| window.is_modal()).for_each(|window| window.destroy());
+    }
+
+    /// Real mouse commands, which wait in GTK's queue until the test goes on.
+    #[cfg(target_os = "linux")]
+    fn mouse([xid, x, y]: &[String; 3], then: &[&str]) {
+        let status = std::process::Command::new("xdotool")
+            .args(["mousemove", "--window", xid.as_str(), x.as_str(), y.as_str(), "sleep", "0.1"])
+            .args(then)
+            .status();
+        assert!(status.unwrap().success());
+    }
+
+    /// GTK's own handlers look for the character under a click or a drag too,
+    /// in the text and in the minimap.
+    #[cfg(target_os = "linux")]
+    fn clicks_right_after_a_fold_land_in_shown_text() {
+        end_dialogs();
+        let name = "ClickAfterFold";
+        let (state, root) = open(name, FOLDED);
+        let view = editor(&state).view().clone();
+        let map = UI.with(|ui| ui.minimap.borrow().clone().unwrap());
+        laid_out(&view, false);
+        laid_out(map.upcast_ref(), false);
+        let fold = state.borrow().fold.clone().unwrap();
+        let buffer = editor(&state).buffer().clone();
+        // The third row: line 2, or the second heading when all is folded.
+        let row = on_screen(name, &view, place_of(&view, 2, 4));
+        let first = on_screen(name, &view, place_of(&view, 0, 4));
+        let in_map = on_screen(name, &map, (f64::from(map.width()) / 2.0, place_of(map.upcast_ref(), 2, 0).1));
+        view.settings().set_gtk_enable_primary_paste(true);
+        for what in ["a click", "a middle click", "a drag", "a click in the minimap"] {
+            buffer.place_cursor(&buffer.start_iter());
+            view.primary_clipboard().set_text("PASTED");
+            if what == "a drag" {
+                mouse(&first, &["mousedown", "1"]);
+                drive_until("the press is seen", || caret_line(&state) == 0 && buffer.cursor_position() > 0);
+            }
+            match what {
+                "a click" => mouse(&row, &["click", "1"]),
+                "a middle click" => mouse(&row, &["click", "2"]),
+                "a drag" => mouse(&row, &["mouseup", "1"]),
+                _ => mouse(&in_map, &["click", "1"]),
+            }
+            fold.set_all_folded(true);
+            if what == "a click in the minimap" {
+                // Seen after that one.
+                mouse(&row, &["click", "1"]);
+            }
+            if what == "a middle click" {
+                drive_until(what, || text(&buffer).lines().nth(4).unwrap().contains("PASTED"));
+                buffer.undo();
+            } else {
+                drive_until(what, || caret_line(&state) == 4);
+            }
+            fold.set_all_folded(false);
+            laid_out(&view, false);
+            laid_out(map.upcast_ref(), false);
+        }
+        assert_eq!(text(&buffer), FOLDED);
+        mouse(&row, &["click", "1"]);
+        drive_until("a click on a shown line goes there", || caret_line(&state) == 2);
+        close(state, root);
+    }
+
+    /// The pointer of a drag may be below the window, where GTK lays the lines
+    /// out last.
+    #[cfg(target_os = "linux")]
+    fn a_drag_out_of_the_window_after_a_fold_selects_shown_text() {
+        end_dialogs();
+        let name = "DragAfterFold";
+        let source = format!("\\section{{Part}}\n{}", "Words of the text.\n".repeat(40)).repeat(100);
+        let (state, root) = open(name, &source);
+        let view = editor(&state).view().clone();
+        let buffer = editor(&state).buffer().clone();
+        drive_until("all lines are laid out", || view.line_yrange(&buffer.iter_at_line(4099).unwrap()).1 > 0);
+        mouse(&on_screen(name, &view, place_of(&view, 0, 4)), &["mousedown", "1"]);
+        drive_until("the press is seen", || buffer.cursor_position() > 0);
+        mouse(&on_screen(name, &view, (300.0, f64::from(view.height()) + 60.0)), &[]);
+        state.borrow().fold.clone().unwrap().set_all_folded(true);
+        drive_until("the drag selects", || buffer.has_selection());
+        let line = caret_line(&state);
+        assert!(line > 0 && line % 41 == 0, "the caret is on the hidden line {line}");
+        mouse(&on_screen(name, &view, (300.0, 100.0)), &["mouseup", "1"]);
+        close(state, root);
+    }
+
+    /// GTK before 4.16 keeps the place of a middle click with nothing to paste
+    /// for the next paste. One with something to paste uses that place.
+    #[cfg(target_os = "linux")]
+    fn a_paste_goes_to_the_caret_after_a_middle_click_without_text() {
+        end_dialogs();
+        let name = "PasteAtCaret";
+        let source = "The first line.\nThe last line.\n";
+        let (state, root) = open(name, source);
+        let view = editor(&state).view().clone();
+        let buffer = editor(&state).buffer().clone();
+        drive_until("the text is laid out", || view.line_yrange(&buffer.iter_at_line(1).unwrap()).1 > 0);
+        view.settings().set_gtk_enable_primary_paste(true);
+        view.clipboard().set_text("WORD ");
+        let place = on_screen(name, &view, place_of(&view, 0, 4));
+        let clicks = Rc::new(Cell::new(0));
+        let middle = gtk4::GestureClick::new();
+        middle.set_button(gdk::BUTTON_MIDDLE);
+        middle.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        middle.connect_pressed({
+            let clicks = clicks.clone();
+            move |_, _, _, _| clicks.set(clicks.get() + 1)
+        });
+        view.add_controller(middle);
+        let pastes: [(&str, &dyn Fn()); 2] = [
+            ("the key", &|| super::navigation_tests::press(&place[0], "ctrl+v")),
+            ("the menu", &|| view.activate_action("clipboard.paste", None).unwrap()),
+        ];
+        view.primary_clipboard().set_content(None::<&gdk::ContentProvider>).unwrap();
+        for (count, (what, paste)) in pastes.into_iter().enumerate() {
+            view.grab_focus();
+            mouse(&place, &["click", "2"]);
+            drive_until("the click is seen", || clicks.get() == count + 1);
+            wait(200);
+            assert_eq!(text(&buffer), source, "nothing to paste");
+            buffer.place_cursor(&buffer.iter_at_line(1).unwrap());
+            paste();
+            drive_until(what, || text(&buffer) != source);
+            assert_eq!(text(&buffer), "The first line.\nWORD The last line.\n", "{what}");
+            buffer.undo();
+        }
+        view.primary_clipboard().set_text("PRIMARY ");
+        mouse(&place, &["click", "2"]);
+        drive_until("a middle click with text", || text(&buffer) != source);
+        assert_eq!(text(&buffer), "The PRIMARY first line.\nThe last line.\n");
+        close(state, root);
+    }
+
+    /// Vim's `:q!` closes a window, and a text that another one shows stays
+    /// with its edits. A document shown once is closed without a question.
+    fn force_quit_ends_one_of_two_panes_on_a_document() {
+        #[cfg(target_os = "linux")]
+        end_dialogs();
+        // Typed where the test has real keys: Vim still works on the last one
+        // while it runs the command.
+        #[cfg(target_os = "linux")]
+        let force_quit = |name: &str, state: &Rc<RefCell<AppState>>| {
+            let [window, ..] = on_screen(name, editor(state).view(), (0.0, 0.0));
+            for key in ["Escape", "colon", "q", "exclam", "Return"] {
+                super::navigation_tests::press(&window, key);
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let force_quit = |_: &str, state: &Rc<RefCell<AppState>>| {
+            let (im, _) = state.borrow().vim_im.borrow().clone().unwrap();
+            assert!(im.emit_by_name::<bool>("execute-command", &[&":q!"]));
+        };
+        let source = "The first line.\nThe last line.\n";
+        for right in [false, true] {
+            let name = format!("ForceQuit{right}");
+            let (state, root) = open(&name, source);
+            let main = state.borrow().model.active_document_url.clone();
+            std::fs::write(root.join("other.tex"), "other\n").unwrap();
+            state.borrow_mut().model.rescan_project();
+            state.borrow_mut().store.set_vim_mode(true);
+            state.borrow().sync_vim_mode();
+            state.borrow_mut().toggle_split_editor();
+            if right {
+                state.borrow_mut().focus_passive_pane();
+            }
+            let buffer = editor(&state).buffer().clone();
+            buffer.insert(&mut buffer.start_iter(), "EDIT ");
+            buffer.place_cursor(&buffer.iter_at_line(1).unwrap());
+            editor(&state).view().grab_focus();
+            drive_until("both panes show", || editor(&state).view().has_focus());
+
+            force_quit(&name, &state);
+            drive_until("the split ends", || state.borrow().editor_split.is_none());
+            assert_eq!(state.borrow().model.active_document_url, main);
+            drive_until("the pane that stays has the keyboard", || {
+                editor(&state).view().is_mapped() && editor(&state).view().has_focus()
+            });
+            assert_eq!(text(editor(&state).buffer()), format!("EDIT {source}"));
+            assert_eq!(caret_line(&state), 1);
+            assert!(state.borrow().vim_im.borrow().is_some());
+            assert_eq!(state.borrow().local_unsaved(None).len(), 1, "the edit still asks to be saved");
+            state.borrow_mut().record_recovery();
+            let copies = state.borrow().recovery.as_ref().unwrap().dir().to_path_buf();
+            drive_until("the edit has a recovery copy", || {
+                let files = std::fs::read_dir(&copies).into_iter().flatten().flatten();
+                files.filter_map(|file| std::fs::read_to_string(file.path()).ok()).any(|copy| copy.contains("EDIT "))
+            });
+
+            // Beside another document, this one closes.
+            if right {
+                state.borrow_mut().toggle_split_editor();
+                activate(&state, &root, "other.tex");
+                let other = editor(&state).buffer().clone();
+                other.insert(&mut other.start_iter(), "DROPPED ");
+                force_quit(&name, &state);
+                drive_until("the other pane's document", || state.borrow().editor_path == main);
+                assert_eq!(text(editor(&state).buffer()), format!("EDIT {source}"));
+            }
+            force_quit(&name, &state);
+            drive_until("the only pane closes its document", || state.borrow().model.open_documents.is_empty());
+            assert_eq!(std::fs::read_to_string(root.join("main.tex")).unwrap(), source);
+            assert_eq!(std::fs::read_to_string(root.join("other.tex")).unwrap(), "other\n");
+            // The preferences are this process's, not this window's.
+            state.borrow_mut().store.set_vim_mode(false);
+            close(state, root);
+        }
     }
 
     fn drive_until(label: &str, mut condition: impl FnMut() -> bool) {
@@ -24082,6 +24485,76 @@ mod fold_multi_cursor_tests {
         close(state, root);
     }
 
+    fn a_duplicate_waits_for_the_save_before_it() {
+        let (state, root) = open("DuplicateAfterSave", "first line\n");
+        state.borrow_mut().autosave_suspended = true;
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap_or_default();
+        let toast = || LAST_TOAST.with_borrow(|toast| toast.clone());
+        let type_and_save = |word: &str| {
+            let buf = editor(&state).buffer().clone();
+            buf.place_cursor(&buf.start_iter());
+            buf.insert_interactive_at_cursor(word, true);
+            state.borrow_mut().save_action();
+        };
+        let duplicate = |name: &str| {
+            let started = std::time::Instant::now();
+            state.borrow_mut().workspace_duplicate_entries(&[name.to_string()]);
+            assert!(started.elapsed() < Duration::from_millis(500), "the window stood still");
+        };
+        let settled = |label: &str| drive_until(label, || !state.borrow().file_op_running());
+
+        // The save is held back, as by a slow disk: the window goes on.
+        let gate = remote_core::MirrorWrites::shared();
+        use remote_core::MirrorWriteGate as _;
+        gate.begin_sync_commit();
+        type_and_save("one ");
+        duplicate("main.tex");
+        for _ in 0..40 {
+            drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(state.borrow().file_op_running() && !root.join("main copy.tex").exists());
+        // A second one says it has to wait, and takes nothing from the first.
+        LAST_TOAST.take();
+        duplicate("main.tex");
+        assert!(toast().contains("Wait for the current file operation"), "{}", toast());
+        gate.end_sync_commit();
+        settled("the copy");
+        assert_eq!(read("main copy.tex"), "one first line\n");
+        assert!(!root.join("main copy 2.tex").exists());
+
+        // Edits nobody saved stay in the window, as before.
+        let buf = editor(&state).buffer().clone();
+        buf.insert_interactive_at_cursor("unsaved ", true);
+        duplicate("main.tex");
+        settled("the copy beside unsaved edits");
+        assert_eq!(read("main copy 2.tex"), "one first line\n");
+
+        // A failed save: no copy of the older text, and the reason is shown.
+        std::fs::write(root.join("main.tex"), "written by another program\n").unwrap();
+        LAST_TOAST.take();
+        type_and_save("two ");
+        duplicate("main.tex");
+        settled("the refused copy");
+        assert!(toast().contains("main.tex changed on disk while saving"), "{}", toast());
+        assert!(!root.join("main copy 3.tex").exists());
+
+        // The project closes while the copy waits: closing ends the save, and
+        // the copy still gets the saved text.
+        state.borrow_mut().model.resolve_conflict(true);
+        state.borrow_mut().refresh_editor_from_session();
+        drain();
+        gate.begin_sync_commit();
+        type_and_save("three ");
+        duplicate("main.tex");
+        gate.end_sync_commit();
+        state.borrow_mut().close_after_save();
+        drive_until("the copy of the closed project", || !read("main copy 3.tex").is_empty());
+        assert!(read("main copy 3.tex").starts_with("three "), "{}", read("main copy 3.tex"));
+        drain();
+        close(state, root);
+    }
+
     /// LW-12: Ctrl+S right after a key, before any idle runs, finds the
     /// registered Save enabled and writes the key.
     fn save_right_after_a_key_writes_that_key() {
@@ -24413,6 +24886,49 @@ mod startup_args_tests {
         // No folder to resolve a relative name against: refused, not guessed.
         let relative = std::ffi::OsString::from_vec(b"c\xFF.tex".to_vec());
         assert!(startup_args(["pitex".into(), relative], Path::new("")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ended_drag_tests {
+    use super::*;
+
+    mod imp {
+        use gtk4::glib::{self, subclass::{prelude::*, Signal}};
+
+        #[derive(Default)]
+        pub struct StandIn;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for StandIn {
+            const NAME: &'static str = "PitexDragStandIn";
+            type Type = super::StandIn;
+        }
+
+        impl ObjectImpl for StandIn {
+            fn signals() -> &'static [Signal] {
+                static SIGNALS: std::sync::OnceLock<Vec<Signal>> = std::sync::OnceLock::new();
+                SIGNALS.get_or_init(|| ["cancel", "dnd-finished"].map(|name| Signal::builder(name).build()).into())
+            }
+        }
+    }
+
+    glib::wrapper! {
+        /// A `GdkDrag` needs a display and a mouse; this has the same signals.
+        pub struct StandIn(ObjectSubclass<imp::StandIn>);
+    }
+
+    #[test]
+    fn a_drag_gets_one_reference_however_often_it_ends() {
+        keep_ended_drags_alive(StandIn::static_type());
+        for ends in [&["cancel"][..], &["dnd-finished"], &["cancel", "cancel"], &["cancel", "dnd-finished"]] {
+            let drag = glib::Object::new::<StandIn>();
+            assert_eq!(drag.ref_count(), 1);
+            for signal in ends {
+                drag.emit_by_name::<()>(signal, &[]);
+                assert_eq!(drag.ref_count(), 2, "{ends:?}");
+            }
+        }
     }
 }
 

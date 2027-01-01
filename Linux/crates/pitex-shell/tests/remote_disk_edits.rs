@@ -291,7 +291,8 @@ fn an_import_that_collides_on_the_device_reports_the_conflict() {
     assert_eq!(pushed, Ok(vec!["chapter.tex".to_string()]));
     let mirror_dir = fx.sync().mirror.directory.clone();
     fx.model.apply_remote_push(&mirror_dir, pushed);
-    assert_eq!(fx.model.remote.as_ref().unwrap().conflicts, ["chapter.tex"]);
+    let shown = fx.model.remote.as_ref().unwrap().conflicts.clone();
+    assert_eq!(shown.keys().collect::<Vec<_>>(), ["chapter.tex"]);
     assert_eq!(fx.device("chapter.tex"), "their chapter\n");
     assert_eq!(
         std::fs::read_to_string(fx.mirror("chapter.tex")).unwrap(),
@@ -305,6 +306,43 @@ fn an_import_that_collides_on_the_device_reports_the_conflict() {
     assert_eq!(fx.device("chapter.tex"), "their chapter\n");
     fx.sync().push_paths(&["chapter.tex".to_string()]).unwrap();
     assert_eq!(fx.device("chapter.tex"), "my chapter\n");
+}
+
+/// "Keep mine" in the window decides on the conflict its banner shows, also
+/// when the engine has seen a newer text on the device since.
+#[test]
+fn keep_mine_settles_only_what_the_banner_showed() {
+    let mut fx = Fixture::new("keep-mine", &[("main.tex", "base\n")]);
+    let directory = fx.sync().mirror.directory.clone();
+    write(&fx.mirror("main.tex"), "mine\n");
+    write(&fx.device.join("main.tex"), "theirs\n");
+    let pulled = fx.sync().pull().map_err(|e| e.to_string());
+    fx.model.apply_remote_pull(&directory, pulled);
+
+    write(&fx.device.join("main.tex"), "theirs, written later\n");
+    let pulled = fx.sync().pull().map_err(|e| e.to_string());
+    let keep_mine = |fx: &mut Fixture| {
+        fx.model.resolve_remote_conflict("main.tex".into(), true);
+        loop {
+            match fx.rx.recv_timeout(Duration::from_secs(20)).unwrap() {
+                WorkspaceMessage::RemoteResolveFinished { root, keep_local, result } => {
+                    fx.model.apply_remote_resolve(&root, keep_local, result);
+                    return fx.model.remote.as_ref().unwrap().conflicts.keys().cloned().collect::<Vec<_>>();
+                }
+                _ => continue,
+            }
+        }
+    };
+    // Clicked before the result of the second pull reached the window.
+    assert_eq!(keep_mine(&mut fx), ["main.tex"]);
+    fx.model.apply_remote_pull(&directory, pulled);
+    assert_eq!(fx.sync().push().unwrap().conflicts, ["main.tex"]);
+    assert_eq!(fx.device("main.tex"), "theirs, written later\n");
+
+    assert!(keep_mine(&mut fx).is_empty());
+    assert_eq!(fx.device("main.tex"), "theirs, written later\n", "only Save uploads");
+    assert_eq!(fx.sync().push().unwrap().uploaded, ["main.tex"]);
+    assert_eq!(fx.device("main.tex"), "mine\n");
 }
 
 /// LW-23 and LW-24 on an SSH project: Replace acts on the collision the

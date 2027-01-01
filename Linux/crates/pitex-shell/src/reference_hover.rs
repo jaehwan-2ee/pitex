@@ -345,6 +345,9 @@ pub(crate) fn character_at(view: &sourceview5::View, controller: &gtk4::EventCon
         return None;
     }
     let (bx, by) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+    if crate::fold::hides_line_at(view, by) {
+        return None;
+    }
     // iter_at_location rounds to the nearest boundary (the next character
     // in a glyph's right half); iter_at_position keeps the one under the
     // pointer and reports the trailing half separately.

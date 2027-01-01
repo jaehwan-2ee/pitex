@@ -92,6 +92,18 @@ pub const RUST_ONLY: &[(&str, [&str; 7])] = &[
         ],
     ),
     (
+        "git.resolve_submodule",
+        [
+            "The chosen version of the submodule “%@” is recorded. Run “git submodule update” in a terminal to update its files.",
+            "サブモジュール「%@」の選択したバージョンを記録しました。ファイルを更新するには、ターミナルで「git submodule update」を実行してください。",
+            "서브모듈 “%@”의 선택한 버전을 기록했습니다. 파일까지 바꾸려면 터미널에서 “git submodule update”를 실행하세요.",
+            "Đã ghi nhận phiên bản đã chọn của mô-đun con “%@”. Hãy chạy “git submodule update” trong terminal để cập nhật các tệp của nó.",
+            "Se registró la versión elegida del submódulo «%@». Ejecute «git submodule update» en un terminal para actualizar sus archivos.",
+            "Выбранная версия подмодуля «%@» записана. Чтобы обновить его файлы, выполните в терминале «git submodule update».",
+            "已记录子模块“%@”的所选版本。请在终端中运行“git submodule update”来更新其文件。",
+        ],
+    ),
+    (
         "git.resolve_copy_failed",
         [
             "Nothing was changed, because the current text could not be kept: %@",

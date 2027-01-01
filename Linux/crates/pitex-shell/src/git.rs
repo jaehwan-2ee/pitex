@@ -863,10 +863,38 @@ fn guard_refusal(
 ) -> Option<String> {
     let guard = guard?;
     match runner.output(root, &guard.status_args()) {
-        Ok(output) if output.code == 0 => guard.refusal(&output.stdout),
+        Ok(output) if output.code == 0 => {
+            guard.refusal(&output.stdout).or_else(|| unstaged_work_refusal(runner, root, guard, &output.stdout))
+        }
         Ok(output) => Some(output.error_text()),
         Err(error) => Some(error),
     }
+}
+
+/// Discard of a staged row must not take an edit of the same file with it that
+/// is not staged. `status` is what `RowGuard::status_args` printed.
+fn unstaged_work_refusal(runner: &GitRunner, root: &str, guard: &git_core::RowGuard, status: &[u8]) -> Option<String> {
+    if !guard.replaces_worktree() {
+        return None;
+    }
+    let index = match runner.output(root, &guard.snapshot_index_args()) {
+        Ok(output) if output.code == 0 => output.stdout,
+        Ok(output) => return Some(output.error_text()),
+        Err(error) => return Some(error),
+    };
+    if guard.is_submodule(&index) {
+        // Edits inside a submodule can be neither staged nor discarded here, so
+        // they must not stand in the way of a Discard that leaves them alone.
+        if guard.resets_recorded_commit(status) {
+            return None;
+        }
+        match runner.output(root, &guard.submodule_work_args()) {
+            Ok(output) if output.code == 0 => {}
+            Ok(_) => return Some(guard.submodule_work_message()),
+            Err(error) => return Some(error),
+        }
+    }
+    guard.unstaged_edit_refusal(status)
 }
 
 /// `git clean` skips a nested repository and still succeeds, so a Discard that
@@ -901,7 +929,15 @@ fn conflict_steps(
     if output.code != 0 {
         return Err(output.error_text());
     }
-    git_core::resolve_conflict_steps(path, ours, &output.stdout).ok_or_else(|| guard.changed_message())
+    let steps = git_core::resolve_conflict_steps(path, ours, &output.stdout).ok_or_else(|| guard.changed_message())?;
+    // Checking out a file deletes a submodule's folder that stands at its name.
+    if steps[0][0] == "checkout"
+        && git_core::lists_submodule(&output.stdout, path)
+        && runner.output(root, &git_core::submodule_work_args(path, false))?.code != 0
+    {
+        return Err(guard.submodule_work_message());
+    }
+    Ok(steps)
 }
 
 /// The conflict's stages 1 to 3 as git holds them, then what lies at `path`
@@ -2212,6 +2248,9 @@ impl WorkspaceModel {
             let error = match steps {
                 Ok(steps) => {
                     let error = steps.iter().find_map(|args| runner.run(&root, args).err());
+                    if error.is_none() && steps[0][0] == "update-index" {
+                        let _ = tx.send(WorkspaceMessage::GitSubmoduleChosen(path.clone()));
+                    }
                     report_pull(&tx, &runner);
                     error
                 }
@@ -4658,9 +4697,12 @@ mod tests {
             assert_eq!(read(path), "saved after the list\n");
             assert_eq!(index(), before);
         }
-        // Listed with its worktree change and unchanged since: Discard acts.
-        let listed = listed_row(&project, "main.tex", true);
-        assert_eq!(act_on_row(&project, listed, discard), None);
+        // Listed with its worktree change: that one has to go first.
+        assert!(changes_row(&project, "main.tex", true, discard).is_some());
+        assert_eq!(read("main.tex"), "saved after the list\n");
+        assert_eq!(changes_row(&project, "main.tex", false, discard), None);
+        assert_eq!(read("main.tex"), "staged\n");
+        assert_eq!(changes_row(&project, "main.tex", true, discard), None);
         assert_eq!(read("main.tex"), "resolved and edited\n");
         run_git(root, ["rm", "-qf", "--", "added.tex"]).unwrap();
 
@@ -7718,6 +7760,296 @@ mod tests {
             remote.run(root, &step).unwrap();
         }
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "D  main.tex\n?? lib/\n");
+        let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+    }
+
+    #[test]
+    fn discard_of_a_staged_row_keeps_an_edit_that_is_not_staged() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        let text = "one\ntwo\nthree\nfour\nfive\n";
+        for name in ["main.tex", "paper.tex"] {
+            std::fs::write(project.0.join(name), format!("{name}\n{text}")).unwrap();
+        }
+        project.commit("base");
+        std::fs::write(project.0.join("main.tex"), "staged\n").unwrap();
+        std::fs::write(project.0.join("new.tex"), "staged\n").unwrap();
+        run_git(&project.0, ["mv", "paper.tex", "renamed.tex"]).unwrap();
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        let names = ["main.tex", "new.tex", "renamed.tex"];
+        for name in names {
+            std::fs::write(project.0.join(name), "not staged\n").unwrap();
+        }
+        let listed = names.map(|name| listed_row(&project, name, true));
+        let before = run_git(&project.0, ["status", "--porcelain"]).unwrap();
+        for name in names {
+            let error = changes_row(&project, name, true, |model, change| model.git_discard(change)).unwrap();
+            assert_eq!(error, format!("'{name}' also has unstaged edits. Stage or discard them first, then try again."));
+            assert_eq!(std::fs::read_to_string(project.0.join(name)).unwrap(), "not staged\n");
+        }
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), before);
+        // A file deleted after the list was shown holds nothing.
+        for (name, row) in names.into_iter().zip(listed) {
+            std::fs::remove_file(project.0.join(name)).unwrap();
+            assert_eq!(act_on_row(&project, row, |model, change| model.git_discard(change)), None, "{name}");
+        }
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(project.0.join("paper.tex")).unwrap(), format!("paper.tex\n{text}"));
+    }
+
+    /// The old name of a staged rename may be in use again.
+    #[test]
+    fn discard_of_a_staged_rename_keeps_a_new_file_at_the_old_name() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("paper.tex"), "one\ntwo\nthree\n").unwrap();
+        project.commit("base");
+        run_git(&project.0, ["mv", "paper.tex", "renamed.tex"]).unwrap();
+        std::fs::write(project.0.join("paper.tex"), "another text\n").unwrap();
+        assert!(changes_row(&project, "renamed.tex", true, |model, change| model.git_discard(change)).is_some());
+        assert_eq!(std::fs::read_to_string(project.0.join("paper.tex")).unwrap(), "another text\n");
+        assert!(project.0.join("renamed.tex").exists());
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "R  paper.tex -> renamed.tex\n?? paper.tex\n");
+    }
+
+    /// A repository to use as a submodule, and its commits `base`, `ours` and
+    /// `theirs`. The last two both follow `base`.
+    fn submodule_source() -> (TestProject, [String; 3]) {
+        let source = TestProject::new();
+        source.init();
+        let commits = ["base", "ours", "theirs"].map(|name| {
+            if name == "theirs" {
+                run_git(&source.0, ["checkout", "-q", "-b", "other", "HEAD~1"]).unwrap();
+            }
+            std::fs::write(source.0.join("one.tex"), format!("{name}\n")).unwrap();
+            source.commit(name)
+        });
+        (source, commits)
+    }
+
+    fn add_submodule(project: &TestProject, source: &TestProject, path: &str) {
+        let url = source.0.to_str().unwrap().replace('\\', "/");
+        run_git(&project.0, ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &url, path]).unwrap();
+    }
+
+    #[test]
+    fn discard_of_a_new_submodule_keeps_work_inside_its_folder() {
+        let (source, commits) = submodule_source();
+        let discard: fn(&mut WorkspaceModel, &GitChange) = |model, change| model.git_discard(change);
+        let path = if cfg!(windows) { "참고 lib, a" } else { "참고 lib, \"a\"" };
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        project.commit("base");
+        add_submodule(&project, &source, path);
+        let folder = project.0.join(path);
+        let refused = |kept: &str| {
+            let error = changes_row(&project, path, true, discard).unwrap();
+            assert!(error.contains("holds work that would be lost"), "{error}");
+            assert!(folder.join(kept).exists());
+            assert!(run_git(&project.0, ["ls-files", "--stage"]).unwrap().contains("160000"));
+        };
+        // An edit, and a new file whether or not the settings show those.
+        std::fs::write(folder.join("one.tex"), "work\n").unwrap();
+        refused("one.tex");
+        assert_eq!(std::fs::read_to_string(folder.join("one.tex")).unwrap(), "work\n");
+        run_git(&folder, ["checkout", "-q", "--", "one.tex"]).unwrap();
+        std::fs::write(folder.join("new.tex"), "work\n").unwrap();
+        refused("new.tex");
+        run_git(&folder, ["config", "status.showUntrackedFiles", "no"]).unwrap();
+        refused("new.tex");
+        std::fs::remove_file(folder.join("new.tex")).unwrap();
+        // Another commit checked out there can be staged, so the row says so.
+        run_git(&folder, ["checkout", "-q", &commits[0]]).unwrap();
+        let error = changes_row(&project, path, true, discard).unwrap();
+        assert!(error.contains("Stage or discard them first"), "{error}");
+        assert_eq!(changes_row(&project, path, false, |model, change| model.git_stage(change)), None);
+        // Without its repository the folder holds plain files, which status does not list.
+        let link = std::fs::read(folder.join(".git")).unwrap();
+        std::fs::remove_file(folder.join(".git")).unwrap();
+        refused("one.tex");
+        std::fs::write(folder.join(".git"), link).unwrap();
+        assert_eq!(changes_row(&project, path, true, discard), None);
+        assert!(!folder.exists());
+        // An empty folder holds nothing.
+        run_git(&project.0, ["update-index", "--add", "--cacheinfo", &format!("160000,{},{path}", commits[0])]).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(changes_row(&project, path, true, discard), None);
+    }
+
+    #[test]
+    fn discard_of_a_new_submodule_commit_leaves_the_edits_inside_alone() {
+        let (source, commits) = submodule_source();
+        let discard: fn(&mut WorkspaceModel, &GitChange) = |model, change| model.git_discard(change);
+        let project = TestProject::new();
+        project.init();
+        add_submodule(&project, &source, "sm");
+        project.commit("base");
+        let folder = project.0.join("sm");
+        run_git(&folder, ["checkout", "-q", &commits[0]]).unwrap();
+        run_git(&project.0, ["add", "sm"]).unwrap();
+        std::fs::write(folder.join("one.tex"), "work\n").unwrap();
+        let recorded = || run_git(&project.0, ["rev-parse", ":sm"]).unwrap();
+        // This setting makes a plain checkout write over the folder too.
+        run_git(&project.0, ["config", "submodule.recurse", "true"]).unwrap();
+        assert_eq!(changes_row(&project, "sm", true, discard), None);
+        assert_eq!(recorded().trim(), commits[2]);
+        assert_eq!(std::fs::read_to_string(folder.join("one.tex")).unwrap(), "work\n");
+    }
+
+    /// Runs Accept on the conflict at `path`: the error, and the submodule that
+    /// the notice names.
+    fn accept(project: &TestProject, path: &str, ours: bool) -> (Option<String>, Option<String>) {
+        let (status, change) = listed_row(project, path, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        // The panel serves a project in a folder of the repository as well.
+        model.project_url = Some(project.0.join("chapters"));
+        model.git_status = Some(status);
+        model.git_resolve_conflict(&change, ours, None);
+        let mut notice = None;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                WorkspaceMessage::GitSubmoduleChosen(path) => notice = Some(path),
+                WorkspaceMessage::GitOpFinished { error, .. } => return (error, notice),
+                other => panic!("expected GitOpFinished, got {other:?}"),
+            }
+        }
+    }
+
+    /// A merge (or with `rebase` a rebase of `main`) in which both sides record
+    /// another commit of the submodule at `path`; its folder is at `base`.
+    /// `None` deletes it on that side.
+    fn submodule_conflict(source: &TestProject, path: &str, [base, ours, theirs]: [Option<&String>; 3], rebase: bool) -> TestProject {
+        let project = TestProject::new();
+        project.init();
+        std::fs::create_dir(project.0.join("chapters")).unwrap();
+        std::fs::write(project.0.join("chapters/one.tex"), "one\n").unwrap();
+        add_submodule(&project, source, path);
+        let record = |commit: Option<&String>, message: &str| {
+            match commit {
+                Some(commit) => run_git(&project.0, ["update-index", "--cacheinfo", &format!("160000,{commit},{path}")]).unwrap(),
+                None => run_git(&project.0, ["update-index", "--force-remove", "--", path]).unwrap(),
+            };
+            run_git(&project.0, ["commit", "-qm", message]).unwrap();
+        };
+        run_git(&project.0.join(path), ["checkout", "-q", base.unwrap()]).unwrap();
+        record(base, "base");
+        run_git(&project.0, ["branch", "incoming"]).unwrap();
+        record(ours, "ours");
+        run_git(&project.0, ["symbolic-ref", "HEAD", "refs/heads/incoming"]).unwrap();
+        run_git(&project.0, ["reset", "-q"]).unwrap();
+        record(theirs, "theirs");
+        run_git(&project.0, ["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
+        run_git(&project.0, ["reset", "-q"]).unwrap();
+        // The folder waits for `git submodule update`; a rebase wants it ignored.
+        run_git(&project.0, ["config", "diff.ignoreSubmodules", "all"]).unwrap();
+        run_git(&project.0, if rebase { ["rebase", "incoming"] } else { ["merge", "incoming"] }).unwrap_err();
+        run_git(&project.0, ["config", "--unset", "diff.ignoreSubmodules"]).unwrap();
+        project
+    }
+
+    #[test]
+    fn accept_records_the_chosen_commit_of_a_submodule_and_keeps_its_folder() {
+        let (source, [base, ours, theirs]) = submodule_source();
+        let versions = [Some(&base), Some(&ours), Some(&theirs)];
+        for path in ["sm", "lib/참고, [a] b"] {
+            // A rebase replays `main` on `incoming`: its "ours" is stage 2 there too.
+            for (accept_ours, rebase, chosen) in [(true, false, &ours), (false, false, &theirs), (true, true, &theirs), (false, true, &ours)] {
+                let project = submodule_conflict(&source, path, versions, rebase);
+                let folder = project.0.join(path);
+                std::fs::write(folder.join("one.tex"), "work\n").unwrap();
+                assert_eq!(accept(&project, path, accept_ours), (None, Some(path.to_string())), "{path} {rebase}");
+                let entry = run_git(&project.0, ["ls-files", "--stage", "-z", "--", &git_core::literal_pathspec(path)]).unwrap();
+                assert_eq!(entry, format!("160000 {chosen} 0\t{path}\0"));
+                assert_eq!(run_git(&folder, ["rev-parse", "HEAD"]).unwrap().trim(), base);
+                assert_eq!(std::fs::read_to_string(folder.join("one.tex")).unwrap(), "work\n");
+            }
+        }
+    }
+
+    #[test]
+    fn accepting_the_side_that_deleted_a_submodule_keeps_its_folder() {
+        let (source, [base, ours, _]) = submodule_source();
+        for path in ["sm", "lib/참고, [a] b"] {
+            for (versions, accept_ours) in [([Some(&base), None, Some(&ours)], true), ([Some(&base), Some(&ours), None], false)] {
+                for rebase in [false, true] {
+                    let project = submodule_conflict(&source, path, versions, rebase);
+                    let folder = project.0.join(path);
+                    let exclude = run_git(&folder, ["rev-parse", "--git-path", "info/exclude"]).unwrap();
+                    std::fs::write(folder.join(exclude.trim()), "ignored.tex\n").unwrap();
+                    for file in ["one.tex", "new.tex", "ignored.tex"] {
+                        std::fs::write(folder.join(file), "work\n").unwrap();
+                    }
+                    // A rebase replays `main` on `incoming`, so the sides change places.
+                    let case = format!("{path}, ours {accept_ours}, rebase {rebase}");
+                    assert_eq!(accept(&project, path, accept_ours != rebase), (None, None), "{case}");
+                    let entry = run_git(&project.0, ["ls-files", "--stage", "--", &git_core::literal_pathspec(path)]).unwrap();
+                    assert_eq!(entry, "", "{case}");
+                    for file in ["one.tex", "new.tex", "ignored.tex"] {
+                        assert_eq!(std::fs::read_to_string(folder.join(file)).unwrap(), "work\n", "{case}: {file}");
+                    }
+                    assert_eq!(run_git(&folder, ["rev-parse", "HEAD"]).unwrap().trim(), base, "{case}");
+                }
+            }
+        }
+    }
+
+    /// `merge -s resolve` leaves a file and a submodule at one name.
+    #[test]
+    fn accepting_a_file_keeps_work_in_the_submodule_folder_at_its_name() {
+        let (source, [_, _, commit]) = submodule_source();
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        add_submodule(&project, &source, "sm");
+        project.commit("base");
+        std::fs::write(project.0.join("file.tex"), "a file\n").unwrap();
+        let blob = run_git(&project.0, ["hash-object", "-w", "file.tex"]).unwrap();
+        // Both stages by hand, as an index has them after that merge.
+        let conflict = || {
+            run_git(&project.0, ["update-index", "--force-remove", "--", "sm"]).unwrap();
+            let entries = format!("160000 {commit} 2\tsm\n100644 {} 3\tsm\n", blob.trim());
+            let mut child = local_git_command(&project.0, &["update-index", "--index-info"].map(String::from));
+            let mut child = child.stdin(Stdio::piped()).spawn().unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), entries.as_bytes()).unwrap();
+            assert!(child.wait().unwrap().success());
+        };
+        conflict();
+        let new = project.0.join("sm/new.tex");
+        std::fs::write(&new, "work\n").unwrap();
+        let (error, _) = accept(&project, "sm", false);
+        assert!(error.unwrap().contains("holds work that would be lost") && new.exists());
+        assert_eq!(accept(&project, "sm", true), (None, Some("sm".into())));
+        assert!(new.exists());
+        conflict();
+        std::fs::remove_file(&new).unwrap();
+        assert_eq!(accept(&project, "sm", false), (None, None));
+        assert_eq!(std::fs::read_to_string(project.0.join("sm")).unwrap(), "a file\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_rows_keep_work_inside_a_submodule() {
+        let (source, [base, ours, theirs]) = submodule_source();
+        let path = "lib, \"참고\" $a";
+        let project = submodule_conflict(&source, path, [Some(&base), Some(&ours), Some(&theirs)], false);
+        add_submodule(&project, &source, "new one");
+        let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
+        let root = project.0.to_str().unwrap();
+        let (status, change) = listed_row(&project, "new one", true);
+        let refusal = || guard_refusal(&remote, root, Some(&git_core::row_guard(&change, &status)));
+        assert_eq!(refusal(), None);
+        std::fs::write(project.0.join("new one/new.tex"), "work\n").unwrap();
+        run_git(&project.0.join("new one"), ["config", "status.showUntrackedFiles", "no"]).unwrap();
+        assert!(refusal().unwrap().contains("holds work that would be lost"));
+        let (status, change) = listed_row(&project, path, false);
+        for step in conflict_steps(&remote, root, &git_core::row_guard(&change, &status), path, false).unwrap() {
+            remote.run(root, &step).unwrap();
+        }
+        assert!(run_git(&project.0, ["ls-files", "--stage", "-z"]).unwrap().contains(&format!("160000 {theirs} 0\t{path}\0")));
         let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
     }
 

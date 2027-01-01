@@ -1295,7 +1295,20 @@ fn first_unsyncable_file(from: &Path) -> Option<PathBuf> {
 /// block the copy), and a name the disk cannot tell from one already copied. The caller reports those, so a partial copy never
 /// looks complete.
 pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, WorkspaceOpError> {
-    fn walk(from: &Path, to: &Path, depth: usize, skipped: &mut Vec<PathBuf>) -> Result<(), WorkspaceOpError> {
+    copy_entry_with(from, to, &|from, to| std::fs::copy(from, to))
+}
+
+/// Copies one file, as `std::fs::copy` does.
+type CopyFile<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<u64>;
+
+fn copy_entry_with(from: &Path, to: &Path, copy_file: CopyFile) -> Result<Vec<PathBuf>, WorkspaceOpError> {
+    fn walk(
+        from: &Path,
+        to: &Path,
+        copy_file: CopyFile,
+        depth: usize,
+        skipped: &mut Vec<PathBuf>,
+    ) -> Result<(), WorkspaceOpError> {
         if depth > 64 {
             return Err(WorkspaceOpError::Io(
                 "Folder nesting depth limit exceeded while copying.".into(),
@@ -1316,7 +1329,12 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, Work
                 .map_err(|e| WorkspaceOpError::Io(format!("Could not list {}: {e}", from.display())))?
             {
                 let entry = entry.map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
-                walk(&entry.path(), &to.join(entry.file_name()), depth + 1, skipped)?;
+                // A save during the copy writes this file, then renames it:
+                // it can be gone before it is read.
+                if entry.file_name().to_str().is_some_and(|name| name.starts_with(".pitex-") && name.ends_with(".tmp")) {
+                    continue;
+                }
+                walk(&entry.path(), &to.join(entry.file_name()), copy_file, depth + 1, skipped)?;
             }
             return Ok(());
         }
@@ -1330,12 +1348,12 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, Work
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
         }
-        std::fs::copy(from, to)
+        copy_file(from, to)
             .map_err(|e| WorkspaceOpError::Io(format!("Could not copy {}: {e}", from.display())))?;
         Ok(())
     }
     let mut skipped = Vec::new();
-    walk(from, to, 0, &mut skipped)?;
+    walk(from, to, copy_file, 0, &mut skipped)?;
     Ok(skipped)
 }
 
@@ -1471,10 +1489,12 @@ pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Resul
 }
 
 /// Duplicates a file or directory beside itself using a non-colliding copy
-/// name. The duplicate comes back with what it left out, if anything.
+/// name, each file with `copy_file`. The duplicate comes back with what it
+/// left out, if anything.
 pub fn duplicate_entry(
     source: &Path,
     project_root: &Path,
+    copy_file: CopyFile,
 ) -> Result<(PathBuf, Option<WorkspaceOpError>), WorkspaceOpError> {
     let src = ensure_within_root(source, project_root)?;
     let meta = std::fs::symlink_metadata(&src).map_err(|_| WorkspaceOpError::NotFound(src.clone()))?;
@@ -1486,7 +1506,7 @@ pub fn duplicate_entry(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "item".to_string());
     let dest = next_available_copy_name(parent, &name, meta.is_dir());
-    let skipped = copy_entry_recursive(&src, &dest)?;
+    let skipped = copy_entry_with(&src, &dest, copy_file)?;
     Ok((dest, skipped_entries_error(&skipped)))
 }
 
@@ -2758,9 +2778,9 @@ fn takes_a_word(command: &str) -> bool {
 /// Scans `.tex` files for references to any moved/renamed file or directory and
 /// produces updated file texts without touching comments or verbatim blocks.
 /// A file's names are read from the folder of each main document (one that
-/// has or reads a `\documentclass`, and that no other reads) that reads it, and changed only
-/// where every such main reads the moved file through them and gets the
-/// same new text. A file no main reads is read from `build_root_dir`.
+/// has or reads a `\documentclass` or `\documentstyle`, and that no other
+/// reads) that reads it, and changed only where every such main reads the
+/// moved file through them and gets the same new text. A file no main reads is read from `build_root_dir`.
 /// Either way the file's own folder comes last.
 /// `tex_files` hold the paths after the move. Names are looked up as they were
 /// before it, and rewritten where they would read another file after it.
@@ -3027,14 +3047,19 @@ pub fn plan_reference_updates(
             .collect()
     };
 
-    // The mains (files with `\documentclass`, in a preamble file they read or
-    // their own) that read each file, itself included. A main another main
-    // reads is one of its chapters (subfiles, standalone) or that preamble: a
-    // file's names are read from the folders of the other mains that read it.
+    // The mains (files with `\documentclass`, or the `\documentstyle` of old
+    // papers, in a preamble file they read or their own) that read each file,
+    // itself included. A main another main reads is one of its chapters
+    // (subfiles, standalone) or that preamble: a file's names are read from the
+    // folders of the other mains that read it.
     let has_class: Vec<bool> = tex_files
         .iter()
         .zip(&excluded_per_file)
-        .map(|((_, text), excluded)| text.match_indices("\\documentclass").any(|(at, _)| !is_excluded(at, excluded)))
+        .map(|((_, text), excluded)| {
+            ["\\documentclass", "\\documentstyle"]
+                .iter()
+                .any(|command| text.match_indices(command).any(|(at, _)| !is_excluded(at, excluded)))
+        })
         .collect();
     // Whether subfiles changes a paper's `\graphicspath`, which it does only
     // when graphicx is already loaded.
@@ -4118,12 +4143,22 @@ mod tests {
             Err(WorkspaceOpError::AlreadyExists(_))
         ));
 
-        let (dup1, partial) = duplicate_entry(&file, &project.0).unwrap();
+        let (dup1, partial) = duplicate_entry(&file, &project.0, &|from, to| std::fs::copy(from, to)).unwrap();
         assert!(partial.is_none());
-        let (dup2, _) = duplicate_entry(&file, &project.0).unwrap();
+        let (dup2, _) = duplicate_entry(&file, &project.0, &|from, to| std::fs::copy(from, to)).unwrap();
         assert!(dup1.ends_with("intro copy.tex"));
         assert!(dup2.ends_with("intro copy 2.tex"));
         assert_eq!(std::fs::read_to_string(&dup1).unwrap(), "content");
+
+        // A folder copied while a document in it is saved: the temporary file
+        // of the save stays behind, and is no part of the folder to report.
+        write(&project.0.join("parts/one.tex"), "one");
+        write(&project.0.join("parts/.pitex-c3bd53ae.tmp"), "half");
+        write(&project.0.join("parts/.pitex-notes"), "kept");
+        let (dup, partial) = duplicate_entry(&project.0.join("parts"), &project.0, &|from, to| std::fs::copy(from, to)).unwrap();
+        assert!(partial.is_none());
+        assert!(dup.join("one.tex").exists() && dup.join(".pitex-notes").exists());
+        assert!(!dup.join(".pitex-c3bd53ae.tmp").exists());
 
         let renamed = rename_entry(&dup2, "overview.tex", &project.0).unwrap();
         assert!(renamed.ends_with("overview.tex"));
@@ -4783,7 +4818,7 @@ mod tests {
 
         // Duplicate inside the project.
         std::os::unix::fs::symlink(ext.0.join("pictures-real"), root.join("photos/pictures")).unwrap();
-        let (copy, partial) = duplicate_entry(&root.join("photos"), &root).unwrap();
+        let (copy, partial) = duplicate_entry(&root.join("photos"), &root, &|from, to| std::fs::copy(from, to)).unwrap();
         assert!(copy.exists());
         assert!(partial.is_some_and(|e| e.to_string().contains("pictures")));
 
@@ -4873,6 +4908,53 @@ mod tests {
             updates[0].updated_text,
             "\\documentclass{article}\n\\input{setup/commands}\n\\includegraphics{figures/brand}\n"
         );
+    }
+
+    /// Old papers start with `\documentstyle`: a move plans the same updates
+    /// as with `\documentclass`.
+    #[test]
+    fn a_documentstyle_marks_a_main_file_as_a_documentclass_does() {
+        let dir = TempDir::new("ref-documentstyle");
+        let root = dir.0.canonicalize().unwrap();
+        let body = "\\begin{document}\\include{one}\\input{parts/two}\\end{document}\n";
+        write(&root.join("src/main.tex"), "main");
+        write(&root.join("one.tex"), "one");
+        write(&root.join("parts/two.tex"), "two");
+        let moves = [(root.join("main.tex"), root.join("src/main.tex"))];
+        // The build folder is asked for after the move: it is the new one.
+        let plan = |main: String, setup: String| {
+            let files = [
+                (root.join("src/main.tex"), main),
+                (root.join("setup.tex"), setup),
+                (root.join("one.tex"), "Words.\n".to_string()),
+                (root.join("parts/two.tex"), "\\input{one}\n".to_string()),
+            ];
+            plan_reference_updates(&moves, &root.join("src"), &files)
+        };
+        for class in ["\\documentclass{article}\n", "\\documentclass[12pt]{article}\n"] {
+            let style = class.replace("documentclass", "documentstyle");
+            let expected = plan(format!("{class}{body}"), String::new());
+            assert_eq!(expected.updates.len(), 2, "{expected:?}");
+            let got = plan(format!("{style}{body}"), String::new());
+            assert!(got.updates[0].updated_text.contains("\\include{../one}\\input{../parts/two}"), "{got:?}");
+            let text = |plan: &ReferenceUpdatePlan| format!("{plan:?}").replace("documentstyle", "documentclass");
+            assert_eq!(text(&got), text(&expected));
+            // In a preamble file the main reads.
+            let expected = plan(format!("\\input{{setup}}\n{body}"), class.to_string());
+            assert_eq!(expected.updates.len(), 2, "{expected:?}");
+            assert_eq!(text(&plan(format!("\\input{{setup}}\n{body}"), style)), text(&expected));
+        }
+        // Printed or commented out, the word marks nothing.
+        let unmarked = plan(body.to_string(), String::new());
+        for text in [
+            "% \\documentstyle{article}\n",
+            "\\begin{verbatim}\n\\documentstyle{article}\n\\end{verbatim}\n",
+            "\\verb|\\documentstyle{article}|\n",
+        ] {
+            let got = plan(format!("{text}{body}"), String::new());
+            assert_eq!(got.updates.len(), unmarked.updates.len(), "{text}: {got:?}");
+            assert!(got.updates.iter().all(|update| update.file != root.join("src/main.tex")), "{text}: {got:?}");
+        }
     }
 
     /// LX-15: each figure reads the `\graphicspath` in force before it, so a

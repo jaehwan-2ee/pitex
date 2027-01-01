@@ -4,8 +4,9 @@
 //! `WorkspaceBuildExecutor` routing lives with the model (model.rs).
 
 use remote_core::{
-    MirrorWriteGate, MirrorWrites, RemoteBuildExecutor, RemoteMirror, RemoteSync, SshConnection,
+    MirrorWriteGate, MirrorWrites, RemoteBuildExecutor, RemoteFileState, RemoteMirror, RemoteSync, SshConnection,
 };
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -39,8 +40,10 @@ pub struct RemoteWorkspace {
     pub sync: Arc<RemoteSync>,
     pub executor: Arc<RemoteBuildExecutor>,
     pub status: RemoteStatus,
-    /// Files changed both here and on the device since the last sync.
-    pub conflicts: Vec<String>,
+    /// Files changed both here and on the device since the last sync, as the
+    /// banner shows them: each with what the device held then, which is what
+    /// "Keep mine" decides on.
+    pub conflicts: BTreeMap<String, RemoteFileState>,
     /// `lastPull` — `None` until the first successful pull (stale then).
     pub last_pull: Option<Instant>,
     /// Last offline/partial-pull diagnostic preserved while `last_pull` is
@@ -68,7 +71,7 @@ impl RemoteWorkspace {
             sync,
             executor,
             status: RemoteStatus::Syncing,
-            conflicts: Vec::new(),
+            conflicts: BTreeMap::new(),
             last_pull: None,
             pending_offline_reason: None,
             trashed_places: Vec::new(),
@@ -91,7 +94,7 @@ impl RemoteWorkspace {
     /// What a finished pull shows: a file it could not bring over leaves the
     /// project out of sync, and the next check pulls again.
     pub(crate) fn note_pull(&mut self, report: &remote_core::SyncReport) {
-        self.conflicts = report.conflicts.clone();
+        self.conflicts = self.sync.reported_conflicts();
         if report.is_partial() {
             let reason = format!(
                 "Partial sync: could not update {}.",

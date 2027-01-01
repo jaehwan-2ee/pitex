@@ -3832,3 +3832,80 @@ fn export_does_not_report_a_printed_listing() {
     assert_eq!(read["sample.tex"], sample.1);
     assert!(!report.removed_text && report.kept_text.is_empty() && report.kept_comments == 0, "{report:?}");
 }
+
+/// The `%` that a command prints stays in the bundle, and the notes around it go.
+#[test]
+fn export_keeps_the_percent_that_a_command_prints() {
+    for (preamble, body) in [
+        ("\\usepackage{hyperref}\n", "See \\href\n  {http://x.org/a%26b}{the page}. % NOTE"),
+        ("\\usepackage{hyperref}\n", "See \\hyperref{http://x.org/a%20b}{}{}{the page}. % NOTE"),
+        ("\\usepackage{makeidx}\\makeindex\n", "Text\\index{80% rule}. % NOTE"),
+        ("\\makeglossary\n", "Text\\glossary{80% rule}. % NOTE"),
+        ("\\usepackage{graphicx,psfrag}\n", "\\psfrag{N 80% F}[l][l]{$x$}Text. % NOTE"),
+        ("\\usepackage{url}\n\\DeclareUrlCommand\\link{\\urlstyle{tt}}\n", "See \\link{x.org/a%20b}. % NOTE"),
+        ("\\usepackage{links}\n", "See \\link{x.org/a%20b}. % NOTE"),
+        // No list knows this one.
+        ("\\usepackage{hyperref}\n", "See \\hyperimage{http://x.org/a%20b}{the page}. % NOTE }"),
+    ] {
+        let links = "\\RequirePackage{url}\n\\DeclareUrlCommand\\link{\\urlstyle{tt}}\n";
+        let Some((read, report)) = exported_paper("printed-percent", preamble, body, "", &[("links.sty", links)]) else { return };
+        assert!(!read["main.tex"].contains("NOTE"), "{body}: {}", read["main.tex"]);
+        assert!(report.missing_figures.is_empty(), "{body}: {report:?}");
+    }
+}
+
+/// A font file beside `main.tex` ships when the paper asks for it by name, as
+/// TeX finds it there without a `Path=`. A font of the system is not missing.
+#[test]
+fn export_ships_the_fonts_named_by_their_file() {
+    let fonts = ["Paper-Regular.otf", "Paper-Bold.otf", "Paper-Italic.TTF", "Songti.ttc", "Private.otf", "fonts/Sub.ttf"];
+    for (source, shipped) in [
+        ("\\setmainfont{Paper-Regular.otf}", &["Paper-Regular.otf"][..]),
+        ("\\setmainfont{Paper-Regular.otf}[BoldFont=Paper-Bold]", &["Paper-Bold.otf", "Paper-Regular.otf"]),
+        ("\\setsansfont[ItalicFont=Paper-Italic.TTF]{Paper-Regular.otf}", &["Paper-Italic.TTF", "Paper-Regular.otf"]),
+        (
+            "\\setmainfont{Paper}[Extension=.otf, UprightFont=*-Regular, BoldFont={*-Bold}, ItalicFont=*-Italic]",
+            &["Paper-Bold.otf", "Paper-Regular.otf"],
+        ),
+        ("\\defaultfontfeatures{Extension=.otf}\n\\newfontfamily\\x{Paper-Bold}", &["Paper-Bold.otf"]),
+        ("\\fontspec{fonts/Sub.ttf}", &["fonts/Sub.ttf"]),
+        ("\\setmainfont{[Paper-Regular.otf]}", &["Paper-Regular.otf"]),
+        // LuaTeX looks for the file by this name too.
+        ("\\setmainfont{Paper-Regular}", &["Paper-Regular.otf"]),
+        ("\\setCJKmainfont{Songti.ttc}\\setCJKfamilyfont{hei}{Paper-Bold.otf}", &["Paper-Bold.otf", "Songti.ttc"]),
+        ("\\newCJKfontfamily[song]\\x[FontIndex=1]{Songti.ttc}", &["Songti.ttc"]),
+        ("\\setmainhangulfont{Paper-Regular.otf}\\babelfont[korean]{rm}[Scale=1]{Paper-Bold.otf}", &["Paper-Bold.otf", "Paper-Regular.otf"]),
+        ("\\font\\x=\"[Paper-Regular.otf]:+smcp\" at 10pt \\font\\y=[Paper-Bold] scaled 900", &["Paper-Bold.otf", "Paper-Regular.otf"]),
+        ("\\font\\x = \"[Songti.ttc:0]\" at 10pt\\font\\y=\"file:Paper-Bold.otf:mode=node\"", &["Paper-Bold.otf", "Songti.ttc"]),
+        // Another letter case: TeX takes the file, and so does the bundle.
+        ("\\setmainfont{paper-regular.otf}[BoldFont=*-x, ItalicFont=paper-italic.ttf]", &["Paper-Italic.TTF", "Paper-Regular.otf"]),
+        // Not in the project, not a file name, not run.
+        ("\\setmainfont{Latin Modern Roman}[BoldFont=lmroman10-bold.otf]", &[]),
+        ("\\setmainfont{Notes}\\font\\x=\"[Notes]\"\\font\\y=\"[/tmp/Paper-Bold.otf]\"\\setmonofont{\\mono}", &[]),
+        ("% \\setmainfont{Private.otf}\n\\verb|\\setmainfont{Private.otf}|", &[]),
+    ] {
+        let text = paper("\\usepackage{fontspec}\n", source);
+        let mut files = vec![("main.tex", text.as_str()), ("Notes", "x"), ("notes.pdf", "x")];
+        files.extend(fonts.map(|font| (font, "OTTO")));
+        let (dir, main) = project("named-fonts", &files);
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(report.missing_figures.is_empty(), "{source}: {report:?}");
+        let Some(read) = read_zip(&zip) else { return };
+        let read: Vec<&str> = read.keys().map(String::as_str).filter(|name| *name != "main.tex").collect();
+        // A file system without letter case ships the name as the paper writes it.
+        let same = |a: &str, b: &str| a == b || cfg!(not(target_os = "linux")) && a.eq_ignore_ascii_case(b);
+        assert!(read.len() == shipped.len() && read.iter().zip(shipped).all(|(a, b)| same(a, b)), "{source}: {read:?}");
+    }
+    // Under a `Path=` the paper names its own files: one that is not there is missing.
+    let (dir, main) = project("path-fonts", &[
+        ("main.tex", &paper("", "\\setmainfont{Paper.otf}[Path=fonts/, BoldFont=*-Bold, ItalicFont=*-Italic]")),
+        ("fonts/Paper.otf", "OTTO"),
+        ("fonts/Paper-Bold.otf", "OTTO"),
+        ("Paper-Italic.otf", "OTTO"),
+    ]);
+    let zip = dir.0.join("out.zip");
+    assert_eq!(export(&dir.0, &main, &zip).unwrap().missing_figures, ["fonts/Paper-Italic"]);
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(read.keys().collect::<Vec<_>>(), ["fonts/Paper-Bold.otf", "fonts/Paper.otf", "main.tex"]);
+}
