@@ -697,6 +697,7 @@
 "git.resolve_theirs" = "Ch\U1EA5p nh\U1EADn b\U1EA3n c\U1EE7a h\U1ECD";
 "git.replace_confirm" = "'%1$@' đã thay đổi kể từ khi Git ghi các xung đột, nên có thể chứa phần bạn đã hợp nhất thủ công. Toàn bộ tệp sẽ bị thay thế. Bản sao văn bản hiện tại được giữ trong %2$@.";
 "git.replaced_copy" = "Văn bản trước đó của '%1$@' đã được sao chép vào %2$@.";
+"git.submodule_update" = "Đã ghi nhận phiên bản được chấp nhận của submodule '%@', nhưng thư mục của nó vẫn đang ở một commit khác. Hãy chạy 'git submodule update' để cập nhật thư mục.";
 "git.conflict.banner" = "Xung \U0111\U1ED9t h\U1EE3p nh\U1EA5t (%@)";
 "git.conflict.accept_current" = "Ch\U1EA5p nh\U1EADn hi\U1EC7n t\U1EA1i";
 "git.conflict.accept_incoming" = "Ch\U1EA5p nh\U1EADn \U0111\U1EBFn";

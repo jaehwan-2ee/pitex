@@ -230,6 +230,36 @@ public enum RemoteSyncRules {
                 && !component.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
         }
     }
+
+    /// What to undo in the mirror after the device took only `stored` of the paths `sent` for the
+    /// dropped `items` (R21D-14): each other path, or the whole folder, up to the item, in which
+    /// the device holds none of them.
+    public static func notStored(of sent: [String], in items: [String], stored: Set<String>) -> [String] {
+        func parent(_ path: String) -> String { path.lastIndex(of: "/").map { String(path[..<$0]) } ?? "" }
+        // The stored paths and every folder above them.
+        var held: Set<String> = [""]
+        for path in stored {
+            var path = path
+            while held.insert(path).inserted { path = parent(path) }
+        }
+        var undo: [String] = [], seen: Set<String> = []
+        for path in sent where !held.contains(path) {
+            guard let item = items.first(where: { path == $0 || path.hasPrefix($0 + "/") }) else { continue }
+            var top = path
+            while top != item, !held.contains(parent(top)) { top = parent(top) }
+            if seen.insert(top).inserted { undo.append(top) }
+        }
+        return undo
+    }
+}
+
+extension FileManager.DirectoryEnumerator {
+    /// Leaves out the contents of `entry`, which `nextObject()` just returned, if it is a folder.
+    /// On Darwin `skipDescendants()` after a file or a link, which is never entered, leaves out
+    /// the contents of the folder that is listed next instead (R21D-01).
+    public func skipDescendants(of entry: URL) {
+        if (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true { skipDescendants() }
+    }
 }
 
 /// Pure pull decisions over three hash maps (path → SHA-256): the remote
@@ -278,6 +308,13 @@ public enum SyncPlanner {
         plan.download.sort(); plan.delete.sort(); plan.conflicts.sort()
         return plan
     }
+}
+
+/// The device took only a part of an `uploadAddedFiles` batch. The caller undoes the rest in the
+/// mirror; `stored` are the paths, as it gave them, that both sides hold now.
+public struct RemotePartialUpload: LocalizedError, Sendable {
+    public let stored: [String]
+    public let errorDescription: String?
 }
 
 public struct SyncReport: Equatable, Sendable {
@@ -747,6 +784,12 @@ public actor RemoteSync {
     /// (`.unavailable`: not known), so settling it never replaces a device
     /// edit made after the user chose.
     private var conflicts: [String: RemoteFileState] = [:]
+    /// R21D-14: replaced files of a drop that broke off, with their baseline. The device may hold the
+    /// dropped text or still that baseline, so an upload checks against it as always, but `pull` keeps
+    /// it only for a file the device did not touch, and `manifest.json` leaves it out.
+    /// shortcut: after a relaunch such a file has no baseline and is asked about even if the device
+    /// never changed; save this map if users report it.
+    private var uncertain: [String: String] = [:]
     /// Local hash cache keyed by the file's stamp (inode, size, mtime,
     /// ctime) so a push does not re-hash every file in the mirror.
     private var localCache: [String: (stamp: String, hash: String)] = [:] { didSet { cachesChanged = true } }
@@ -1044,6 +1087,10 @@ public actor RemoteSync {
                 return (names.firstIndex(of: path).map { names[$0] } ?? Self.spelling(of: path, directories: deviceDirs), value)
             }, uniquingKeysWith: { first, _ in first })
         }
+        // The device took a drop that broke off, or changed the file since: the old text put back
+        // here may be the last copy, so without a baseline it is asked about, not replaced.
+        for path in uncertain.keys where remote[path] != manifest[path] { manifest[path] = nil }
+        uncertain = [:]
         manifest = respelled(manifest)
         conflicts = respelled(conflicts)
         var local: [String: String] = [:]
@@ -1114,7 +1161,10 @@ public actor RemoteSync {
         // Missing from the listing is not proof of deletion (too large,
         // unreadable directory, symlink…): only a confirmed absence deletes
         // or creates a delete/edit conflict.
+        // A reported conflict without a baseline is in no plan: ask about it here, or
+        // Keep Mine is refused for good once the device deletes its file.
         let missingConflicts = plan.conflicts.filter { remote[$0] == nil }
+            + conflicts.keys.filter { remote[$0] == nil && plannedManifest[$0] == nil }
         // R12M-36: a folder the device had that its listing lacks now goes
         // here too, once the device confirms that it is gone.
         let listedDirectories = Set(deviceDirs.values.map { Array($0.utf8) })
@@ -1314,7 +1364,11 @@ public actor RemoteSync {
         conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         let filterPaths = paths.map { Set($0.map(devicePath(for:))) }
         let current = filterPaths.map(localHashes(only:)) ?? localHashes()
-        let edited = current.filter { manifest[$0.key] != $0.value }.keys.sorted()
+        // The device says whether it took a drop that broke off. An output that a failed build put
+        // back is no text to send (`replacedOutputs`).
+        let edited = current.filter {
+            manifest[$0.key] != $0.value || (uncertain[$0.key] != nil && replacedOutputs[$0.key] == nil)
+        }.keys.sorted()
         let changed = edited.filter { !RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase) }
         let clashed = edited.filter { RemoteSyncRules.isCaseClash($0, caseClashes, foldsCase: foldsCase) }
         var report = SyncReport()
@@ -1329,6 +1383,7 @@ public actor RemoteSync {
             switch outcomes[path] {
             case let .stored(hash, replaced)?:
                 manifest[path] = hash
+                uncertain[path] = nil
                 conflicts[path] = nil
                 replacedOutputs[path] = nil
                 if replaced { report.uploaded.append(path) }
@@ -1841,6 +1896,7 @@ public actor RemoteSync {
                 }
             }
             manifest = Self.remappedKeys(manifest, from: oldPath, to: newPath)
+            uncertain = Self.remappedKeys(uncertain, from: oldPath, to: newPath)
             localCache = Self.remappedKeys(localCache, from: oldPath, to: newPath)
             remoteStats = Self.remappedKeys(remoteStats, from: oldPath, to: newPath)
             conflicts = Self.remappedKeys(conflicts, from: oldPath, to: newPath)
@@ -1891,11 +1947,13 @@ public actor RemoteSync {
             for (key, value) in manifest {
                 if key == sourcePath {
                     manifest[destinationPath] = value
+                    uncertain[destinationPath] = uncertain[key]
                     recordDevicePath(destinationPath)
                 } else if key.hasPrefix(sourcePath + "/") {
                     let suffix = String(key.dropFirst(sourcePath.count + 1))
                     let copied = destinationPath + "/" + suffix
                     manifest[copied] = value
+                    uncertain[copied] = uncertain[key]
                     recordDevicePath(copied)
                 }
             }
@@ -1907,6 +1965,7 @@ public actor RemoteSync {
     /// Uploads files copied into the local mirror (e.g. Finder drag-in). A path
     /// the user chose to replace replaces only the device copy last synced (the
     /// manifest's), as `push` does; one changed on the device since is refused.
+    /// Throws `RemotePartialUpload` when the device did not take every file.
     public func uploadAddedFiles(_ relativePaths: [String], overwritePaths: Set<String> = []) async throws {
         let safeRaw = relativePaths.filter { RemoteSyncRules.isSafeRelativePath($0) && !RemoteSyncRules.isExcludedPath($0) }
         guard !safeRaw.isEmpty else { return }
@@ -1944,37 +2003,44 @@ public actor RemoteSync {
             try await refuseRemoteCaseClash(path)
         }
         let expected = manifest.filter { translatedOverwrites.contains($0.key) }
-        let outcomes = try await upload(safe, expected: expected)
-        var stored: [(path: String, hash: String)] = []
+        let outcomes: [String: UploadOutcome]
+        do {
+            outcomes = try await upload(safe, expected: expected)
+        } catch {
+            // The device may have replaced any of them before the connection broke, and the caller
+            // puts the old files back.
+            uncertain.merge(expected) { $1 }
+            try? saveManifest()
+            throw error
+        }
+        var stored: [String] = []
         var failed: [String] = []
         var conflicted: [String] = []
-        for path in safe {
+        for (raw, path) in zip(safeRaw, safe) {
             switch outcomes[path] {
             case let .stored(hash, _)?:
-                stored.append((path, hash))
+                stored.append(raw)
+                manifest[path] = hash
+                recordDevicePath(path)
+                localCache[path] = nil
+                conflicts[path] = nil
             case .conflict?:
                 conflicted.append(path)
             case .failed?, .unsupported?, nil:
                 failed.append(path)
             }
         }
-        // R6M-22: if any file in the batch failed or conflicted, do not record
-        // the remaining stored files in the manifest — callers roll back the
-        // local copy on throw, and leaving them out of the manifest ensures
-        // the next pull downloads them back into the mirror.
+        var problems: [String] = []
         if !conflicted.isEmpty {
-            throw SSHError.remote(status: 2, message: "Already exists or changed since the last sync on \(deviceName): \(conflicted.joined(separator: ", ")).")
+            problems.append("Already exists or changed since the last sync on \(deviceName): \(conflicted.joined(separator: ", ")).")
         }
         if !failed.isEmpty {
-            throw SSHError.remote(status: -1, message: "Could not upload \(failed.joined(separator: ", ")) to \(deviceName).")
+            problems.append("Could not upload \(failed.joined(separator: ", ")) to \(deviceName).")
         }
-        for entry in stored {
-            manifest[entry.path] = entry.hash
-            recordDevicePath(entry.path)
-            localCache[entry.path] = nil
-            conflicts[entry.path] = nil
+        do { try saveManifest() } catch { problems.append(error.localizedDescription) }
+        guard problems.isEmpty else {
+            throw RemotePartialUpload(stored: stored, errorDescription: problems.joined(separator: " "))
         }
-        try saveManifest()
     }
 
     private static func remapPath(_ path: String, from oldPath: String, to newPath: String) -> String {
@@ -2673,13 +2739,10 @@ public actor RemoteSync {
         let rootPath = root.standardizedFileURL.path
         while let url = enumerator.nextObject() as? URL {
             if RemoteSyncRules.isExcluded(name: url.lastPathComponent) {
-                enumerator.skipDescendants()
+                enumerator.skipDescendants(of: url)
                 continue
             }
-            guard let stamp = try? FileStamp.of(url), stamp.isRegularFile else {
-                if Self.entryType(url) == S_IFLNK { enumerator.skipDescendants() }
-                continue
-            }
+            guard let stamp = try? FileStamp.of(url), stamp.isRegularFile else { continue }
             guard stamp.size < Int64(RemoteSyncRules.maximumFileSize) else { continue }
             let path = devicePath(for: String(url.standardizedFileURL.path.dropFirst(rootPath.count + 1)))
             guard RemoteSyncRules.isSafeRelativePath(path),
@@ -2741,7 +2804,9 @@ public actor RemoteSync {
             try JSONEncoder().encode(replacedOutputs).write(to: mirror.replacedOutputsURL, options: .atomic)
         }
         deviceNames.publish(files: manifest, directories: knownDeviceDirs)
-        try JSONEncoder().encode(manifest).write(to: mirror.manifestURL, options: .atomic)
+        // A path with another baseline by now, or with none, is settled.
+        uncertain = uncertain.filter { manifest[$0.key] == $0.value }
+        try JSONEncoder().encode(manifest.filter { uncertain[$0.key] == nil }).write(to: mirror.manifestURL, options: .atomic)
         saveHashCache()
     }
 

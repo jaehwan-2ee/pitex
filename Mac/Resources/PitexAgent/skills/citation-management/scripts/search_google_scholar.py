@@ -21,6 +21,7 @@ from _common import (  # noqa: E402
     check_output,
     citation_key,
     escape_tex_text,
+    new_entries,
     protect_title,
     render_entry,
     write_output,
@@ -254,6 +255,7 @@ def main():
         sys.exit(1)
     
     # Format output
+    written = results
     if args.format == 'json':
         output = json.dumps({
             'query': args.query,
@@ -261,13 +263,13 @@ def main():
             'results': results
         }, indent=2)
     else:  # bibtex
-        bibtex_entries = [searcher.metadata_to_bibtex(r) for r in results]
-        output = '\n\n'.join(bibtex_entries) + '\n'
+        written = new_entries([searcher.metadata_to_bibtex(r) for r in results], args.output)
+        output = '\n\n'.join(written) + '\n'
     
     # Write output
     if args.output:
         write_output(args.output, output, append=args.append)
-        print(f'Wrote {len(results)} results to {args.output}', file=sys.stderr)
+        print(f'Wrote {len(written)} results to {args.output}', file=sys.stderr)
     else:
         print(output)
     

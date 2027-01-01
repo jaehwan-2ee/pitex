@@ -28,7 +28,7 @@ python scripts/extract_metadata.py \
   --input medical_dl_pm.json \
   --output medical.bib
 
-# Step 3: Add specific papers you already know
+# Step 3: Add specific papers you already know, and cite the keys that are printed
 python scripts/doi_to_bibtex.py 10.1038/s41586-021-03819-2 --output specific.bib
 python scripts/doi_to_bibtex.py 10.1126/science.aam9317 --output specific.bib --append
 

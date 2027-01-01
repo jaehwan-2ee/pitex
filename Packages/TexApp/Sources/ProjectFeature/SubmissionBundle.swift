@@ -151,7 +151,7 @@ public enum SubmissionBundle {
         _ fls: String, root: URL, workingDirectory: URL? = nil, recorder: URL? = nil, onDevice: Bool = false
     ) -> (inputs: [URL], missing: [URL]) {
         let paths = TeXRecorder(fls, workingDirectory: workingDirectory ?? root, projectRoot: root, onDevice: onDevice)
-        let folders = [root, recorder?.deletingLastPathComponent()].compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
+        let folders = recordedFolders(root: root, recorder: recorder)
         let jobDirectories = [workingDirectory ?? root, recorder?.deletingLastPathComponent()]
             .compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
         let ownBBL = recorder.map { $0.deletingPathExtension().lastPathComponent + ".bbl" }
@@ -159,16 +159,11 @@ public enum SubmissionBundle {
         var existing: [URL] = []
         var missing: [URL] = []
         for path in paths.inputs where !paths.outputs.contains(path) {
-            let url = URL(fileURLWithPath: path)
-            let resolvedParent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-            let canonicalURL = resolvedParent.appendingPathComponent(url.lastPathComponent).standardizedFileURL
+            let canonicalURL = recordedURL(path)
             guard folders.contains(where: { isInside(canonicalURL, directory: $0) }) else { continue }
-            if canonicalURL.lastPathComponent == ownBBL, jobDirectories.contains(where: { $0.path == resolvedParent.path }) { continue }
-            let lower = canonicalURL.lastPathComponent.lowercased()
-            let ext = canonicalURL.pathExtension.lowercased()
-            if generatedRecorderExtensions.contains(ext) || lower.hasSuffix(".run.xml") || lower.hasSuffix(".synctex.gz") {
-                continue
-            }
+            if canonicalURL.lastPathComponent == ownBBL,
+               jobDirectories.contains(where: { $0.path == canonicalURL.deletingLastPathComponent().path }) { continue }
+            guard !isGenerated(canonicalURL) else { continue }
             guard seen.insert(canonicalURL.path).inserted else { continue }
             if FileManager.default.isReadableFile(atPath: canonicalURL.path) {
                 existing.append(canonicalURL)
@@ -177,6 +172,40 @@ public enum SubmissionBundle {
             }
         }
         return (existing, missing)
+    }
+
+    /// The files outside those folders that the run read by a relative name (`../common/x.tex`), which
+    /// no bundle can hold, with that name. TeX names a file of its own tree by its whole path (R21D-05).
+    public static func recordedOutsideInputs(
+        _ fls: String, root: URL, workingDirectory: URL? = nil, recorder: URL? = nil, onDevice: Bool = false
+    ) -> [(name: String, file: URL)] {
+        let paths = TeXRecorder(fls, workingDirectory: workingDirectory ?? root, projectRoot: root, onDevice: onDevice)
+        let folders = recordedFolders(root: root, recorder: recorder)
+        let ownBBL = recorder.map { $0.deletingPathExtension().lastPathComponent + ".bbl" }
+        var seen = Set<String>()
+        return paths.relativeInputs.filter { !paths.outputs.contains($0.path) }.compactMap { input in
+            let file = recordedURL(input.path)
+            guard !folders.contains(where: { isInside(file, directory: $0) }), !isGenerated(file),
+                  file.lastPathComponent != ownBBL, seen.insert(file.path).inserted else { return nil }
+            return (input.name, file)
+        }
+    }
+
+    private static func recordedFolders(root: URL, recorder: URL?) -> [URL] {
+        [root, recorder?.deletingLastPathComponent()].compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
+    }
+
+    /// A recorded path in its real folder, under its own name.
+    private static func recordedURL(_ path: String) -> URL {
+        let url = URL(fileURLWithPath: path)
+        return url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent(url.lastPathComponent).standardizedFileURL
+    }
+
+    /// Whether `url` has the name of a file that TeX itself writes.
+    private static func isGenerated(_ url: URL) -> Bool {
+        let name = url.lastPathComponent.lowercased()
+        return generatedRecorderExtensions.contains(url.pathExtension.lowercased()) || name.hasSuffix(".run.xml") || name.hasSuffix(".synctex.gz")
     }
 
     /// The files a TeX run read, as absolute standardized paths, from its
@@ -1190,11 +1219,14 @@ public enum SubmissionBundle {
         return (imports, styles, conditionals, listings, glossaries, data)
     }
 
-    /// Local font files referenced via `fontspec` `Path=` options (R19M-05).
+    /// Local font files referenced via `fontspec` `Path=` options (R19M-05) or by file name.
     /// Only explicitly named font files (never whole directories) are listed.
     public struct FontspecFonts: Equatable, Sendable {
         /// Ordered relative candidate paths for each referenced font file.
         public let referenced: [[String]]
+        /// Such candidates for the fonts named without a `Path=`: TeX looks beside the main file
+        /// first, then in its own tree, so one that is not there is not missing (R21D-03).
+        public let beside: [[String]]
         /// Macro-containing `Path=` or font names that cannot be resolved statically.
         public let unresolved: [String]
     }
@@ -1210,12 +1242,31 @@ public enum SubmissionBundle {
     ]
     private static let fontspecExtensions: Set<String> = ["otf", "ttf", "ttc", "otc"]
 
+    /// Font commands behind which a group is text, not a font.
+    private static let fontSwitches: Set<String> = [
+        "normalfont", "selectfont", "usefont", "fontsize", "fontfamily", "fontseries", "fontshape", "fontencoding",
+    ]
+
+    /// What a source has that names a font file, a `Path=` or a font of its own choice.
+    private static let namesFontFileRegex = try? NSRegularExpression(
+        pattern: #"[Pp]ath|\.(?:[Oo][Tt]|[Tt][Tt])[FfCc]|\\font\s*\\|\\(?:set|new)[a-zA-Z]*font"#
+    )
+    /// The font file of `\font`: `[name]`, `"name"`, `{name}` or `file:name`, which need no extension, or `name.otf`.
+    private static let fontPrimitiveRegex = try? NSRegularExpression(
+        pattern: #"\\font\s*\\(?:[a-zA-Z@]+|.)\s*=?[\s{"]*(?:(?:\[|(?<=[{"])(?:file:)?)([^\[\]{}:"\r\n]+)"#
+            + #"|file:([^\s\[\]{}:"\\]+)|([^\s\[\]{}:"\\]+\.(?i:otf|ttf|ttc|otc))(?![a-zA-Z0-9]))"#
+    )
+    /// A font file by its name in an argument of a font command.
+    private static let fontFileNameRegex = try? NSRegularExpression(
+        pattern: #"(?<![^\[\]{}:"=,<>|\\\r\n])([^\[\]{}:"=,<>|\\\r\n]+\.(?i:otf|ttf|ttc|otc))(?![a-zA-Z0-9])"#
+    )
+
     /// Parses `fontspec` font-loading commands and `\defaultfontfeatures` in
     /// `source` outside comments/verbatim to return only explicitly referenced
-    /// local font files under `Path=` and any macro-containing `Path=` / names.
+    /// local font files, by `Path=` or by their names, and any macro-containing `Path=` / names.
     public static func fontspecFonts(in source: String, verbatimEnvironments: Set<String> = []) -> FontspecFonts {
-        guard source.contains("Path") || source.contains("path") else {
-            return FontspecFonts(referenced: [], unresolved: [])
+        guard namesFontFileRegex?.firstMatch(in: source, range: NSRange(location: 0, length: source.utf16.count)) != nil else {
+            return FontspecFonts(referenced: [], beside: [], unresolved: [])
         }
         let cleaned = blankingLiteralsAndVerbatim(
             stripComments(source, verbatimEnvironments: verbatimEnvironments),
@@ -1301,8 +1352,31 @@ public enum SubmissionBundle {
 
         var defaultPath: String? = nil
         var defaultExt: String? = nil
+        var defaults = ""
         var referenced: [[String]] = []
+        var beside: [[String]] = []
         var unresolved: [String] = []
+
+        /// `name` as a file beside the main one, with each of `extensions` when it has none.
+        func addBeside(_ name: String, extensions: [String]) {
+            let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.first != "/", !name.contains(where: { "#*\\".contains($0) }) else { return }
+            let isFile = fontspecExtensions.contains((name as NSString).pathExtension.lowercased())
+            let candidates = isFile ? [name] : extensions.map { name + $0 }
+            if !candidates.isEmpty, !beside.contains(candidates) { beside.append(candidates) }
+        }
+        // LuaTeX finds a file by its name alone too.
+        let anyExtension = [".otf", ".ttf", ".ttc", ".otc"]
+        for match in fontPrimitiveRegex?.matches(in: cleaned, range: NSRange(location: 0, length: cleaned.utf16.count)) ?? [] {
+            for range in (1...3).compactMap({ Range(match.range(at: $0), in: cleaned) }) {
+                addBeside(String(cleaned[range]), extensions: anyExtension)
+            }
+        }
+        func addFileNames(in argument: String) {
+            for match in fontFileNameRegex?.matches(in: argument, range: NSRange(location: 0, length: argument.utf16.count)) ?? [] {
+                if let range = Range(match.range(at: 1), in: argument) { addBeside(String(argument[range]), extensions: []) }
+            }
+        }
 
         var i = 0
         while i < n {
@@ -1312,11 +1386,12 @@ public enum SubmissionBundle {
             guard end > i + 1 else { i = min(i + 2, n); continue }
             let cmd = String(decoding: bytes[(i + 1)..<end], as: UTF8.self)
             var p = end
-            if p < n, bytes[p] == 0x2A { p += 1 } // optional '*'
+            if p < n, bytes[p] == 0x2A || bytes[p] == 0x2B { p += 1 } // optional '*', or '+' of `\defaultfontfeatures+`
 
             if cmd == "defaultfontfeatures" {
                 let targetFont = readGroup(&p, open: 0x5B, close: 0x5D)
                 if let optsRaw = readGroup(&p, open: 0x7B, close: 0x7D) {
+                    defaults += optsRaw + ","
                     // Only global `\defaultfontfeatures{...}` sets defaults for subsequent commands.
                     if targetFont == nil || targetFont?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
                         for (k, v) in parseOptions(optsRaw) {
@@ -1331,10 +1406,13 @@ public enum SubmissionBundle {
                 continue
             }
 
-            guard fontspecCommandNames.contains(cmd) else { i = end; continue }
-            if fontspecMacroCommandNames.contains(cmd) {
+            // Others (`\setCJKmainfont`, `\setmathrm`) take the same arguments; only a file that is there counts for them.
+            let isFontspec = fontspecCommandNames.contains(cmd)
+            guard isFontspec || (cmd.contains("font") || cmd.contains("Font")) && !fontSwitches.contains(cmd)
+                    || cmd.hasPrefix("setmath") || cmd.hasPrefix("setboldmath") else { i = end; continue }
+            if fontspecMacroCommandNames.contains(cmd) || !isFontspec {
                 skipBlanks(&p)
-                if p < n, bytes[p] == 0x7B {
+                if isFontspec, p < n, bytes[p] == 0x7B {
                     _ = readGroup(&p, open: 0x7B, close: 0x7D)
                 } else if p < n, bytes[p] == 0x5C {
                     p += 1
@@ -1344,7 +1422,12 @@ public enum SubmissionBundle {
             let optsBefore = readGroup(&p, open: 0x5B, close: 0x5D)
             guard let fontArg = readGroup(&p, open: 0x7B, close: 0x7D) else { i = end; continue }
             let optsAfter = readGroup(&p, open: 0x5B, close: 0x5D)
-            i = p
+            i = isFontspec ? p : end
+            // The font may stand in a later argument: `\babelfont{rm}{name.otf}`, `\DeclareFontShape`.
+            var laterArguments: [String] = []
+            while !isFontspec, !cmd.hasPrefix("If"), let argument = readGroup(&p, open: 0x7B, close: 0x7D) ?? readGroup(&p, open: 0x5B, close: 0x5D) {
+                laterArguments.append(argument)
+            }
 
             let pairs = (optsBefore.map(parseOptions) ?? []) + (optsAfter.map(parseOptions) ?? [])
             var pathOpt = defaultPath
@@ -1361,7 +1444,22 @@ public enum SubmissionBundle {
                     variantValues.append(v)
                 }
             }
-            guard let rawPath = pathOpt, !rawPath.isEmpty else { continue }
+            // A default `Path=` holds for the commands of fontspec only.
+            if (isFontspec ? pathOpt : pairs.first { $0.key == "path" }?.value) == nil {
+                ([fontArg] + laterArguments).forEach(addFileNames)
+            }
+            guard let rawPath = pathOpt, !rawPath.isEmpty else {
+                // Any word of the options may complete a file name: `*-Bold`, or a shape in `FontFace=`.
+                let words = (defaults + (optsBefore ?? "") + "," + (optsAfter ?? "")).split { "{}[]=,".contains($0) }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                let family = stripOuterBraces(fontArg)
+                let written = words.filter { $0.first == "." && fontspecExtensions.contains($0.dropFirst().lowercased()) }
+                let extensions = written.isEmpty ? anyExtension : written
+                addBeside(family, extensions: extensions)
+                for word in words { addBeside(word.replacingOccurrences(of: "*", with: family), extensions: extensions) }
+                continue
+            }
+            guard isFontspec else { continue }
             if rawPath.contains("\\") || rawPath.contains("#") {
                 if !unresolved.contains(rawPath) { unresolved.append(rawPath) }
                 continue
@@ -1397,7 +1495,7 @@ public enum SubmissionBundle {
                 referenced.append(candidates)
             }
         }
-        return FontspecFonts(referenced: referenced, unresolved: unresolved)
+        return FontspecFonts(referenced: referenced, beside: beside, unresolved: unresolved)
     }
 
     /// `.aux` files referenced by `xr` / `xr-hyper` / `zref-xr`
@@ -1635,16 +1733,36 @@ public enum SubmissionBundle {
         return process.terminationStatus == 0
     }
 
+    /// The commands whose first `{…}` TeX reads with a `%` as text: whether options may stand
+    /// before it, and whether `\{` is no brace there. `\hyperref{URL}` is the form with four
+    /// arguments. Only what the export cuts depends on them: a `\label` in such an argument still counts.
+    private static let printedArguments: [String: (takesOptions: Bool, escapesBraces: Bool)] = [
+        "url": (false, false), "nolinkurl": (false, false), "path": (false, false), "doi": (false, false),
+        "href": (true, true), "hyperref": (false, true),
+        "index": (true, false), "glossary": (false, false), "psfrag": (false, false),
+    ]
+    /// What takes the command behind it as a name to define, not one to run.
+    private static let definingCommands: Set<String> = [
+        "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand", "def", "gdef", "edef", "xdef", "let",
+    ]
+
     /// TeX-aware, idempotent comment stripper:
     /// - Keeps `%!TEX` / `% !TeX` magic comments at the top of the file.
     /// - Drops whole-line comments (including their line ending).
     /// - Replaces trailing `% text` with `%` (preserving end-of-line space suppression).
     /// - Honours odd/even backslashes before `%`.
     /// - Leaves verbatim/Verbatim/lstlisting/minted/comment environments and
-    ///   `verbatimEnvironments`, `\verb`, `\lstinline`, and the URL argument
-    ///   of `\url`/`\href`, also where its braces run on to later lines, untouched.
+    ///   `verbatimEnvironments`, `\verb`, `\lstinline`, and the literal argument of
+    ///   `printedArguments`, also where it starts or runs on to later lines, untouched.
     /// - Calls `dropped` for each comment with text in it.
-    public static func stripComments(_ source: String, verbatimEnvironments: Set<String> = [], dropped: (() -> Void)? = nil) -> String {
+    /// - With `kept`, a comment that closes a brace the text leaves open stays, and `kept` is
+    ///   called for it: an unknown command may print its `%` (R21D-02).
+    /// - Calls both for text of a literal argument that TeX may take for a comment too, and
+    ///   `printed` with the place of each such argument.
+    public static func stripComments(
+        _ source: String, verbatimEnvironments: Set<String> = [], dropped: (() -> Void)? = nil, kept: (() -> Void)? = nil,
+        printed: ((Range<Int>) -> Void)? = nil
+    ) -> String {
         let bytes = Array(source.utf8)
         let n = bytes.count
         var out: [UInt8] = []
@@ -1652,37 +1770,120 @@ public enum SubmissionBundle {
 
         var i = 0
         var atTop = true
-        // The `\end{name}` of the verbatim environment being copied.
-        var verbatimEnd: Range<Int>? = nil
-        // The `{` a URL-like argument left open at the end of an earlier line.
-        var braceDepth = 0
+        // The verbatim body or literal argument to copy as it is, from its start on.
+        var verbatim: Range<Int>? = nil
+        // Whether TeX may see a comment in that argument: another command has read it, or it is TikZ's.
+        var mayHoldComments = false
+        // The braces the text leaves open, in all and in this paragraph, and whether one closes too many.
+        var openBraces = 0
+        var openInParagraph = 0
+        var hasStrayBrace = false
+        // Comments that close a brace of their paragraph: where they stood in `out`, and whether they
+        // stand behind text and open as many, as the `80% a}{b` of two arguments does.
+        var closing: [(at: Int, text: Range<Int>, isEven: Bool)] = []
+        // Where a search for a closing brace or bracket failed, so that no text is searched twice.
+        var unclosedBraces = Set<Int>()
+        var unclosedOptionEnd = 0
+        // The `]` found for a `[`, and for each `[` in between: they may be nested options.
+        var optionEnds: [Int: Int] = [:]
 
-        /// The braces a `\url{`-like argument from `name` leaves open at `end`.
-        func openBraces(name: Range<Int>, end: Int) -> Int {
-            let cmd = String(decoding: bytes[name], as: UTF8.self)
-            guard ["url", "nolinkurl", "path", "href", "doi"].contains(cmd) else { return 0 }
-            var k = name.upperBound
-            while k < end, bytes[k] == 0x20 || bytes[k] == 0x09 { k += 1 }
-            if cmd == "href", k < end, bytes[k] == 0x5B { // optional [...]
-                var bracketBraceDepth = 0
-                k += 1
-                while k < end, bracketBraceDepth > 0 || bytes[k] != 0x5D {
-                    if bytes[k] == 0x7B { bracketBraceDepth += 1 }
-                    else if bytes[k] == 0x7D, bracketBraceDepth > 0 { bracketBraceDepth -= 1 }
-                    k += 1
-                }
-                guard k < end else { return 0 }
-                k += 1
-                while k < end, bytes[k] == 0x20 || bytes[k] == 0x09 { k += 1 }
+        func hasText(_ range: Range<Int>) -> Bool {
+            bytes[range].contains { $0 != 0x20 && $0 != 0x09 }
+        }
+
+        /// Whether the command at `start` is only named there, by a definition or a `\let`.
+        func isBeingDefined(_ start: Int) -> Bool {
+            var k = start
+            func previousCommand() -> String? {
+                while k > 0, [0x20, 0x09, 0x0A, 0x0D, 0x2A, 0x3D].contains(bytes[k - 1]) { k -= 1 } // blanks, '*' and '='
+                let end = k
+                while k > 0, (0x40...0x5A).contains(bytes[k - 1]) || (0x61...0x7A).contains(bytes[k - 1]) { k -= 1 }
+                guard k > 0, k < end, bytes[k - 1] == 0x5C else { return nil }
+                k -= 1
+                return String(decoding: bytes[(k + 1)..<end], as: UTF8.self)
             }
-            guard k < end, bytes[k] == 0x7B else { return 0 }
-            var depth = 0
-            while k < end {
+            guard let previous = previousCommand() else { return false }
+            return definingCommands.contains(previous) || previousCommand() == "let"
+        }
+
+        /// The `{…}` that TeX reads literally behind the command `name`, up to a blank line. In
+        /// another command's argument an `\index` has a real comment there, which may stay too.
+        func printedArgument(name: Range<Int>) -> Range<Int>? {
+            let command = name.count <= 9 ? String(decoding: bytes[name], as: UTF8.self) : ""
+            guard let (takesOptions, escapesBraces) = printedArguments[command] else { return nil }
+            var k = name.upperBound
+            /// Past blanks, comments and one line break.
+            func skipBlanks() {
+                var sawBreak = false
+                while k < n {
+                    let lineBreak = TeXSourceScan.lineBreakLength(bytes, at: k)
+                    if bytes[k] == 0x25 {
+                        k = TeXSourceScan.contentEnd(bytes, from: k)
+                        k += TeXSourceScan.lineBreakLength(bytes, at: k)
+                    } else if lineBreak > 0, !sawBreak {
+                        sawBreak = true
+                        k += lineBreak
+                    } else if bytes[k] == 0x20 || bytes[k] == 0x09 {
+                        k += 1
+                    } else {
+                        return
+                    }
+                }
+            }
+            func endsParagraph(_ at: Int) -> Bool {
+                var next = at + TeXSourceScan.lineBreakLength(bytes, at: at)
+                guard next > at else { return false }
+                while next < n, bytes[next] == 0x20 || bytes[next] == 0x09 { next += 1 }
+                return TeXSourceScan.lineBreakLength(bytes, at: next) > 0
+            }
+            if k < n, bytes[k] == 0x2A { k += 1 } // '*'
+            if command == "path" { // TikZ's `\path` goes on in the next line
+                while k < n, bytes[k] == 0x20 || bytes[k] == 0x09 { k += 1 }
+            } else {
+                skipBlanks()
+            }
+            if takesOptions, k < n, bytes[k] == 0x5B { // '['
+                guard k >= unclosedOptionEnd else { return nil }
+                if let end = optionEnds[k] {
+                    k = end
+                } else {
+                    var depth = 0
+                    var starts: [Int] = []
+                    while k < n, depth > 0 || bytes[k] != 0x5D, !endsParagraph(k) {
+                        if bytes[k] == 0x7B { depth += 1 } else if bytes[k] == 0x7D, depth > 0 { depth -= 1 }
+                        if bytes[k] == 0x5B, depth == 0 { starts.append(k) }
+                        k += 1
+                    }
+                    guard k < n, bytes[k] == 0x5D else { unclosedOptionEnd = k; return nil }
+                    for start in starts { optionEnds[start] = k }
+                }
+                k += 1
+                skipBlanks()
+            }
+            guard k < n, bytes[k] == 0x7B, !unclosedBraces.contains(k) else { return nil }
+            let start = k
+            var open: [Int] = []
+            while k < n, !endsParagraph(k) {
+                if escapesBraces, bytes[k] == 0x5C { k += 2; continue }
+                if bytes[k] == 0x7B { open.append(k) } else if bytes[k] == 0x7D { open.removeLast() }
+                k += 1
+                if open.isEmpty { return start..<k }
+            }
+            unclosedBraces.formUnion(open)
+            return nil
+        }
+
+        /// Whether the comment text closes a brace opened before it, and opens as many as it closes.
+        func closesBrace(_ text: Range<Int>) -> (closes: Bool, isEven: Bool) {
+            var depth = 0, closes = false
+            var k = text.lowerBound
+            while k < text.upperBound {
                 if bytes[k] == 0x5C { k += 2; continue }
                 if bytes[k] == 0x7B { depth += 1 } else if bytes[k] == 0x7D { depth -= 1 }
+                if depth < 0 { closes = true }
                 k += 1
             }
-            return max(depth, 0)
+            return (closes, depth == 0)
         }
 
         func matchEnvCommand(at pos: Int, keyword: [UInt8]) -> (name: String, end: Int)? {
@@ -1728,7 +1929,7 @@ public enum SubmissionBundle {
             let contentEnd = TeXSourceScan.contentEnd(bytes, from: i)
             let lineEnd = contentEnd + TeXSourceScan.lineBreakLength(bytes, at: contentEnd)
 
-            if verbatimEnd == nil, atTop, isMagicComment(bytes[lineStart..<contentEnd]) {
+            if verbatim == nil, atTop, isMagicComment(bytes[lineStart..<contentEnd]) {
                 out.append(contentsOf: bytes[lineStart..<lineEnd])
                 i = lineEnd
                 continue
@@ -1740,26 +1941,20 @@ public enum SubmissionBundle {
             var onlyWhitespaceBeforeComment = true
             var dropWholeLine = false
 
-            if braceDepth > 0, verbatimEnd == nil {
-                while p < contentEnd, braceDepth > 0 {
-                    if bytes[p] == 0x5C, p + 1 < contentEnd {
-                        lineOut.append(contentsOf: bytes[p...(p + 1)])
-                        p += 2
-                        continue
-                    }
-                    if bytes[p] == 0x7B { braceDepth += 1 } else if bytes[p] == 0x7D { braceDepth -= 1 }
-                    lineOut.append(bytes[p])
-                    p += 1
-                }
-                onlyWhitespaceBeforeComment = false
-            }
-
             while p < contentEnd {
-                if let end = verbatimEnd {
-                    let copied = p < end.lowerBound ? min(contentEnd, end.lowerBound) : end.upperBound
+                if let span = verbatim, p >= span.lowerBound {
+                    let copied = min(contentEnd, span.upperBound)
+                    if mayHoldComments, span.upperBound > contentEnd {
+                        var percent = p
+                        while percent < contentEnd, bytes[percent] != 0x25 { percent += bytes[percent] == 0x5C ? 2 : 1 }
+                        if percent < contentEnd, hasText((percent + 1)..<contentEnd) {
+                            dropped?()
+                            kept?()
+                        }
+                    }
                     lineOut.append(contentsOf: bytes[p..<copied])
                     p = copied
-                    if p == end.upperBound { verbatimEnd = nil }
+                    if p == span.upperBound { verbatim = nil }
                     onlyWhitespaceBeforeComment = false
                     continue
                 }
@@ -1771,7 +1966,8 @@ public enum SubmissionBundle {
                        verbatimEnvs.contains(name) || verbatimEnvironments.contains(name) {
                         lineOut.append(contentsOf: bytes[p..<nextPos])
                         p = nextPos
-                        verbatimEnd = TeXSourceScan.verbatimEnd(bytes, name: name, from: nextPos) ?? n..<n
+                        verbatim = nextPos..<(TeXSourceScan.verbatimEnd(bytes, name: name, from: nextPos)?.upperBound ?? n)
+                        mayHoldComments = false
                         onlyWhitespaceBeforeComment = false
                         atTop = false
                         continue
@@ -1781,9 +1977,15 @@ public enum SubmissionBundle {
                     while nameEnd < contentEnd, (0x41...0x5A).contains(bytes[nameEnd]) || (0x61...0x7A).contains(bytes[nameEnd]) {
                         nameEnd += 1
                     }
-                    if let q = literalSpanEnd(bytes, name: (p + 1)..<nameEnd, lineEnd: contentEnd) {
+                    let argument = printedArgument(name: (p + 1)..<nameEnd)
+                    if let q = argument != nil ? nameEnd : literalSpanEnd(bytes, name: (p + 1)..<nameEnd, lineEnd: contentEnd),
+                       !isBeingDefined(p) {
+                        if let argument {
+                            verbatim = argument
+                            mayHoldComments = openBraces > 0 || bytes[(p + 1)..<nameEnd].elementsEqual("path".utf8)
+                            printed?(argument)
+                        }
                         lineOut.append(contentsOf: bytes[p..<q])
-                        if q == contentEnd { braceDepth = openBraces(name: (p + 1)..<nameEnd, end: q) }
                         p = q
                         onlyWhitespaceBeforeComment = false
                         atTop = false
@@ -1803,7 +2005,7 @@ public enum SubmissionBundle {
                     p += 1
                     onlyWhitespaceBeforeComment = false
                     atTop = false
-                    if p < contentEnd, bytes[p] == 0x25 {
+                    if p < contentEnd, bytes[p] == 0x25 || bytes[p] == 0x7B || bytes[p] == 0x7D {
                         lineOut.append(bytes[p])
                         p += 1
                     }
@@ -1811,15 +2013,30 @@ public enum SubmissionBundle {
                 }
 
                 if b == 0x25 { // '%'
-                    if let dropped, bytes[(p + 1)..<contentEnd].contains(where: { $0 != 0x20 && $0 != 0x09 }) { dropped() }
+                    if let dropped, hasText((p + 1)..<contentEnd) { dropped() }
                     if onlyWhitespaceBeforeComment {
                         dropWholeLine = true
                     } else {
                         lineOut.append(0x25) // keep '%' to preserve space suppression
                     }
+                    if openInParagraph > 0 {
+                        let (closes, isEven) = closesBrace((p + 1)..<contentEnd)
+                        if closes {
+                            closing.append(dropWholeLine ? (out.count, lineStart..<lineEnd, false)
+                                : (out.count + lineOut.count, (p + 1)..<contentEnd, isEven))
+                        }
+                    }
                     break
                 }
 
+                if b == 0x7B {
+                    openBraces += 1
+                    openInParagraph += 1
+                } else if b == 0x7D {
+                    if openBraces == 0 { hasStrayBrace = true }
+                    openBraces = max(openBraces - 1, 0)
+                    openInParagraph = max(openInParagraph - 1, 0)
+                }
                 if b != 0x20 && b != 0x09 {
                     onlyWhitespaceBeforeComment = false
                     atTop = false
@@ -1831,11 +2048,43 @@ public enum SubmissionBundle {
             if !dropWholeLine {
                 out.append(contentsOf: lineOut)
                 out.append(contentsOf: bytes[contentEnd..<lineEnd])
+                if onlyWhitespaceBeforeComment { openInParagraph = 0 }
             }
             i = lineEnd
         }
 
+        if let kept {
+            // Text whose braces are even without its comments lost none with them.
+            let stripped = out
+            var copied = 0
+            out.removeAll(keepingCapacity: true)
+            for comment in closing where openBraces > 0 || hasStrayBrace || comment.isEven {
+                out += stripped[copied..<comment.at] + bytes[comment.text]
+                copied = comment.at
+                kept()
+            }
+            out += stripped[copied...]
+        }
         return String(decoding: out, as: UTF8.self)
+    }
+
+    /// `source` at the same offsets, blank from a `%` that a command prints to the end of its line or
+    /// argument: a scan that takes the `%` for a comment then finds the files named behind the argument.
+    /// Nil when there is none.
+    public static func blankingPrintedPercents(_ source: String, verbatimEnvironments: Set<String> = []) -> String? {
+        guard source.contains("%") else { return nil }
+        var bytes = Array(source.utf8)
+        var isChanged = false
+        _ = stripComments(source, verbatimEnvironments: verbatimEnvironments, printed: { argument in
+            var isBehindPercent = false
+            for k in argument.dropLast() {
+                if bytes[k] == 0x0A || bytes[k] == 0x0D { isBehindPercent = false }
+                if bytes[k] == 0x25 { (isBehindPercent, isChanged) = (true, true) }
+                // Multi-byte characters stay whole; none can start a command.
+                if isBehindPercent, bytes[k] < 0x80 { bytes[k] = 0x20 }
+            }
+        })
+        return isChanged ? String(decoding: bytes, as: UTF8.self) : nil
     }
 
     /// The folder the live preview's build of `main` writes to:
@@ -3709,9 +3958,13 @@ public enum SubmissionBundle {
             }
             let text = String(decoding: marked, as: UTF8.self)
             let rawData = marked.count == original.utf8.count ? originalData : Data(marked)
-            var stagedData = (stagedBBL != nil && hasCommentedBibliography(text))
-                ? Data(stripComments(text, verbatimEnvironments: environments).utf8)
-                : rawData
+            var stagedData = rawData
+            if stagedBBL != nil, hasCommentedBibliography(text) {
+                // `bundleEntries` counts the comments that stay, unless they hold the command too.
+                let stripped = stripComments(text, verbatimEnvironments: environments, kept: {})
+                stagedData = Data((hasCommentedBibliography(stripped)
+                    ? stripComments(text, verbatimEnvironments: environments) : stripped).utf8)
+            }
             // R19M-03: TeX ends every input file with a line break, including an empty file.
             if rel != mainRel, stagedData.last != 0x0A, stagedData.last != 0x0D {
                 stagedData.append(0x0A)
@@ -3879,7 +4132,7 @@ public enum SubmissionBundle {
         var changes = TextChanges()
         var map: [String: BundleContent] = [:]
         if let flattened, let rel = relativePath(for: mainStd) {
-            map[rel] = .data(Data(stripComments(flattened, verbatimEnvironments: environments).utf8))
+            map[rel] = .data(Data(stripComments(flattened, verbatimEnvironments: environments, kept: { changes.keptComments += 1 }).utf8))
         }
 
         for (std, place) in zip(inRoot, places) {
@@ -3914,7 +4167,7 @@ public enum SubmissionBundle {
                             emptyingFalseBlocks(
                                 in: String(decoding: bytes[..<split], as: UTF8.self), verbatimEnvironments: environments, changes: &changes
                             ),
-                            verbatimEnvironments: environments
+                            verbatimEnvironments: environments, kept: { changes.keptComments += 1 }
                         )
                         // R19M-42: a comment-only included `.tex` file must not become 0 bytes (TeX reads 0 bytes as `\par`).
                         if !isMain, stripped.isEmpty { stripped = "%\n" }

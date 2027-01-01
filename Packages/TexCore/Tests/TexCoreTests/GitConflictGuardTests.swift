@@ -287,6 +287,177 @@ final class GitConflictGuardTests: XCTestCase {
         guard case .run(_, nil) = try await repo.plan("main.tex") else { return XCTFail("asked about a link") }
     }
 
+    private enum Side: Equatable { case file, deleted, module }
+
+    /// `path` as each side of a merge has it, a submodule with a commit of its own on each. The
+    /// folder stays at the base commit, as after a pull without `git submodule update`, with an edit in it.
+    private func submoduleConflict(_ path: String, ours: Side = .module, theirs: Side = .module) throws -> (repo: Repository, commits: [String]) {
+        let repo = try Repository(), folder = "./" + path
+        func module(_ arguments: String...) -> String {
+            repo.runLocal(["-C", folder, "-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid"] + arguments)
+                .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        try repo.write(path + "/one.tex", "start\n")
+        _ = module("init", "-q"); _ = module("add", "."); _ = module("commit", "-q", "-m", "start")
+        let start = module("rev-parse", "HEAD")
+        let commits = ["base", "ours", "theirs"].map { name in
+            _ = module("checkout", "-q", start); _ = module("commit", "-q", "--allow-empty", "-m", name)
+            return module("rev-parse", "HEAD")
+        }
+        func save(_ side: Side, _ index: Int) {
+            repo.git("rm", "-q", "--cached", "--ignore-unmatch", "--", ":(literal)" + path)
+            switch side {
+            case .module: repo.git("update-index", "--add", "--cacheinfo", "160000,\(commits[index]),\(path)")
+            case .file: repo.git("update-index", "--add", "--cacheinfo", "100644,\(repo.git("rev-parse", "HEAD:notes.tex").prefix(40)),\(path)")
+            case .deleted: break
+            }
+            repo.git("commit", "-q", "--allow-empty", "-m", "side \(index)")
+        }
+        _ = module("checkout", "-q", commits[0])
+        try repo.write("notes.tex", "a file\n")
+        repo.git("add", "notes.tex")
+        repo.git("commit", "-q", "-m", "notes")
+        save(.module, 0)
+        repo.git("branch", "other")
+        save(ours, 1)
+        repo.git("symbolic-ref", "HEAD", "refs/heads/other")
+        repo.git("read-tree", "HEAD")
+        save(theirs, 2)
+        repo.git("symbolic-ref", "HEAD", "refs/heads/main")
+        // The three stages under one name, which some merge strategies of Git leave for a file and a submodule too.
+        repo.git("read-tree", "main")
+        repo.git("read-tree", "-i", "-m", "--aggressive", "main~1", "main", "other")
+        try repo.write(path + "/one.tex", "written by hand\n")
+        return (repo, commits)
+    }
+
+    /// R21D-15: checkout does nothing for a submodule, and add records the commit of the folder.
+    func testAcceptRecordsTheChosenCommitOfASubmodule() async throws {
+        for (path, onDevice) in [("refs", false), ("refs", true), ("a, b/논문 \"q\" [a]*", false), ("a, b/논문 \"q\" [a]*", true), ("-shared", false)] {
+            for ours in [true, false] {
+                let (repo, commits) = try submoduleConflict(path), note = "\(path), device \(onDevice), ours \(ours)"
+                if onDevice { repo.device = try loginShellClient(in: repo.scratch) }
+                guard case let .run(steps, nil) = try await repo.plan(path, ours: ours) else { return XCTFail("asked or refused: \(note)") }
+                XCTAssertTrue(GitSupport.recordsSubmodule(steps), note)
+                for step in steps {
+                    let result = await repo.run(step)
+                    XCTAssertEqual(result.code, 0, note)
+                }
+                XCTAssertEqual(repo.git("ls-files", "-s", "-z", "--", ":(literal)" + path), "160000 \(commits[ours ? 1 : 2]) 0\t\(path)\0", note)
+                // The folder is as it was, and only another commit than the recorded one is worth a notice.
+                XCTAssertEqual(try repo.text(path + "/one.tex"), "written by hand\n", note)
+                XCTAssertEqual(repo.git("-C", "./" + path, "rev-parse", "HEAD"), commits[0] + "\n", note)
+                var differs = await repo.run(GitSupport.submoduleDiffersArgs(path))
+                XCTAssertEqual(differs.code, 1, note)
+                repo.git("-C", "./" + path, "checkout", "-q", commits[ours ? 1 : 2])
+                differs = await repo.run(GitSupport.submoduleDiffersArgs(path))
+                XCTAssertEqual(differs.code, 0, note)
+            }
+        }
+    }
+
+    /// A submodule that was never checked out is an empty folder: nothing to update.
+    func testAcceptOfASubmoduleThatIsNotCheckedOut() async throws {
+        let (repo, commits) = try submoduleConflict("refs"), folder = repo.root.appendingPathComponent("refs")
+        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        guard case let .run(steps, nil) = try await repo.plan("refs") else { return XCTFail("asked or refused") }
+        for step in steps { XCTAssertEqual(repo.runLocal(step).code, 0) }
+        XCTAssertEqual(repo.git("ls-files", "-s"), "100644 \(repo.git("rev-parse", "HEAD:notes.tex").prefix(40)) 0\tnotes.tex\n160000 \(commits[2]) 0\trefs\n")
+        XCTAssertEqual(repo.runLocal(GitSupport.submoduleDiffersArgs("refs")).code, 0)
+    }
+
+    /// The other version is a file or a deletion: the work in the submodule's folder outlives every choice.
+    func testAcceptNeverDeletesTheWorkInASubmodule() async throws {
+        for other in [Side.file, .deleted] {
+            for isOurs in [true, false] {
+                for acceptOurs in [true, false] {
+                    let (repo, commits) = try submoduleConflict("refs", ours: isOurs ? other : .module, theirs: isOurs ? .module : other)
+                    let note = "\(other) is ours: \(isOurs), accept ours: \(acceptOurs)"
+                    switch try await repo.plan("refs", ours: acceptOurs) {
+                    case let .run(steps, copy):
+                        XCTAssertNil(copy, note)
+                        XCTAssertEqual(steps.map { repo.runLocal($0).code }, [0], note)
+                        XCTAssertEqual(repo.git("ls-files", "-s", "refs"), acceptOurs == isOurs ? "" : "160000 \(commits[isOurs ? 2 : 1]) 0\trefs\n", note)
+                    case .refused: XCTAssertTrue(other == .file && acceptOurs == isOurs, note)
+                    case .ask: XCTFail("asked: \(note)")
+                    }
+                    XCTAssertEqual(try? repo.text("refs/one.tex"), "written by hand\n", note)
+                    XCTAssertEqual(repo.git("-C", "refs", "rev-parse", "HEAD"), commits[0] + "\n", note)
+                }
+            }
+        }
+    }
+
+    /// R21D-15: one side deleted a submodule that `git submodule add` made, the other moved it on. `git rm` deletes
+    /// its folder when only ignored files would be lost there, or when our side has no version to compare it with.
+    func testAcceptOfADeletionKeepsTheSubmodulesFolder() async throws {
+        let works: [(what: String, files: [String: String])] = [
+            ("ignored", ["secret.tex": "ignored\n"]), ("untracked", ["new.tex": "untracked\n"]), ("dirty", ["one.tex": "dirty\n"]),
+            ("all", ["secret.tex": "ignored\n", "new.tex": "untracked\n", "one.tex": "dirty\n"]),
+        ]
+        for (operation, oursDeleted) in [("merge", true), ("merge", false), ("rebase", true), ("rebase", false)] {
+            for (what, files) in works {
+                let repo = try Repository(), note = "\(operation), ours deleted: \(oursDeleted), \(what)"
+                func module(_ arguments: String...) {
+                    let result = repo.runLocal(["-C", "sm", "-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid"] + arguments)
+                    XCTAssertEqual(result.code, 0, "\(arguments): \(note)")
+                }
+                try repo.write("../library/one.tex", "start\n")
+                try repo.write("../library/.gitignore", "secret.tex\n")
+                for arguments in [["init", "-q"], ["add", "."], ["-c", "user.name=a", "-c", "user.email=a@example.invalid", "commit", "-q", "-m", "start"]] {
+                    XCTAssertEqual(repo.runLocal(["-C", "../library"] + arguments).code, 0, note)
+                }
+                repo.git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "../library", "sm")
+                repo.git("commit", "-q", "-m", "base")
+                repo.git("branch", "other")
+                // A rebase replays main onto other, so there main is theirs.
+                for (branch, isOurs) in [("main", operation == "merge"), ("other", operation != "merge")] {
+                    repo.git("switch", "-q", branch)
+                    if isOurs == oursDeleted {
+                        repo.git("rm", "-q", "--cached", "sm")
+                    } else {
+                        module("commit", "-q", "--allow-empty", "-m", "next")
+                        repo.git("add", "sm")
+                    }
+                    repo.git("commit", "-q", "-m", branch)
+                }
+                repo.git("switch", "-q", "main")
+                repo.git(operation, "other")
+                let stages = repo.git("ls-files", "-u", "sm").split(separator: "\n").compactMap { $0.split(separator: "\t").first?.last }
+                XCTAssertEqual(stages, ["1", oursDeleted ? "3" : "2"], note)
+                // Git compares the folder with our commit, so nothing but `files` may differ from it.
+                if !oursDeleted { module("checkout", "-q", String(repo.git("rev-parse", ":2:sm").prefix(40))) }
+                for (name, text) in files { try repo.write("sm/" + name, text) }
+                let before = repo.git("-C", "sm", "status", "--porcelain", "--ignored")
+
+                let plan = try await repo.plan("sm", ours: oursDeleted)
+                XCTAssertEqual(plan, .run([["rm", "--cached", "--", ":(literal)sm"]], copy: nil), note)
+                guard case let .run(steps, _) = plan else { continue }
+                for step in steps { XCTAssertEqual(repo.runLocal(step).code, 0, note) }
+                XCTAssertEqual(repo.git("ls-files", "-s", "sm"), "", note)
+                for (name, text) in files.merging(["one.tex": "start\n", ".gitignore": "secret.tex\n"], uniquingKeysWith: { mine, _ in mine }) {
+                    XCTAssertEqual(try? repo.text("sm/" + name), text, "\(name): \(note)")
+                }
+                XCTAssertTrue(try repo.text("sm/.git").hasPrefix("gitdir: "), note)
+                XCTAssertEqual(repo.git("-C", "sm", "status", "--porcelain", "--ignored"), before, note)
+            }
+        }
+    }
+
+    func testSubmoduleStepsTakeAnyObjectNameAndPath() {
+        let oid = String(repeating: "0f", count: 32), path = "a,b c"
+        XCTAssertEqual(GitSupport.resolveConflictSteps(path, ours: false, unmergedOutput: "100644 \(oid) 2\t\(path)\u{0}160000 \(oid) 3\t\(path)\u{0}"),
+                       [["update-index", "--cacheinfo", "160000,\(oid),a,b c"]])
+        XCTAssertEqual(GitSupport.resolveConflictSteps(path, ours: true, unmergedOutput: "100644 \(oid) 2\t\(path)\u{0}160000 \(oid) 3\t\(path)\u{0}")?.first?.first, "checkout")
+        // A deletion: a submodule leaves the index only, a file goes from the folder too.
+        for (ours, kept) in [(true, 3), (false, 2)] {
+            for (mode, steps) in [("160000", ["rm", "--cached", "--", ":(literal)a,b c"]), ("100644", ["rm", "--", ":(literal)a,b c"])] {
+                XCTAssertEqual(GitSupport.resolveConflictSteps(path, ours: ours, unmergedOutput: "\(mode) \(oid) 1\t\(path)\u{0}\(mode) \(oid) \(kept)\t\(path)\u{0}"), [steps])
+            }
+        }
+    }
+
     /// The whole answer: refused when the file changed meanwhile or the copy
     /// fails, else the exact bytes are kept and that side is checked out.
     func testTheAnswerKeepsACopyOrChangesNothing() async throws {

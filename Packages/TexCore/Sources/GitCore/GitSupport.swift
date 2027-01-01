@@ -2150,25 +2150,44 @@ public enum GitSupport {
     }
 
     /// Accept Ours/Theirs: checks out the chosen version and stages it, or removes
-    /// the file when that side deleted it. Returns `nil` if `unmergedOutput` does
-    /// not show `path` in conflict, so an empty listing never reads as a deletion.
+    /// the file when that side deleted it. Of a submodule it records the chosen
+    /// commit and leaves the folder alone: checkout does nothing there, and add
+    /// would record the commit that is checked out (R21D-15). A deleted submodule leaves the index
+    /// only: `git rm` would delete its folder with the work in it. Returns `nil` if `unmergedOutput`
+    /// does not show `path` in conflict, so an empty listing never reads as a deletion.
     public static func resolveConflictSteps(_ path: String, ours: Bool, unmergedOutput: String) -> [[String]]? {
-        var stages: [UInt8] = []
+        let wanted: UInt8 = ours ? 0x32 : 0x33
+        var isUnmerged = false
+        var hasSubmodule = false
+        var chosen: [Substring.UTF8View]?
         for entry in unmergedOutput.utf8.split(separator: 0, omittingEmptySubsequences: true) {
             guard let tab = entry.firstIndex(of: 0x09) else { return nil }
             let entryPath = entry[entry.index(after: tab)...]
             if entryPath.elementsEqual(path.utf8) {
                 guard let stage = entry[..<tab].last, stage >= 0x31 && stage <= 0x33 else { return nil }
-                stages.append(stage)
+                isUnmerged = true
+                if entry.starts(with: "160000 ".utf8) { hasSubmodule = true }
+                if stage == wanted { chosen = entry[..<tab].split(separator: 0x20) }
             }
         }
-        guard !stages.isEmpty else { return nil }
-        let wanted: UInt8 = ours ? 0x32 : 0x33
-        if !stages.contains(wanted) {
-            return [["rm", "--", literalPathspec(path)]]
+        guard isUnmerged else { return nil }
+        guard let chosen else {
+            return [hasSubmodule ? unstageNoHeadArgs(path) : ["rm", "--", literalPathspec(path)]]
+        }
+        if chosen.count == 3, chosen[0].elementsEqual("160000".utf8) {
+            // The path is all that follows the second comma, taken from the top folder.
+            return [["update-index", "--cacheinfo", "160000,\(Substring(chosen[1])),\(path)"]]
         }
         let checkout = ours ? checkoutOursArgs(path) : checkoutTheirsArgs(path)
         return [checkout, stageTrackedArgs(path)]
+    }
+
+    /// Whether `resolveConflictSteps` records a submodule's commit, which changes no file.
+    public static func recordsSubmodule(_ steps: [[String]]) -> Bool { steps.first?.first == "update-index" }
+
+    /// Exits with 1 when the submodule at `path` has another commit checked out than the recorded one.
+    public static func submoduleDiffersArgs(_ path: String) -> [String] {
+        ["diff-files", "--quiet", "--ignore-submodules=dirty", "--", literalPathspec(path)]
     }
 
     private static func isConflictMarker(_ line: Substring, _ marker: String) -> Bool {

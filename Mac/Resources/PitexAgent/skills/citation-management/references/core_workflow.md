@@ -88,7 +88,9 @@ python scripts/search_pubmed.py \
 #### Quick DOI to BibTeX Conversion
 
 For single DOIs, use the quick conversion tool. No script overwrites an
-existing `--output` file; `--append` adds BibTeX entries to one:
+existing `--output` file; `--append` adds BibTeX entries to one. Cite the key
+that the script prints (`Cite KEY: title`): the work may be in the file under
+another key, or its usual key may be taken:
 
 ```bash
 # Convert single DOI
@@ -488,7 +490,7 @@ python scripts/extract_metadata.py \
   --input crispr_papers.json \
   --output crispr_refs.bib
 
-# 3. Add specific papers by DOI
+# 3. Add specific papers by DOI, and cite the keys that are printed
 python scripts/doi_to_bibtex.py 10.1038/nature12345 --output crispr_refs.bib --append
 python scripts/doi_to_bibtex.py 10.1126/science.abcd1234 --output crispr_refs.bib --append
 
