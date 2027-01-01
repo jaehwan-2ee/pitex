@@ -5,8 +5,6 @@ mod pdf_objects;
  * Written from the PDF 1.7 specification. Pitex-authored (AGPL-3.0-or-later). */
 // Translated from driver/pdfw.c with C2Rust 0.22.1.
 extern "C" {
-    fn compressBound(source_len: ::core::ffi::c_ulong) -> ::core::ffi::c_ulong;
-    fn compress2(dest: *mut u8,dest_len: *mut ::core::ffi::c_ulong,source:*const u8,source_len: ::core::ffi::c_ulong,level: ::core::ffi::c_int)->::core::ffi::c_int;
     fn uncompress(dest: *mut u8, dest_len: *mut ::core::ffi::c_ulong, source: *const u8, source_len: ::core::ffi::c_ulong) -> ::core::ffi::c_int;
     pub type pr_doc;
     fn calloc(__nmemb: size_t, __size: size_t) -> *mut ::core::ffi::c_void;
@@ -214,7 +212,7 @@ pub unsafe extern "C" fn pdfw_new(mut out: *mut pbuf) -> *mut pdfw {
     (*w).object_streams=Box::into_raw(Box::new(pdf_objects::ObjectStreams::default()));
     (*w).out = out;
     (*w).count = 1 as ::core::ffi::c_int;
-    (*w).compression = 6;
+    (*w).compression = 1;
     (*w).requested_version = 17;
     (*w).minimum_version = 10;
     pbuf_puts(
@@ -240,7 +238,7 @@ pub unsafe extern "C" fn pdfw_configuration(w: *mut pdfw, major: i32, minor: i32
         *(*(*w).out).data.add(5) = b'0' + major as u8;
         *(*(*w).out).data.add(7) = b'0' + minor as u8;
     }
-    (*w).compression = compression.clamp(0,9);
+    (*w).compression = if compression <= 0 { 0 } else { 1 };
 }
 
 #[no_mangle]
@@ -391,20 +389,18 @@ pub unsafe extern "C" fn pdfw_stream_deflated(
     mut len: size_t,
 ) {
     let mut decoded = None;
-    let mut recoded = None;
     let mut deflated = true;
-    if (*w).compression != 6 {
-        decoded = pitex_decode_deflated(data.cast(),len);
+    let has_decode_parms = !dict_body.is_null()
+        && std::ffi::CStr::from_ptr(dict_body)
+            .to_bytes()
+            .windows(12)
+            .any(|part| part == b"/DecodeParms");
+    if (*w).compression == 0 && !has_decode_parms {
+        decoded = pitex_decode_deflated(data.cast(), len);
         if let Some(raw) = decoded.as_ref() {
-            if (*w).compression==0 { data=raw.as_ptr().cast();len=raw.len();deflated=false; }
-            else {
-                let bound = compressBound(raw.len() as ::core::ffi::c_ulong);
-                let mut bytes=vec![0u8;bound as usize];let mut actual=bound;
-                if compress2(bytes.as_mut_ptr(),&mut actual,raw.as_ptr(),raw.len() as ::core::ffi::c_ulong,(*w).compression)==0 {
-                    bytes.truncate(actual as usize);recoded=Some(bytes);
-                }
-                if let Some(bytes)=recoded.as_ref() {data=bytes.as_ptr().cast();len=bytes.len();}
-            }
+            data = raw.as_ptr().cast();
+            len = raw.len();
+            deflated = false;
         }
     }
     pdfw_begin(w, num);
@@ -448,7 +444,7 @@ pub unsafe extern "C" fn pdfw_stream(
             &raw mut z,
             data as *const ::core::ffi::c_uchar,
             len,
-            3 as ::core::ffi::c_int,
+            1 as ::core::ffi::c_int,
         ) == 0 as ::core::ffi::c_int
         {
             pdfw_stream_deflated(

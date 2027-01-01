@@ -308,10 +308,14 @@ impl Document {
             points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
         ]
     }
+    /// Active PDF text rendering mode (`0 Tr` to `7 Tr`) on the current page.
+    pub unsafe fn text_mode(c: *mut conv_ctx) -> i32 {
+        (*c).document.as_ref().map_or(0, |document| document.text_mode)
+    }
     /// Does the text go into the clip path (`4 Tr` to `7 Tr`)? The clip is what one text object holds, and the
     /// graphics state around it must stay, so nothing may end the object between two words.
     pub unsafe fn text_clips(c: *mut conv_ctx) -> bool {
-        (*c).document.as_ref().is_some_and(|document| document.text_mode >= 4)
+        Self::text_mode(c) >= 4
     }
     pub unsafe fn track_raw(c: *mut conv_ctx, raw: *const ::core::ffi::c_char, len: usize) {
         let mut p = raw;
@@ -336,7 +340,11 @@ impl Document {
                 match word.as_str() {
                     "q" => Self::save(c),
                     "Q" => Self::restore(c),
-                    "Tr" => (*(*c).document).text_mode = operands.last().map_or(0, |mode| *mode as i32),
+                    "Tr" => {
+                        if let Some(mode) = operands.last().map(|mode| *mode as i32).filter(|m| (0..=7).contains(m)) {
+                            (*(*c).document).text_mode = mode;
+                        }
+                    }
                     "cm" if operands.len() == 6 => {
                         Self::concat(c, operands[..].try_into().unwrap())
                     }

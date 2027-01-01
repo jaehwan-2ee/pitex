@@ -157,6 +157,65 @@ fn written_inputs(directory: &Path, below: &str, found: &mut BTreeMap<String, Ve
     }
 }
 
+/// Removes index files (`.idx`, `.ind`, `.ilg`) left in `build` by an earlier
+/// generation so a warm start never reuses a stale index.
+fn remove_written_indices(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            remove_written_indices(&path)?;
+        } else if path
+            .extension()
+            .is_some_and(|e| ["idx", "ind", "ilg"].iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+        {
+            remove_file_if_present(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Collects regular `*.idx` files under `directory` as relative paths.
+fn written_idx_files(directory: &Path, below: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let rel = below.join(entry.file_name());
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            written_idx_files(&path, &rel, found);
+        } else if entry.file_type().is_ok_and(|kind| kind.is_file())
+            && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("idx"))
+        {
+            found.push(rel);
+        }
+    }
+}
+
+/// Whether `log` records TeX opening `name` for output (`\openoutN = \`name'.`).
+fn log_opened_output(log: &str, name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    log.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("\\openout") else {
+            return false;
+        };
+        let Some((_, target)) = rest.split_once(" = `") else {
+            return false;
+        };
+        let Some(target) = target.strip_suffix("'.") else {
+            return false;
+        };
+        let target = target.trim_matches('"');
+        let target = target
+            .strip_prefix("./")
+            .or_else(|| target.strip_prefix(".\\"))
+            .unwrap_or(target);
+        if cfg!(windows) {
+            target.eq_ignore_ascii_case(&name)
+        } else {
+            target == name.as_ref()
+        }
+    })
+}
+
 fn canonical(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize().map(tex_path)
 }
@@ -312,6 +371,10 @@ struct Running {
     /// The TeX pass this run is, or precedes when it is the bibliography tool.
     pass: u8,
     bibliography: bool,
+    /// The build `.bbl` bytes as they existed before pass 1 started.
+    bbl_before: Option<Vec<u8>>,
+    /// Whether pass 1's TeX itself wrote `build/<job>.bbl` in this generation.
+    tex_wrote_bbl: bool,
     /// The contents lists and `.aux` values as this run found them.
     lists: BTreeMap<String, Vec<u8>>,
     /// The `.tex` files the paper wrote before this run.
@@ -347,6 +410,10 @@ struct Session {
     build: PathBuf,
     warm: Option<OsString>,
     warm_start: bool,
+    /// Whether `build/<job>.bbl` currently on disk was written by TeX itself
+    /// (e.g. `filecontents*`) rather than BibTeX/Biber, so warm starts remove
+    /// it before pass 1 and let TeX regenerate it fresh.
+    bbl_written_by_tex: bool,
     /// How long the last successful generation took, from its first pass.
     last_duration: Option<Duration>,
     /// The pages of the pass set aside, and of a restored one: the log of the
@@ -362,6 +429,7 @@ impl Session {
             build: cfg.out.join("build"),
             warm: None,
             warm_start: false,
+            bbl_written_by_tex: false,
             last_duration: None,
             finished_pages: 0,
             restored_pages: None,
@@ -694,9 +762,14 @@ impl Session {
                 remove_file_if_present(&self.artifact(extension))?;
             }
             fs::create_dir_all(&self.build)?;
+            if self.bbl_written_by_tex {
+                remove_file_if_present(&self.artifact("bbl"))?;
+                self.bbl_written_by_tex = false;
+            }
             // TeX writes the inputs and databases it still needs again; one the
             // paper no longer writes must not be read or hide the project's.
             remove_written_inputs(&self.build)?;
+            remove_written_indices(&self.build)?;
             self.mirror_build_directories()
         } else {
             self.clear_build()
@@ -734,7 +807,8 @@ impl Session {
         Ok(())
     }
 
-    fn clear_build(&self) -> io::Result<()> {
+    fn clear_build(&mut self) -> io::Result<()> {
+        self.bbl_written_by_tex = false;
         match fs::remove_dir_all(&self.build) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -772,9 +846,22 @@ impl Session {
         );
     }
 
-    fn spawn(&mut self, mut command: Command, generation: u64, pass: u8, bibliography: bool, total_started: Instant) -> io::Result<()> {
+    fn spawn(
+        &mut self,
+        mut command: Command,
+        generation: u64,
+        pass: u8,
+        bibliography: bool,
+        tex_wrote_bbl: bool,
+        total_started: Instant,
+    ) -> io::Result<()> {
         let lists = self.contents_lists();
         let inputs = self.written_inputs();
+        let bbl_before = if !bibliography && pass == 1 {
+            fs::read(self.artifact("bbl")).ok()
+        } else {
+            None
+        };
         // `cmd.exe`, which runs the trusted programs, would look for them
         // (`repstopdf.bat`) in the paper's folder first.
         command.env("NoDefaultCurrentDirectoryInExePath", "1");
@@ -783,6 +870,8 @@ impl Session {
             generation,
             pass,
             bibliography,
+            bbl_before,
+            tex_wrote_bbl,
             lists,
             inputs,
             figures: self.converted_figures().filter(|figure| figure.is_file()).count(),
@@ -855,7 +944,13 @@ impl Session {
     /// Runs in the paper's own folder, as its own build does: `refs`, `./refs`
     /// and `../refs` resolve there, and no folder name has to survive the ANSI
     /// code page of an environment variable. The job name spares project files.
-    fn start_bibliography(&mut self, tool: &str, generation: u64, total_started: Instant) -> io::Result<()> {
+    fn start_bibliography(
+        &mut self,
+        tool: &str,
+        generation: u64,
+        total_started: Instant,
+        tex_wrote_bbl: bool,
+    ) -> io::Result<()> {
         let job = self.main_dir().join(BIBLIOGRAPHY_JOB);
         remove_file_if_present(&job.with_extension("bbl"))?;
         if tool == "biber" {
@@ -878,7 +973,7 @@ impl Session {
             .stderr(Stdio::from(capture));
         self.search_path(&mut command, "BIBINPUTS", true);
         self.search_path(&mut command, "BSTINPUTS", true);
-        self.spawn(command, generation, 2, true, total_started)
+        self.spawn(command, generation, 2, true, tex_wrote_bbl, total_started)
     }
 
     /// Whether a database a tool read is the project's, in the snapshot or by an
@@ -918,14 +1013,36 @@ impl Session {
         names.split(',').take(read).all(|name| own.iter().any(|own| own == name) || !self.project_database(name))
     }
 
-    fn collect_bibliography(&self, succeeded: bool) -> io::Result<()> {
+    /// Whether TeX wrote `build/<job>.bbl` during this pass (and not left over
+    /// from an earlier BibTeX/Biber run on a warm start).
+    fn tex_wrote_bbl(&self, bbl_before: Option<&[u8]>, pass_log: &str) -> bool {
+        let bbl = self.artifact("bbl");
+        let Ok(after) = fs::read(&bbl) else {
+            return false;
+        };
+        match bbl_before {
+            None => true,
+            Some(before) => {
+                after.as_slice() != before
+                    || log_opened_output(pass_log, bbl.file_name().unwrap_or_default())
+            }
+        }
+    }
+
+    fn collect_bibliography(&mut self, succeeded: bool, tex_wrote_bbl: bool) -> io::Result<()> {
         let job = self.main_dir().join(BIBLIOGRAPHY_JOB);
-        // A paper sent with its `.bbl` and no database keeps that one. TeX
-        // reads it from the snapshot once none in `build` hides it.
+        // A paper sent with its `.bbl` or writing one during this pass (e.g. via
+        // `filecontents*`) keeps it when no database can be read.
         let supplied = self.main_dir().join(self.artifact("bbl").file_name().unwrap());
-        if !succeeded && supplied.is_file() && self.databases_missing() {
+        if !succeeded && tex_wrote_bbl && self.databases_missing() {
+            remove_file_if_present(&job.with_extension("bbl"))?;
+            self.bbl_written_by_tex = true;
+        } else if !succeeded && supplied.is_file() && self.databases_missing() {
             remove_file_if_present(&job.with_extension("bbl"))?;
             remove_file_if_present(&self.artifact("bbl"))?;
+            self.bbl_written_by_tex = false;
+        } else {
+            self.bbl_written_by_tex = false;
         }
         for extension in ["bbl", "blg"] {
             match fs::rename(job.with_extension(extension), self.artifact(extension)) {
@@ -934,6 +1051,45 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Runs installed `makeindex` in `build` for any `.idx` TeX wrote whose
+    /// `.ind` is not already supplied by the author in the project snapshot.
+    /// Never writes into the project folder. Returns whether any `.ind` changed.
+    fn build_indices(&self) -> io::Result<bool> {
+        let mut idx_files = Vec::new();
+        written_idx_files(&self.build, Path::new(""), &mut idx_files);
+        idx_files.sort();
+        let mut changed = false;
+        for rel_idx in idx_files {
+            let rel_ind = rel_idx.with_extension("ind");
+            let build_ind = self.build.join(&rel_ind);
+            // Author-provided `.ind` beside the document always wins.
+            if self.main_dir().join(&rel_ind).is_file() {
+                remove_file_if_present(&build_ind)?;
+                continue;
+            }
+            let before = fs::read(&build_ind).ok().unwrap_or_default();
+            let status = Command::new("makeindex")
+                .current_dir(&self.build)
+                .env("NoDefaultCurrentDirectoryInExePath", "1")
+                .arg("-q")
+                .arg(file_argument(rel_idx.as_os_str()))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            match status {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            let after = fs::read(&build_ind).ok().unwrap_or_default();
+            if after != before {
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     fn start_pass(&mut self, generation: u64, pass: u8, total_started: Instant) -> io::Result<()> {
@@ -961,7 +1117,7 @@ impl Session {
             .stdout(Stdio::from(capture.try_clone()?))
             .stderr(Stdio::from(capture));
         self.search_path(&mut command, "TEXINPUTS", false);
-        self.spawn(command, generation, pass, false, total_started)
+        self.spawn(command, generation, pass, false, false, total_started)
     }
 
     fn artifact(&self, extension: &str) -> PathBuf {
@@ -1178,7 +1334,7 @@ impl Session {
                     // Its warnings and errors still leave TeX to report what
                     // is missing; the database log lands in the .blg file.
                     if let Err(e) = self
-                        .collect_bibliography(status.success())
+                        .collect_bibliography(status.success(), run.tex_wrote_bbl)
                         .and_then(|()| self.start_pass(run.generation, run.pass, run.total_started))
                     {
                         self.failed(run.generation, "io", e);
@@ -1212,9 +1368,30 @@ impl Session {
                     self.failed(run.generation, "crashed", message);
                     return;
                 }
+                let tex_wrote_bbl =
+                    run.pass == 1 && self.tex_wrote_bbl(run.bbl_before.as_deref(), &log);
+                if tex_wrote_bbl {
+                    self.bbl_written_by_tex = true;
+                }
+                let indices_changed = if run.pass < MAX_PASSES {
+                    match self.build_indices() {
+                        Ok(changed) => changed,
+                        Err(e) => {
+                            self.failed(run.generation, "io", e);
+                            return;
+                        }
+                    }
+                } else {
+                    false
+                };
                 if run.pass == 1 {
                     if let Some(tool) = self.bibliography_tool() {
-                        match self.start_bibliography(tool, run.generation, run.total_started) {
+                        match self.start_bibliography(
+                            tool,
+                            run.generation,
+                            run.total_started,
+                            tex_wrote_bbl,
+                        ) {
                             Ok(()) => return,
                             // A distribution without the tool keeps `[?]`, as
                             // its own build would; publish what TeX made.
@@ -1227,7 +1404,8 @@ impl Session {
                     }
                 }
                 let rerun = run.pass < MAX_PASSES
-                    && (run.lists != self.contents_lists()
+                    && (indices_changed
+                        || run.lists != self.contents_lists()
                         || self.missed_input(&run.inputs)
                         || log.contains("Rerun to get")
                         || log.contains("Please rerun")
@@ -1517,7 +1695,7 @@ mod tests {
         for (started, kept) in [(now, true), (earlier, false)] {
             let mut command = super::Command::new(std::env::current_exe().unwrap());
             command.arg("--list").stdout(super::Stdio::null());
-            session.spawn(command, 1, 3, false, earlier).unwrap();
+            session.spawn(command, 1, 3, false, false, earlier).unwrap();
             session.running.as_mut().unwrap().started = started;
             session.cancel_if_superseded();
             assert_eq!(session.running.is_some(), kept);
@@ -2038,6 +2216,8 @@ mod tests {
             generation: 7,
             pass: 2,
             bibliography: false,
+            bbl_before: None,
+            tex_wrote_bbl: false,
             lists: Default::default(),
             inputs: Default::default(),
             figures: 0,
@@ -2061,6 +2241,8 @@ mod tests {
             generation: 9,
             pass: 2,
             bibliography: true,
+            bbl_before: None,
+            tex_wrote_bbl: false,
             lists: Default::default(),
             inputs: Default::default(),
             figures: 0,
@@ -2087,6 +2269,8 @@ mod tests {
                 generation: 11,
                 pass: 1,
                 bibliography: false,
+                bbl_before: None,
+                tex_wrote_bbl: false,
                 lists: Default::default(),
                 inputs: Default::default(),
                 figures,
@@ -2096,6 +2280,118 @@ mod tests {
             session.tick();
             assert_eq!(session.running.take().map(|run| (run.generation, run.pass)), again.then_some((11, 1)));
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R22P-18: preserve a `.bbl` that TeX itself wrote in this pass when no
+    /// `.bib` database can be read, while never reviving a stale `.bbl` left
+    /// over from an earlier BibTeX/Biber run after the `.bib` is deleted.
+    #[test]
+    fn tex_written_bbl_is_preserved_but_stale_bibtex_bbl_is_not() {
+        let (base, root, mut session) = test_session("r22p18-bbl");
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        session.snapshot().unwrap();
+        let aux = "\\bibdata{refs}\n";
+        let missing_log = "I couldn't open database file refs.bib\n";
+        let tex_bbl = "\\begin{thebibliography}{1}\n\\bibitem{knuth} Knuth.\n\\end{thebibliography}\n";
+        let empty_bbl = "\\begin{thebibliography}{}\n\n\\end{thebibliography}\n";
+        let job_bbl = session.main_dir().join(super::BIBLIOGRAPHY_JOB).with_extension("bbl");
+
+        // Case 1: cold start, TeX writes `build/main.bbl` (filecontents*), no refs.bib.
+        assert!(session.artifact("bbl").exists() == false);
+        std::fs::write(session.artifact("aux"), aux).unwrap();
+        std::fs::write(session.artifact("bbl"), tex_bbl).unwrap();
+        assert!(session.tex_wrote_bbl(None, ""));
+        std::fs::write(session.build.join("bibliography-output.log"), missing_log).unwrap();
+        std::fs::write(&job_bbl, empty_bbl).unwrap();
+        session.collect_bibliography(false, true).unwrap();
+        assert_eq!(std::fs::read_to_string(session.artifact("bbl")).unwrap(), tex_bbl);
+        assert!(session.bbl_written_by_tex);
+
+        // Warm start after a TeX-written `.bbl` clears it before pass 1 so edits regenerate.
+        session.warm = Some(session.engine());
+        session.snapshot().unwrap();
+        assert!(!session.artifact("bbl").exists());
+        assert!(!session.bbl_written_by_tex);
+
+        // Case 2: earlier BibTeX run succeeded -> then `.bib` is deleted on warm start.
+        // TeX does NOT write `.bbl` in pass 1 -> stale BibTeX `.bbl` MUST NOT come back.
+        let stale_bbl = "\\begin{thebibliography}{1}\n\\bibitem{old} Old.\n\\end{thebibliography}\n";
+        std::fs::write(&job_bbl, stale_bbl).unwrap();
+        session.collect_bibliography(true, false).unwrap();
+        assert!(!session.bbl_written_by_tex);
+        assert_eq!(std::fs::read_to_string(session.artifact("bbl")).unwrap(), stale_bbl);
+
+        let before = std::fs::read(session.artifact("bbl")).ok();
+        assert!(!session.tex_wrote_bbl(before.as_deref(), "\\openout1 = `main.aux'.\n"));
+        std::fs::write(session.artifact("aux"), aux).unwrap();
+        std::fs::write(session.build.join("bibliography-output.log"), missing_log).unwrap();
+        std::fs::write(&job_bbl, empty_bbl).unwrap();
+        session.collect_bibliography(false, false).unwrap();
+        assert_eq!(std::fs::read_to_string(session.artifact("bbl")).unwrap(), empty_bbl);
+
+        // Case 3: warm start where TeX overwrites an existing `.bbl` with identical bytes.
+        assert!(session.tex_wrote_bbl(
+            Some(empty_bbl.as_bytes()),
+            "LaTeX Info: Writing file `./main.bbl'.\n\\openout15 = `main.bbl'.\n",
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R22P-27: build `.ind` in `build` from TeX's `.idx` without writing into
+    /// the project folder, while letting an author-provided `.ind` always win.
+    #[test]
+    fn build_indices_runs_in_build_and_respects_author_ind() {
+        if std::process::Command::new("makeindex")
+            .arg("-q")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let (base, root, mut session) = test_session("r22p27-idx");
+        std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        session.snapshot().unwrap();
+
+        // Empty `.idx` does not trigger a wasted rerun.
+        std::fs::write(session.build.join("empty.idx"), "").unwrap();
+        assert!(!session.build_indices().unwrap());
+        let _ = std::fs::remove_file(session.build.join("empty.idx"));
+        let _ = std::fs::remove_file(session.build.join("empty.ind"));
+
+        // Non-empty `.idx` generates `.ind` in `build`, never in `root` or `work`.
+        std::fs::write(
+            session.build.join("main.idx"),
+            "\\indexentry{alpha}{1}\n\\indexentry{beta}{1}\n",
+        )
+        .unwrap();
+        assert!(session.build_indices().unwrap());
+        let ind = std::fs::read_to_string(session.build.join("main.ind")).unwrap();
+        assert!(ind.contains("\\item alpha, 1"), "{ind}");
+        assert!(ind.contains("\\item beta, 1"), "{ind}");
+        assert!(!root.join("main.ind").exists());
+        assert!(!session.main_dir().join("main.ind").exists());
+
+        // Identical `.idx` on pass 2 produces identical `.ind` -> no extra rerun.
+        assert!(!session.build_indices().unwrap());
+
+        // Author-provided `.ind` in project always wins and removes any generated build `.ind`.
+        let author_ind = "\\begin{theindex}\n  \\item custom, 9\n\\end{theindex}\n";
+        std::fs::write(root.join("main.ind"), author_ind).unwrap();
+        session.snapshot().unwrap();
+        std::fs::write(
+            session.build.join("main.idx"),
+            "\\indexentry{alpha}{1}\n",
+        )
+        .unwrap();
+        assert!(!session.build_indices().unwrap());
+        assert!(!session.build.join("main.ind").exists());
+        assert_eq!(std::fs::read_to_string(root.join("main.ind")).unwrap(), author_ind);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

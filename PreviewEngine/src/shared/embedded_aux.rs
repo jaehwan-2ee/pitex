@@ -1054,7 +1054,7 @@ impl<'a> BibParser<'a> {
     fn skip(&mut self) {
         loop {
             self.i = whitespace(self.s, self.i);
-            if self.s.as_bytes().get(self.i) == Some(&b'%') {
+            if self.biber && self.s.as_bytes().get(self.i) == Some(&b'%') {
                 while self.i < self.s.len() && self.s.as_bytes()[self.i] != b'\n' {
                     self.i += 1;
                 }
@@ -1068,13 +1068,13 @@ impl<'a> BibParser<'a> {
         let start = self.i;
         while self.i < self.s.len()
             && !self.s.as_bytes()[self.i].is_ascii_whitespace()
-            && !b"=,{}()#\"".contains(&self.s.as_bytes()[self.i])
+            && !b"=,{}()#\"%'".contains(&self.s.as_bytes()[self.i])
         {
             self.i += 1;
         }
         self.s[start..self.i].into()
     }
-    fn value(&mut self) -> String {
+    fn value(&mut self) -> Option<String> {
         let mut output = String::new();
         loop {
             self.skip();
@@ -1084,7 +1084,7 @@ impl<'a> BibParser<'a> {
             } else if self.s.as_bytes().get(self.i) == Some(&b'"') {
                 self.i += 1;
                 let start = self.i;
-                let mut braces = 0;
+                let mut braces = 0i32;
                 while self.i < self.s.len() {
                     match self.s.as_bytes()[self.i] {
                         b'\\' => {
@@ -1093,6 +1093,7 @@ impl<'a> BibParser<'a> {
                             continue;
                         }
                         b'{' => braces += 1,
+                        b'}' if !self.biber && braces == 0 => return None,
                         b'}' => braces -= 1,
                         b'"' if braces == 0 => break,
                         _ => {}
@@ -1137,13 +1138,13 @@ impl<'a> BibParser<'a> {
         };
         let words = output.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
         if words.is_empty() {
-            return blank(output.chars().next()).into();
+            return Some(blank(output.chars().next()).into());
         }
-        format!(
+        Some(format!(
             "{}{words}{}",
             blank(output.chars().next()),
             blank(output.chars().next_back())
-        )
+        ))
     }
     // BibTeX ends an entry key only at white space, a comma or the closing
     // brace, so keys such as DOIs keep their parentheses.
@@ -1187,8 +1188,9 @@ impl<'a> BibParser<'a> {
             let close = if open == b'{' { b'}' } else { b')' };
             self.i += 1;
             if kind == "preamble" {
-                let value = self.value();
-                self.preamble.push_str(value.trim());
+                if let Some(value) = self.value() {
+                    self.preamble.push_str(value.trim());
+                }
                 while self.i < self.s.len() && self.s.as_bytes()[self.i] != close {
                     self.i += 1;
                 }
@@ -1209,8 +1211,9 @@ impl<'a> BibParser<'a> {
                 self.skip();
                 if self.s.as_bytes().get(self.i) == Some(&b'=') {
                     self.i += 1;
-                    let v = self.value();
-                    self.strings.insert(key, v);
+                    if let Some(v) = self.value() {
+                        self.strings.insert(key, v);
+                    }
                 }
                 while self.i < self.s.len() && self.s.as_bytes()[self.i] != close {
                     self.i += 1;
@@ -1221,10 +1224,16 @@ impl<'a> BibParser<'a> {
             let key = self.key(close);
             self.entry = key.clone();
             self.skip();
+            let mut fields = BTreeMap::new();
+            let mut need_comma = false;
             if self.s.as_bytes().get(self.i) == Some(&b',') {
                 self.i += 1;
+            } else if !self.biber && self.s.as_bytes().get(self.i) != Some(&close) {
+                self.warnings
+                    .push(format!("Malformed BibTeX field in '{key}'"));
+                entries.push(Entry { kind, key, fields });
+                continue;
             }
-            let mut fields = BTreeMap::new();
             loop {
                 self.skip();
                 if self.i >= self.s.len() {
@@ -1235,7 +1244,23 @@ impl<'a> BibParser<'a> {
                     self.i += 1;
                     break;
                 }
-                if self.s.as_bytes()[self.i] == b',' {
+                if need_comma {
+                    if self.s.as_bytes()[self.i] == b',' {
+                        self.i += 1;
+                        need_comma = false;
+                        continue;
+                    }
+                    if !self.biber {
+                        self.warnings
+                            .push(format!("Malformed BibTeX field in '{key}'"));
+                        break;
+                    }
+                } else if self.s.as_bytes()[self.i] == b',' {
+                    if !self.biber {
+                        self.warnings
+                            .push(format!("Malformed BibTeX field in '{key}'"));
+                        break;
+                    }
                     self.i += 1;
                     continue;
                 }
@@ -1244,6 +1269,9 @@ impl<'a> BibParser<'a> {
                 if name.is_empty() || self.s.as_bytes().get(self.i) != Some(&b'=') {
                     self.warnings
                         .push(format!("Malformed BibTeX field in '{key}'"));
+                    if !self.biber {
+                        break;
+                    }
                     if !matches!(
                         self.s.as_bytes().get(self.i).copied(),
                         Some(b) if b == close || b == b','
@@ -1253,10 +1281,16 @@ impl<'a> BibParser<'a> {
                     continue;
                 }
                 self.i += 1;
-                let v = self.value().trim().to_string();
+                let Some(v) = self.value() else {
+                    self.warnings
+                        .push(format!("Malformed BibTeX field in '{key}'"));
+                    break;
+                };
+                let v = v.trim().to_string();
                 if self.biber || !fields.contains_key(&name) {
                     fields.insert(name, v);
                 }
+                need_comma = true;
             }
             entries.push(Entry { kind, key, fields });
         }
@@ -1791,6 +1825,7 @@ fn bibliography(
     let mut all = BTreeMap::new();
     let mut database_order = Vec::new();
     let mut database = String::new();
+    let mut loaded_database = false;
     for resource in resources {
         for item in split_top(&resource, ",") {
             let path = if item.ends_with(".bib") {
@@ -1806,6 +1841,7 @@ fn bibliography(
                 None
             };
             if let Some(source) = beside.or_else(|| load(&path)) {
+                loaded_database = true;
                 database.push_str(&bibliography_control::database(document, &path, source));
                 database.push('\n');
             } else {
@@ -1814,6 +1850,9 @@ fn bibliography(
                     .push(format!("Bibliography resource '{path}' is unavailable"));
             }
         }
+    }
+    if !loaded_database {
+        return;
     }
     if biblatex {
         // Biber cannot read other bytes than the encoding has; show them as
@@ -2100,8 +2139,8 @@ fn bibliography(
         if list.kind == "list" && !list.filters.is_empty() {
             entries.retain(|entry| {
                 list.filters.iter().all(|(kind, value)| match kind.as_str() {
-                    "field" => !field(entry, value).is_empty(),
-                    "notfield" => field(entry, value).is_empty(),
+                    "field" => !field(entry, &value.to_lowercase()).is_empty(),
+                    "notfield" => field(entry, &value.to_lowercase()).is_empty(),
                     "type" => entry.kind == *value,
                     "nottype" => entry.kind != *value,
                     "keyword" => field(entry, "keywords")
@@ -2117,35 +2156,45 @@ fn bibliography(
             entries.retain(|entry| !field(entry, "shorthand").is_empty());
         }
     }
-    let sorting = option_value(source, "sorting").unwrap_or_else(|| {
-        if biblatex {
-            let style = option_value(source, "bibstyle")
-                .or_else(|| option_value(source, "style"))
-                .unwrap_or_else(|| "numeric".into());
-            let mut next = vec![style.clone()];
-            let mut seen = BTreeSet::new();
-            while let Some(style) = next.pop() {
-                if !seen.insert(style.clone()) || seen.len() > 16 {
-                    continue;
-                }
-                if let Some(template) = load(&format!("{style}.bbx")) {
-                    if let Some(sorting) = option_value(&template, "sorting") {
-                        return sorting;
+    let plain_sorting = |value: &String| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let sorting = option_value(source, "sorting")
+        .filter(|value| control.is_some() || plain_sorting(value))
+        .unwrap_or_else(|| {
+            if biblatex {
+                let style = option_value(source, "bibstyle")
+                    .or_else(|| option_value(source, "style"))
+                    .unwrap_or_else(|| "numeric".into());
+                let mut next = vec![style.clone()];
+                let mut seen = BTreeSet::new();
+                while let Some(style) = next.pop() {
+                    if !seen.insert(style.clone()) || seen.len() > 16 {
+                        continue;
                     }
-                    next.extend(command_args(&template, "RequireBibliographyStyle"));
+                    if let Some(template) = load(&format!("{style}.bbx")) {
+                        if let Some(sorting) =
+                            option_value(&template, "sorting").filter(plain_sorting)
+                        {
+                            return sorting;
+                        }
+                        next.extend(command_args(&template, "RequireBibliographyStyle"));
+                    }
                 }
-            }
-            if style.starts_with("authoryear") {
-                "nyt".into()
-            } else if style.starts_with("alphabetic") {
-                "anyt".into()
+                if style.starts_with("authoryear") {
+                    "nyt".into()
+                } else if style.starts_with("alphabetic") {
+                    "anyt".into()
+                } else {
+                    "nty".into()
+                }
             } else {
-                "nty".into()
+                "plain".into()
             }
-        } else {
-            "plain".into()
-        }
-    });
+        });
 
     let controlled_sort = if let Some((document, list)) = control {
         bibliography_control::sort(&mut entries, list, document, &mut labels, &mut result.warnings)
@@ -2726,13 +2775,16 @@ pub(super) fn md5(text: impl AsRef<[u8]>) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
-fn stable_hash(s: &str) -> String {
+fn stable_hash_bytes(bytes: &[u8]) -> String {
     let mut h = 0xcbf29ce484222325u64;
-    for b in s.bytes() {
+    for &b in bytes {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{h:016x}")
+}
+fn stable_hash(s: &str) -> String {
+    stable_hash_bytes(s.as_bytes())
 }
 /// The first letter of a name; {\'E}mile gives the special character {\'E}.
 fn first_letter(name: &str) -> Option<String> {
@@ -3467,9 +3519,12 @@ fn biblatex_bbl(
             })
         });
         if let Some(init) = sort_init {
+            let init_hash = label
+                .sort_init_hash
+                .clone()
+                .unwrap_or_else(|| bibliography_control::sort_init_hash(&init, document));
             s.push_str(&format!(
-                "\\field{{sortinit}}{{{init}}}\n\\field{{sortinithash}}{{{}}}\n",
-                stable_hash(&init)
+                "\\field{{sortinit}}{{{init}}}\n\\field{{sortinithash}}{{{init_hash}}}\n"
             ));
         }
         // An entry with a shorthand shows that alone.
@@ -3481,7 +3536,7 @@ fn biblatex_bbl(
                 continue;
             }
             if let Some(field) = annotated_field(key) {
-                s.push_str(&annotations(field, key, value));
+                s.push_str(&annotations(datamodel.output_name(field), key, value));
                 continue;
             }
             if datamodel.all_name_fields.contains(key.as_str()) || datamodel.hidden.contains(key) || key.ends_with("datesplit") {
@@ -3545,9 +3600,11 @@ fn biblatex_bbl(
             } else if target == "keywords" {
                 s.push_str(&format!("\\keyw{{{}}}\n", comma_list(value).join(",")));
             } else if datamodel.comma_fields.contains(target) {
-                s.push_str(&format!("\\field{{{target}}}{{{}}}\n", comma_list(value).join(",")));
+                let name = datamodel.output_name(target);
+                s.push_str(&format!("\\field{{{name}}}{{{}}}\n", comma_list(value).join(",")));
             } else {
-                s.push_str(&format!("\\field{{{target}}}{{{value}}}\n"));
+                let name = datamodel.output_name(target);
+                s.push_str(&format!("\\field{{{name}}}{{{value}}}\n"));
             }
         }
         s.push_str("\\endentry\n");
@@ -6694,5 +6751,167 @@ mod tests {
         assert!(code_file.contains("numbers=left"), "{code_file}");
         assert!(code_file.contains("$\\pi$"), "{code_file}");
         assert!(!code_file.ends_with("  \n\\end{Verbatim}\n"), "{code_file}");
+    }
+
+    #[test]
+    fn r22_bibtex_malformed_entry_recovers_at_next_entry() {
+        let first = "@article{alpha, author = {Alpha, Ann}, title = {First title}, journal = {J. One}, year = 2001}\n";
+        let second = "@book{bravo,\n  author = {Bravo, Bob},\n  title = {Second title},\n  publisher = {Springer},\n  year = 2002\n}\n";
+        let last = "@article{charlie,\n  author = {Charlie, Cid},\n  title = {Third title},\n  journal = {J. Three},\n  year = 2003\n}\n";
+
+        // Missing closing brace on bravo: keeps bravo's fields and parses charlie cleanly.
+        let (entries, warnings) = parse_bib(&format!("{first}{}{last}", &second[..second.len() - 2]));
+        assert_eq!(entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["alpha", "bravo", "charlie"]);
+        assert_eq!(field(&entries[1], "year"), "2002");
+        assert_eq!(field(&entries[2], "author"), "Charlie, Cid");
+        assert!(!warnings.is_empty());
+
+        // Commented-out entry in LaTeX % style: stops old on % and parses charlie cleanly.
+        let commented = second.replace("bravo", "old").lines().map(|l| format!("% {l}\n")).collect::<String>();
+        let (entries, warnings) = parse_bib(&format!("{first}{second}{commented}%%%%%%%%\n% MISC\n%%%%%%%%\n{last}"));
+        let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+        assert!(keys.contains(&"alpha") && keys.contains(&"bravo") && keys.contains(&"charlie"), "{keys:?}");
+        let charlie = entries.iter().find(|e| e.key == "charlie").unwrap();
+        assert_eq!(field(charlie, "title"), "Third title");
+        assert!(!warnings.is_empty());
+
+        // Missing comma between fields: keeps author & title, drops publisher & year, parses charlie.
+        let (entries, warnings) = parse_bib(&format!("{first}{}{last}", second.replace("title},", "title}")));
+        assert_eq!(entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["alpha", "bravo", "charlie"]);
+        assert_eq!(field(&entries[1], "title"), "Second title");
+        assert_eq!(field(&entries[1], "publisher"), "");
+        assert_eq!(field(&entries[1], "year"), "");
+        assert_eq!(field(&entries[2], "year"), "2003");
+        assert!(!warnings.is_empty());
+
+        // Unbalanced brace in quoted value: skips rest of bravo without swallowing charlie.
+        let bad_quote = "@book{bravo, author = {Bravo, Bob}, title = \"Unclosed,\n year = 2002\n}\n";
+        let (entries, warnings) = parse_bib(&format!("{first}{bad_quote}{last}"));
+        assert_eq!(entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["alpha", "bravo", "charlie"]);
+        assert_eq!(field(&entries[1], "author"), "Bravo, Bob");
+        assert_eq!(field(&entries[1], "title"), "");
+        assert_eq!(field(&entries[2], "title"), "Third title");
+        assert!(!warnings.is_empty());
+
+        // Biber mode still accepts % comments inside entries.
+        let biber_percent = "@book{bravo,\n  author = {Bravo, Bob},\n  % comment\n  title = {Second title},\n  year = 2002\n}\n";
+        let (entries, warnings, ..) = parse_bib_with_macros(biber_percent, &BTreeMap::new(), true);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(field(&entries[0], "title"), "Second title");
+    }
+
+    #[test]
+    fn r22_draft_bbl_ignores_macro_sorting_and_bcf_replaces_it() {
+        let main = r"\usepackage[style=mine,backend=biber]{biblatex}\addbibresource{refs.bib}\nocite{*}";
+        let bbx = "\\ProvidesFile{mine.bbx}\n\\RequireBibliographyStyle{numeric}\n\\newcommand*{\\mine@order}{ynt}\n\\ExecuteBibliographyOptions{sorting=\\mine@order}\n";
+        let bib = "@book{b, author={Zoe}, title={B}, year=2001}\n@book{a, author={Ann}, title={A}, year=2020}\n";
+        let draft = prepare("r22-sorting.tex", |p| match p {
+            "r22-sorting.tex" => Some(main.into()),
+            "mine.bbx" => Some(bbx.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let draft_bbl = &draft.files["r22-sorting.bbl"];
+        assert!(draft_bbl.contains("\\datalist[entry]{nty/global//global/global"), "{draft_bbl}");
+        assert!(!draft_bbl.contains("\\mine@order"), "{draft_bbl}");
+
+        // Second pass from .bcf replaces the draft with the expanded ynt template.
+        let bcf = concat!(
+            r#"<bcf:controlfile>"#,
+            r#"<bcf:options component="biblatex" type="global"><bcf:option type="singlevalued"><bcf:key>sortingtemplatename</bcf:key><bcf:value>ynt</bcf:value></bcf:option></bcf:options>"#,
+            r#"<bcf:sortingtemplate name="ynt"><bcf:sort order="1"><bcf:sortitem order="1">year</bcf:sortitem></bcf:sort></bcf:sortingtemplate>"#,
+            r#"<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+            r#"<bcf:section number="0"><bcf:citekey order="1">*</bcf:citekey></bcf:section>"#,
+            r#"<bcf:datalist section="0" name="ynt/global//global/global" type="entry" sortingtemplatename="ynt"/>"#,
+            r#"</bcf:controlfile>"#,
+        );
+        let executed = prepare_from_controls("r22-sorting.tex", |p| match p {
+            "r22-sorting.bcf" => Some(bcf.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let real_bbl = &executed.files["r22-sorting.bbl"];
+        assert!(real_bbl.contains("\\datalist[entry]{ynt/global//global/global}"), "{real_bbl}");
+        assert!(real_bbl.find("\\entry{b}").unwrap() < real_bbl.find("\\entry{a}").unwrap(), "{real_bbl}");
+    }
+
+    #[test]
+    fn r22_datamodel_preserves_declared_field_casing() {
+        let model = format!(
+            "<bcf:datamodel><bcf:fields>{}<bcf:field fieldtype=\"field\" datatype=\"literal\">distinctURL</bcf:field></bcf:fields></bcf:datamodel>",
+            data_model()
+        );
+        let bib = "@book{a, author={Ann Aa}, title={One}, year=2001, distincturl={one.org}}\n@book{b, author={Bob Bb}, title={Two}, year=2002, DISTINCTURL={two.org}}\n";
+        let prepared = biber_section(&model, r#"<bcf:citekey nocite="1">*</bcf:citekey>"#, "", bib);
+        let bbl = &prepared.files["main.bbl"];
+        assert!(bbl.contains("\\field{distinctURL}{one.org}"), "{bbl}");
+        assert!(bbl.contains("\\field{distinctURL}{two.org}"), "{bbl}");
+    }
+
+    #[test]
+    fn r22_missing_bib_leaves_bbl_to_tex_and_deleted_bib_drops_stale_bbl() {
+        let tex = "\\begin{filecontents*}{\\jobname.bbl}\n\\begin{thebibliography}{1}\n\\bibitem{knuth} Knuth.\n\\end{thebibliography}\n\\end{filecontents*}\n\\cite{knuth}\\bibliographystyle{plain}\\bibliography{refs}";
+        // No refs.bib on disk: do not pre-create an empty .bbl before pass 1.
+        let missing = prepare("r22-filecontents.tex", |p| (p == "r22-filecontents.tex").then(|| tex.into()));
+        assert!(!missing.files.contains_key("r22-filecontents.bbl"), "{:?}", missing.files);
+        // Same after pass 1 control files when refs.bib still cannot be read.
+        let after_pass = prepare_from_controls("r22-filecontents.tex", |p| match p {
+            "r22-filecontents.aux" => Some("\\citation{knuth}\\bibdata{refs}\\bibstyle{plain}".into()),
+            _ => None,
+        });
+        assert!(!after_pass.files.contains_key("r22-filecontents.bbl"), "{:?}", after_pass.files);
+
+        // Guardrail: when refs.bib existed earlier and is later deleted, stale .bbl does not return.
+        let plain_tex = "\\cite{a}\\bibliographystyle{plain}\\bibliography{refs}";
+        let bib = "@book{a, author={Ann}, title={Book}, publisher={P}, year=2020}";
+        let with_bib = prepare("r22-deleted-bib.tex", |p| match p {
+            "r22-deleted-bib.tex" => Some(plain_tex.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        assert!(with_bib.files.contains_key("r22-deleted-bib.bbl"));
+        let after_delete = prepare("r22-deleted-bib.tex", |p| match p {
+            "r22-deleted-bib.tex" => Some(plain_tex.into()),
+            _ => None,
+        });
+        assert!(!after_delete.files.contains_key("r22-deleted-bib.bbl"), "{:?}", after_delete.files);
+    }
+
+    #[cfg(pitex_native_icu)]
+    #[test]
+    fn r22_sortinithash_uses_locale_primary_key() {
+        let extract_hash = |bbl: &str, key: &str| -> String {
+            let entry = entry_text(bbl, key);
+            entry
+                .split("\\field{sortinithash}{")
+                .nth(1)
+                .and_then(|rest| rest.split('}').next())
+                .unwrap_or("")
+                .to_string()
+        };
+        let bib = concat!(
+            "@book{a1, author={Adams, Ann}, title={T1}, year=2001}\n",
+            "@book{a2, author={Ábel, Jan}, title={T2}, year=2001}\n",
+            "@book{a3, author={åberg, Bo}, title={T3}, year=2001}\n",
+            "@book{s1, author={Sand, Eve}, title={T4}, year=2001}\n",
+            "@book{s2, author={Šimek, Petr}, title={T5}, year=2001}\n",
+            "@book{v1, author={Vik, Per}, title={T6}, year=2001}\n",
+            "@book{w1, author={Wahl, Ann}, title={T7}, year=2001}\n",
+        );
+        let nty = r#"<bcf:sortingtemplate name="nty"><bcf:sort order="1"><bcf:sortitem order="1">author</bcf:sortitem></bcf:sort></bcf:sortingtemplate>"#;
+        let en = biber_section(nty, r#"<bcf:citekey nocite="1">*</bcf:citekey>"#, "", bib).files["main.bbl"].clone();
+        assert_eq!(extract_hash(&en, "a1"), extract_hash(&en, "a2"), "Á folds to A in en_US: {en}");
+        assert_eq!(extract_hash(&en, "a1"), extract_hash(&en, "a3"), "å folds to A in en_US: {en}");
+        assert_eq!(extract_hash(&en, "s1"), extract_hash(&en, "s2"), "Š folds to S in en_US: {en}");
+        assert_ne!(extract_hash(&en, "v1"), extract_hash(&en, "w1"), "V != W in en_US: {en}");
+
+        let sv_opt = format!(
+            r#"{nty}<bcf:options component="biblatex" type="global"><bcf:option type="singlevalued"><bcf:key>sortlocale</bcf:key><bcf:value>sv_SE</bcf:value></bcf:option></bcf:options>"#
+        );
+        let sv = biber_section(&sv_opt, r#"<bcf:citekey nocite="1">*</bcf:citekey>"#, "", bib).files["main.bbl"].clone();
+        assert_eq!(extract_hash(&sv, "a1"), extract_hash(&sv, "a2"), "Á folds to A in sv_SE: {sv}");
+        assert_ne!(extract_hash(&sv, "a1"), extract_hash(&sv, "a3"), "å is distinct from A in sv_SE: {sv}");
+        assert_eq!(extract_hash(&sv, "v1"), extract_hash(&sv, "w1"), "V == W in sv_SE: {sv}");
+        assert!(sv.find("\\entry{w1}").unwrap() < sv.find("\\entry{v1}").unwrap(), "Wahl sorts before Vik in sv_SE: {sv}");
     }
 }

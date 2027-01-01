@@ -111,6 +111,7 @@ extern "C" {
         len: size_t,
         out: *mut pitex_img_info,
     ) -> ::core::ffi::c_int;
+    fn pitex_img_info_current_resolution() -> ::core::ffi::c_int;
 }
 pub type __uint16_t = u16;
 pub type __int32_t = i32;
@@ -327,10 +328,15 @@ unsafe extern "C" fn find_pic_file(
 ) -> ::core::ffi::c_int {
     let mut err: ::core::ffi::c_int = -(1 as ::core::ffi::c_int);
     let mut handle: rust_input_handle_t = ::core::ptr::null_mut::<ttbc_input_handle_t>();
+    let cache_page = if pdfBoxType != 0 as ::core::ffi::c_int {
+        page
+    } else {
+        pitex_img_info_current_resolution()
+    };
     if ttstub_pic_get_cached_bounds(
         name_of_file,
         pdfBoxType,
-        page,
+        cache_page,
         bounds as *mut ::core::ffi::c_void as *mut ::core::ffi::c_float,
     ) == 1 as ::core::ffi::c_int
     {
@@ -364,7 +370,7 @@ unsafe extern "C" fn find_pic_file(
         ttstub_pic_set_cached_bounds(
             name_of_file,
             pdfBoxType,
-            page,
+            cache_page,
             bounds as *mut ::core::ffi::c_void as *const ::core::ffi::c_float,
         );
     }
@@ -919,6 +925,7 @@ pub unsafe extern "C" fn load_picture(mut is_pdf: bool) {
         (*mem.offset((cur_list.tail + 4 as int32_t) as isize)).b16.s0 = page as uint16_t;
         (*mem.offset((cur_list.tail + 8 as int32_t) as isize)).b16.s1 = pdf_box_type
             as uint16_t;
+        (*mem.offset((cur_list.tail + 8 as int32_t) as isize)).b16.s0 = 0 as uint16_t;
         (*mem.offset((cur_list.tail + 1 as int32_t) as isize)).b32.s1 = D2Fix(
             xmax - xmin,
         ) as int32_t;

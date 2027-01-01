@@ -1918,8 +1918,13 @@ pub unsafe extern "C" fn font_map_line(fc:*mut font_cache,spec:*const ::core::ff
 #[no_mangle]
 pub unsafe extern "C" fn font_map_file(fc:*mut font_cache,spec:*const ::core::ffi::c_char)->bool {
     let (mode,text)=pitex_map_spec(fc,spec);if text.is_empty(){return true;}
-    let text=std::ffi::CString::new(text).unwrap();
-    let file=(*fc).res.load.expect("font map resolver")((*fc).res.env,text.as_ptr(),RES_MAP);
+    let load=(*fc).res.load.expect("font map resolver");
+    let c_text=std::ffi::CString::new(text.as_str()).unwrap();
+    let mut file=load((*fc).res.env,c_text.as_ptr(),RES_MAP);
+    if file.is_null() && !text.ends_with(".map") {
+        let with_ext=std::ffi::CString::new(format!("{text}.map")).unwrap();
+        file=load((*fc).res.env,with_ext.as_ptr(),RES_MAP);
+    }
     if file.is_null(){return false;}
     let bytes=malloc((*file).len+1).cast::<::core::ffi::c_char>();
     if bytes.is_null(){abort();}
@@ -2475,9 +2480,8 @@ pub unsafe extern "C" fn font_vf(
             let ref mut fresh9 = (*(*v).fonts.offset((*v).nfonts as isize)).name;
             *fresh9 = strndup(
                 (q as *const ::core::ffi::c_char)
-                    .offset(14 as ::core::ffi::c_int as isize)
-                    .offset(a as isize),
-                l as size_t,
+                    .offset(14 as ::core::ffi::c_int as isize),
+                (a + l) as size_t,
             );
             (*v).nfonts += 1;
             p = q

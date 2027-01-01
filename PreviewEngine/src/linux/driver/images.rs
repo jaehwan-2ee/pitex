@@ -23,13 +23,299 @@ unsafe fn png_gamma(data:&[u8])->f64 {
         at+=n+12;
     }gamma/(IMAGE_TARGET_GAMMA.max(1) as f64/1000.)
 }
-unsafe fn png16(data:&[u8],img:*mut pdf_image)->Option<()> {
-    let mut decoded=png_highcolor::decode(data)?;let exponent=png_gamma(data);
+unsafe fn zlib_crc32(bytes: &[u8]) -> u32 {
+    let mut c: ::core::ffi::c_ulong = 0;
+    for chunk in bytes.chunks(1 << 24) {
+        c = crc32(c, chunk.as_ptr(), chunk.len() as ::core::ffi::c_uint);
+    }
+    c as u32
+}
+fn icc_profile_matches(profile: &[u8], expected_channels: i32) -> bool {
+    if profile.len() < 128 || &profile[36..40] != b"acsp" || profile[8] > 4 {
+        return false;
+    }
+    match expected_channels {
+        1 => &profile[16..20] == b"GRAY",
+        3 => &profile[16..20] == b"RGB ",
+        4 => &profile[16..20] == b"CMYK",
+        _ => false,
+    }
+}
+unsafe fn inflate_png_iccp(chunk_data: &[u8]) -> Option<Vec<u8>> {
+    let nul = chunk_data.iter().position(|&b| b == 0)?;
+    if nul == 0 || nul > 79 || nul + 2 >= chunk_data.len() || chunk_data[nul + 1] != 0 {
+        return None;
+    }
+    let compressed = &chunk_data[nul + 2..];
+    let mut raw: pbuf = pbuf {
+        data: ::core::ptr::null_mut(),
+        len: 0,
+        cap: 0,
+    };
+    let ok =
+        pbuf_inflate(&raw mut raw, compressed.as_ptr(), compressed.len()) == 0 && raw.len >= 128;
+    let out = if ok {
+        Some(std::slice::from_raw_parts(raw.data, raw.len).to_vec())
+    } else {
+        None
+    };
+    pbuf_free(&raw mut raw);
+    out
+}
+fn xetex_png_gamma(gama_val: u32, has_icc: bool, has_srgb: bool) -> f64 {
+    if has_icc || has_srgb || gama_val == 0 {
+        return 1.0;
+    }
+    let file_gamma = gama_val as f64 / 100000.0;
+    if file_gamma <= 0.0 {
+        return 1.0;
+    }
+    let exp = 1.0 / (file_gamma * 2.2);
+    if (exp - 1.0).abs() > 1e-3 { exp } else { 1.0 }
+}
+const IMG_CACHE_MAGIC: &[u8; 8] = b"PIMG0001";
+const IMG_CACHE_MAX_FILES: usize = 256;
+const IMG_CACHE_MAX_BYTES: u64 = 256 << 20;
+fn img_cache_dir() -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("PITEX_PREVIEW_CACHE")?;
+    if root.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(root).join("imgcache"))
+}
+unsafe fn img_cache_path(
+    data: &[u8],
+    name: *const ::core::ffi::c_char,
+    pdftex: bool,
+) -> Option<std::path::PathBuf> {
+    let dir = img_cache_dir()?;
+    let mut identity = String::new();
+    if !name.is_null() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(
+            std::ffi::CStr::from_ptr(name).to_bytes(),
+        ));
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            if let Ok(meta) = std::fs::metadata(&canon) {
+                if meta.len() == data.len() as u64 {
+                    identity = format!(
+                        "{}:{}:{}:{}",
+                        canon.to_string_lossy(),
+                        meta.len(),
+                        meta.mtime(),
+                        meta.mtime_nsec(),
+                    );
+                }
+            }
+        }
+    }
+    let crc = zlib_crc32(data);
+    let key_input = format!(
+        "v1|{}|{}|{:08x}|{}|{}|{}|{}|{}",
+        identity,
+        data.len(),
+        crc,
+        IMAGE_APPLY_GAMMA,
+        IMAGE_TARGET_GAMMA,
+        IMAGE_ASSUMED_GAMMA,
+        IMAGE_HIGHCOLOR,
+        pdftex as u8
+    );
+    let key = crate::embedded_aux::md5(key_input.as_bytes());
+    Some(dir.join(format!("{key}.pimg")))
+}
+unsafe fn img_cache_load(path: &std::path::Path, img: *mut pdf_image) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    const HDR: usize = 8 + 4 + 4 + 4 + 4 + 8 + 8 + 8;
+    if bytes.len() < HDR || &bytes[0..8] != IMG_CACHE_MAGIC {
+        let _ = std::fs::remove_file(path);
+        return false;
+    }
+    let width = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let height = i32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    let icc_n = i32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let dict_len = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    let data_len = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+    let smask_len = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let icc_len = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let total = HDR
+        .checked_add(dict_len)
+        .and_then(|n| n.checked_add(data_len))
+        .and_then(|n| n.checked_add(smask_len))
+        .and_then(|n| n.checked_add(icc_len));
+    if width <= 0 || height <= 0 || dict_len >= 192 || total != Some(bytes.len()) {
+        let _ = std::fs::remove_file(path);
+        return false;
+    }
+    let mut off = HDR;
+    let dict_slice = &bytes[off..off + dict_len];
+    if dict_slice.contains(&0) {
+        let _ = std::fs::remove_file(path);
+        return false;
+    }
+    off += dict_len;
+    let data_slice = &bytes[off..off + data_len];
+    off += data_len;
+    let smask_slice = &bytes[off..off + smask_len];
+    off += smask_len;
+    let icc_slice = &bytes[off..off + icc_len];
+    pbuf_free(&raw mut (*img).data);
+    pbuf_free(&raw mut (*img).smask);
+    pbuf_free(&raw mut (*img).icc);
+    (*img).width = width;
+    (*img).height = height;
+    (*img).icc_n = icc_n;
+    memset(
+        (*img).dict.as_mut_ptr().cast(),
+        0,
+        ::core::mem::size_of::<[::core::ffi::c_char; 192]>(),
+    );
+    memcpy((*img).dict.as_mut_ptr().cast(), dict_slice.as_ptr().cast(), dict_len);
+    pbuf_append(&raw mut (*img).data, data_slice.as_ptr().cast(), data_slice.len());
+    pbuf_append(&raw mut (*img).smask, smask_slice.as_ptr().cast(), smask_slice.len());
+    pbuf_append(&raw mut (*img).icc, icc_slice.as_ptr().cast(), icc_slice.len());
+    let _ = std::fs::File::open(path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    true
+}
+unsafe fn img_cache_store(path: &std::path::Path, img: *const pdf_image) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    use std::os::unix::fs::DirBuilderExt;
+    if std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .is_err()
+    {
+        return;
+    }
+    let dict_bytes = std::ffi::CStr::from_ptr((*img).dict.as_ptr()).to_bytes();
+    let data_bytes = if (*img).data.len > 0 && !(*img).data.data.is_null() {
+        std::slice::from_raw_parts((*img).data.data, (*img).data.len)
+    } else {
+        &[]
+    };
+    let smask_bytes = if (*img).smask.len > 0 && !(*img).smask.data.is_null() {
+        std::slice::from_raw_parts((*img).smask.data, (*img).smask.len)
+    } else {
+        &[]
+    };
+    let icc_bytes = if (*img).icc.len > 0 && !(*img).icc.data.is_null() {
+        std::slice::from_raw_parts((*img).icc.data, (*img).icc.len)
+    } else {
+        &[]
+    };
+    let mut out = Vec::with_capacity(48 + dict_bytes.len() + data_bytes.len() + smask_bytes.len() + icc_bytes.len());
+    out.extend_from_slice(IMG_CACHE_MAGIC);
+    out.extend_from_slice(&(*img).width.to_le_bytes());
+    out.extend_from_slice(&(*img).height.to_le_bytes());
+    out.extend_from_slice(&(*img).icc_n.to_le_bytes());
+    out.extend_from_slice(&(dict_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(smask_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(icc_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(dict_bytes);
+    out.extend_from_slice(data_bytes);
+    out.extend_from_slice(smask_bytes);
+    out.extend_from_slice(icc_bytes);
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &out).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            img_cache_prune(dir);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+fn img_cache_prune(dir: &std::path::Path) {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("pimg") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        entries.push((modified, meta.len(), path));
+    }
+    let mut total: u64 = entries.iter().map(|(_, len, _)| *len).sum();
+    if entries.len() <= IMG_CACHE_MAX_FILES && total <= IMG_CACHE_MAX_BYTES {
+        return;
+    }
+    entries.sort();
+    let mut count = entries.len();
+    for (_, len, path) in entries {
+        if count <= IMG_CACHE_MAX_FILES && total <= IMG_CACHE_MAX_BYTES {
+            break;
+        }
+        let _ = std::fs::remove_file(path);
+        count -= 1;
+        total -= len;
+    }
+}
+unsafe fn png16(data:&[u8],img:*mut pdf_image,name:*const ::core::ffi::c_char,pdftex:bool)->Option<()> {
+    let cache = img_cache_path(data, name, pdftex);
+    if let Some(ref p) = cache {
+        if img_cache_load(p, img) {
+            return Some(());
+        }
+    }
+    let mut decoded=png_highcolor::decode(data)?;
+    let mut has_srgb = false;
+    let mut gama_val = 0u32;
+    let mut iccp_raw: Option<Vec<u8>> = None;
+    if !pdftex {
+        let mut at = 8usize;
+        while at + 12 <= data.len() {
+            let n = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+            let Some(body) = data.get(at + 8..at + 8 + n) else { break };
+            match &data[at + 4..at + 8] {
+                b"sRGB" => has_srgb = true,
+                b"gAMA" if body.len() == 4 => {
+                    gama_val = u32::from_be_bytes(body.try_into().unwrap());
+                }
+                b"iCCP" if iccp_raw.is_none() => {
+                    iccp_raw = inflate_png_iccp(body);
+                }
+                b"IEND" => break,
+                _ => {}
+            }
+            at += n + 12;
+        }
+        if let Some(prof) = iccp_raw.filter(|p| icc_profile_matches(p, decoded.channels as i32)) {
+            pbuf_append(&raw mut (*img).icc, prof.as_ptr().cast(), prof.len());
+            (*img).icc_n = decoded.channels as i32;
+        }
+    }
+    let exponent = if IMAGE_APPLY_GAMMA != 0 {
+        png_gamma(data)
+    } else if !pdftex {
+        xetex_png_gamma(gama_val, (*img).icc_n != 0, has_srgb)
+    } else {
+        1.0
+    };
     if (exponent-1.).abs()>1e-10{for pixel in decoded.color.chunks_exact_mut(2){let n=u16::from_be_bytes([pixel[0],pixel[1]]);let value=((n as f64/65535.).powf(exponent)*65535.+0.5).clamp(0.,65535.) as u16;pixel.copy_from_slice(&value.to_be_bytes());}}
-    if pbuf_deflate(&raw mut (*img).data,decoded.color.as_ptr(),decoded.color.len(),6)!=0{return None}
-    if decoded.alpha.iter().any(|b|*b!=255){if pbuf_deflate(&raw mut (*img).smask,decoded.alpha.as_ptr(),decoded.alpha.len(),6)!=0{return None}}
+    if pbuf_deflate(&raw mut (*img).data,decoded.color.as_ptr(),decoded.color.len(),1)!=0{return None}
+    if decoded.alpha.iter().any(|b|*b!=255){if pbuf_deflate(&raw mut (*img).smask,decoded.alpha.as_ptr(),decoded.alpha.len(),1)!=0{return None}}
     (*img).width=decoded.width as i32;(*img).height=decoded.height as i32;
-    snprintf((*img).dict.as_mut_ptr(),(*img).dict.len(),b"/Width %u/Height %u/ColorSpace/%s/BitsPerComponent 16\0".as_ptr().cast(),decoded.width,decoded.height,if decoded.channels==1{b"DeviceGray\0".as_ptr().cast::<::core::ffi::c_char>()}else{b"DeviceRGB\0".as_ptr().cast()});Some(())
+    snprintf((*img).dict.as_mut_ptr(),(*img).dict.len(),b"/Width %u/Height %u/ColorSpace/%s/BitsPerComponent 16\0".as_ptr().cast(),decoded.width,decoded.height,if decoded.channels==1{b"DeviceGray\0".as_ptr().cast::<::core::ffi::c_char>()}else{b"DeviceRGB\0".as_ptr().cast()});
+    if let Some(ref p) = cache {
+        img_cache_store(p, img);
+    }
+    Some(())
 }
 extern "C" {
     fn malloc(__size: size_t) -> *mut ::core::ffi::c_void;
@@ -73,10 +359,16 @@ extern "C" {
         __format: *const ::core::ffi::c_char,
         ...
     ) -> ::core::ffi::c_int;
-    fn pitex_img_info_read(
+    fn crc32(
+        crc: ::core::ffi::c_ulong,
+        buf: *const ::core::ffi::c_uchar,
+        len: ::core::ffi::c_uint,
+    ) -> ::core::ffi::c_ulong;
+    fn pitex_img_info_read_ex(
         data: *const ::core::ffi::c_uchar,
         len: size_t,
         out: *mut pitex_img_info,
+        has_density: *mut bool,
     ) -> ::core::ffi::c_int;
 }
 pub type size_t = usize;
@@ -98,10 +390,13 @@ pub struct pdf_image {
     pub height: ::core::ffi::c_int,
     pub xdpi: ::core::ffi::c_double,
     pub ydpi: ::core::ffi::c_double,
+    pub has_density: bool,
     pub dict: [::core::ffi::c_char; 192],
     pub dct: bool,
     pub data: pbuf,
     pub smask: pbuf,
+    pub icc: pbuf,
+    pub icc_n: ::core::ffi::c_int,
 }
 pub type uint32_t = __uint32_t;
 pub const PITEX_IMG_BMP: pitex_img_kind = 3;
@@ -197,6 +492,7 @@ unsafe extern "C" fn le16(mut p: *const ::core::ffi::c_uchar) -> ::core::ffi::c_
 pub unsafe extern "C" fn image_free(mut img: *mut pdf_image) {
     pbuf_free(&raw mut (*img).data);
     pbuf_free(&raw mut (*img).smask);
+    pbuf_free(&raw mut (*img).icc);
     memset(
         img as *mut ::core::ffi::c_void,
         0 as ::core::ffi::c_int,
@@ -353,7 +649,8 @@ unsafe extern "C" fn png_encode(
     {
         return -(1 as ::core::ffi::c_int);
     }
-    if bd==16 && IMAGE_HIGHCOLOR!=0 {return if png16(std::slice::from_raw_parts(d,n),img).is_some(){0}else{-1};}
+    let pdftex = pitex_preview_engine::select_program(None) == "pdflatex";
+    if bd==16 && IMAGE_HIGHCOLOR!=0 {return if png16(std::slice::from_raw_parts(d,n),img,name,pdftex).is_some(){0}else{-1};}
     let mut idat: pbuf = pbuf {
         data: ::core::ptr::null_mut::<::core::ffi::c_uchar>(),
         len: 0,
@@ -1143,7 +1440,18 @@ unsafe extern "C" fn png_encode(
         0,
     ];
     let mut pos: size_t = 8 as size_t;
-    while pos.wrapping_add(12 as size_t) <= n {
+    let mut seen_iend = false;
+    let mut truncated = false;
+    let mut idat_crc_ok = true;
+    let mut has_srgb = false;
+    let mut gama_val: u32 = 0;
+    let mut iccp_raw: Option<Vec<u8>> = None;
+    let file_slice = std::slice::from_raw_parts(d, n);
+    while pos < n {
+        if pos.wrapping_add(12 as size_t) > n {
+            truncated = true;
+            break;
+        }
         let mut len: uint32_t = be32(d.offset(pos as isize));
         let mut type_0: *const ::core::ffi::c_uchar = d
             .offset(pos as isize)
@@ -1152,6 +1460,7 @@ unsafe extern "C" fn png_encode(
             .offset(pos as isize)
             .offset(8 as ::core::ffi::c_int as isize);
         if len as size_t > n.wrapping_sub(pos).wrapping_sub(12 as size_t) {
+            truncated = true;
             break;
         }
         if memcmp(
@@ -1161,6 +1470,11 @@ unsafe extern "C" fn png_encode(
             4 as size_t,
         ) == 0
         {
+            let expected_crc = be32(data.offset(len as isize));
+            let actual_crc = zlib_crc32(&file_slice[pos + 4..pos + 8 + len as usize]);
+            if actual_crc != expected_crc {
+                idat_crc_ok = false;
+            }
             pbuf_append(
                 &raw mut idat,
                 data as *const ::core::ffi::c_void,
@@ -1212,22 +1526,125 @@ unsafe extern "C" fn png_encode(
             }
         } else if memcmp(
             type_0 as *const ::core::ffi::c_void,
+            b"sRGB\0" as *const u8 as *const ::core::ffi::c_char
+                as *const ::core::ffi::c_void,
+            4 as size_t,
+        ) == 0
+        {
+            has_srgb = true;
+        } else if memcmp(
+            type_0 as *const ::core::ffi::c_void,
+            b"gAMA\0" as *const u8 as *const ::core::ffi::c_char
+                as *const ::core::ffi::c_void,
+            4 as size_t,
+        ) == 0 && len == 4 as uint32_t
+        {
+            gama_val = be32(data);
+        } else if !pdftex
+            && iccp_raw.is_none()
+            && memcmp(
+                type_0 as *const ::core::ffi::c_void,
+                b"iCCP\0" as *const u8 as *const ::core::ffi::c_char
+                    as *const ::core::ffi::c_void,
+                4 as size_t,
+            ) == 0
+        {
+            iccp_raw = inflate_png_iccp(&file_slice[pos + 8..pos + 8 + len as usize]);
+        } else if memcmp(
+            type_0 as *const ::core::ffi::c_void,
             b"IEND\0" as *const u8 as *const ::core::ffi::c_char
                 as *const ::core::ffi::c_void,
             4 as size_t,
         ) == 0
         {
+            if len == 0 as uint32_t {
+                seen_iend = true;
+            }
             break;
         }
         pos = pos.wrapping_add((12 as uint32_t).wrapping_add(len) as size_t);
+    }
+    if truncated || !seen_iend || idat.len == 0 {
+        pbuf_free(&raw mut idat);
+        return -(1 as ::core::ffi::c_int);
+    }
+    let mut gray: bool = ct == 0 as ::core::ffi::c_int || ct == 4 as ::core::ffi::c_int;
+    let mut outc: ::core::ffi::c_int = if gray as ::core::ffi::c_int != 0 {
+        1 as ::core::ffi::c_int
+    } else {
+        3 as ::core::ffi::c_int
+    };
+    if !pdftex {
+        if let Some(prof) = iccp_raw.filter(|p| icc_profile_matches(p, outc)) {
+            pbuf_append(&raw mut (*img).icc, prof.as_ptr().cast(), prof.len());
+            (*img).icc_n = outc;
+        }
+    }
+    let exponent = if IMAGE_APPLY_GAMMA != 0 {
+        png_gamma(file_slice)
+    } else if !pdftex {
+        xetex_png_gamma(gama_val, (*img).icc_n != 0, has_srgb)
+    } else {
+        1.0
+    };
+    let comp_method = *d.offset(26 as isize);
+    let filter_method = *d.offset(27 as isize);
+    let expected_raw = (w as usize)
+        .checked_mul(channels as usize)
+        .and_then(|s| s.checked_add(1))
+        .and_then(|r| r.checked_mul(h as usize));
+    let zlib_hdr_ok = idat.len >= 6 && {
+        let cmf = *idat.data;
+        let flg = *idat.data.offset(1);
+        (cmf & 0x0f) == 8
+            && (cmf >> 4) <= 7
+            && ((cmf as u16) * 256 + (flg as u16)) % 31 == 0
+            && (flg & 0x20) == 0
+    };
+    if bd == 8
+        && (ct == 0 || ct == 2)
+        && interlace == 0
+        && comp_method == 0
+        && filter_method == 0
+        && !has_trns
+        && (exponent - 1.0).abs() <= 1e-10
+        && idat_crc_ok
+        && zlib_hdr_ok
+        && expected_raw.is_some_and(|exp| idat.len >= exp / 1032)
+    {
+        (*img).data = idat;
+        (*img).width = w as ::core::ffi::c_int;
+        (*img).height = h as ::core::ffi::c_int;
+        snprintf(
+            &raw mut (*img).dict as *mut ::core::ffi::c_char,
+            ::core::mem::size_of::<[::core::ffi::c_char; 192]>() as size_t,
+            b"/Width %u/Height %u/ColorSpace/%s/BitsPerComponent 8/DecodeParms<</Predictor 15/Colors %d/BitsPerComponent 8/Columns %u>>\0"
+                as *const u8 as *const ::core::ffi::c_char,
+            w,
+            h,
+            if gray {
+                b"DeviceGray\0" as *const u8 as *const ::core::ffi::c_char
+            } else {
+                b"DeviceRGB\0" as *const u8 as *const ::core::ffi::c_char
+            },
+            outc,
+            w,
+        );
+        return 0 as ::core::ffi::c_int;
+    }
+    let cache = img_cache_path(file_slice, name, pdftex);
+    if let Some(ref p) = cache {
+        if img_cache_load(p, img) {
+            pbuf_free(&raw mut idat);
+            return 0 as ::core::ffi::c_int;
+        }
     }
     let mut raw: pbuf = pbuf {
         data: ::core::ptr::null_mut::<::core::ffi::c_uchar>(),
         len: 0,
         cap: 0,
     };
-    if idat.len == 0
-        || pbuf_inflate(&raw mut raw, idat.data, idat.len) != 0 as ::core::ffi::c_int
+    if pbuf_inflate(&raw mut raw, idat.data, idat.len) != 0 as ::core::ffi::c_int
     {
         pbuf_free(&raw mut idat);
         pbuf_free(&raw mut raw);
@@ -1302,12 +1719,6 @@ unsafe extern "C" fn png_encode(
         pbuf_free(&raw mut raw);
         return -(1 as ::core::ffi::c_int);
     }
-    let mut gray: bool = ct == 0 as ::core::ffi::c_int || ct == 4 as ::core::ffi::c_int;
-    let mut outc: ::core::ffi::c_int = if gray as ::core::ffi::c_int != 0 {
-        1 as ::core::ffi::c_int
-    } else {
-        3 as ::core::ffi::c_int
-    };
     let mut alpha: bool = ct == 4 as ::core::ffi::c_int || ct == 6 as ::core::ffi::c_int
         || has_trns as ::core::ffi::c_int != 0;
     let mut npix: size_t = (w as size_t).wrapping_mul(h as size_t);
@@ -1488,16 +1899,15 @@ unsafe extern "C" fn png_encode(
             i = i.wrapping_add(1);
         }
         if !opaque {
-            pbuf_deflate(&raw mut (*img).smask, amask, npix, 6 as ::core::ffi::c_int);
+            pbuf_deflate(&raw mut (*img).smask, amask, npix, 1 as ::core::ffi::c_int);
         }
     }
-    let exponent=png_gamma(std::slice::from_raw_parts(d,n));
     if (exponent-1.).abs()>1e-10 {for i in 0..npix*outc as usize {let value=*color.add(i) as f64/255.;*color.add(i)=(value.powf(exponent)*255.+0.5).clamp(0.,255.) as u8;}}
     pbuf_deflate(
         &raw mut (*img).data,
         color,
         npix.wrapping_mul(outc as size_t),
-        6 as ::core::ffi::c_int,
+        1 as ::core::ffi::c_int,
     );
     free(color as *mut ::core::ffi::c_void);
     free(amask as *mut ::core::ffi::c_void);
@@ -1516,6 +1926,9 @@ unsafe extern "C" fn png_encode(
             b"DeviceRGB\0" as *const u8 as *const ::core::ffi::c_char
         },
     );
+    if let Some(ref p) = cache {
+        img_cache_store(p, img);
+    }
     return 0 as ::core::ffi::c_int;
 }
 unsafe extern "C" fn jpeg_encode(
@@ -1523,6 +1936,9 @@ unsafe extern "C" fn jpeg_encode(
     mut n: size_t,
     mut img: *mut pdf_image,
 ) -> ::core::ffi::c_int {
+    let pdftex = pitex_preview_engine::select_program(None) == "pdflatex";
+    let mut icc_total: usize = 0;
+    let mut icc_chunks: Vec<Option<Vec<u8>>> = Vec::new();
     let mut pos: size_t = 2 as size_t;
     let mut adobe: bool = false_0 != 0;
     let mut comps: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
@@ -1559,6 +1975,31 @@ unsafe extern "C" fn jpeg_encode(
                 let mut seg: *const ::core::ffi::c_uchar = d
                     .offset(pos as isize)
                     .offset(4 as ::core::ffi::c_int as isize);
+                let slen: size_t = len.wrapping_sub(2 as ::core::ffi::c_uint) as size_t;
+                if !pdftex
+                    && m == 0xe2 as ::core::ffi::c_uint
+                    && slen >= 14 as size_t
+                    && memcmp(
+                        seg as *const ::core::ffi::c_void,
+                        b"ICC_PROFILE\0\0" as *const u8 as *const ::core::ffi::c_char
+                            as *const ::core::ffi::c_void,
+                        12 as size_t,
+                    ) == 0 as ::core::ffi::c_int
+                {
+                    let seq = *seg.offset(12) as usize;
+                    let total = *seg.offset(13) as usize;
+                    if total >= 1 && seq >= 1 && seq <= total {
+                        if icc_total == 0 {
+                            icc_total = total;
+                            icc_chunks = vec![None; total];
+                        }
+                        if icc_total == total {
+                            icc_chunks[seq - 1] = Some(
+                                std::slice::from_raw_parts(seg.offset(14), slen - 14).to_vec(),
+                            );
+                        }
+                    }
+                }
                 if m == 0xee as ::core::ffi::c_uint && len >= 7 as ::core::ffi::c_uint
                     && memcmp(
                         seg as *const ::core::ffi::c_void,
@@ -1594,6 +2035,16 @@ unsafe extern "C" fn jpeg_encode(
             && comps != 4 as ::core::ffi::c_int
     {
         return -(1 as ::core::ffi::c_int);
+    }
+    if !pdftex && icc_total > 0 && icc_chunks.iter().all(|c| c.is_some()) {
+        let mut prof = Vec::new();
+        for c in icc_chunks.into_iter().flatten() {
+            prof.extend_from_slice(&c);
+        }
+        if icc_profile_matches(&prof, comps) {
+            pbuf_append(&raw mut (*img).icc, prof.as_ptr().cast(), prof.len());
+            (*img).icc_n = comps;
+        }
     }
     snprintf(
         &raw mut (*img).dict as *mut ::core::ffi::c_char,
@@ -1684,6 +2135,16 @@ unsafe extern "C" fn bmp_encode(
             ncol = 256 as uint32_t;
         }
     }
+    let cache = img_cache_path(
+        std::slice::from_raw_parts(d, n),
+        name,
+        pitex_preview_engine::select_program(None) == "pdflatex",
+    );
+    if let Some(ref p) = cache {
+        if img_cache_load(p, img) {
+            return 0 as ::core::ffi::c_int;
+        }
+    }
     let mut rgb: *mut ::core::ffi::c_uchar = malloc(
         (w as size_t).wrapping_mul(h as size_t).wrapping_mul(3 as size_t),
     ) as *mut ::core::ffi::c_uchar;
@@ -1760,7 +2221,7 @@ unsafe extern "C" fn bmp_encode(
         &raw mut (*img).data,
         rgb,
         (w as size_t).wrapping_mul(h as size_t).wrapping_mul(3 as size_t),
-        6 as ::core::ffi::c_int,
+        1 as ::core::ffi::c_int,
     );
     free(rgb as *mut ::core::ffi::c_void);
     (*img).width = w as ::core::ffi::c_int;
@@ -1773,6 +2234,9 @@ unsafe extern "C" fn bmp_encode(
         w,
         h,
     );
+    if let Some(ref p) = cache {
+        img_cache_store(p, img);
+    }
     return 0 as ::core::ffi::c_int;
 }
 #[no_mangle]
@@ -1795,7 +2259,10 @@ pub unsafe extern "C" fn image_encode(
         xdpi: 0.,
         ydpi: 0.,
     };
-    if pitex_img_info_read(data, len, &raw mut info) != 0 as ::core::ffi::c_int {
+    let mut has_density = false;
+    if pitex_img_info_read_ex(data, len, &raw mut info, &raw mut has_density)
+        != 0 as ::core::ffi::c_int
+    {
         pbuf_printf(
             warnings,
             b"unrecognized image format: %s\n\0" as *const u8
@@ -1806,6 +2273,7 @@ pub unsafe extern "C" fn image_encode(
     }
     (*out).xdpi = info.xdpi;
     (*out).ydpi = info.ydpi;
+    (*out).has_density = has_density;
     let mut r: ::core::ffi::c_int = -(1 as ::core::ffi::c_int);
     match info.kind as ::core::ffi::c_uint {
         1 => {

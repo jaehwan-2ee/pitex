@@ -951,6 +951,12 @@ pub unsafe extern "C" fn synctex_pdfxform() {
 #[no_mangle]
 pub unsafe extern "C" fn synctex_mrofxfdp() {
     synctex_ctxt.form_depth -= 1;
+    if synctex_ctxt.form_depth == 0
+        && synctex_ctxt.flags.off() == 0
+        && !synctex_ctxt.file.is_null()
+    {
+        synctex_record_anchor();
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn synctex_pdfrefxform(mut objnum: ::core::ffi::c_int) {

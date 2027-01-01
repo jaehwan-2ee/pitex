@@ -433,15 +433,24 @@ pub(super) struct DataModel {
     pub name_parts: Vec<String>,
     /// Every field there is and its type. Empty without a data model; then any field counts.
     known: BTreeMap<String, String>,
+    /// Case-preserving field names declared in `<bcf:datamodel>`, keyed by lowercase.
+    declared: BTreeMap<String, String>,
 }
 impl DataModel {
     /// Whether Biber reads the field; it leaves out what the data model lacks.
     pub fn knows(&self, field: &str) -> bool {
-        self.known.is_empty() || self.known.contains_key(super::annotated_field(field).unwrap_or(field))
+        let field = super::annotated_field(field).unwrap_or(field);
+        self.known.is_empty()
+            || self.known.contains_key(field)
+            || self.known.contains_key(&field.to_lowercase())
     }
     pub fn same_type(&self, field: &str, other: &str) -> bool {
         self.known.get(field) == self.known.get(other)
             && [&self.all_name_fields, &self.list_fields].iter().all(|set| set.contains(field) == set.contains(other))
+    }
+    /// Field name spelling declared by `<bcf:datamodel>` (e.g. `distinctURL`).
+    pub fn output_name<'a>(&'a self, field: &'a str) -> &'a str {
+        self.declared.get(field).map_or(field, String::as_str)
     }
 }
 
@@ -490,11 +499,12 @@ pub(super) fn data_model(root: &Xml) -> DataModel {
     let mut comma_fields = set(&["related", "keywords"]);
     let mut hidden = set(&["xdata", "ids", "entryset", "options", "relatedoptions"]);
     let mut known = BTreeMap::new();
+    let mut declared = BTreeMap::new();
     let model = root.child("datamodel");
     let name_parts = name_parts(root).into_iter().map(String::from).collect();
     for kind in model.and_then(|m| m.child("entrytypes")).into_iter().flat_map(|types| types.children("entrytype")) {
         if kind.attr("skip_output") == "true" {
-            hidden.insert(kind.text.trim().into());
+            hidden.insert(kind.text.trim().to_lowercase());
         }
     }
     if let Some(fields) = model.and_then(|m| m.child("fields")) {
@@ -503,30 +513,34 @@ pub(super) fn data_model(root: &Xml) -> DataModel {
             if name.is_empty() {
                 continue;
             }
+            let lower = name.to_lowercase();
+            if lower != name {
+                declared.insert(lower.clone(), name.to_string());
+            }
             let fieldtype = field.attr("fieldtype");
             let datatype = field.attr("datatype");
             let skip_output = field.attr("skip_output") == "true";
-            known.insert(name.to_string(), format!("{fieldtype} {datatype}"));
+            known.insert(lower.clone(), format!("{fieldtype} {datatype}"));
             if skip_output {
-                hidden.insert(name.into());
+                hidden.insert(lower.clone());
             }
             if field.attr("format") == "xsv" {
-                comma_fields.insert(name.into());
+                comma_fields.insert(lower.clone());
             }
             if datatype == "date" {
-                date_fields.insert(name.into());
+                date_fields.insert(lower.clone());
             }
             if fieldtype == "list" && datatype == "name" {
-                all_name_fields.insert(name.into());
-                if !skip_output && !name_fields.iter().any(|existing| existing == name) {
-                    name_fields.push(name.into());
+                all_name_fields.insert(lower.clone());
+                if !skip_output && !name_fields.iter().any(|existing| existing == &lower) {
+                    name_fields.push(lower);
                 }
             } else if fieldtype == "list" {
-                list_fields.insert(name.into());
+                list_fields.insert(lower);
             } else if datatype == "range" {
-                range_fields.insert(name.into());
+                range_fields.insert(lower);
             } else if matches!(datatype, "verbatim" | "uri") {
-                verbatim_fields.insert(name.into());
+                verbatim_fields.insert(lower);
             }
         }
     }
@@ -541,6 +555,7 @@ pub(super) fn data_model(root: &Xml) -> DataModel {
         hidden,
         name_parts,
         known,
+        declared,
     }
 }
 
@@ -553,7 +568,7 @@ fn is_name_field(root: &Xml, field: &str) -> bool {
                 fields.children("field").any(|node| {
                     node.attr("fieldtype") == "list"
                         && node.attr("datatype") == "name"
-                        && node.text.trim() == field
+                        && node.text.trim().eq_ignore_ascii_case(field)
                 })
             })
 }
@@ -621,7 +636,7 @@ pub(super) fn inherited_fields(
         };
         let rules: Vec<&Xml> = inherit
             .children("field")
-            .filter(|f| f.attr("source") == field)
+            .filter(|f| f.attr("source").eq_ignore_ascii_case(field))
             .collect();
         if rules.is_empty() {
             continue;
@@ -647,7 +662,7 @@ pub(super) fn inherited_fields(
                         boolean(Some(r.attr("override_target").into()), block_override)
                     };
                     Some(InheritTarget {
-                        field: target.into(),
+                        field: target.to_lowercase(),
                         override_target,
                     })
                 })
@@ -885,6 +900,7 @@ pub(super) struct Label {
     pub extratitleyear: Option<(String, String)>,
     pub alpha: Option<String>,
     pub sort_init: Option<String>,
+    pub sort_init_hash: Option<String>,
     pub single_title: bool,
     pub unique_title: bool,
     pub unique_bare_title: bool,
@@ -1435,6 +1451,9 @@ fn locale_name(locale: &str) -> &str {
         "finnish" => "fi_FI",
         "dutch" => "nl_NL",
         "spanish" => "es_ES",
+        "catalan" => "ca_ES",
+        "galician" => "gl_ES",
+        "slovene" | "slovenian" => "sl_SI",
         "italian" => "it_IT",
         "portuguese" => "pt_PT",
         "brazilian" => "pt_BR",
@@ -1456,6 +1475,14 @@ fn locale_name(locale: &str) -> &str {
         "lithuanian" => "lt_LT",
         "ukrainian" => "uk_UA",
         _ => locale,
+    }
+}
+/// Hash of `init`'s primary-level collation key in the document's sort locale.
+pub(super) fn sort_init_hash(init: &str, root: &Xml) -> String {
+    let locale = option(root, "biblatex", "sortlocale", None).unwrap_or_else(|| "en_US".into());
+    match bibliography_icu::Collator::new(locale_name(&locale), true, true) {
+        Ok(collator) => super::stable_hash_bytes(&collator.primary_key(init)),
+        Err(_) => super::stable_hash(&init.to_lowercase()),
     }
 }
 fn sort_item(value: &str, item: &Xml) -> String {
@@ -1749,15 +1776,15 @@ pub(super) fn sort(
         .into_iter()
         .flat_map(|fields| fields.children("field"))
         .filter(|field| ["integer", "datepart"].contains(&field.attr("datatype")))
-        .map(|field| field.text.trim())
-        .chain(["citeorder", "intciteorder"])
+        .map(|field| field.text.trim().to_lowercase())
+        .chain(["citeorder".into(), "intciteorder".into()])
         .collect::<BTreeSet<_>>();
     // \DeclareSortExclusion: fields that do not count for an entry type.
     let excluded = |list: &str, kind: &str, field: &str| {
         root.children(list)
             .filter(|node| node.attr("type") == kind)
             .flat_map(|node| &node.children)
-            .any(|node| node.text.trim() == field)
+            .any(|node| node.text.trim().eq_ignore_ascii_case(field))
     };
     let keys = entries
         .iter()
@@ -1765,6 +1792,7 @@ pub(super) fn sort(
             let label = labels.get_mut(&entry.key).expect("every entry has a label");
             let mut result = Vec::new();
             let mut texts = String::new();
+            let mut init_collator = None;
             let presort = match super::field(entry, "presort") {
                 "" => root.child("presort").map_or("", |node| node.text.trim()),
                 presort => presort,
@@ -1773,21 +1801,25 @@ pub(super) fn sort(
             for (group, collator) in groups.iter().zip(&collators) {
                 let mut items = group.children("sortitem").collect::<Vec<_>>();
                 items.sort_by_key(|n| n.attr("order").parse::<usize>().unwrap_or(0));
-                let number = items.first().is_some_and(|item| numeric.contains(item.text.trim()));
+                let number = items
+                    .first()
+                    .is_some_and(|item| numeric.contains(&item.text.trim().to_lowercase()));
                 let mut value = String::new();
                 for item in items {
-                    let field = match item.text.trim() {
+                    let raw = item.text.trim();
+                    let lower = raw.to_lowercase();
+                    let field = match lower.as_str() {
                         "labelname" => label.name.as_deref().unwrap_or(""),
                         "labeltitle" => label.title.as_deref().unwrap_or(""),
                         field => field,
                     };
-                    if [item.text.trim(), field].iter().any(|field| excluded("sortexclusion", &entry.kind, field)
+                    if [lower.as_str(), field].iter().any(|field| excluded("sortexclusion", &entry.kind, field)
                         || excluded("sortexclusion", "*", field) && !excluded("sortinclusion", &entry.kind, field))
                     {
                         continue;
                     }
                     let candidate = if item.attr("literal") == "1" {
-                        field.into()
+                        raw.into()
                     } else if !super::field(entry, field).is_empty() && is_name_field(root, field) {
                         if !flag(root, &format!("use{field}"), entry, true) {
                             String::new()
@@ -1836,6 +1868,9 @@ pub(super) fn sort(
                     value = if found { master.clone() } else { String::new() };
                 }
                 if !(texts.is_empty() && (value.is_empty() || value == presort)) {
+                    if texts.is_empty() {
+                        init_collator = Some(collator);
+                    }
                     texts.push_str(&value);
                 }
                 let desc = group.attr("direction") == "descending"
@@ -1855,6 +1890,12 @@ pub(super) fn sort(
                 let text = compose(&text).unwrap_or(text);
                 // The zero alone stands for a missing volume.
                 text.chars().find(|c| c.is_alphanumeric() && text != "0").map_or(String::new(), String::from)
+            });
+            label.sort_init_hash = label.sort_init.as_deref().map(|init| {
+                match init_collator.or_else(|| collators.first()) {
+                    Some(collator) => super::stable_hash_bytes(&collator.primary_key(init)),
+                    None => super::stable_hash(&init.to_lowercase()),
+                }
             });
             (entry.key.clone(), result)
         })
@@ -2382,14 +2423,16 @@ pub(super) fn alpha_label(
                     warnings.push(warning);
                 }
             }
-            let field = part.text.trim();
+            let raw_field = part.text.trim();
+            let field_lower = raw_field.to_lowercase();
+            let field = field_lower.as_str();
             let known_field = root
                 .child("datamodel")
                 .and_then(|model| model.child("fields"))
                 .map(|fields| {
                     fields
                         .children("field")
-                        .any(|node| node.text.trim() == field)
+                        .any(|node| node.text.trim().eq_ignore_ascii_case(raw_field))
                 })
                 .unwrap_or(false);
             let value = if part.attr("literal") == "1"
@@ -2397,7 +2440,7 @@ pub(super) fn alpha_label(
                     && !["labelname", "labelyear", "year", "labeltitle", "entrykey", "citekey"].contains(&field)
                     && !entry.fields.contains_key(field))
             {
-                field.chars().map(|c| if "_^$#%&".contains(c) { format!("\\{c}") } else { c.to_string() }).collect()
+                raw_field.chars().map(|c| if "_^$#%&".contains(c) { format!("\\{c}") } else { c.to_string() }).collect()
             } else if field == "labelname" || label_name.as_deref() == Some(field) {
                 let entry_useprefix = flag(root, "useprefix", entry, false);
                 let wanted_name_template = entry_options(entry, root)

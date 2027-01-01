@@ -23665,6 +23665,37 @@ unsafe fn pitex_use_xform() {
     pitex_append_node(node);
 }
 
+unsafe fn pitex_file_is_pdf(filename: &str) -> bool {
+    if let Ok(name) = std::ffi::CString::new(pitex_text_bytes(filename)) {
+        let handle = ttstub_input_open(name.as_ptr(), TTBC_FILE_FORMAT_PICT, 0);
+        if !handle.is_null() {
+            let mut head = [0u8; 1024];
+            let mut got = 0usize;
+            while got < head.len() {
+                let count = ttstub_input_read(
+                    handle,
+                    head[got..].as_mut_ptr().cast(),
+                    head.len() - got,
+                );
+                if count <= 0 {
+                    break;
+                }
+                got += count as usize;
+            }
+            ttstub_input_close(handle);
+            let bytes = &head[..got];
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                || bytes.starts_with(&[0xff, 0xd8, 0xff])
+                || bytes.starts_with(b"BM")
+            {
+                return false;
+            }
+            return bytes.windows(5).any(|w| w == b"%PDF-");
+        }
+    }
+    filename.to_ascii_lowercase().ends_with(".pdf")
+}
+
 unsafe fn pitex_make_ximage() {
     let mut width = None;
     let mut height = None;
@@ -23702,20 +23733,32 @@ unsafe fn pitex_make_ximage() {
         ttstub_issue_warning(b"Primitive \\pdfoptionpdfinclusionerrorlevel is obsolete; use \\pdfinclusionerrorlevel instead\0".as_ptr().cast());
     }
     let filename = pitex_scan_pdf_text();
-    let is_pdf = filename.to_ascii_lowercase().ends_with(".pdf");
+    let is_pdf = pitex_file_is_pdf(&filename);
     let arguments = if is_pdf { format!("\"{}\" page {} {} {} ", filename, page, box_type, dimensions) }
         else { format!("\"{}\" {} ", filename, dimensions) };
     let old_tail = cur_list.tail;
     let saved_temp_head = (*mem.offset(TEMP_HEAD as isize)).b32.s1;
+    // Stop load_picture's trailing keyword scan from expanding tokens behind \pdfximage.
+    cur_tok = (CS_TOKEN_FLAG + FROZEN_RELAX) as int32_t;
+    back_input();
     pitex_insert_text(&arguments);
-    pitex_img_info_resolution(pitex_output_parameter(b"pdfimageresolution\0".as_ptr().cast()).clamp(0,65535));
+    let resolution = pitex_output_parameter(b"pdfimageresolution\0".as_ptr().cast()).clamp(0, 65535);
+    let effective_dpi: u16 = if resolution <= 0 { 72 } else { resolution as u16 };
+    pitex_img_info_resolution(resolution);
     load_picture(is_pdf);
+    get_token();
+    if cur_tok != (CS_TOKEN_FLAG + FROZEN_RELAX) as int32_t {
+        back_input();
+    }
     (*mem.offset(TEMP_HEAD as isize)).b32.s1 = saved_temp_head;
     if cur_list.tail == old_tail { return; }
     let node = cur_list.tail;
     (*mem.offset(node as isize)).b32.s1 = TEX_NULL as i32;
     (*mem.offset(old_tail as isize)).b32.s1 = TEX_NULL as i32;
     cur_list.tail = old_tail;
+    if !is_pdf {
+        (*mem.offset((node + 8) as isize)).b16.s0 = effective_dpi;
+    }
     PITEX_PDF_LAST_IMAGE = pitex_allocate_object();
     PITEX_PDF_IMAGE_PAGES = if is_pdf { count_pdf_file_pages() as i32 } else { 1 };
     if depth != 0 {
