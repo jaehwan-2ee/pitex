@@ -4594,7 +4594,11 @@ mod tests {
         std::fs::remove_file(&draft).unwrap();
         std::fs::write(inner.join("main.tex"), "tracked edit\n").unwrap();
         assert!(!check(false), "tracked edit in nested submodule must refuse");
-        std::fs::write(inner.join("main.tex"), "seed\n").unwrap();
+        let restore = std::process::Command::new("git")
+            .args(["-C", inner.to_str().unwrap(), "checkout", "--", "main.tex"])
+            .output()
+            .unwrap();
+        assert!(restore.status.success(), "{}", String::from_utf8_lossy(&restore.stderr));
         assert!(check(false), "restored clean nested submodule must be allowed again");
     }
 }
