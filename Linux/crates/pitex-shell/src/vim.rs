@@ -108,7 +108,15 @@ impl Drop for State {
             self.buffer.disconnect(handler);
         }
         if let (Some(view), Some(handler)) = (self.view.upgrade(), self.view_handler.take()) {
-            view.disconnect(handler);
+            let connected = unsafe {
+                glib::gobject_ffi::g_signal_handler_is_connected(
+                    view.as_ptr().cast(),
+                    handler.as_raw(),
+                ) != 0
+            };
+            if connected {
+                view.disconnect(handler);
+            }
         }
     }
 }
@@ -744,7 +752,9 @@ mod vim_mode_tests {
             super::attach(&view, &im);
             view.grab_focus();
             adapter.buffer().place_cursor(&adapter.buffer().start_iter());
-            Editor { harness: self, adapter, session, im }
+            let editor = Editor { harness: self, adapter, session, im };
+            editor.settle();
+            editor
         }
     }
 

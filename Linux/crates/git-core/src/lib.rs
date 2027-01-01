@@ -4469,11 +4469,11 @@ mod tests {
         let del_shown = parse_status(repo.git(&[], &status_args()), "");
         let del_row = del_shown.staged.iter().find(|c| c.path == "notes/a.tex").unwrap().clone();
         assert!(probe(&row_guard(&del_row, &del_shown)).unwrap().contains("'notes' is in its place"));
+        std::fs::remove_file(repo.0.join("notes")).unwrap();
 
         // 6. Symlinks at parent: symlink to file, broken symlink, and symlink to dir!
         #[cfg(unix)]
         {
-            std::fs::remove_file(repo.0.join("notes")).unwrap();
             repo.write("target.tex", "t\n");
             std::os::unix::fs::symlink("target.tex", repo.0.join("notes")).unwrap();
             assert!(probe(&notes_guard).unwrap().contains("'notes' is in its place"));
