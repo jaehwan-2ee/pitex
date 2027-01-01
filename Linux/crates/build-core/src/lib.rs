@@ -27,7 +27,7 @@ pub mod writing_tools;
 #[cfg(windows)]
 mod windows_job;
 mod file_identity;
-pub use file_identity::{file_identity, FileIdentity};
+pub use file_identity::{file_identity, file_stamp, FileIdentity, FileStamp};
 /// A child owned by a kill-on-close job: it dies with the app.
 #[cfg(windows)]
 pub use windows_job::WindowsJob;

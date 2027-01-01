@@ -1,0 +1,993 @@
+//! What GtkSourceView's Vim keys need from the app. Its commands take a line
+//! end for one character, so they tear the `\r\n` of a file; `J` never comes
+//! back when it takes the last line of the text and that one is blank; and `.`
+//! after a change in visual mode reads freed state once another selection was
+//! made. Every key passes through `State::press` on its way to the Vim context.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use gtk4::{gdk, glib, TextBuffer, TextIter, TextMark};
+use tex_domain::line_end::with_line_break;
+
+use crate::app_ui::{document_line_break, line_break_after};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    Normal,
+    Visual,
+    /// INSERT or REPLACE.
+    Typing,
+    /// The `:`, `/` or `?` line is open.
+    CommandLine,
+}
+
+/// What a key does, as far as it matters here.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Change {
+    Other,
+    /// A change `.` does not repeat.
+    Unrepeated,
+    /// `r`, which `.` repeats in some versions only.
+    Replace,
+    Join,
+    /// `dip` and its kind.
+    Paragraph,
+    /// Space goes on past the end of a line.
+    Space,
+}
+
+/// A selection of visual mode that Vim still holds: the last one, or the one
+/// with the change `.` repeats.
+struct Selection {
+    /// Vim's own mark for the caret. It goes with the selection.
+    cursor: TextMark,
+    /// How many lines and characters the cursor was away from the start.
+    size: (i32, i32),
+    /// The keys that made and changed it, None for what no key can do again.
+    keys: Vec<Option<gdk::Event>>,
+}
+
+struct State {
+    im: sourceview5::VimIMContext,
+    view: glib::WeakRef<sourceview5::View>,
+    buffer: TextBuffer,
+    handlers: OnceCell<Vec<glib::SignalHandlerId>>,
+    /// What the key Vim is working on does. None for an edit that is not Vim's.
+    doing: Cell<Option<Change>>,
+    /// What `.` does.
+    repeat: Cell<Change>,
+    /// The command that waits for its motion or character. Vim shows only some.
+    waits: Cell<Option<char>>,
+    /// The document's line break before this key, or when it last had one.
+    line_break: Cell<&'static str>,
+    /// What this key took out last, for the commands that put it back changed.
+    deleted: RefCell<Option<(i32, String)>>,
+    selections: RefCell<Vec<Selection>>,
+    /// The last of `selections` is open.
+    selecting: Cell<bool>,
+    /// The first mark set since: it is the cursor of a selection that opens.
+    new_mark: RefCell<Option<TextMark>>,
+}
+
+/// The name of the key controller that hands the keys to Vim.
+const CONTROLLER: &str = "pitex-vim-keys";
+
+/// Whether the keys of `view` go to Vim, in any mode.
+pub(crate) fn is_attached(view: &sourceview5::View) -> bool {
+    crate::app_ui::key_controllers(view).any(|keys| keys.name().as_deref() == Some(CONTROLLER))
+}
+
+/// Gives the keys of `view` to `im` until the controller is removed.
+pub(crate) fn attach(view: &sourceview5::View, im: &sourceview5::VimIMContext) -> gtk4::EventControllerKey {
+    im.set_client_widget(Some(view));
+    let state = State::new(view, im);
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_name(Some(CONTROLLER));
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    keys.connect_key_pressed(move |keys, _, _, _| match keys.current_event() {
+        Some(event) if state.press(&event) => glib::Propagation::Stop,
+        _ => glib::Propagation::Proceed,
+    });
+    view.add_controller(keys.clone());
+    keys
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        for handler in self.handlers.take().into_iter().flatten() {
+            self.buffer.disconnect(handler);
+        }
+    }
+}
+
+impl State {
+    fn new(view: &sourceview5::View, im: &sourceview5::VimIMContext) -> Rc<Self> {
+        let state = Rc::new(Self {
+            im: im.clone(),
+            view: view.downgrade(),
+            buffer: view.buffer(),
+            handlers: OnceCell::new(),
+            doing: Cell::new(None),
+            repeat: Cell::new(Change::Other),
+            waits: Cell::new(None),
+            line_break: Cell::new("\n"),
+            deleted: RefCell::new(None),
+            selections: RefCell::new(Vec::new()),
+            selecting: Cell::new(false),
+            new_mark: RefCell::new(None),
+        });
+        let on = |signal: &str, act: fn(&State, &[glib::Value])| {
+            let state = Rc::downgrade(&state);
+            view.buffer().connect_local(signal, false, move |values| {
+                if let Some(state) = state.upgrade() {
+                    act(&state, values);
+                }
+                None
+            })
+        };
+        let _ = state.handlers.set(vec![
+            on("mark-set", State::mark_set),
+            on("insert-text", State::insert),
+            on("delete-range", State::delete),
+            // The text comes back as it was.
+            on("undo", |state, _| state.doing.set(None)),
+            on("redo", |state, _| state.doing.set(None)),
+        ]);
+        // Vim opens a visual selection for one made with the mouse.
+        let weak = Rc::downgrade(&state);
+        im.connect_command_bar_text_notify(move |_| {
+            if let Some(state) = weak.upgrade().filter(|state| state.doing.get().is_none()) {
+                state.follow_selection(false);
+            }
+        });
+        state
+    }
+
+    fn mode(&self) -> Mode {
+        let label = self.im.get_property_command_bar_text().unwrap_or_default();
+        if label.starts_with([':', '/', '?']) {
+            Mode::CommandLine
+        } else if self.view.upgrade().is_some_and(|view| !view.overwrites())
+            || label == glib::dgettext(Some("gtksourceview-5"), "-- REPLACE --")
+        {
+            Mode::Typing
+        } else if label.is_empty() {
+            Mode::Normal
+        } else {
+            Mode::Visual
+        }
+    }
+
+    fn command_text(&self) -> glib::GString {
+        self.im.get_property_command_text().unwrap_or_default()
+    }
+
+    /// Gives the key to Vim. True when it is used up.
+    fn press(&self, event: &gdk::Event) -> bool {
+        let Some(view) = self.view.upgrade() else { return false };
+        let Some(key) = event.downcast_ref::<gdk::KeyEvent>().filter(|key| !key.is_modifier()) else {
+            return self.im.filter_keypress(event);
+        };
+        let (letter, buffer) = (letter(event), &self.buffer);
+        let (mode, waits) = (self.mode(), self.waits.get());
+        let (line, text) = (self.im.get_property_command_bar_text(), self.command_text());
+        let command = waits.is_none() && (mode == Mode::Visual || (mode == Mode::Normal && is_count(&text)));
+        let repeats = command && mode == Mode::Normal && letter == '.';
+        if let Some(keys) = self.lost_change().filter(|_| repeats) {
+            if keys.is_empty() || !text.is_empty() {
+                self.im.reset();
+                view.error_bell();
+            } else {
+                for key in &keys {
+                    self.press(key);
+                }
+            }
+            return true;
+        }
+
+        let enter = matches!(key.keyval(), gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter);
+        let doing = match (mode, letter) {
+            (Mode::Typing, _) => self.repeat.get(),
+            (Mode::CommandLine, _) if enter && line.is_some_and(|line| is_join(&line)) => Change::Join,
+            (Mode::CommandLine, _) => Change::Unrepeated,
+            (Mode::Normal, 'J') if command => Change::Join,
+            _ if repeats => self.repeat.get(),
+            (Mode::Normal, 'p') if matches!(waits, Some('d' | 'c')) => Change::Paragraph,
+            (_, 'p' | 'P' | '=') if command => Change::Unrepeated,
+            _ if waits == Some('=') => Change::Unrepeated,
+            _ if waits == Some('r') => Change::Replace,
+            (_, ' ') => Change::Space,
+            _ => Change::Other,
+        };
+        if buffer.line_count() > 1 {
+            self.line_break.set(document_line_break(buffer));
+        }
+        let selecting = self.selecting.get() && mode == Mode::Visual;
+        let mut selections = self.selections.borrow_mut();
+        if let Some(selection) = selections.last_mut().filter(|last| selecting && !last.cursor.is_deleted()) {
+            let cursor = buffer.iter_at_mark(&selection.cursor);
+            let start = buffer.selection_bounds().map_or(cursor, |(start, _)| start);
+            selection.size = (cursor.line() - start.line(), cursor.offset() - start.offset());
+        }
+        drop(selections);
+        self.doing.set(Some(doing));
+        // A view that cannot be edited makes Vim end the command and nothing else.
+        let hangs = doing == Change::Join && !self.join_before_last_line() && view.is_editable();
+        if hangs {
+            view.set_editable(false);
+        }
+        let used = self.im.filter_keypress(event);
+        if hangs {
+            view.set_editable(true);
+        }
+        self.doing.set(None);
+        self.deleted.take();
+
+        let opens = matches!(mode, Mode::Normal | Mode::Visual) && self.mode() == Mode::Typing;
+        if opens || (mode == Mode::Normal && doing == Change::Join && !hangs) {
+            self.repeat.set(doing);
+        }
+        self.waits.set(match letter {
+            'r' if command => Some('r'),
+            'd' | 'c' | 'y' | '=' if command && mode == Mode::Normal => Some(letter),
+            _ => waits.filter(|&waits| waits != 'r' && !self.command_text().is_empty()),
+        });
+        self.follow_selection(text.is_empty());
+        if selecting || (mode == Mode::Normal && self.selecting.get()) {
+            if let Some(selection) = self.selections.borrow_mut().last_mut() {
+                selection.keys.push(Some(event.clone()));
+            }
+        }
+        self.new_mark.take();
+        used
+    }
+
+    /// Notes that a visual selection has opened or closed. `by_key` when the
+    /// key alone has opened it.
+    fn follow_selection(&self, by_key: bool) {
+        match self.mode() {
+            Mode::Visual if !self.selecting.get() => {
+                let Some(cursor) = self.new_mark.take() else { return };
+                let mut selections = self.selections.borrow_mut();
+                selections.retain(|selection| !selection.cursor.is_deleted());
+                selections.push(Selection { cursor, size: (0, 0), keys: if by_key { vec![] } else { vec![None] } });
+                self.selecting.set(true);
+            }
+            Mode::Normal => self.selecting.set(false),
+            _ => {}
+        }
+    }
+
+    /// The keys that make the change `.` repeats when Vim has cut that change
+    /// off from the view; none when they need not do the same at the caret.
+    /// Vim holds the last selection, and an older one only for its change.
+    fn lost_change(&self) -> Option<Vec<gdk::Event>> {
+        let selections = self.selections.borrow();
+        let mut held = selections.iter().filter(|selection| !selection.cursor.is_deleted());
+        let (changed, _) = (held.next()?, held.next()?);
+        let keys = changed.keys.iter().cloned().collect::<Option<Vec<_>>>().unwrap_or_default();
+        let letters: Vec<char> = keys.iter().map(letter).collect();
+        Some(if repeats_anywhere(&letters, changed.size) { keys } else { Vec::new() })
+    }
+
+    /// GtkSourceView looks for the next word behind each line it joins, and
+    /// forgets to stop at the end of the text. So the last line is left out
+    /// when a blank ends it. False when there is no other line to join.
+    fn join_before_last_line(&self) -> bool {
+        let buffer = &self.buffer;
+        let mut last = buffer.end_iter();
+        let hangs = last.backward_char() && last.char().is_whitespace();
+        let (insert, bound) = (buffer.get_insert(), buffer.selection_bound());
+        let (caret, other) = (buffer.iter_at_mark(&insert), buffer.iter_at_mark(&bound));
+        let mut end = caret.max(other);
+        if !hangs || end.line() + 1 < buffer.line_count() {
+            return true;
+        }
+        if caret.line() == other.line() {
+            return false;
+        }
+        end.set_line(end.line() - 1);
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        buffer.move_mark(if caret > other { &insert } else { &bound }, &end);
+        true
+    }
+
+    /// Vim goes one character on from the end of a line, or back from the start
+    /// of one, and is then between `\r` and `\n`. It reads the caret and the
+    /// selection back from the buffer, so moving them there puts it right.
+    fn mark_set(&self, values: &[glib::Value]) {
+        let (Ok(mark), buffer) = (values[2].get::<TextMark>(), &self.buffer) else { return };
+        let (insert, bound) = (buffer.get_insert(), buffer.selection_bound());
+        let doing = self.doing.get();
+        let may_open = doing.is_some() || self.mode() == Mode::Visual;
+        if mark.name().is_none() && !mark.is_left_gravity() && may_open {
+            self.new_mark.borrow_mut().get_or_insert_with(|| mark.clone());
+        }
+        let Some(doing) = doing else {
+            if mark == insert && self.selecting.get() {
+                // With the mouse.
+                self.selections.borrow_mut().last_mut().unwrap().keys.push(None);
+            }
+            return;
+        };
+        if doing == Change::Join && (mark == insert || mark == bound) {
+            self.join_before_last_line();
+        }
+        let mut at = buffer.iter_at_mark(&mark);
+        if !splits_line_end(&at) {
+            return;
+        }
+        let selects = mark == insert || mark == bound;
+        let other = buffer.iter_at_mark(if mark == insert { &bound } else { &insert });
+        let caret = other == at;
+        let on = match other.cmp(&at) {
+            // Whole lines end with their line end.
+            Ordering::Less if selects => other.starts_line() && doing != Change::Paragraph,
+            Ordering::Greater if selects => doing == Change::Paragraph,
+            _ => doing == Change::Space,
+        };
+        if on {
+            at.forward_char();
+        } else {
+            at.backward_char();
+        }
+        if selects && caret {
+            buffer.place_cursor(&at);
+        } else {
+            buffer.move_mark(&mark, &at);
+        }
+    }
+
+    /// The key whose edit this is, if Vim makes it.
+    fn edits(&self) -> Option<Change> {
+        let doing = self.doing.get()?;
+        if !matches!(doing, Change::Unrepeated | Change::Replace) {
+            self.repeat.set(doing);
+        }
+        Some(doing)
+    }
+
+    fn insert(&self, values: &[glib::Value]) {
+        let Some(doing) = self.edits() else { return };
+        let (Ok(text), Ok(length)) = (values[2].get::<&str>(), values[3].get::<i32>()) else { return };
+        let Some(text) = text.get(..length as usize) else { return };
+        let place = iter_in(&values[1]);
+        let mut at = *place;
+        let inside = splits_line_end(&at);
+        if inside {
+            // Vim steps back over the line end it has opened a line with.
+            at.backward_char();
+        }
+        let last = at.line() + 1 == self.buffer.line_count();
+        let line_break = if last { self.line_break.get() } else { line_break_after(at) };
+        let replaced = self.deleted.take().filter(|(offset, old)| {
+            doing != Change::Unrepeated && *offset == at.offset() && old.chars().count() == text.chars().count()
+        });
+        let new = match replaced {
+            Some((_, old)) => replaced_text(&old, text, line_break),
+            None => inserted_text(text, line_break, at.ends_line()),
+        };
+        if inside || new != text {
+            self.buffer.stop_signal_emission_by_name("insert-text");
+            self.doing.set(None);
+            self.buffer.insert(&mut at, &new);
+            self.doing.set(Some(doing));
+            *place = at;
+        }
+    }
+
+    fn delete(&self, values: &[glib::Value]) {
+        let Some(doing) = self.edits() else { return };
+        let (from, to) = (iter_in(&values[1]), iter_in(&values[2]));
+        let (mut start, mut end) = ((*from).min(*to), (*from).max(*to));
+        let inside = (splits_line_end(&start), splits_line_end(&end));
+        if inside.0 && doing == Change::Paragraph {
+            start.forward_char();
+        } else if inside.0 {
+            // `dd` on the last line takes the line end before it.
+            start.backward_char();
+        }
+        if inside.1 {
+            end.backward_char();
+        }
+        self.deleted.replace(Some((start.offset(), start.slice(&end).into())));
+        if inside != (false, false) {
+            self.buffer.stop_signal_emission_by_name("delete-range");
+            self.doing.set(None);
+            self.buffer.delete(&mut start, &mut end);
+            self.doing.set(Some(doing));
+            (*from, *to) = (start, end);
+        }
+    }
+}
+
+/// Vim's own iterator, which `connect_insert_text` hands on as a copy: Vim goes
+/// on with it, so it must point behind the new text.
+fn iter_in(value: &glib::Value) -> &mut TextIter {
+    use glib::translate::ToGlibPtr;
+    // The signals of a buffer hold a valid iterator that nothing else uses.
+    unsafe { TextIter::from_glib_ptr_borrow_mut(glib::gobject_ffi::g_value_get_boxed(value.to_glib_none().0).cast()) }
+}
+
+fn splits_line_end(at: &TextIter) -> bool {
+    let mut before = *at;
+    at.char() == '\n' && before.backward_char() && before.char() == '\r'
+}
+
+/// The character of the key, NUL when Ctrl is down or it has none.
+fn letter(event: &gdk::Event) -> char {
+    let control = event.modifier_state().contains(gdk::ModifierType::CONTROL_MASK);
+    let key = event.downcast_ref::<gdk::KeyEvent>().filter(|_| !control);
+    key.and_then(|key| key.keyval().to_unicode()).unwrap_or('\0')
+}
+
+/// Whether `text`, the command being typed, is nothing but registers and
+/// digits: the next key is the command itself.
+fn is_count(text: &str) -> bool {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if !ch.is_ascii_digit() && (ch != '"' || chars.next().is_none()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `:j` or `:join`, with any range: Vim joins the selection all the same.
+fn is_join(line: &str) -> bool {
+    let command = line.split(' ').next().unwrap_or_default();
+    line.starts_with(':') && !command.contains('/') && (command.ends_with('j') || command.ends_with("join"))
+}
+
+/// Whether `keys`, which made a selection and changed it, take as much text at
+/// any other place: whole lines downwards, or characters to the right, and no
+/// fewer than they ask for. `size` is what `Selection` has.
+fn repeats_anywhere(keys: &[char], size: (i32, i32)) -> bool {
+    let (motion, size, motions, change) = match keys {
+        ['V', motions @ .., change] => ('j', size.0, motions, change),
+        ['v', motions @ .., change] => ('l', size.1, motions, change),
+        _ => return false,
+    };
+    let (mut moved, mut count) = (0_i32, 0_i32);
+    for key in motions {
+        match key.to_digit(10) {
+            Some(digit) if digit > 0 || count > 0 => count = count.saturating_mul(10).saturating_add(digit as i32),
+            None if *key == motion => moved = moved.saturating_add(std::mem::take(&mut count).max(1)),
+            _ => return false,
+        }
+    }
+    moved == size && "dx<>~uU".contains(*change)
+}
+
+/// `text`, which `r` or a change of case puts in the place of `old`: one
+/// character for each, but for `\n`.
+fn replaced_text(old: &str, text: &str, line_break: &str) -> String {
+    let mut old = old.chars().peekable();
+    let mut replaced = String::new();
+    for new in text.chars() {
+        match old.next() {
+            Some('\r') if old.peek() == Some(&'\n') => replaced.push('\r'),
+            before if new == '\n' && before != Some('\n') => replaced.push_str(line_break),
+            _ => replaced.push(new),
+        }
+    }
+    replaced
+}
+
+/// `text` as Vim meant it. `closes_line` when it goes in front of a line end
+/// or the end of the text.
+fn inserted_text(text: &str, line_break: &str, closes_line: bool) -> String {
+    // `p` leaves out the `\n` a register of whole lines ends with.
+    let half = closes_line && line_break != "\r" && text.ends_with('\r');
+    with_line_break(&text[..text.len() - usize::from(half)], line_break)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_registers_and_counts_come_before_a_command() {
+        for ready in ["", "12", "\"a3", "\"J"] {
+            assert!(is_count(ready), "{ready}");
+        }
+        for waiting in ["\"", "f", "2f", "g", "d", "m", "'", "^W"] {
+            assert!(!is_count(waiting), "{waiting}");
+        }
+    }
+
+    #[test]
+    fn a_join_is_told_from_other_command_lines() {
+        for join in [":j", ":join", ":%j", ":'<,'>j", ":'a,'bjoin", ":1,20j", ":.,$j", ":.,+3join", ":j 2"] {
+            assert!(is_join(join), "{join}");
+        }
+        for other in [":", ":s/a/j", ":jo", ":2", ":w j", "/j", ":%s/x/join", ":'<,'>sort"] {
+            assert!(!is_join(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn only_lines_down_and_characters_right_are_the_same_anywhere() {
+        let repeats = |keys: &str, size| repeats_anywhere(&keys.chars().collect::<Vec<_>>(), size);
+        for (keys, size) in [("Vd", (0, 0)), ("Vjj>", (2, 9)), ("V2jjd", (3, 1)), ("vx", (0, 0)), ("v10l~", (0, 10)), ("V3>", (0, 4))] {
+            assert!(repeats(keys, size), "{keys}");
+        }
+        assert!(!repeats("Vjjd", (1, 9)), "the text ended there");
+        assert!(!repeats("v9lU", (0, 3)), "the line ended there");
+        for keys in ["", "V", "d", "Vkd", "Vjkd", "vjd", "v0d", "vwd", "Vc", "VrJ", "V\"ad", "gvd", "V\0d", "V\u{1b}"] {
+            assert!(!repeats(keys, (0, 0)), "{keys}");
+            assert!(!repeats(keys, (1, 1)), "{keys}");
+        }
+    }
+
+    #[test]
+    fn text_from_vim_takes_the_line_ends_of_its_place() {
+        assert_eq!(inserted_text("\n", "\r\n", false), "\r\n");
+        assert_eq!(inserted_text("a\nb\n", "\r\n", false), "a\r\nb\r\n");
+        assert_eq!(inserted_text("a\r\nb\r\n", "\n", false), "a\nb\n");
+        assert_eq!(inserted_text("a\r\nb\r", "\r\n", true), "a\r\nb");
+        assert_eq!(inserted_text("a\r\nb\r", "\n", true), "a\nb");
+        assert_eq!(inserted_text("a\r", "\r", true), "a\r");
+        assert_eq!(replaced_text("ab\r\nc", "xxx\nx", "\r\n"), "xx\r\nx");
+        assert_eq!(replaced_text("ab\r\nc", "\n\n\n\n\n", "\r\n"), "\r\n\r\n\r\n\r\n");
+        assert_eq!(replaced_text("a\nb\r\n", "A\nB\r\n", "\r\n"), "A\nB\r\n", "a file with both");
+    }
+}
+
+#[cfg(test)]
+mod vim_mode_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use app_ports::{DocumentMutation, DocumentMutationResult, DocumentSnapshot};
+    use gtk4::subclass::prelude::*;
+    use gtk4::{gdk, glib};
+    use gtk_editor_adapter::{FnSessionClient, GtkEditorAdapter};
+    use sourceview5::prelude::*;
+
+    mod catcher {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct Catcher(pub RefCell<Option<gdk::Event>>);
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Catcher {
+            const NAME: &'static str = "PitexTestKeyCatcher";
+            type Type = super::Catcher;
+            type ParentType = gtk4::IMContext;
+        }
+
+        impl ObjectImpl for Catcher {}
+        impl IMContextImpl for Catcher {
+            fn filter_keypress(&self, event: &gdk::Event) -> bool {
+                self.0.replace(Some(event.clone()));
+                true
+            }
+        }
+    }
+
+    glib::wrapper! {
+        /// GTK makes key events for input methods only: this one keeps them.
+        pub struct Catcher(ObjectSubclass<catcher::Catcher>) @extends gtk4::IMContext;
+    }
+
+    /// A window whose editor takes real key events without an X key grab.
+    struct Harness {
+        window: gtk4::Window,
+        catcher: Catcher,
+        beat: &'static AtomicU64,
+    }
+
+    /// Whether keys are being sent, so that one that does not return is noticed.
+    static WATCHED: AtomicBool = AtomicBool::new(false);
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            WATCHED.store(false, Ordering::Relaxed);
+            self.window.destroy();
+        }
+    }
+
+    /// After a key: the text, and the line and column of the caret.
+    type Shown = (String, i32, i32);
+
+    struct Editor<'a> {
+        harness: &'a Harness,
+        adapter: GtkEditorAdapter,
+        session: Rc<RefCell<DocumentSnapshot>>,
+        im: sourceview5::VimIMContext,
+    }
+
+    impl Drop for Editor<'_> {
+        /// As the app does: Vim leaves its mode while the text is still there.
+        fn drop(&mut self) {
+            self.im.set_client_widget(None::<&gtk4::Widget>);
+        }
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            gtk4::init().unwrap();
+            static BEAT: AtomicU64 = AtomicU64::new(0);
+            WATCHED.store(true, Ordering::Relaxed);
+            std::thread::spawn(|| {
+                let mut last = u64::MAX;
+                while WATCHED.load(Ordering::Relaxed) {
+                    let now = BEAT.load(Ordering::Relaxed);
+                    if now == last {
+                        // Not `eprintln!`: the test harness keeps that text to itself.
+                        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"a Vim key has not come back for 15 s\n");
+                        std::process::exit(101);
+                    }
+                    last = now;
+                    std::thread::sleep(Duration::from_secs(15));
+                }
+            });
+            let window = gtk4::Window::builder().default_width(700).default_height(600).build();
+            window.present();
+            Self { window, catcher: glib::Object::new(), beat: &BEAT }
+        }
+
+        fn open(&self, text: &str) -> Editor<'_> {
+            let session = Rc::new(RefCell::new(DocumentSnapshot { revision: 0, text: text.into() }));
+            let (read, write) = (session.clone(), session.clone());
+            let client = Rc::new(FnSessionClient::new(
+                move || read.borrow().clone(),
+                move |mutation: &DocumentMutation| {
+                    let mut snapshot = write.borrow_mut();
+                    assert_eq!(mutation.base_revision, snapshot.revision);
+                    let text = snapshot.text.to_string();
+                    let at = |utf16| {
+                        let chars = gtk_editor_adapter::utf16_offset_to_char_offset(&text, utf16);
+                        text.char_indices().nth(chars).map_or(text.len(), |(byte, _)| byte)
+                    };
+                    let (start, end) = (at(mutation.range.location), at(mutation.range.location + mutation.range.length));
+                    snapshot.text = format!("{}{}{}", &text[..start], mutation.replacement, &text[end..]).into();
+                    snapshot.revision += 1;
+                    DocumentMutationResult::Applied(snapshot.clone())
+                },
+            ));
+            let adapter = GtkEditorAdapter::make(client);
+            let view = adapter.view().clone();
+            view.set_auto_indent(true);
+            crate::app_ui::install_list_item_key(&view, Rc::new(|| false), Rc::new(|| false));
+            let scroller = gtk4::ScrolledWindow::builder().child(&view).build();
+            self.window.set_child(Some(&scroller));
+            let im = sourceview5::VimIMContext::new();
+            super::attach(&view, &im);
+            view.grab_focus();
+            adapter.buffer().place_cursor(&adapter.buffer().start_iter());
+            Editor { harness: self, adapter, session, im }
+        }
+    }
+
+    impl Editor<'_> {
+        fn settle(&self) {
+            let context = glib::MainContext::default();
+            for _ in 0..2 {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                // An editor loses its selection when the X server hands the
+                // primary selection over, so wait for that.
+                self.adapter.view().display().sync();
+            }
+        }
+
+        fn text(&self) -> String {
+            let buffer = self.adapter.buffer();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        }
+
+        /// `name` is a character or, as in Vim's help, `<Esc>` or `<C-r>`.
+        #[allow(deprecated)]
+        fn press(&self, name: &str) -> Shown {
+            self.harness.beat.fetch_add(1, Ordering::Relaxed);
+            let inner = name.strip_prefix('<').and_then(|name| name.strip_suffix('>')).filter(|name| !name.is_empty());
+            let (control, inner) = match inner.and_then(|inner| inner.strip_prefix("C-")) {
+                Some(letter) => (true, Some(letter)),
+                None => (false, inner),
+            };
+            let key = match inner {
+                Some("Esc") => gdk::Key::Escape,
+                Some("CR") => gdk::Key::Return,
+                Some("BS") => gdk::Key::BackSpace,
+                Some("Space") => gdk::Key::space,
+                Some(letter) => gdk::Key::from_name(letter).unwrap(),
+                // Below U+0100 a key has the number of its character.
+                None => unsafe { glib::translate::from_glib(name.chars().next().unwrap() as u32) },
+            };
+            let view = self.adapter.view();
+            let display = view.display();
+            let code = display.map_keyval(key).unwrap().into_iter().filter(|code| code.group() == 0).min_by_key(|code| code.level()).unwrap();
+            let mut state = gdk::ModifierType::empty();
+            state.set(gdk::ModifierType::SHIFT_MASK, code.level() == 1);
+            state.set(gdk::ModifierType::CONTROL_MASK, control);
+            let keyboard = display.default_seat().unwrap().keyboard().unwrap();
+            let surface = self.harness.window.surface().unwrap();
+            self.harness.catcher.filter_key(true, &surface, &keyboard, 0, code.keycode(), state, 0);
+            let event = self.harness.catcher.imp().0.take().unwrap();
+            assert_eq!(event.downcast_ref::<gdk::KeyEvent>().unwrap().keyval(), key);
+            display.put_event(&event);
+            self.settle();
+            let text = self.text();
+            assert_eq!(text, self.session.borrow().text.to_string(), "the session has the text of the editor after {name}");
+            assert_eq!(text, self.adapter.shown_text().to_string());
+            let caret = self.adapter.buffer().iter_at_mark(&self.adapter.buffer().get_insert());
+            (text, caret.line(), caret.line_offset())
+        }
+
+        fn type_keys(&self, keys: &str) -> Shown {
+            let mut shown = (self.text(), 0, 0);
+            for name in names(keys) {
+                shown = self.press(&name);
+            }
+            shown
+        }
+    }
+
+    /// `d<Esc>` as `d`, `<Esc>`.
+    fn names(keys: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = keys;
+        while let Some(first) = rest.chars().next() {
+            let named = rest.find('>').filter(|_| {
+                ["<Esc>", "<CR>", "<BS>", "<Space>", "<C-"].iter().any(|name| rest.starts_with(name))
+            });
+            let length = named.map_or(first.len_utf8(), |end| end + 1);
+            names.push(rest[..length].to_owned());
+            rest = &rest[length..];
+        }
+        names
+    }
+
+    const TEXT: &str =
+        "One two, three.\n  \\item four {five} six\n\nSeven eight\nNine (ten) \"eleven\"; twelve.\n\n\nLast but one.\nLast\n";
+
+    /// What the editor shows after each key. `\r\n` never comes apart, and
+    /// undoing everything gives `text` again.
+    fn run(harness: &Harness, text: &str, keys: &str) -> Vec<Shown> {
+        let editor = harness.open(text);
+        // The registers are those of the whole process.
+        editor.type_keys("\"ayy\"byyyy");
+        let shown: Vec<Shown> = names(keys).iter().map(|key| editor.press(key)).collect();
+        for (text_now, line, column) in shown.iter().filter(|_| text.contains("\r\n")) {
+            assert!(!text_now.replace("\r\n", "").contains(['\r', '\n']), "{keys} tears a line end: {text_now:?}");
+            let shown_line = text_now.split("\r\n").nth(*line as usize).unwrap();
+            assert!(*column as usize <= shown_line.chars().count(), "{keys} puts the caret into a line end");
+        }
+        editor.type_keys("<Esc><Esc>");
+        let buffer = editor.adapter.buffer();
+        while buffer.can_undo() {
+            buffer.undo();
+        }
+        assert_eq!(editor.text(), text, "{keys} and undo");
+        shown
+    }
+
+    /// `keys` do the same in a file with `\n` and in one with `\r\n`.
+    fn same_with_crlf(harness: &Harness, text: &str, keys: &str) {
+        let lf = run(harness, text, keys);
+        let crlf = run(harness, &text.replace('\n', "\r\n"), keys);
+        for (index, (lf, crlf)) in lf.into_iter().zip(crlf).enumerate() {
+            let expected = (lf.0.replace('\n', "\r\n"), lf.1);
+            assert_eq!((crlf.0, crlf.1), expected, "{}", names(keys)[..=index].concat());
+        }
+    }
+
+    /// The text `keys` leave, on a file with `\n` and on one with `\r\n`.
+    fn leaves(harness: &Harness, text: &str, keys: &str, expected: &str) {
+        for line_break in ["\n", "\r\n"] {
+            let shown = run(harness, &text.replace('\n', line_break), keys);
+            assert_eq!(shown.last().unwrap().0, expected.replace('\n', line_break), "{keys} in {text:?}");
+        }
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn pick<'a>(&mut self, from: &'a str) -> &'a str {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let words: Vec<&str> = from.split_whitespace().collect();
+            words[(self.0 >> 33) as usize % words.len()]
+        }
+
+        fn keys(&mut self, count: usize, from: &str) -> String {
+            (0..count).map(|_| self.pick(from)).collect()
+        }
+    }
+
+    /// Whole lines, line ends that Vim opens, registers, `.` and undo.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn vim_commands_keep_whole_lines() {
+        crate::app_ui::on_shared_gtk_thread(keep_whole_lines);
+    }
+
+    fn keep_whole_lines() {
+        let harness = Harness::new();
+        for keys in [
+            "jdd", "2dd", "jdj", "Gkdd", "jjdgg", "jdG", "Vd", "Vjd..", "dd.", "ddjP", "jddkP", "2ddu<C-r>",
+            "yyp", "yyP", "jYP", "yyjp", "3yyGp", "yy3p", "yy2P", "VjyGp", "\"cyyj\"cP", "\"+yyj\"+p", "\"*yyj\"*P",
+            "ofoo<Esc>.", "jOfoo<Esc>jj.", "3ofoo<Esc>", "3Ofoo<Esc>", "oa<CR>b<Esc>.", "Vcfoo<Esc>j.", "Vjcfoo<Esc>",
+            "ccfoo<Esc>", "ggdGp", "yyVp", "yyvp", "jdip", "jdap", "jcipx<Esc>jjjj.", "jjjcapx<Esc>",
+            "r<CR>", "$rx", "Vrx", "vjrx", "Vr<CR>", "V>.", "VjU", ":%s/e/\\n/<CR>", ":%s/t/a\\nb/g<CR>",
+            "$x", "d<CR>", "J", "3J", "J.",
+        ] {
+            same_with_crlf(&harness, TEXT, keys);
+        }
+        let mut random = Random(21);
+        for _ in 0..60 {
+            let keys = random.keys(8, "j k 2j G gg dd 3dd \"add dj dk dG yy \"byy 2Y yj p P \"ap \"bP 3p Vd Vjd Vkx VjyG Vp V> \
+                Vj~ VU Vrz ox<Esc> Oy<Esc> 2oz<Esc> ccq<Esc> Vjcw<Esc> . 2. u u <C-r>");
+            same_with_crlf(&harness, TEXT, &keys);
+        }
+        // Text of another file takes the line ends of the one it goes to.
+        harness.open("one\r\ntwo\r\nend\r\n").type_keys("2yy");
+        assert_eq!(harness.open("a\nb\n").type_keys("p").0, "a\none\ntwo\nb\n");
+        harness.open("one\ntwo\nend\n").type_keys("2yy");
+        assert_eq!(harness.open("a\r\nb\r\n").type_keys("P").0, "one\r\ntwo\r\na\r\nb\r\n");
+        // Where a file has both, a line keeps the end it has.
+        for (keys, expected) in [
+            ("jdd", "a\r\nc\r\nd\n"),
+            ("jddjp", "a\r\nc\r\nd\nb\n"),
+            ("jox<Esc>", "a\r\nb\nx\nc\r\nd\n"),
+            ("jVjU", "a\r\nB\nC\r\nd\n"),
+        ] {
+            assert_eq!(harness.open("a\r\nb\nc\r\nd\n").type_keys(keys).0, expected, "{keys}");
+        }
+    }
+
+    /// Any command in a file with `\r\n`; and motions go on past line ends.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn vim_commands_never_tear_a_line_end() {
+        crate::app_ui::on_shared_gtk_thread(never_tear);
+    }
+
+    fn never_tear() {
+        let harness = Harness::new();
+        let text = TEXT.replace('\n', "\r\n");
+        let last_line = text.matches('\n').count() as i32;
+        for (motion, line) in [("<Space>", last_line), ("G$<BS>", 0), ("Gb", 0), ("v<Space>", last_line), ("V<Space>", last_line)] {
+            let (first, repeated) = motion.split_at(motion.len() - names(motion).last().unwrap().len());
+            let editor = harness.open(&text);
+            editor.type_keys(first);
+            assert_eq!(editor.type_keys(&repeated.repeat(text.len())).1, line, "{motion}");
+        }
+        let mut random = Random(16);
+        for _ in 0..120 {
+            let keys = random.keys(12, "V v Vj gv <Esc> <Esc> <Esc> . . . 2. d x dw dE d} d{ db d<BS> d<Space> cX<Esc> cEq<Esc> rx r<CR> \
+                3rx r<Esc> y p P u <C-r> J J 9J G Gk gg $ e E b B ge w ( ) } { <Space> <BS> iZ<Esc> oZ<Esc> Oa<CR>b<Esc> dd D S ~ > >> \
+                = == =j g? gu d2 2 \"a dip dap cipq<Esc> yip :j<CR> :sort<CR> :s/e/x/<CR> :%s/t/\\n/<CR> /e<CR> f. m. RQ<Esc>");
+            run(&harness, &text, &keys);
+        }
+    }
+
+    /// `J` with nothing but blanks behind it.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn vim_comes_back_from_a_join_at_the_end() {
+        crate::app_ui::on_shared_gtk_thread(join_at_the_end);
+    }
+
+    fn join_at_the_end() {
+        let harness = Harness::new();
+        for (text, keys, expected) in [
+            ("a\nb\n", "GkJ", "a\nb\n"),
+            ("a\nb\n", "GJ", "a\nb\n"),
+            ("a\nb\n", "GkJkJ", "a b\n"),
+            ("a\nb\n", "5J", "a b\n"),
+            ("a\nb\n", "JJJ", "a b\n"),
+            ("a\nb\n", "JGkJ.", "a b\n"),
+            ("a\nb\n", "J9.ix<Esc>", "a xb\n"),
+            ("a\nb\n\n  \n", "9Jix<Esc>", "ax b\n"),
+            ("a\nb\nc  ", "J.", "a b\nc  "),
+            ("a  ", "J", "a  "),
+            ("a  ", "3Jx", "  "),
+            ("a\nb\nc\nd\n", "Jjj.", "a b\nc\nd\n"),
+            ("ab\ncd\nef\n", "Jjx.", "ab cd\n\n"),
+            ("ab\ncd\nef\ngh\n", "Jjdd.", "ab cd"),
+            ("a\nb\n", "Jyyp=j.", "a b\na b\n"),
+            ("a\nb\n", "JGix<Esc>.", "a b\nxx"),
+            ("a  ", ":j<CR>", "a  "),
+            ("a\nb\n", "VG:j<CR>", "a b\n"),
+            ("a\nb\n", "VG:join<CR>ix<Esc>", "ax b\n"),
+            ("ab\ncd\n", "Gkx:j<CR>.", "ab\n\n"),
+            // Where it is no command.
+            ("a\nbc\n", "GkrJ", "a\nJc\n"),
+            ("a\nbJ\n", "GkfJx", "a\nb\n"),
+            ("a\nb\n", "GkiJ<Esc>", "a\nJb\n"),
+            ("a\nb\n", "GkRJ<Esc>", "a\nJ\n"),
+            ("a\nb\n", "GkmJ\"Jyy/J<CR>x", "a\n\n"),
+            ("a\nb\n", "Gk:s/b/J/<CR>", "a\nJ\n"),
+            ("a\nb\n", "yJx", "\nb\n"),
+            ("a\nb\n", "d2Jx", "\nb\n"),
+        ] {
+            leaves(&harness, text, keys, expected);
+        }
+    }
+
+    /// `.` after a change in visual mode and another selection.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn vim_repeats_a_visual_change_after_another_selection() {
+        crate::app_ui::on_shared_gtk_thread(repeat_visual_changes);
+    }
+
+    fn repeat_visual_changes() {
+        let harness = Harness::new();
+        for (text, keys, expected) in [
+            ("a\nb\nc\nd\n", "Vd..", "d\n"),
+            ("a\nb\nc\nd\n", "Vdu.", "b\nc\nd\n"),
+            // The same amount of text from the caret, and again.
+            ("a\nb\nc\nd\n", "Vdv<Esc>.", "c\nd\n"),
+            ("a\nb\nc\nd\n", "Vdv<Esc>..", "d\n"),
+            ("a\nb\nc\nd\n", "Vdv<Esc>.u", "b\nc\nd\n"),
+            ("a\nb\nc\nd\ne\n", "Vjdvy.", "e\n"),
+            ("a\nb\nc\nd\n", "Vdgv<Esc>v<Esc>.", "c\nd\n"),
+            ("abcd efgh\n", "v1lUwvl<Esc>.", "ABcd eFGh\n"),
+            ("abcd efgh\n", "vxv<Esc>.v<Esc>.", "d efgh\n"),
+            // Not the same anywhere.
+            ("a\nb\nc\nd\n", "jVkdv<Esc>.", "c\nd\n"),
+            ("ab\ncdef\n", "v9ldjv<Esc>.", "\ncdef\n"),
+            ("a b c d\n", "vwdv<Esc>.", " c d\n"),
+            ("a\nb\nc\nd\n", "Vcx<Esc>jv<Esc>.", "x\nb\nc\nd\n"),
+            ("a\nb\nc\nd\n", "Vdvy3.ix<Esc>", "xb\nc\nd\n"),
+            ("a\nb\nc\nd\n", "Vr<Esc>v<Esc>.", "a\nb\nc\nd\n"),
+            // Another change is what `.` repeats.
+            ("a\nb\nc\nd\n", "Vdv<Esc>dd.", "d\n"),
+            ("a\nb\nc\nd\n", "Vdv<Esc>ix<Esc>.", "xxb\nc\nd\n"),
+            ("a\nb\nc\nd\n", "xv<Esc>j.", "\n\nc\nd\n"),
+            // Where it is no command.
+            ("a\nb\nc\nd\n", "Vdv<Esc>r.", ".\nc\nd\n"),
+            ("a\nb\nc\nd\n", "Vdv<Esc>i.<Esc>x", "b\nc\nd\n"),
+            ("a.\nb.\nc\nd\n", "Vdv<Esc>f.x", "b\nc\nd\n"),
+        ] {
+            leaves(&harness, text, keys, expected);
+        }
+        let selects = |editor: &Editor| editor.im.get_property_command_bar_text().is_some_and(|label| !label.is_empty());
+        let drive = |editor: &Editor, wanted: bool| {
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(5));
+                editor.settle();
+                if selects(editor) == wanted {
+                    return;
+                }
+                if !wanted {
+                    editor.press("<Esc>");
+                }
+            }
+        };
+        // Selections made with the mouse: Vim takes them over after the click.
+        let select = |editor: &Editor, start, end| {
+            let (view, buffer) = (editor.adapter.view(), editor.adapter.buffer());
+            buffer.select_range(&buffer.iter_at_offset(end), &buffer.iter_at_offset(start));
+            let controllers = view.observe_controllers();
+            for click in (0..controllers.n_items()).filter_map(|i| controllers.item(i).and_downcast::<gtk4::GestureClick>()) {
+                if click.name().is_none() {
+                    click.emit_by_name::<()>("released", &[&1i32, &0f64, &0f64]);
+                }
+            }
+            // Vim does so once nothing else is left to do.
+            drive(editor, true);
+        };
+        let editor = harness.open("ab\ncd\nef\ngh\n");
+        editor.type_keys("Vd");
+        select(&editor, 0, 1);
+        editor.press("<Esc>");
+        drive(&editor, false);
+        assert_eq!(editor.press(".").0, "ef\ngh\n");
+        let editor = harness.open("ab\ncd\nef\ngh\n");
+        select(&editor, 0, 4);
+        assert_eq!(editor.type_keys("Vdv<Esc>.").0, "ef\ngh\n", "nobody knows how many lines the mouse took");
+    }
+}

@@ -58,6 +58,95 @@ enum Brace {
     Only,
 }
 
+/// What may stand between an inline literal command at the end of a line and
+/// its braced argument on the next one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineEnd {
+    /// The argument is not looked for on the next line.
+    Ends,
+    /// Blanks: a `%` is already printed.
+    Blanks,
+    /// Blanks and comments: TeX looks at the `{` before it lets `%` print.
+    Comments,
+}
+
+/// How an inline literal command reads its argument.
+#[derive(Clone, Copy)]
+struct InlineLiteral {
+    star: bool,
+    options: bool,
+    /// A `{language}` group stands before the argument.
+    language: bool,
+    brace: Brace,
+    /// The name may also be an ordinary command's, as TikZ's `\path` is.
+    ambiguous: bool,
+    /// Only a `%` in the argument is literal: a command in it still counts.
+    percent_only: bool,
+    line_end: LineEnd,
+}
+
+/// The commands whose argument TeX prints as written.
+fn inline_literal(name: &str) -> Option<InlineLiteral> {
+    let (star, options, language, brace, line_end) = match name {
+        "verb" => (true, false, false, Brace::Char, LineEnd::Ends),
+        "Verb" => (true, true, false, Brace::Char, LineEnd::Ends),
+        "lstinline" => (false, true, false, Brace::FirstClose, LineEnd::Ends),
+        "mintinline" | "mint" => (false, true, true, Brace::Nested, LineEnd::Ends),
+        // A `\path` at the end of a line is TikZ's.
+        "path" => (false, false, false, Brace::Nested, LineEnd::Ends),
+        "url" | "nolinkurl" => (false, false, false, Brace::Nested, LineEnd::Blanks),
+        "href" => (false, true, false, Brace::Only, LineEnd::Comments),
+        "doi" => (false, false, false, Brace::Only, LineEnd::Blanks),
+        _ => return None,
+    };
+    Some(InlineLiteral { star, options, language, brace, ambiguous: name == "path", percent_only: false, line_end })
+}
+
+/// The commands with a braced first argument in which `%` is a character and
+/// the rest is ordinary text. `\hyperref[label]{text}` has no such argument.
+fn percent_literal(name: &str) -> Option<InlineLiteral> {
+    let (star, options, line_end) = match name {
+        "index" | "glossary" => (true, true, LineEnd::Blanks),
+        "psfrag" => (true, false, LineEnd::Comments),
+        "hyperref" => (false, false, LineEnd::Comments),
+        _ => return None,
+    };
+    let (language, brace) = (false, Brace::Only);
+    Some(InlineLiteral { star, options, language, brace, ambiguous: false, percent_only: true, line_end })
+}
+
+/// A command that `\DeclareUrlCommand` made: it reads like `\url`.
+const DECLARED_URL: InlineLiteral = InlineLiteral {
+    star: false,
+    options: false,
+    language: false,
+    brace: Brace::Nested,
+    ambiguous: true,
+    percent_only: false,
+    line_end: LineEnd::Blanks,
+};
+
+/// What follows the name of an inline literal command on its line.
+enum Argument {
+    /// Nothing that is literal.
+    Ordinary,
+    /// The line ends, or the comment starts, at this offset before the argument.
+    Missing(usize),
+    /// The argument stops at `end`: at its delimiter, or at the line's end
+    /// with `depth` of its groups still open.
+    Read { end: usize, depth: usize },
+}
+
+/// The control word whose backslash is `text[at]`, and the offset after it.
+fn control_word(text: &str, at: usize) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(at) != Some(&b'\\') {
+        return None;
+    }
+    let end = (at + 1..bytes.len()).find(|&i| !bytes[i].is_ascii_alphabetic()).unwrap_or(bytes.len());
+    Some((&text[at + 1..end], end))
+}
+
 /// The offset after the printed argument of the inline literal command
 /// whose backslash is `text[at]`, or `None` when no such command starts
 /// there. Covers `\verb`, fancyvrb's `\Verb`, `\lstinline`, minted's
@@ -74,32 +163,20 @@ enum Brace {
 /// shortcut: a `\verb` whose delimiter is on the next line is not followed
 /// there.
 pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
-    scan_inline_literal(text, at).map(|(end, _)| end)
+    let (name, name_end) = control_word(text, at)?;
+    let literal = inline_literal(name)?;
+    match literal_argument(text, name_end, literal) {
+        Argument::Read { end, .. } => Some(end),
+        Argument::Missing(end) => (literal.brace != Brace::Only).then_some(end),
+        Argument::Ordinary => None,
+    }
 }
 
-/// Like `inline_literal_end`, also returning the remaining open `{` brace depth
-/// when a braced URL-like argument (`\url{…`, `\href{…`, `\doi{…`, `\path{…`,
-/// `\nolinkurl{…`) continues onto the next line.
-fn scan_inline_literal(text: &str, at: usize) -> Option<(usize, usize)> {
+/// Reads the argument of `literal` from `text[name_end]`, just after the
+/// command's name, to the line's end at most.
+fn literal_argument(text: &str, name_end: usize, literal: InlineLiteral) -> Argument {
     let bytes = text.as_bytes();
-    if bytes.get(at) != Some(&b'\\') {
-        return None;
-    }
-    let name_end = (at + 1..bytes.len())
-        .find(|&i| !bytes[i].is_ascii_alphabetic())
-        .unwrap_or(bytes.len());
-    let name = &text[at + 1..name_end];
-    // (star, options, language group, brace rule)
-    let (star, options, language, brace) = match name {
-        "verb" => (true, false, false, Brace::Char),
-        "Verb" => (true, true, false, Brace::Char),
-        "lstinline" => (false, true, false, Brace::FirstClose),
-        "mintinline" | "mint" => (false, true, true, Brace::Nested),
-        "path" | "url" | "nolinkurl" => (false, false, false, Brace::Nested),
-        "href" => (false, true, false, Brace::Only),
-        "doi" => (false, false, false, Brace::Only),
-        _ => return None,
-    };
+    let InlineLiteral { star, options, language, brace, ambiguous, .. } = literal;
     // Every scan stops at the line's end, found as it is reached: the lexer
     // asks at every command, so nothing reads the rest of the line ahead.
     let stop = |i: usize| i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r');
@@ -154,53 +231,39 @@ fn scan_inline_literal(text: &str, at: usize) -> Option<(usize, usize)> {
     }
     if language {
         if stop(p) || bytes[p] != b'{' {
-            return Some((line_end(p), 0));
+            return Argument::Read { end: line_end(p), depth: 0 };
         }
         p = blanks(after(p + 1, b'}'));
     }
-    if stop(p) {
-        return (brace != Brace::Only).then_some((p, 0));
+    if stop(p) || (bytes[p] == b'%' && literal.line_end == LineEnd::Comments) {
+        return Argument::Missing(p);
     }
     let delimiter = bytes[p];
     // TikZ's `\path` starts with options, a coordinate, a step, an overlay
     // spec, a keyword or a comment; url's takes a delimiter.
     // A `%` delimiter is url's `\path%abc%` when a closing `%` appears on the
     // same line and it is not a spaced TikZ comment (`\path % note`).
-    if name == "path" {
+    if ambiguous {
         if delimiter == b'%' {
             let has_closing = (p + 1..bytes.len())
                 .take_while(|&i| !stop(i))
                 .any(|i| bytes[i] == b'%');
             let space_after = !stop(p + 1) && matches!(bytes[p + 1], b' ' | b'\t');
             if !has_closing || (had_space_before_delim && space_after) {
-                return None;
+                return Argument::Ordinary;
             }
-        } else if matches!(delimiter, b'[' | b'(' | b'-' | b'+' | b'<' | b'\\' | b';')
+        } else if matches!(delimiter, b'[' | b'(' | b'-' | b'+' | b'<' | b'\\' | b';' | b'}')
             || delimiter.is_ascii_alphanumeric()
         {
-            return None;
+            return Argument::Ordinary;
         }
     }
     if delimiter == b'{' && matches!(brace, Brace::Nested | Brace::Only) {
-        let mut depth = 0usize;
-        while !stop(p) {
-            match bytes[p] {
-                b'\\' if !stop(p + 1) => p += 1,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some((p + 1, 0));
-                    }
-                }
-                _ => {}
-            }
-            p += 1;
-        }
-        return Some((p, depth));
+        let (end, depth) = nested_end(bytes, p + 1, 1);
+        return Argument::Read { end, depth };
     }
     if brace == Brace::Only {
-        return None;
+        return Argument::Ordinary;
     }
     let close = if delimiter == b'{' && brace == Brace::FirstClose {
         b'}'
@@ -210,17 +273,42 @@ fn scan_inline_literal(text: &str, at: usize) -> Option<(usize, usize)> {
     // A multi-byte delimiter closes on the same bytes.
     let width = text[p..].chars().next().map_or(1, char::len_utf8);
     if width == 1 {
-        return Some((after(p + 1, close), 0));
+        return Argument::Read { end: after(p + 1, close), depth: 0 };
     }
     let open = &bytes[p..p + width];
     let mut q = p + width;
     while !stop(q) {
         if bytes[q..].starts_with(open) {
-            return Some((q + width, 0));
+            return Argument::Read { end: q + width, depth: 0 };
         }
         q += 1;
     }
-    Some((q, 0))
+    Argument::Read { end: q, depth: 0 }
+}
+
+/// Reads on from `p` with `depth` groups open: the offset after the `}` that
+/// closes the last one, or the line's end and the groups still open there.
+fn nested_end(bytes: &[u8], mut p: usize, mut depth: usize) -> (usize, usize) {
+    let stop = |i: usize| i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r');
+    while !stop(p) && depth > 0 {
+        match bytes[p] {
+            b'\\' if !stop(p + 1) => p += 1,
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        p += 1;
+    }
+    (p, depth)
+}
+
+/// What an inline literal command leaves to the next line.
+#[derive(Clone, Copy)]
+enum Carried {
+    /// Its whole argument.
+    Argument(InlineLiteral),
+    /// The rest of an argument with `depth` of its groups open.
+    Rest { depth: usize, percent_only: bool },
 }
 
 /// Where TeX starts a comment, one line at a time. A `%` starts one unless
@@ -228,22 +316,28 @@ fn scan_inline_literal(text: &str, at: usize) -> Option<(usize, usize)> {
 /// literal (`inline_literal_end`) or a verbatim environment, which can span
 /// lines. Also recognizes custom verbatim environments declared via
 /// `\lstnewenvironment`, `\newminted`, `\newtcblisting`, `\DeclareTCBListing`,
-/// and `\DefineVerbatimEnvironment`.
-#[derive(Default)]
+/// and `\DefineVerbatimEnvironment`, and the commands of `\DeclareUrlCommand`.
+///
+/// Unlike `inline_literal_end`, which the per-line lexers share, it follows a
+/// braced argument to the next line, and it knows the commands that only make
+/// `%` a character (`\index`, `\glossary`, `\psfrag`, `\hyperref{url}`).
+#[derive(Clone, Default)]
 pub struct TexCommentScan {
     /// The open verbatim environment.
     verbatim: Option<String>,
-    /// Remaining open `{` depth of a multiline braced inline literal (`\url{…`).
-    brace_depth: usize,
+    /// What the inline literal at the end of the previous line still reads.
+    carried: Option<Carried>,
     /// Custom verbatim environment names declared earlier in the document.
     custom_verbatim: Vec<String>,
+    /// Commands made by `\DeclareUrlCommand` earlier in the document.
+    url_commands: Vec<String>,
 }
 
 impl TexCommentScan {
     /// Whether the previous line left a verbatim environment or multiline
     /// braced literal open.
     pub fn in_verbatim(&self) -> bool {
-        self.verbatim.is_some() || self.brace_depth > 0
+        self.verbatim.is_some() || matches!(self.carried, Some(Carried::Rest { .. }))
     }
 
     fn is_verbatim_env(&self, name: &str) -> bool {
@@ -256,27 +350,75 @@ impl TexCommentScan {
         self.scan_line(line, &mut |_| {})
     }
 
+    /// How the command `name` reads its argument, when that is literal.
+    fn literal(&self, name: &str) -> Option<InlineLiteral> {
+        inline_literal(name)
+            .or_else(|| percent_literal(name))
+            .or_else(|| self.url_commands.iter().any(|c| c == name).then_some(DECLARED_URL))
+    }
+
+    /// Reads the argument of `literal`, whose name ends at `name_end`; `from`
+    /// is where its printed span starts. The offset to scan on from, or
+    /// `None` when the line holds no literal argument.
+    fn read_argument(
+        &mut self,
+        line: &str,
+        from: usize,
+        name_end: usize,
+        literal: InlineLiteral,
+        printed: &mut dyn FnMut(Range<usize>),
+    ) -> Option<usize> {
+        match literal_argument(line, name_end, literal) {
+            Argument::Ordinary => None,
+            Argument::Missing(end) => {
+                if literal.line_end != LineEnd::Ends {
+                    self.carried = Some(Carried::Argument(literal));
+                }
+                (literal.brace != Brace::Only).then(|| {
+                    printed(from..end);
+                    end
+                })
+            }
+            Argument::Read { end, depth } => {
+                if !literal.percent_only {
+                    printed(from..end);
+                }
+                if depth > 0 {
+                    self.carried = Some(Carried::Rest { depth, percent_only: literal.percent_only });
+                }
+                Some(end)
+            }
+        }
+    }
+
     /// `comment_start`, also reporting each printed span of `line` before
     /// the comment.
-    fn scan_line(&mut self, line: &str, printed: &mut dyn FnMut(Range<usize>)) -> Option<usize> {
+    pub fn scan_line(&mut self, line: &str, printed: &mut dyn FnMut(Range<usize>)) -> Option<usize> {
         let bytes = line.as_bytes();
         let mut p = 0;
         let mut verbatim_from = self.verbatim.as_ref().map(|_| 0);
-        if self.brace_depth > 0 && self.verbatim.is_none() {
-            let start = 0;
-            while p < bytes.len() && self.brace_depth > 0 {
-                match bytes[p] {
-                    b'\\' if p + 1 < bytes.len() => p += 1,
-                    b'{' => self.brace_depth += 1,
-                    b'}' => self.brace_depth -= 1,
-                    _ => {}
+        // A blank line ends the paragraph, and these arguments with it.
+        let first = bytes.iter().position(|b| !matches!(b, b' ' | b'\t'));
+        match (self.carried.take(), first) {
+            (Some(Carried::Rest { depth, percent_only }), Some(_)) => {
+                let (end, depth) = nested_end(bytes, 0, depth);
+                if !percent_only {
+                    printed(0..end);
                 }
-                p += 1;
+                if depth > 0 {
+                    self.carried = Some(Carried::Rest { depth, percent_only });
+                    return None;
+                }
+                p = end;
             }
-            printed(start..p);
-            if self.brace_depth > 0 {
-                return None;
+            (Some(Carried::Argument(literal)), Some(first)) => {
+                if bytes[first] == b'%' && literal.line_end == LineEnd::Comments {
+                    self.carried = Some(Carried::Argument(literal));
+                } else if bytes[first] == b'{' || (bytes[first] == b'[' && literal.options) {
+                    p = self.read_argument(line, first, first, literal, printed).unwrap_or(0);
+                }
             }
+            _ => {}
         }
         while p < bytes.len() {
             if let Some(open) = &self.verbatim {
@@ -311,11 +453,23 @@ impl TexCommentScan {
                             }
                         }
                     }
-                    if let Some((end, open_depth)) = scan_inline_literal(line, p) {
-                        printed(p..end);
-                        self.brace_depth = open_depth;
-                        p = end;
-                        continue;
+                    if let Some((name, name_end)) = control_word(line, p) {
+                        if name == "DeclareUrlCommand" {
+                            p = name_end;
+                            if let Some((command, end)) = declared_command(line, name_end) {
+                                if self.literal(command).is_none() {
+                                    self.url_commands.push(command.to_string());
+                                }
+                                p = end;
+                            }
+                            continue;
+                        }
+                        if let Some(literal) = self.literal(name).filter(|_| !is_defined(line, p)) {
+                            if let Some(end) = self.read_argument(line, p, name_end, literal, printed) {
+                                p = end;
+                                continue;
+                            }
+                        }
                     }
                     // A control symbol like `\%` escapes one character.
                     p += 1 + line[p + 1..].chars().next().map_or(0, char::len_utf8);
@@ -328,6 +482,27 @@ impl TexCommentScan {
         }
         None
     }
+}
+
+/// Whether a definition stands before the command at `line[p]`, as in
+/// `\renewcommand\index[1]{…}`: the group behind it is then the new meaning,
+/// where a `%` starts a comment.
+fn is_defined(line: &str, p: usize) -> bool {
+    let before = line[..p].trim_end_matches([' ', '\t', '*']);
+    before.rfind('\\').is_some_and(|at| {
+        matches!(
+            &before[at + 1..],
+            "def" | "gdef" | "edef" | "xdef" | "newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand"
+        )
+    })
+}
+
+/// The command that `\DeclareUrlCommand\name{…}` or `\DeclareUrlCommand{\name}{…}`
+/// makes, read from `line[p]`, and the offset after its name.
+fn declared_command(line: &str, p: usize) -> Option<(&str, usize)> {
+    let rest = line[p..].trim_start_matches([' ', '\t', '{']);
+    let (name, end) = control_word(line, line.len() - rest.len())?;
+    (!name.is_empty()).then_some((name, end))
 }
 
 /// Extracts custom verbatim environment names declared at `line[p]`:
@@ -575,6 +750,106 @@ mod tests {
         assert_eq!(scan.comment_start("\\url{https://example.org/"), None);
         let line2 = "abc%20def} % comment";
         assert_eq!(scan.comment_start(line2), line2.rfind('%'));
+    }
+
+    /// Each line's comment, for `text` read as a whole.
+    fn comments(text: &str) -> Vec<&str> {
+        let mut scan = TexCommentScan::default();
+        text.lines().filter_map(|line| scan.comment_start(line).map(|at| &line[at..])).collect()
+    }
+
+    #[test]
+    fn a_braced_url_on_the_next_line_prints_its_percent() {
+        for text in [
+            "\\href\n  {http://x.org/a%26b} {567, A5} % note",
+            "\\href[pdfnewwindow=true]\n{x.org/a%20b}{t} % note",
+            "\\href\n[pdfnewwindow=true]\n{x.org/a%20b}{t} % note",
+            "\\url \n{x.org/a%20b} % note",
+            "\\nolinkurl\r\n\t{x.org/a%20b\r\nc%20d} % note",
+            "\\doi\n{10.1/a%3Cb} % note",
+            "\\index\n{80% rule} % note",
+            "\\psfrag*\n{80% x}{y} % note",
+            "\\hyperref\n{x.org/a%20b}{}{}{t} % note",
+            "\\DeclareUrlCommand\\link{}\n\\link\n{x.org/a%20b} % note",
+        ] {
+            assert_eq!(comments(text), ["% note"], "{text:?}");
+        }
+        // TeX looks for the brace of these before it changes `%`.
+        for name in ["href", "psfrag", "hyperref"] {
+            let text = format!("\\{name}% one\n  % two\n{{a%20b}}{{t}} % three");
+            assert_eq!(comments(&text), ["% one", "% two", "% three"], "{name}");
+        }
+        // A blank line ends the paragraph, also inside an argument.
+        for text in ["\\href\n\n{a % note", "\\index{a\n \t\nb % note"] {
+            assert_eq!(comments(text), ["% note"], "{text:?}");
+        }
+        // Text, not the argument; and TikZ's `\path`.
+        for text in ["\\url\nx {a % note", "\\path\n  (0,0) node {a} % note", "\\path\n{[red] (0,0) % note"] {
+            assert_eq!(comments(text), ["% note"], "{text:?}");
+        }
+        // The line-by-line lexers still stop at the line's end.
+        assert_eq!(literal("\\url\n{a%b}"), Some("\\url"));
+        assert_eq!(literal("\\href\n{a%b}"), None);
+        assert_eq!(literal("\\index{a%b}"), None);
+    }
+
+    #[test]
+    fn index_glossary_psfrag_and_hyperref_read_percent_as_a_character() {
+        for text in [
+            "\\index{80% rule} % note",
+            "\\index[names]{80% rule} % note",
+            "\\index*{a{b}%c} % note",
+            "\\glossary{80% rule} % note",
+            "\\index{80% rule\n20% more} % note",
+            "\\psfrag{N 80% F}[l][l]{$x$ % note",
+            "\\hyperref{x.org/a%20b}{}{}{link % note",
+        ] {
+            assert_eq!(comments(text), ["% note"], "{text:?}");
+        }
+        for text in ["\\hyperref[sec:a]{text % note", "\\index % note", "\\indexname{a % note", "\\let\\old\\index % note"] {
+            assert_eq!(comments(text), ["% note"], "{text:?}");
+        }
+        // The commands in them still count, those behind the `%` too.
+        let text = "\\index{80% \\ref{a}\n\\ref{b}} \\psfrag{1% x}{\\ref{c}} % \\ref{d}\n";
+        let blank = blank_inert(text);
+        for (name, live) in [("a", true), ("b", true), ("c", true), ("d", false)] {
+            assert_eq!(blank.contains(&format!("\\ref{{{name}}}")), live, "{name}: {blank:?}");
+        }
+    }
+
+    #[test]
+    fn the_new_meaning_of_a_literal_command_has_ordinary_comments() {
+        for text in [
+            "\\renewcommand\\index[1]{% note",
+            "\\providecommand*\\glossary{a % note",
+            "\\DeclareRobustCommand \\hyperref{\n a % note",
+            "\\long\\def\\index{\\relax % note",
+            "\\DeclareUrlCommand\\link{}\n\\def\\link#1{#1% note",
+        ] {
+            assert_eq!(comments(text), ["% note"], "{text:?}");
+        }
+        assert_eq!(comments("\\def\\a{x}\\index{80% rule} % note"), ["% note"]);
+    }
+
+    #[test]
+    fn a_declared_url_command_reads_like_url() {
+        for declaration in ["\\DeclareUrlCommand\\link{\\urlstyle{tt}}", "\\DeclareUrlCommand {\\link} {} ", "\\DeclareUrlCommand\\link{% style"] {
+            let mut scan = TexCommentScan::default();
+            scan.comment_start(declaration);
+            for (line, comment) in [
+                ("\\link{x.org/a%20b} % note", Some("% note")),
+                ("\\link|x.org/a%20b| % note", Some("% note")),
+                ("\\linked{a % note", Some("% note")),
+                ("\\let\\old\\link % note", Some("% note")),
+                ("{\\link} % note", Some("% note")),
+            ] {
+                assert_eq!(scan.comment_start(line).map(|at| &line[at..]), comment, "{declaration:?} {line:?}");
+            }
+        }
+        // The definition of `\DeclareUrlCommand` itself, and TikZ's `\path` after url's was declared.
+        assert_eq!(comments("\\def\\DeclareUrlCommand#1#2{% note"), ["% note"]);
+        assert_eq!(comments("\\DeclareUrlCommand\\path{}\n\\path (0,0); % note"), ["% note"]);
+        assert_eq!(comments("% \\DeclareUrlCommand\\link{}\n\\link{a % note").len(), 2);
     }
 
     #[test]

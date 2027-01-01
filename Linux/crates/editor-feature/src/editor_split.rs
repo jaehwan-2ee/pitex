@@ -56,6 +56,12 @@ impl EditorSplit {
         }
     }
 
+    /// Vim `:q!` in one of two panes on the same document ends that pane
+    /// only, as Vim closes a window: the other still shows the text.
+    pub fn shows_twice(&self, active: &Path) -> bool {
+        self.other.as_path() == active
+    }
+
     /// Tab clicks, outline and issue jumps, and inverse SyncTeX all activate a path.
     pub fn activation(path: &Path, active: Option<&Path>, split: Option<&Self>) -> SplitActivation {
         if active == Some(path) {
@@ -115,6 +121,16 @@ mod tests {
         assert_eq!(EditorSplit::activation(&a, Some(&a), Some(&split)), SplitActivation::None);
         assert_eq!(EditorSplit::activation(&b, Some(&a), Some(&split)), SplitActivation::Swap);
         assert_eq!(EditorSplit::activation(&c, Some(&a), Some(&split)), SplitActivation::Load);
+    }
+
+    #[test]
+    fn only_a_split_on_one_document_shows_it_twice() {
+        let a = PathBuf::from("/p/a.tex");
+        let b = PathBuf::from("/p/b.tex");
+        for focus_right in [false, true] {
+            assert!(EditorSplit::new(a.clone(), focus_right).shows_twice(&a));
+            assert!(!EditorSplit::new(b.clone(), focus_right).shows_twice(&a));
+        }
     }
 
     #[test]

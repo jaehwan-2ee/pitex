@@ -428,14 +428,55 @@ impl RowGuard {
             }
         }
         let now = parse_status(raw, "");
-        let worktree_changed =
-            self.row.staged && !self.indexed_only && worktree_column(&now, &self.row.path) != self.worktree;
+        // A file deleted since holds nothing that Discard could lose.
+        let worktree = worktree_column(&now, &self.row.path);
+        let worktree_changed = self.row.staged
+            && !self.indexed_only
+            && worktree != self.worktree
+            && worktree != Some(GitChangeKind::Deleted);
         let rows = if self.row.staged {
             now.staged
         } else {
             now.unstaged
         };
         (worktree_changed || !rows.contains(&self.row)).then(|| self.changed_message())
+    }
+
+    /// Whether the action writes HEAD over what lies at the row's name or
+    /// deletes it. A staged deletion only puts back a file that is missing.
+    pub fn replaces_worktree(&self) -> bool {
+        self.row.staged && !self.indexed_only && self.row.kind != GitChangeKind::Deleted
+    }
+
+    /// The error for a row that `replaces_worktree` when `status_args` output
+    /// lists an edit of the same file that is not staged.
+    pub fn unstaged_edit_refusal(&self, status: &[u8]) -> Option<String> {
+        worktree_column(&parse_status(status, ""), &self.row.path)
+            .filter(|&kind| kind != GitChangeKind::Deleted)
+            .map(|_| format!("'{}' also has unstaged edits. Stage or discard them first, then try again.", self.row.path))
+    }
+
+    /// Whether `snapshot_index_args` output holds the row as a submodule.
+    pub fn is_submodule(&self, index: &[u8]) -> bool {
+        lists_submodule(index, &self.row.path)
+    }
+
+    /// Whether Discard of a submodule's row only resets the commit it records,
+    /// which leaves the files in its folder alone.
+    pub fn resets_recorded_commit(&self, status: &[u8]) -> bool {
+        self.row.kind == GitChangeKind::Modified
+            && worktree_column(&parse_status(status, ""), &self.row.path) != Some(GitChangeKind::TypeChanged)
+    }
+
+    /// `submodule_work_args` for a Discard of the row. `git rm` keeps the
+    /// history of a repository inside the folder, a checkout does not.
+    pub fn submodule_work_args(&self) -> Vec<String> {
+        submodule_work_args(&self.row.path, self.row.kind != GitChangeKind::TypeChanged)
+    }
+
+    /// The error when `submodule_work_args` finds something to lose.
+    pub fn submodule_work_message(&self) -> String {
+        format!("Cannot change '{}': the submodule's folder holds work that would be lost. Commit, move or remove it there first; nothing was changed.", self.row.path)
     }
 
     pub fn changed_message(&self) -> String {
@@ -495,6 +536,51 @@ impl RowGuard {
         None
     }
 }
+
+/// The mode of a submodule's index entry.
+const SUBMODULE_MODE: &str = "160000";
+
+struct IndexEntry<'a> {
+    mode: &'a str,
+    oid: &'a str,
+    stage: &'a str,
+}
+
+/// The entries of exactly `path` in `ls-files --stage -z` or `ls-files -u -z`
+/// output. A pathspec also selects the files under a folder of that name.
+fn index_entries<'a>(raw: &'a [u8], path: &'a str) -> impl Iterator<Item = IndexEntry<'a>> {
+    raw.split(|&byte| byte == 0).filter_map(move |entry| {
+        let tab = entry.iter().position(|&byte| byte == b'\t')?;
+        if &entry[tab + 1..] != path.as_bytes() {
+            return None;
+        }
+        let mut fields = std::str::from_utf8(&entry[..tab]).ok()?.split(' ');
+        Some(IndexEntry { mode: fields.next()?, oid: fields.next()?, stage: fields.next()? })
+    })
+}
+
+/// Whether `path` is a submodule in the index, or in a version of its conflict.
+pub fn lists_submodule(raw: &[u8], path: &str) -> bool {
+    index_entries(raw, path).any(|entry| entry.mode == SUBMODULE_MODE)
+}
+
+/// Exits with 0 when deleting the submodule folder at `path` loses nothing: it
+/// is missing or empty, or its repository has no change and no untracked file,
+/// whatever `status.showUntrackedFiles` hides in the row itself. Without
+/// `keeps_history` the repository must also lie outside the folder. A git alias
+/// so that it runs on a device in one command.
+pub fn submodule_work_args(path: &str, keeps_history: bool) -> Vec<String> {
+    let alias = concat!(
+        "alias.pitex-submodule-work=!f() { shift; unset $(git rev-parse --local-env-vars); ",
+        "if [ -L \"$2\" ] || [ ! -d \"$2\" ]; then exit 0; ",
+        "elif [ \"$1\" \"$2/.git\" ]; then ",
+        "s=$(git --no-optional-locks -C \"$2\" status --porcelain --untracked-files=all --ignore-submodules=none); ",
+        "else s=$(ls -A -- \"$2\"); fi && [ -z \"$s\" ]; }; f"
+    );
+    let repository = if keeps_history { "-e" } else { "-f" };
+    ["-c", alias, "pitex-submodule-work", "--", repository, path].map(String::from).to_vec()
+}
+
 /// The `XY path` records of `status --porcelain=v1 -z` output as raw bytes.
 /// A rename or copy, in the index (`R `) or in the worktree (` R`), is
 /// followed by its source name as a field of its own, which is skipped.
@@ -1094,9 +1180,10 @@ pub fn discard_args(path: &str) -> [String; 3] {
     ["checkout".into(), "--".into(), literal_pathspec(path)]
 }
 /// Staged discard — restores index+worktree from HEAD (fails for paths
-/// added since the last commit; those use `remove_file_args`).
-pub fn discard_staged_args(path: &str) -> [String; 4] {
-    ["checkout".into(), "HEAD".into(), "--".into(), literal_pathspec(path)]
+/// added since the last commit; those use `remove_file_args`). With the user's
+/// `submodule.recurse` it would also erase the edits inside a submodule.
+pub fn discard_staged_args(path: &str) -> [String; 5] {
+    ["checkout".into(), "--no-recurse-submodules".into(), "HEAD".into(), "--".into(), literal_pathspec(path)]
 }
 /// Staged-new discard — drops index entry and the worktree file.
 pub fn remove_file_args(path: &str) -> [String; 4] {
@@ -2309,20 +2396,25 @@ pub fn unmerged_args(path: &str) -> [String; 5] {
 /// Accept Ours/Theirs: checks the chosen version out and stages it, or removes
 /// the file when that side deleted it. `raw` is what `unmerged_args` printed;
 /// `None` when it does not show `path` in conflict, so an empty listing never
-/// reads as a deletion.
+/// reads as a deletion. A submodule's version is a commit: checkout leaves its
+/// folder alone and `add` would take the commit that is checked out there, so
+/// the chosen one is written to the index itself, by its name from the root.
+/// A deleted submodule leaves the index only: `git rm` compares its folder
+/// with our side's version, and without one it deletes all the work in there.
 pub fn resolve_conflict_steps(path: &str, ours: bool, raw: &[u8]) -> Option<Vec<Vec<String>>> {
-    let mut stages = Vec::new();
-    for entry in raw.split(|&byte| byte == 0).filter(|entry| !entry.is_empty()) {
-        let tab = entry.iter().position(|&byte| byte == b'\t')?;
-        if &entry[tab + 1..] == path.as_bytes() {
-            stages.push(*entry[..tab].last().filter(|stage| matches!(stage, b'1'..=b'3'))?);
-        }
-    }
-    if stages.is_empty() {
+    let stages: Vec<_> = index_entries(raw, path).collect();
+    if stages.is_empty() || stages.iter().any(|entry| !matches!(entry.stage, "1" | "2" | "3")) {
         return None;
     }
-    if !stages.contains(if ours { &b'2' } else { &b'3' }) {
-        return Some(vec![vec!["rm".into(), "--".into(), literal_pathspec(path)]]);
+    let Some(chosen) = stages.iter().find(|entry| entry.stage == if ours { "2" } else { "3" }) else {
+        let mut remove = vec!["rm".to_string(), "--".into(), literal_pathspec(path)];
+        if stages.iter().any(|entry| entry.mode == SUBMODULE_MODE) {
+            remove.insert(1, "--cached".into());
+        }
+        return Some(vec![remove]);
+    };
+    if chosen.mode == SUBMODULE_MODE {
+        return Some(vec![vec!["update-index".into(), "--cacheinfo".into(), format!("{SUBMODULE_MODE},{},{path}", chosen.oid)]]);
     }
     let checkout = if ours { checkout_ours_args(path) } else { checkout_theirs_args(path) };
     Some(vec![checkout.to_vec(), stage_tracked_args(path).to_vec()])
@@ -4029,6 +4121,25 @@ mod tests {
         for raw in ["", "garbage\0", &entry(0, "s.tex"), &entry(3, "s.tex/inner"), &entry(3, "other.tex")] {
             assert_eq!((steps(true, raw), steps(false, raw)), (None, None), "{raw:?}");
         }
+    }
+
+    #[test]
+    fn accept_records_the_commit_of_a_submodule_and_checks_out_a_file() {
+        let path = "lib, \"참고\" [a]";
+        let entry = |mode: &str, id: &str, stage: u32| format!("{mode} {} {stage}\t{path}\0", id.repeat(40));
+        let steps = |ours, raw: &str| resolve_conflict_steps(path, ours, raw.as_bytes());
+        let record = |id: &str| Some(vec![vec!["update-index".to_string(), "--cacheinfo".into(), format!("160000,{},{path}", id.repeat(40))]]);
+        let both = entry("160000", "a", 1) + &entry("160000", "b", 2) + &entry("160000", "c", 3);
+        assert_eq!((steps(true, &both), steps(false, &both)), (record("b"), record("c")));
+        let remove = Some(vec![vec!["rm".to_string(), "--cached".into(), "--".into(), literal_pathspec(path)]]);
+        let they_deleted = entry("160000", "a", 1) + &entry("160000", "b", 2);
+        assert_eq!((steps(true, &they_deleted), steps(false, &they_deleted)), (record("b"), remove.clone()));
+        let we_deleted = entry("160000", "a", 1) + &entry("160000", "c", 3);
+        assert_eq!((steps(true, &we_deleted), steps(false, &we_deleted)), (remove, record("c")));
+        let file_here = entry("100644", "b", 2) + &entry("160000", "c", 3);
+        assert_eq!(steps(true, &file_here), Some(vec![checkout_ours_args(path).to_vec(), stage_tracked_args(path).to_vec()]));
+        assert_eq!(steps(false, &file_here), record("c"));
+        assert!(lists_submodule(file_here.as_bytes(), path) && !lists_submodule(file_here.as_bytes(), "lib"));
     }
 
     #[test]

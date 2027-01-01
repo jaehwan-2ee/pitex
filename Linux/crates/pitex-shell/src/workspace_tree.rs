@@ -1841,20 +1841,36 @@ impl AppState {
             return;
         };
         let top = workspace_ops::top_level_targets(targets);
+        let sources: Vec<PathBuf> = top.iter().map(|rel| join_rel(&root, rel)).collect();
+        // `run_file_op` would refuse too, but only after this copy has taken
+        // the saves to wait for from the next one.
+        if self.file_op_running()
+            || self.remote_save_is_queued() && !self.model.dirty_open_documents_under(&sources).is_empty()
+        {
+            self.toast("Wait for the current file operation to finish.");
+            return;
+        }
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
         let work_root = root.clone();
+        // The copy must hold what the user saved just before.
+        let wait_for_saves = self.model.wait_for_saves_under(&sources);
+        let copy_file = self.model.copy_between_saves();
         let started = self.run_file_op(
             true,
             false,
             move || {
                 let root = work_root;
+                if let Err(problem) = wait_for_saves() {
+                    // The end of an upload shows its own problem.
+                    return if remote.is_some() { Ok(Vec::new()) } else { Err(problem) };
+                }
                 Ok(top
                     .into_iter()
                     .filter_map(|rel| {
                         let src = join_rel(&root, &rel);
                         let Some(sync) = &remote else {
                             return Some(
-                                workspace_ops::duplicate_entry(&src, &root)
+                                workspace_ops::duplicate_entry(&src, &root, &copy_file)
                                     .map(|(dest, partial)| (dest, partial.map(|e| e.to_string())))
                                     .map_err(|e| e.to_string()),
                             );
@@ -2656,7 +2672,7 @@ impl AppState {
                     x as i32,
                     y as i32,
                 );
-                editor.view().iter_at_location(bx, by)
+                crate::fold::iter_at_location(editor.view(), bx, by)
             })
             .unwrap_or_else(|| buffer.iter_at_mark(&buffer.get_insert()));
 
@@ -3608,10 +3624,7 @@ mod gtk_tests {
         );
         landed("device conflict shown", &|| {
             state.borrow().model.remote.as_ref().is_some_and(|remote| {
-                remote
-                    .conflicts
-                    .iter()
-                    .any(|path| path == "sections/clash.tex")
+                remote.conflicts.contains_key("sections/clash.tex")
             })
         });
         assert_eq!(

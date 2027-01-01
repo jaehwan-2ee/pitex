@@ -378,7 +378,7 @@ fn misspelled_word_at(view: &sourceview5::View, x: f64, y: f64) -> Option<(Strin
     let buffer = view.buffer();
     let tag = buffer.tag_table().lookup(MISSPELLED_TAG)?;
     let (bx, by) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
-    let iter = view.iter_at_location(bx, by)?;
+    let iter = crate::fold::iter_at_location(view, bx, by)?;
     if !iter.has_tag(&tag) {
         return None;
     }
