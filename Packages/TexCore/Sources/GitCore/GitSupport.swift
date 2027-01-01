@@ -1190,15 +1190,16 @@ public enum GitSupport {
 
     /// Exits with 0 when deleting the submodule folder at `path` loses nothing: it
     /// is missing or empty, or its repository has no changes and no untracked files,
-    /// even when `status.showUntrackedFiles=no`. Without `keepsHistory` the repository
-    /// must also use a gitfile (`-f "$p/.git"`) so embedded `.git` history is not lost.
+    /// even when `status.showUntrackedFiles=no` (including inside nested submodules).
+    /// Without `keepsHistory` the repository must also use a gitfile (`-f "$p/.git"`)
+    /// so embedded `.git` history is not lost.
     public static func submoduleWorkArgs(_ path: String, keepsHistory: Bool) -> [String] {
         let alias =
             #"alias.pitex-submodule-work=!f() { shift; unset $(git rev-parse --local-env-vars); "#
             + #"p=$2; case $p in -*) p="./$p" ;; esac; "#
             + #"if [ -L "$p" ] || [ ! -d "$p" ]; then exit 0; "#
             + #"elif [ "$1" "$p/.git" ]; then "#
-            + #"s=$(git --no-optional-locks -C "$p" status --porcelain --untracked-files=all --ignore-submodules=none); "#
+            + #"s=$(git --no-optional-locks -c status.showUntrackedFiles=all -C "$p" status --porcelain --untracked-files=all --ignore-submodules=none); "#
             + #"else s=$(ls -A -- "$p"); fi && [ -z "$s" ]; }; f"#
         let repository = keepsHistory ? "-e" : "-f"
         return ["-c", alias, "pitex-submodule-work", "--", repository, path]

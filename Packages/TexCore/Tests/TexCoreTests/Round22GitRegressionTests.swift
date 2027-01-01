@@ -224,6 +224,92 @@ final class Round22GitRegressionTests: XCTestCase {
         XCTAssertEqual(try repo.text("draft.tex", in: libURL), "new untracked draft\n")
     }
 
+    func testR22D02StagedTypeChangedTwoLevelNestedSubmoduleRefusesHiddenUntrackedDraftAndAllowsCleanControl() async throws {
+        let repo = try Repository()
+        let leafURL = repo.scratch.appendingPathComponent("leaf", isDirectory: true)
+        let middleURL = repo.scratch.appendingPathComponent("middle", isDirectory: true)
+        for dir in [leafURL, middleURL] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try repo.runChecked(["init", "-q", "-b", "main"], in: dir)
+            try repo.runChecked(["config", "user.name", "Pitex Test"], in: dir)
+            try repo.runChecked(["config", "user.email", "test@example.invalid"], in: dir)
+            try repo.write("main.tex", "seed\n", in: dir)
+            try repo.commitAll("seed", in: dir)
+        }
+        try repo.runChecked(["-c", "protocol.file.allow=always", "submodule", "add", "-q", leafURL.path, "inner"], in: middleURL)
+        try repo.commitAll("nested", in: middleURL)
+
+        try repo.write("main.tex", "seed\n")
+        try repo.write("lib", "plain\n")
+        try repo.commitAll("plain")
+
+        try repo.runChecked(["rm", "-q", "lib"])
+        try repo.runChecked(["-c", "protocol.file.allow=always", "submodule", "add", "-q", middleURL.path, "lib"])
+        try repo.runChecked(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"])
+
+        let innerURL = repo.root.appendingPathComponent("lib/inner")
+        try repo.runChecked(["config", "status.showUntrackedFiles", "no"], in: innerURL)
+        try repo.write("draft.tex", "MY EDIT\n", in: innerURL)
+
+        let change = GitChange(path: "lib", originalPath: nil, kind: .typeChanged, staged: true)
+        let refusal = try await repo.discard(change)
+        XCTAssertEqual(refusal, GitSupport.submoduleWorkRefusalMessage("lib"))
+        XCTAssertEqual(try repo.text("draft.tex", in: innerURL), "MY EDIT\n")
+        let statusAfterRefusal = GitSupport.parseStatus(try repo.runChecked(GitSupport.statusArgs), root: repo.root.path)
+        XCTAssertTrue(statusAfterRefusal.staged.contains(change), "staged file-to-submodule row must remain intact after refusal")
+        XCTAssertTrue(GitSupport.listsSubmodule(try repo.runChecked(["ls-files", "--stage", "-z", "--", ":(literal)lib"]), path: "lib"))
+
+        // Clean control: removing the untracked draft lets Discard restore the regular file `lib`.
+        try FileManager.default.removeItem(at: innerURL.appendingPathComponent("draft.tex"))
+        let cleanRefusal = try await repo.discard(change)
+        XCTAssertNil(cleanRefusal)
+        XCTAssertEqual(try repo.text("lib"), "plain\n")
+    }
+
+    func testR22D02RecordedCommitControlPreservesHiddenUntrackedDraftInNestedSubmodule() async throws {
+        let repo = try Repository()
+        let leafURL = repo.scratch.appendingPathComponent("leaf", isDirectory: true)
+        let middleURL = repo.scratch.appendingPathComponent("middle", isDirectory: true)
+        for dir in [leafURL, middleURL] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try repo.runChecked(["init", "-q", "-b", "main"], in: dir)
+            try repo.runChecked(["config", "user.name", "Pitex Test"], in: dir)
+            try repo.runChecked(["config", "user.email", "test@example.invalid"], in: dir)
+            try repo.write("main.tex", "seed\n", in: dir)
+            try repo.commitAll("seed", in: dir)
+        }
+        try repo.runChecked(["-c", "protocol.file.allow=always", "submodule", "add", "-q", leafURL.path, "inner"], in: middleURL)
+        try repo.commitAll("nested v1", in: middleURL)
+        let c1 = try repo.runChecked(["rev-parse", "HEAD"], in: middleURL).trimmingCharacters(in: .whitespacesAndNewlines)
+        try repo.write("main.tex", "seed v2\n", in: middleURL)
+        try repo.commitAll("nested v2", in: middleURL)
+        let c2 = try repo.runChecked(["rev-parse", "HEAD"], in: middleURL).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        try repo.write("main.tex", "seed\n")
+        try repo.commitAll("init")
+        try repo.runChecked(["-c", "protocol.file.allow=always", "submodule", "add", "-q", middleURL.path, "lib"])
+        try repo.runChecked(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"])
+        let libURL = repo.root.appendingPathComponent("lib")
+        try repo.runChecked(["checkout", "-q", c1], in: libURL)
+        try repo.runChecked(["add", "lib", ".gitmodules"])
+        try repo.commitAll("pin lib at c1")
+        try repo.runChecked(["config", "submodule.recurse", "true"])
+
+        // Advance `lib` to c2, stage the recorded gitlink change, and place a hidden untracked draft in `lib/inner`.
+        try repo.runChecked(["checkout", "-q", c2], in: libURL)
+        try repo.runChecked(["add", "lib"])
+        XCTAssertEqual(try repo.recordedCommit(of: "lib"), c2)
+        let innerURL = libURL.appendingPathComponent("inner")
+        try repo.runChecked(["config", "status.showUntrackedFiles", "no"], in: innerURL)
+        try repo.write("draft.tex", "MY EDIT\n", in: innerURL)
+
+        let change = GitChange(path: "lib", originalPath: nil, kind: .modified, staged: true)
+        let refusal = try await repo.discard(change)
+        XCTAssertNil(refusal)
+        XCTAssertEqual(try repo.recordedCommit(of: "lib"), c1)
+        XCTAssertEqual(try repo.text("draft.tex", in: innerURL), "MY EDIT\n")
+    }
+
     func testR22D02StagedTypeChangedCleanSubmoduleWithGitfileRestoresFile() async throws {
         let repo = try Repository()
         let upstream = try repo.makeUpstreamSubmodule()
