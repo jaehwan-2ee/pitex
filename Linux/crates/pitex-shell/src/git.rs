@@ -863,9 +863,26 @@ fn guard_refusal(
 ) -> Option<String> {
     let guard = guard?;
     match runner.output(root, &guard.status_args()) {
-        Ok(output) if output.code == 0 => {
-            guard.refusal(&output.stdout).or_else(|| unstaged_work_refusal(runner, root, guard, &output.stdout))
-        }
+        Ok(output) if output.code == 0 => guard
+            .refusal(&output.stdout)
+            .or_else(|| parent_blocking_refusal(runner, root, guard))
+            .or_else(|| unstaged_work_refusal(runner, root, guard, &output.stdout)),
+        Ok(output) => Some(output.error_text()),
+        Err(error) => Some(error),
+    }
+}
+
+/// Refuses a row action when a parent component of the row's names is now a
+/// file, symlink, or special file in the worktree (which `git checkout` would
+/// unlink to recreate the parent directory).
+fn parent_blocking_refusal(
+    runner: &GitRunner,
+    root: &str,
+    guard: &git_core::RowGuard,
+) -> Option<String> {
+    let args = guard.parent_blocking_args()?;
+    match runner.output(root, &args) {
+        Ok(output) if output.code == 0 => guard.parent_blocking_refusal(&output.stdout),
         Ok(output) => Some(output.error_text()),
         Err(error) => Some(error),
     }
@@ -8128,5 +8145,102 @@ mod tests {
         let back = collect_git(&mirror.root(), &remote, &context, &cache).unwrap().unwrap();
         assert!(back.commits.is_none() && back.branches.is_none());
         let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+    }
+
+    /// R22D-07: Discard must refuse when a parent directory of a staged row
+    /// was replaced by a regular file or symlink, while still allowing a
+    /// missing parent directory or a normal directory holding other files.
+    #[test]
+    fn r22d07_discard_keeps_file_or_symlink_replacing_parent_directory() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::create_dir_all(project.0.join("notes")).unwrap();
+        std::fs::create_dir_all(project.0.join("a/b")).unwrap();
+        std::fs::write(project.0.join("notes/a.tex"), "one\n").unwrap();
+        std::fs::write(project.0.join("a/b/c.tex"), "one\n").unwrap();
+        project.commit("base");
+
+        std::fs::write(project.0.join("notes/a.tex"), "one\ntwo\n").unwrap();
+        std::fs::write(project.0.join("a/b/c.tex"), "one\ntwo\n").unwrap();
+        run_git(&project.0, ["add", "-A"]).unwrap();
+
+        let confirmed: fn(&mut WorkspaceModel, &GitChange) = |model, change| {
+            let snapshot = model.git_row_snapshot(change).unwrap()();
+            model.git_discard_confirmed(change, Some(snapshot));
+        };
+
+        // 1. Replace `notes/` with an untracked file `notes`: refused, file kept.
+        std::fs::remove_dir_all(project.0.join("notes")).unwrap();
+        std::fs::write(project.0.join("notes"), "MY EDIT\n").unwrap();
+        for discard in [WorkspaceModel::git_discard, confirmed] {
+            let err = changes_row(&project, "notes/a.tex", true, discard).unwrap();
+            assert!(err.contains("'notes' is in its place"), "{err}");
+            assert_eq!(std::fs::read_to_string(project.0.join("notes")).unwrap(), "MY EDIT\n");
+        }
+
+        // 2. Ignored file at `notes`: still refused, file kept.
+        std::fs::write(project.0.join(".gitignore"), "notes\n").unwrap();
+        let err = changes_row(&project, "notes/a.tex", true, confirmed).unwrap();
+        assert!(err.contains("'notes' is in its place"), "{err}");
+        assert_eq!(std::fs::read_to_string(project.0.join("notes")).unwrap(), "MY EDIT\n");
+        std::fs::remove_file(project.0.join(".gitignore")).unwrap();
+
+        // 3. Symlinks at `notes` (to file, broken, and to directory) + remote SSH runner.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(project.0.join("notes")).unwrap();
+            std::fs::create_dir_all(project.0.join("realdir")).unwrap();
+            std::fs::write(project.0.join("realdir/a.tex"), "REALDIR\n").unwrap();
+            for target in ["realdir/a.tex", "missing-target", "realdir"] {
+                let _ = std::fs::remove_file(project.0.join("notes"));
+                std::os::unix::fs::symlink(target, project.0.join("notes")).unwrap();
+                let err = changes_row(&project, "notes/a.tex", true, confirmed).unwrap();
+                assert!(err.contains("'notes' is in its place"), "{target}: {err}");
+                assert!(std::fs::symlink_metadata(project.0.join("notes")).unwrap().file_type().is_symlink());
+                assert_eq!(std::fs::read_to_string(project.0.join("realdir/a.tex")).unwrap(), "REALDIR\n");
+            }
+            let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
+            let (status, row) = listed_row(&project, "notes/a.tex", true);
+            let guard = git_core::row_guard(&row, &status);
+            let remote_err = guard_refusal(&remote, project.0.to_str().unwrap(), Some(&guard)).unwrap();
+            assert!(remote_err.contains("'notes' is in its place"), "{remote_err}");
+            std::fs::remove_file(project.0.join("notes")).unwrap();
+            assert_eq!(guard_refusal(&remote, project.0.to_str().unwrap(), Some(&guard)), None);
+            let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+            std::fs::remove_dir_all(project.0.join("realdir")).unwrap();
+        }
+        #[cfg(not(unix))]
+        std::fs::remove_file(project.0.join("notes")).unwrap();
+
+        // 4. Guardrail: missing parent directory `notes/` is still allowed and recreated.
+        assert_eq!(changes_row(&project, "notes/a.tex", true, confirmed), None);
+        assert_eq!(std::fs::read_to_string(project.0.join("notes/a.tex")).unwrap(), "one\n");
+
+        // 5. Guardrail: real parent directory with other untracked files is allowed.
+        std::fs::write(project.0.join("notes/a.tex"), "one\nthree\n").unwrap();
+        run_git(&project.0, ["add", "notes/a.tex"]).unwrap();
+        std::fs::write(project.0.join("notes/other.tex"), "keep me\n").unwrap();
+        assert_eq!(changes_row(&project, "notes/a.tex", true, confirmed), None);
+        assert_eq!(std::fs::read_to_string(project.0.join("notes/a.tex")).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(project.0.join("notes/other.tex")).unwrap(), "keep me\n");
+
+        // 6. Nested parent `a/b` replaced by a file blocks discarding `a/b/c.tex`.
+        std::fs::remove_dir_all(project.0.join("a/b")).unwrap();
+        std::fs::write(project.0.join("a/b"), "MY B\n").unwrap();
+        let err = changes_row(&project, "a/b/c.tex", true, confirmed).unwrap();
+        assert!(err.contains("'a/b' is in its place"), "{err}");
+        assert_eq!(std::fs::read_to_string(project.0.join("a/b")).unwrap(), "MY B\n");
+        std::fs::remove_file(project.0.join("a/b")).unwrap();
+        assert_eq!(changes_row(&project, "a/b/c.tex", true, confirmed), None);
+
+        // 7. Staged rename `notes/a.tex -> moved/b.tex` with file at `notes` is refused.
+        std::fs::create_dir_all(project.0.join("moved")).unwrap();
+        run_git(&project.0, ["mv", "notes/a.tex", "moved/b.tex"]).unwrap();
+        let _ = std::fs::remove_dir_all(project.0.join("notes"));
+        std::fs::write(project.0.join("notes"), "MY RENAMED NOTES\n").unwrap();
+        let err = changes_row(&project, "moved/b.tex", true, confirmed).unwrap();
+        assert!(err.contains("'notes/a.tex': 'notes' is in its place"), "{err}");
+        assert_eq!(std::fs::read_to_string(project.0.join("notes")).unwrap(), "MY RENAMED NOTES\n");
     }
 }

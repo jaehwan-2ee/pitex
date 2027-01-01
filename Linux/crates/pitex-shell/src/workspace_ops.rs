@@ -5,6 +5,7 @@
 //! Open-in-Terminal command formatting.
 
 use regex::Regex;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -1568,6 +1569,68 @@ fn is_tex_argument(name: &str, lost: &str) -> bool {
     !name.contains(['%', '#', '{', '}', '\\', '\n', '\r']) && !name.contains(|c| lost.contains(c))
 }
 
+/// Decodes TeX underscore escapes (`\_` and `\string_`) in a path argument.
+/// Returns `None` if `raw` contains any other backslash/macro sequence so
+/// callers never rewrite paths with unknown macros. Also returns the escape
+/// sequence used (if any) so rewrites preserve it.
+fn decode_tex_underscores(raw: &str) -> Option<(String, Option<&'static str>)> {
+    if !raw.contains('\\') {
+        return Some((raw.to_string(), None));
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut style: Option<&'static str> = None;
+    let mut rest = raw;
+    while let Some(slash) = rest.find('\\') {
+        out.push_str(&rest[..slash]);
+        let after = &rest[slash + 1..];
+        if let Some(tail) = after.strip_prefix('_') {
+            out.push('_');
+            if style.is_none() {
+                style = Some("\\_");
+            }
+            rest = tail;
+        } else if let Some(after_string) = after.strip_prefix("string") {
+            let trimmed = after_string.trim_start_matches([' ', '\t']);
+            if let Some(tail) = trimmed.strip_prefix('_') {
+                out.push('_');
+                style = Some("\\string_");
+                rest = tail;
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    out.push_str(rest);
+    Some((out, style))
+}
+
+/// Byte offset of the first `\` or `#` in `s` that is not a TeX underscore
+/// escape (`\_` or `\string_`).
+fn next_macro_stop(s: &str) -> Option<usize> {
+    let mut i = 0;
+    while let Some(rel) = s[i..].find(['\\', '#']) {
+        let pos = i + rel;
+        if s.as_bytes()[pos] == b'\\' {
+            let after = &s[pos + 1..];
+            if after.starts_with('_') {
+                i = pos + 2;
+                continue;
+            }
+            if let Some(after_string) = after.strip_prefix("string") {
+                let trimmed = after_string.trim_start_matches([' ', '\t']);
+                if trimmed.starts_with('_') {
+                    i = pos + 1 + "string".len() + (after_string.len() - trimmed.len()) + 1;
+                    continue;
+                }
+            }
+        }
+        return Some(pos);
+    }
+    None
+}
+
 /// `rel` as a Markdown link destination: a space ends a bare one and a
 /// parenthesis may close it, so such a name goes inside `<…>`, where `<`,
 /// `>` and `\` are escaped.
@@ -1827,7 +1890,7 @@ fn file_names(text: &str) -> Vec<FileName> {
                     if let Some(arg_end) = closing(arg_start, b'{', b'}') {
                         let raw = &source[arg_start + 1..arg_end];
                         let name = raw.trim();
-                        if !name.is_empty() && !name.contains('\\') {
+                        if !name.is_empty() && decode_tex_underscores(name).is_some() {
                             let lead = raw.len() - raw.trim_start().len();
                             let start = arg_start + 1 + lead;
                             names.push(FileName {
@@ -1889,7 +1952,7 @@ fn file_names(text: &str) -> Vec<FileName> {
                                     val_end -= 1;
                                 }
                                 let name = source[val_start..val_end].trim();
-                                if !name.is_empty() && !name.contains('\\') {
+                                if !name.is_empty() && decode_tex_underscores(name).is_some() {
                                     let inner_lead = source[val_start..val_end].len() - source[val_start..val_end].trim_start().len();
                                     let s = val_start + inner_lead;
                                     names.push(FileName {
@@ -1976,7 +2039,7 @@ fn file_names(text: &str) -> Vec<FileName> {
         for part in source[argument].split(|c| c == ',' && lost.contains(',')) {
             let name = part.trim_matches(|c: char| c.is_ascii_whitespace());
             // A name with a macro in it is only known after expansion.
-            if !name.is_empty() && !name.contains('\\') {
+            if !name.is_empty() && decode_tex_underscores(name).is_some() {
                 let start = start + (part.len() - part.trim_start_matches(|c: char| c.is_ascii_whitespace()).len());
                 names.push(FileName {
                     at,
@@ -2618,6 +2681,7 @@ pub struct ReferenceUpdatePlan {
 struct OldNames<'a> {
     files: HashMap<String, Vec<&'a Path>>,
     folders: HashMap<String, Vec<&'a Folder>>,
+    moved_files: Vec<&'a Folder>,
 }
 
 impl<'a> OldNames<'a> {
@@ -2631,6 +2695,7 @@ impl<'a> OldNames<'a> {
                 names.folders.entry(lower(old.file_name()).unwrap_or_default()).or_default().push(moved);
                 continue;
             }
+            names.moved_files.push(moved);
             for name in [lower(old.file_name()), lower(old.file_stem())].into_iter().flatten().collect::<HashSet<_>>() {
                 names.files.entry(name).or_default().push(old);
             }
@@ -2638,22 +2703,26 @@ impl<'a> OldNames<'a> {
         names
     }
 
-    fn has_part_of(&self, path: &str) -> bool {
-        path.split('/').any(|part| {
-            let part = part.to_ascii_lowercase();
-            self.files.contains_key(&part) || self.folders.contains_key(&part)
-        })
+    fn has_part_of(&self, path: &str, before_macro_path: bool) -> bool {
+        (before_macro_path && !self.moved_files.is_empty())
+            || path.split('/').any(|part| {
+                let part = part.to_ascii_lowercase();
+                self.files.contains_key(&part) || self.folders.contains_key(&part)
+            })
     }
 }
 
 /// A path as a source writes it, or a word that could be one.
 struct WrittenPath<'a> {
     at: usize,
-    text: &'a str,
+    end: usize,
+    text: Cow<'a, str>,
     /// The command whose argument it is in, or that comes before it.
     command: &'a str,
     /// A macro holds what stands before it: `\figs/a.png`, `{\figs a}`.
     after_macro: bool,
+    /// A macro or parameter stands right after it: `pic/\name.png`, `pic/top\foo`, `pic/fig-#1`.
+    before_macro: bool,
     /// Within braces or brackets, or the word after a command.
     in_argument: bool,
     /// All of an argument in braces, or of an entry in its list.
@@ -2680,27 +2749,35 @@ fn written_paths<'a>(source: &'a str, mut found: impl FnMut(WrittenPath<'a>)) {
             continue; // `\{` is printed.
         }
         let piece = &source[start..at];
-        // Each part of `piece` between its commands.
-        let (mut from, mut command) = (start, "");
+        // Each part of `piece` between its commands and parameters.
+        let (mut from, mut command, mut after_param) = (start, "", false);
         loop {
-            let to = source[from..at].find('\\').map_or(at, |slash| from + slash);
+            let to = next_macro_stop(&source[from..at]).map_or(at, |stop| from + stop);
             let part = &source[from..to];
             let (group, owner) = groups.last().copied().unwrap_or((b' ', ""));
-            let mut word = |text: &'a str, whole: bool, first: bool| {
-                let at = text.as_ptr() as usize - source.as_ptr() as usize;
+            let mut word = |raw: &'a str, whole: bool, first: bool| {
+                let word_at = raw.as_ptr() as usize - source.as_ptr() as usize;
+                let end = word_at + raw.len();
                 let whole = whole && group == b'{' && matches!(left, b'{' | b',' | b'=') && matches!(right, b'}' | b',');
+                let text = if raw.contains('\\') {
+                    decode_tex_underscores(raw).map_or(Cow::Borrowed(raw), |(decoded, _)| Cow::Owned(decoded))
+                } else {
+                    Cow::Borrowed(raw)
+                };
                 found(WrittenPath {
-                    at,
+                    at: word_at,
+                    end,
                     text,
                     command: if command.is_empty() || whole { owner } else { command },
-                    after_macro: !command.is_empty() && (whole || at == from),
+                    after_macro: (after_param || !command.is_empty()) && (whole || word_at == from),
+                    before_macro: to < at && end == to,
                     in_argument: !groups.is_empty() || (first && !command.is_empty()),
                     whole,
                 });
             };
             let all = part.trim();
             // Nothing else is in the argument, but for a macro before it.
-            let alone = to == at && source[start..from].trim().len() == if command.is_empty() { 0 } else { command.len() + 1 };
+            let alone = to == at && !after_param && source[start..from].trim().len() == if command.is_empty() { 0 } else { command.len() + 1 };
             let mut words = part.split_ascii_whitespace();
             if let Some(first) = words.next() {
                 word(first, alone && first.len() == all.len(), true);
@@ -2712,9 +2789,23 @@ fn written_paths<'a>(source: &'a str, mut found: impl FnMut(WrittenPath<'a>)) {
             if to == at {
                 break;
             }
-            let end = source[to + 1..at].find(|c: char| !c.is_ascii_alphabetic()).map_or(at, |letters| to + 1 + letters);
-            command = &source[to + 1..end];
-            from = if command.is_empty() { end + source[end..at].chars().next().map_or(0, char::len_utf8) } else { end };
+            if bytes[to] == b'#' {
+                let mut end = to + 1;
+                while end < at && bytes[end] == b'#' {
+                    end += 1;
+                }
+                if end < at && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                command = "";
+                after_param = true;
+                from = end;
+            } else {
+                let end = source[to + 1..at].find(|c: char| !c.is_ascii_alphabetic()).map_or(at, |letters| to + 1 + letters);
+                command = &source[to + 1..end];
+                after_param = false;
+                from = if command.is_empty() { end + source[end..at].chars().next().map_or(0, char::len_utf8) } else { end };
+            }
         }
         let before = std::mem::take(&mut last);
         match right {
@@ -2891,6 +2982,7 @@ pub fn plan_reference_updates(
     // The source `token` read before the move, and its path then and now.
     let resolve_included = |token: &str, exts: &[&str], bases: &[Folder]| -> Option<(usize, Folder)> {
         let name = crate::model::TeXProjectResolver::tex_file_name(token.trim());
+        let (name, _) = decode_tex_underscores(&name)?;
         if name.is_empty() {
             return None;
         }
@@ -3309,12 +3401,16 @@ pub fn plan_reference_updates(
             // name is read without them and written back with them, as
             // are the braces of `\includegraphics{{fig.v1}.pdf}`.
             let stem = if name.graphics { braced_stem(core) } else { None };
-            let file = match stem {
+            let raw_file = match stem {
                 Some((stem, rest)) => format!("{stem}{rest}"),
                 None => crate::model::TeXProjectResolver::tex_file_name(core),
             };
+            let (file, underscore_escape) = decode_tex_underscores(&raw_file)?;
             // `wanted` comes as it is written, with its quotes or braces.
-            let wanted = wanted.map(|text| text.replace(['"', '{', '}'], ""));
+            let wanted = wanted.map(|text| {
+                let stripped = text.replace(['"', '{', '}'], "");
+                decode_tex_underscores(&stripped).map_or(stripped, |(decoded, _)| decoded)
+            });
             let Some(replaced) = rewrite_target_for_move(&file, name.exts, &bases, &fallback, wanted.as_deref(), guess, &norm_moves, &folded, &seen)? else {
                 return Some(None);
             };
@@ -3322,14 +3418,18 @@ pub fn plan_reference_updates(
             let lost = if file.contains(' ') { name.lost.trim_end() } else { name.lost };
             // Without braces a space ends the name, and pdfTeX reads no new accent or Hangul.
             let protect = name.bare && (replaced.contains(' ') || (file.is_ascii() && !replaced.is_ascii()));
+            let format_part = |part: &str| match underscore_escape {
+                Some(esc) => part.replace('_', esc),
+                None => part.to_string(),
+            };
             Some(is_tex_argument(&replaced, lost).then(|| match stem {
                 Some((_, rest)) => {
                     let end = replaced.rfind('.').filter(|_| !rest.is_empty()).unwrap_or(replaced.len());
-                    format!("{{{}}}{}", &replaced[..end], &replaced[end..])
+                    format!("{{{}}}{}", format_part(&replaced[..end]), format_part(&replaced[end..]))
                 }
-                None if protect => format!("{{{replaced}}}"),
-                None if core.contains('"') => format!("\"{replaced}\""),
-                None => replaced,
+                None if protect => format!("{{{}}}", format_part(&replaced)),
+                None if core.contains('"') => format!("\"{}\"", format_part(&replaced)),
+                None => format_part(&replaced),
             }))
         };
         // The edits of the `\import`s and the `\graphicspath`s for one owning paper.
@@ -3559,19 +3659,20 @@ pub fn plan_reference_updates(
         });
         // Whether a name this planner cannot follow lost its file.
         let is_lost = |path: &WrittenPath| -> bool {
-            let ext = Path::new(path.text).extension().and_then(|ext| ext.to_str()).unwrap_or_default();
-            let has_folder = path.text.contains('/');
+            let text = path.text.as_ref();
+            let ext = Path::new(text).extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+            let has_folder = text.contains('/');
             let is_path = path.in_argument && (has_folder || named_exts.iter().any(|known| ext.eq_ignore_ascii_case(known)));
             // `//` starts what is left of a web address, on Windows a network path.
             if takes_a_key(path.command)
-                || (path.text.starts_with("//") && !path.after_macro)
-                || !(old_names.has_part_of(path.text) || (folders_moved && is_path))
-                || settled.iter().any(|(start, end)| path.at < *end && *start < path.at + path.text.len())
+                || (text.starts_with("//") && !path.after_macro)
+                || !(old_names.has_part_of(text, path.before_macro && has_folder) || (folders_moved && is_path))
+                || settled.iter().any(|(start, end)| path.at < *end && *start < path.end)
             {
                 return false;
             }
             // `../img/a.png` and `./img/a.png` end in `img/a.png`.
-            let written: Vec<String> = lexical_normalize(Path::new(path.text.trim_start_matches('/')))
+            let written: Vec<String> = lexical_normalize(Path::new(text.trim_start_matches('/')))
                 .components()
                 .filter_map(|part| Some(part.as_os_str().to_str().filter(|part| *part != "..")?.to_string()))
                 .collect();
@@ -3593,21 +3694,83 @@ pub fn plan_reference_updates(
                     (bases, guessed_folder(own, root, from))
                 })
                 .collect();
+            if path.before_macro {
+                // A path ending immediately before another macro or parameter
+                // (`pic/\name.png`, `pic/top\foo.png`, `pic/fig-#1`) is listed
+                // when its folder moved, disappeared for a moved reader, or
+                // matches a moved file's prefix in that folder; unrelated
+                // words before macros (`foo\bar`) are ignored.
+                if !path.in_argument || !has_folder {
+                    return false;
+                }
+                let Some((folder, prefix)) = text.rsplit_once('/') else { return false };
+                if path.after_macro {
+                    let folder_parts: Vec<String> = lexical_normalize(Path::new(folder.trim_start_matches('/')))
+                        .components()
+                        .filter_map(|part| Some(part.as_os_str().to_str().filter(|part| *part != "..")?.to_string()))
+                        .collect();
+                    return !folder_parts.is_empty()
+                        && (0..folder_parts.len()).any(|at| {
+                            old_names.folders.get(&folder_parts[at].to_ascii_lowercase()).into_iter().flatten().any(|(old, _)| {
+                                ends(old.parent(), &folder_parts[..at])
+                            })
+                        });
+                }
+                if folder.is_empty() {
+                    return false;
+                }
+                let same_dir = |a: &Path, b: &Path| a == b || is_same_filesystem_entry(a, b);
+                let prefix_lower = prefix.to_ascii_lowercase();
+                for (bases, _) in &readers {
+                    let mut existed_before = false;
+                    let mut exists_after = false;
+                    for (before, after) in bases {
+                        let old_dir = lexical_normalize(&before.join(folder));
+                        let now_dir = lexical_normalize(&after.join(folder));
+                        if let Some(moved_dir) = moved_lookup(&old_dir) {
+                            if !old_dir.exists() && moved_dir.is_dir() && !same_dir(&now_dir, &moved_dir) {
+                                return true;
+                            }
+                            existed_before |= moved_dir.is_dir();
+                        } else if old_dir.is_dir() && !arrived(&old_dir) {
+                            existed_before = true;
+                        }
+                        exists_after |= now_dir.is_dir();
+                        if !prefix_lower.is_empty() {
+                            let prefix_lost = old_names.moved_files.iter().any(|(old, new)| {
+                                old.parent().is_some_and(|parent| same_dir(parent, &old_dir))
+                                    && old.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                        n.to_ascii_lowercase().starts_with(&prefix_lower)
+                                    })
+                                    && !(new.parent().is_some_and(|parent| same_dir(parent, &now_dir))
+                                        && new.file_name().zip(old.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+                            });
+                            if prefix_lost {
+                                return true;
+                            }
+                        }
+                    }
+                    if folders_moved && existed_before && !exists_after {
+                        return true;
+                    }
+                }
+                return false;
+            }
             let is_found = |exts: &[&str]| {
                 readers.iter().any(|(bases, _)| {
                     let now: Vec<PathBuf> = bases.iter().map(|(_, now)| now.clone()).collect();
-                    resolve_reference(path.text, exts, &now, &folded).is_some()
+                    resolve_reference(text, exts, &now, &folded).is_some()
                 })
             };
             let was_lost = |exts: &[&str]| {
                 readers.iter().any(|(bases, own)| {
-                    rewrite_target_for_move(path.text, exts, bases, &[], None, *own, &norm_moves, &folded, &seen).is_some()
+                    rewrite_target_for_move(text, exts, bases, &[], None, *own, &norm_moves, &folded, &seen).is_some()
                 })
             };
             if folders_moved && is_path && was_lost(&named_exts) {
                 return true;
             }
-            let old_files = old_names.files.get(&name.to_ascii_lowercase()).filter(|_| !path.text.ends_with('/'));
+            let old_files = old_names.files.get(&name.to_ascii_lowercase()).filter(|_| !text.ends_with('/'));
             let file = old_files.into_iter().flatten().any(|old| {
                 let ext = old.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
                 let full = old.file_name().is_some_and(|old| old.eq_ignore_ascii_case(name.as_str()));
@@ -3636,11 +3799,10 @@ pub fn plan_reference_updates(
                     }
                     if rest.is_empty() {
                         // The folder alone is known by where it was.
-                        return (path.text.ends_with('/') || (path.whole && DEFINITIONS.contains(&path.command)))
-                            && readers.iter().any(|(bases, _)| bases.iter().any(|(before, _)| lexical_normalize(&before.join(path.text)) == *old));
+                        return (text.ends_with('/') || (path.whole && DEFINITIONS.contains(&path.command)))
+                            && readers.iter().any(|(bases, _)| bases.iter().any(|(before, _)| lexical_normalize(&before.join(text)) == *old));
                     }
-                    let moved_too = rest.contains('#')
-                        || new.join(&rest).exists()
+                    let moved_too = new.join(&rest).exists()
                         || !folded.now(&new.join(&rest)).is_empty()
                         || resolve_reference(&rest, &named_exts, std::slice::from_ref(new), &folded).is_some();
                     moved_too && (was_lost(&named_exts) || !is_found(&named_exts))
@@ -6291,6 +6453,92 @@ mod tests {
         assert_eq!(places, ["paper/main.tex:4"]);
         // With its pictures, nothing changes for it.
         let files: [(&str, &[u8]); 2] = [("p/main.tex", main.as_bytes()), ("p/img/a.png", b"x")];
+        assert_eq!(planned(&files, &[("p", "q")]), (vec![], vec![]));
+    }
+
+    /// R22D-11: `\_` and `\string_` underscore escapes in reference arguments
+    /// are decoded and rewritten (preserving the escape style), while paths
+    /// continuing with any other macro or parameter are never rewritten and
+    /// are reported in `lost_names`.
+    #[test]
+    fn r22d11_escaped_underscores_are_rewritten_preserving_style() {
+        for (written, step, expected) in [
+            // Controls and triggers when moving `pic` -> `figures/pic`.
+            (r"\includegraphics[width=2cm]{pic/top_k.png}", ("pic", "figures/pic"), r"\includegraphics[width=2cm]{figures/pic/top_k.png}"),
+            (r"\includegraphics[width=2cm]{pic/top\_k.png}", ("pic", "figures/pic"), r"\includegraphics[width=2cm]{figures/pic/top\_k.png}"),
+            (r"\includegraphics[width=2cm]{pic/top\string_k.png}", ("pic", "figures/pic"), r"\includegraphics[width=2cm]{figures/pic/top\string_k.png}"),
+            (r"\includegraphics{pic/top\string _k.png}", ("pic", "figures/pic"), r"\includegraphics{figures/pic/top\string_k.png}"),
+            (r"\includegraphics{pic/top\_k}", ("pic", "figures/pic"), r"\includegraphics{figures/pic/top\_k}"),
+            // Destination folder or renamed file itself contains `_`.
+            (r"\includegraphics{pic/top_k.png}", ("pic", "my_figs/pic"), r"\includegraphics{my_figs/pic/top_k.png}"),
+            (r"\includegraphics{pic/top\_k.png}", ("pic", "my_figs/pic"), r"\includegraphics{my\_figs/pic/top\_k.png}"),
+            (r"\includegraphics{pic/top\string_k.png}", ("pic", "my_figs/pic"), r"\includegraphics{my\string_figs/pic/top\string_k.png}"),
+            (r"\includegraphics{pic/top\_k.png}", ("pic/top_k.png", "pic/new_name.png"), r"\includegraphics{pic/new\_name.png}"),
+            (r"\includegraphics{pic/top\string_k.png}", ("pic/top_k.png", "pic/new_name.png"), r"\includegraphics{pic/new\string_name.png}"),
+            (r"\includegraphics{pic/top\_k.png}", ("pic/top_k.png", "pic/plain.png"), r"\includegraphics{pic/plain.png}"),
+        ] {
+            let main = paper("graphicx", written);
+            let files: [(&str, &[u8]); 2] = [("main.tex", main.as_bytes()), ("pic/top_k.png", b"x")];
+            let (updates, places) = planned(&files, &[step]);
+            assert_eq!(updates, vec![("main.tex".into(), paper("graphicx", expected))], "{written} {step:?}");
+            assert!(places.is_empty(), "{written} {step:?}: {places:?}");
+        }
+        // `\input` with `\_` is traced as a child and updated too.
+        let main = paper("graphicx", r"\input{sec/chap\_1}");
+        let chap = r"\includegraphics{pic/top\_k.png}";
+        let files: [(&str, &[u8]); 3] = [
+            ("main.tex", main.as_bytes()),
+            ("sec/chap_1.tex", chap.as_bytes()),
+            ("pic/top_k.png", b"x"),
+        ];
+        let (updates, places) = planned(&files, &[("sec", "chapters/sec"), ("pic", "figures/pic")]);
+        assert!(places.is_empty(), "{places:?}");
+        assert!(updates.iter().any(|(f, t)| f == "main.tex" && t.contains(r"\input{chapters/sec/chap\_1}")), "{updates:?}");
+        assert!(updates.iter().any(|(f, t)| f == "chapters/sec/chap_1.tex" && t.contains(r"\includegraphics{figures/pic/top\_k.png}")), "{updates:?}");
+    }
+
+    #[test]
+    fn r22d11_paths_preceding_other_macros_are_only_listed_never_rewritten() {
+        let folder = ("pic", "figures/pic");
+        let file = ("pic/top_k.png", "figures/top_k.png");
+        for (body, step, listed) in [
+            // Folder moved: continuing with any other macro or parameter is listed, never rewritten.
+            (r"\includegraphics{pic/\name.png}", folder, true),
+            (r"\includegraphics{pic/top\_k\foo.png}", folder, true),
+            (r"\includegraphics{pic/top\string_k\foo.png}", folder, true),
+            (r"\includegraphics{pic/top\bar_k.png}", folder, true),
+            (r"\includegraphics{pic/top\\_k.png}", folder, true),
+            (r"\newcommand{\fig}[1]{\includegraphics{pic/top\_#1.png}}", folder, true),
+            // File moved only: matching prefix before macro is listed, non-matching prefix is not.
+            (r"\includegraphics{pic/top\_k\foo.png}", file, true),
+            (r"\includegraphics{pic/top\bar_k.png}", file, true),
+            (r"\newcommand{\fig}[1]{\includegraphics{pic/top_#1.png}}", file, true),
+            (r"\includegraphics{pic/other\bar.png}", file, false),
+            // Unknown commands using `\_` or `\string_` are listed, never rewritten.
+            (r"\plotone{pic/top\_k.png}", folder, true),
+            (r"\plotone{pic/top\string_k.png}", folder, true),
+            (r"\plotone{pic/top\_k.png}", file, true),
+            // Unrelated prose or commands ending before a macro must not cause false positives.
+            (r"Some prose foo\bar and pic\baz end.", folder, false),
+            (r"\textbf{pic\bar} \emph{top\baz} \unknown{top\bar}", folder, false),
+            (r"\textbf{pic\bar} \emph{top\baz} \unknown{top\bar}", file, false),
+            (r"Prose pic/top\footnote{note} outside argument.", folder, false),
+            (r"\includegraphics{other/top\bar.png}", folder, false),
+            (r"\includegraphics{other/top\bar.png}", file, false),
+        ] {
+            let main = paper("graphicx", body);
+            let files: [(&str, &[u8]); 2] = [("main.tex", main.as_bytes()), ("pic/top_k.png", b"x")];
+            let (updates, places) = planned(&files, &[step]);
+            assert!(updates.is_empty(), "must never rewrite {body} ({step:?}): {updates:?}");
+            assert_eq!(places, if listed { vec!["main.tex:4"] } else { vec![] }, "{body} {step:?}");
+        }
+        // Moved main file leaves a macro-continued path behind; moving the whole project folder does not.
+        let main = paper("graphicx", r"\includegraphics{pic/top\foo.png}");
+        let files: [(&str, &[u8]); 2] = [("main.tex", main.as_bytes()), ("pic/top_k.png", b"x")];
+        let (updates, places) = planned(&files, &[("main.tex", "paper/main.tex")]);
+        assert!(updates.is_empty(), "{updates:?}");
+        assert_eq!(places, vec!["paper/main.tex:4"]);
+        let files: [(&str, &[u8]); 2] = [("p/main.tex", main.as_bytes()), ("p/pic/top_k.png", b"x")];
         assert_eq!(planned(&files, &[("p", "q")]), (vec![], vec![]));
     }
 }

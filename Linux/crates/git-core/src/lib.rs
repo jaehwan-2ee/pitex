@@ -417,7 +417,8 @@ impl RowGuard {
     }
 
     /// The error to show when `status_args` output lists an entry under one
-    /// of the names, or no longer lists the row as it was shown.
+    /// of the names, lists a non-directory entry at one of their parents, or
+    /// no longer lists the row as it was shown.
     /// Accepts raw bytes (`&[u8]`) as well as `&str`/`&String` so callers can
     /// avoid lossy UTF-8 decoding before checking row guards.
     pub fn refusal(&self, raw: impl AsRef<[u8]>) -> Option<String> {
@@ -426,6 +427,9 @@ impl RowGuard {
             if let Some(error) = self.entry_inside(raw) {
                 return Some(error);
             }
+        }
+        if let Some(error) = self.parent_in_the_way(raw) {
+            return Some(error);
         }
         let now = parse_status(raw, "");
         // A file deleted since holds nothing that Discard could lose.
@@ -516,6 +520,90 @@ impl RowGuard {
         let mut args: Vec<String> = ["ls-files", "--stage", "-z", "--"].map(String::from).to_vec();
         args.extend(self.names().map(|name| literal_pathspec(name)));
         args
+    }
+
+    /// Checks whether any parent component of the row's names exists in the
+    /// worktree as a non-directory (regular file, symlink — including a symlink
+    /// to a directory — or special file). Missing parents are allowed so
+    /// Discard can recreate them; real directories are allowed without walking
+    /// their contents. Returns `None` for index-only actions or paths without
+    /// a parent component. Runs as a git alias so local and remote runners
+    /// check all parents in one round trip.
+    pub fn parent_blocking_args(&self) -> Option<Vec<String>> {
+        if self.indexed_only {
+            return None;
+        }
+        let parents = self.parent_paths();
+        if parents.is_empty() {
+            return None;
+        }
+        let alias = concat!(
+            "alias.pitex-parent-blocking=!f() { shift; ",
+            "for p in \"$@\"; do ",
+            "if [ -L \"$p\" ] || { [ -e \"$p\" ] && [ ! -d \"$p\" ]; }; then ",
+            "printf '%s\\0' \"$p\"; ",
+            "fi; done; }; f"
+        );
+        let mut args: Vec<String> = ["-c", alias, "pitex-parent-blocking", "--"]
+            .map(String::from)
+            .to_vec();
+        args.extend(parents.into_iter().map(String::from));
+        Some(args)
+    }
+
+    /// Parses the NUL-terminated parent paths printed by `parent_blocking_args`
+    /// and returns the refusal for the first blocking parent, if any.
+    pub fn parent_blocking_refusal(&self, raw: &[u8]) -> Option<String> {
+        raw.split(|&byte| byte == 0)
+            .find_map(|parent| self.blocking_parent_error(parent))
+    }
+
+    fn parent_paths(&self) -> Vec<&str> {
+        let mut parents = Vec::new();
+        for name in self.names() {
+            let trimmed = name.trim_end_matches('/');
+            for (idx, _) in trimmed.match_indices('/') {
+                let parent = &trimmed[..idx];
+                if !parent.is_empty() && !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+        }
+        parents
+    }
+
+    fn parent_in_the_way(&self, raw: &[u8]) -> Option<String> {
+        for field in porcelain_records_bytes(raw) {
+            let (Some(&[x, y, b' ']), Some(path)) = (field.get(..3), field.get(3..)) else { continue };
+            if self.indexed_only && matches!(x, b' ' | b'?' | b'!') {
+                continue;
+            }
+            // A deleted parent (`D ` or ` D`) is absent in the worktree, not a
+            // file standing in the way of a child path.
+            let absent = (y == b'D' && x != b'U') || (x == b'D' && y == b' ');
+            if absent || path.is_empty() || path.ends_with(b"/") {
+                continue;
+            }
+            if let Some(error) = self.blocking_parent_error(path) {
+                return Some(error);
+            }
+        }
+        None
+    }
+
+    fn blocking_parent_error(&self, parent: &[u8]) -> Option<String> {
+        if parent.is_empty() || parent.ends_with(b"/") {
+            return None;
+        }
+        let child = |name: &&String| {
+            name.trim_end_matches('/')
+                .as_bytes()
+                .strip_prefix(parent)
+                .is_some_and(|rest| rest.starts_with(b"/"))
+        };
+        let name = self.names().find(child)?;
+        let display = String::from_utf8_lossy(parent);
+        Some(format!("Cannot change '{name}': '{display}' is in its place. Move it first; nothing was changed."))
     }
 
     fn entry_inside(&self, raw: &[u8]) -> Option<String> {
@@ -4255,5 +4343,192 @@ mod tests {
             std::fs::read_to_string(out.join("sections/appendix.tex")).unwrap(),
             "Kept.\n"
         );
+    }
+
+    #[test]
+    fn r22d07_row_guard_refusal_catches_parent_entries() {
+        let shown = parse_status(b"## main\0MD notes/a.tex\0", "/r");
+        let row = &shown.staged[0];
+        let guard = row_guard(row, &shown);
+
+        // Untracked, ignored, or staged regular file/symlink at a parent blocks.
+        for raw in [
+            &b"MD notes/a.tex\0?? notes\0"[..],
+            &b"MD notes/a.tex\0!! notes\0"[..],
+            &b"MD notes/a.tex\0A  notes\0"[..],
+        ] {
+            let err = guard.refusal(raw).expect("expected refusal");
+            assert!(
+                err.contains("'notes/a.tex'") && err.contains("'notes' is in its place"),
+                "{err}"
+            );
+        }
+        // A trailing-slash directory entry or a deleted parent does not block.
+        assert_eq!(guard.refusal(b"MD notes/a.tex\0?? notes/\0"), None);
+        assert_eq!(guard.refusal(b"MD notes/a.tex\0!! notes/\0"), None);
+        assert_eq!(guard.refusal(b"MD notes/a.tex\0D  notes\0"), None);
+        assert_eq!(guard.refusal(b"MD notes/a.tex\0 D notes\0"), None);
+
+        // Sibling prefix (`notes` vs `notes_extra/a.tex`) must not false-match.
+        let sibling_shown = parse_status(b"## main\0M  notes_extra/a.tex\0", "/r");
+        let sibling_guard = row_guard(&sibling_shown.staged[0], &sibling_shown);
+        assert_eq!(sibling_guard.refusal(b"M  notes_extra/a.tex\0?? notes\0"), None);
+
+        // Nested parents (`a` and `a/b` for `a/b/c.tex`).
+        let deep_shown = parse_status(b"## main\0MD a/b/c.tex\0", "/r");
+        let deep_guard = row_guard(&deep_shown.staged[0], &deep_shown);
+        assert!(deep_guard.refusal(b"MD a/b/c.tex\0?? a\0").unwrap().contains("'a' is in its place"));
+        assert!(deep_guard.refusal(b"MD a/b/c.tex\0?? a/b\0").unwrap().contains("'a/b' is in its place"));
+
+        // Staged rename checks both original_path and path parents.
+        let ren_shown = parse_status(b"## main\0R  other/b.tex\0notes/a.tex\0", "/r");
+        let ren_guard = row_guard(&ren_shown.staged[0], &ren_shown);
+        assert!(
+            ren_guard
+                .refusal(b"R  other/b.tex\0notes/a.tex\0?? notes\0")
+                .unwrap()
+                .contains("'notes/a.tex': 'notes' is in its place")
+        );
+        assert!(
+            ren_guard
+                .refusal(b"R  other/b.tex\0notes/a.tex\0?? other\0")
+                .unwrap()
+                .contains("'other/b.tex': 'other' is in its place")
+        );
+
+        // Untracked folder row: parent `a` blocks `a/dir/`, top-level `dir/` has no parent args.
+        let folder_shown = parse_status(b"## main\0?? a/dir/\0?? dir/\0", "/r");
+        let nested_folder = row_guard(&folder_shown.unstaged[0], &folder_shown);
+        assert!(nested_folder.refusal(b"?? a/dir/\0?? a\0").unwrap().contains("'a' is in its place"));
+        assert_eq!(nested_folder.refusal(b"?? a/dir/\0?? a/\0"), None);
+        let top_folder = row_guard(&folder_shown.unstaged[1], &folder_shown);
+        assert!(top_folder.parent_blocking_args().is_none());
+
+        // Top-level files and index-only unstage guards skip worktree parent checks.
+        let top_shown = parse_status(b"## main\0M  main.tex\0", "/r");
+        assert!(row_guard(&top_shown.staged[0], &top_shown).parent_blocking_args().is_none());
+        let unstage = unstage_guard(row);
+        assert!(unstage.parent_blocking_args().is_none());
+        assert_eq!(unstage.refusal(b"MD notes/a.tex\0?? notes\0"), None);
+        assert_eq!(unstage.refusal(b"MD notes/a.tex\0!! notes\0"), None);
+        assert!(unstage.refusal(b"MD notes/a.tex\0A  notes\0").unwrap().contains("'notes' is in its place"));
+    }
+
+    #[test]
+    fn r22d07_parent_blocking_args_checks_real_worktree() {
+        let repo = TempRepo::new("r22d07-parents");
+        std::fs::create_dir_all(repo.0.join("notes")).unwrap();
+        std::fs::create_dir_all(repo.0.join("a/b")).unwrap();
+        std::fs::create_dir_all(repo.0.join("other")).unwrap();
+        std::fs::create_dir_all(repo.0.join("-dash dir")).unwrap();
+        repo.write("notes/a.tex", "one\n");
+        repo.write("a/b/c.tex", "one\n");
+        repo.write("other/b.tex", "one\n");
+        repo.write("-dash dir/x.tex", "one\n");
+        repo.git(&[], &["add", "-A"]);
+        repo.git(&[], &["commit", "-qm", "base"]);
+
+        let probe = |guard: &RowGuard| -> Option<String> {
+            let args = guard.parent_blocking_args()?;
+            let output = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo.0)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            guard.parent_blocking_refusal(&output.stdout)
+        };
+
+        // 1. Real parent dir with other untracked/modified/ignored files: allowed.
+        repo.write("notes/a.tex", "two\n");
+        repo.git(&[], &["add", "notes/a.tex"]);
+        repo.write("notes/other.tex", "untracked\n");
+        repo.write(".gitignore", "notes/*.ign\n");
+        repo.write("notes/foo.ign", "ignored\n");
+        let shown = parse_status(repo.git(&[], &status_args()), "");
+        let notes_row = shown.staged.iter().find(|c| c.path == "notes/a.tex").unwrap().clone();
+        let notes_guard = row_guard(&notes_row, &shown);
+        assert_eq!(probe(&notes_guard), None);
+
+        // 2. Missing parent dir: allowed so Discard can recreate it.
+        std::fs::remove_dir_all(repo.0.join("notes")).unwrap();
+        assert_eq!(probe(&notes_guard), None);
+
+        // 3. Untracked regular file at parent: refused.
+        repo.write("notes", "MY FILE\n");
+        assert!(probe(&notes_guard).unwrap().contains("'notes' is in its place"));
+
+        // 4. Ignored regular file at parent: refused.
+        repo.write(".gitignore", "notes\n");
+        assert!(probe(&notes_guard).unwrap().contains("'notes' is in its place"));
+        repo.write(".gitignore", "");
+
+        // 5. Tracked/staged regular file at parent (with staged deletion of notes/a.tex): refused.
+        repo.git(&[], &["rm", "-q", "--cached", "notes/a.tex"]);
+        repo.git(&[], &["add", "notes"]);
+        let del_shown = parse_status(repo.git(&[], &status_args()), "");
+        let del_row = del_shown.staged.iter().find(|c| c.path == "notes/a.tex").unwrap().clone();
+        assert!(probe(&row_guard(&del_row, &del_shown)).unwrap().contains("'notes' is in its place"));
+
+        // 6. Symlinks at parent: symlink to file, broken symlink, and symlink to dir!
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(repo.0.join("notes")).unwrap();
+            repo.write("target.tex", "t\n");
+            std::os::unix::fs::symlink("target.tex", repo.0.join("notes")).unwrap();
+            assert!(probe(&notes_guard).unwrap().contains("'notes' is in its place"));
+
+            std::fs::remove_file(repo.0.join("notes")).unwrap();
+            std::os::unix::fs::symlink("missing-target", repo.0.join("notes")).unwrap();
+            assert!(probe(&notes_guard).unwrap().contains("'notes' is in its place"));
+
+            std::fs::remove_file(repo.0.join("notes")).unwrap();
+            std::fs::create_dir_all(repo.0.join("realdir")).unwrap();
+            repo.write("realdir/a.tex", "secret\n");
+            std::os::unix::fs::symlink("realdir", repo.0.join("notes")).unwrap();
+            assert!(probe(&notes_guard).unwrap().contains("'notes' is in its place"));
+            std::fs::remove_file(repo.0.join("notes")).unwrap();
+        }
+
+        // 7. Nested parents `a` and `a/b` for `a/b/c.tex`.
+        repo.write("a/b/c.tex", "two\n");
+        repo.git(&[], &["add", "a/b/c.tex"]);
+        let deep_shown = parse_status(repo.git(&[], &status_args()), "");
+        let deep_row = deep_shown.staged.iter().find(|c| c.path == "a/b/c.tex").unwrap().clone();
+        let deep_guard = row_guard(&deep_row, &deep_shown);
+        assert_eq!(probe(&deep_guard), None);
+        std::fs::remove_dir_all(repo.0.join("a/b")).unwrap();
+        repo.write("a/b", "file b\n");
+        assert!(probe(&deep_guard).unwrap().contains("'a/b' is in its place"));
+        std::fs::remove_dir_all(repo.0.join("a")).unwrap();
+        repo.write("a", "file a\n");
+        assert!(probe(&deep_guard).unwrap().contains("'a' is in its place"));
+
+        // 8. Leading-dash and space parent name.
+        repo.write("-dash dir/x.tex", "two\n");
+        repo.git(&[], &["add", "--", "-dash dir/x.tex"]);
+        let dash_shown = parse_status(repo.git(&[], &status_args()), "");
+        let dash_row = dash_shown.staged.iter().find(|c| c.path == "-dash dir/x.tex").unwrap().clone();
+        let dash_guard = row_guard(&dash_row, &dash_shown);
+        assert_eq!(probe(&dash_guard), None);
+        std::fs::remove_dir_all(repo.0.join("-dash dir")).unwrap();
+        repo.write("-dash dir", "dash file\n");
+        assert!(probe(&dash_guard).unwrap().contains("'-dash dir' is in its place"));
+
+        // 9. Staged rename checks both original_path and path parents.
+        let rename_change = GitChange {
+            path: "other/b.tex".into(),
+            original_path: Some("notes/a.tex".into()),
+            kind: GitChangeKind::Renamed,
+            staged: true,
+        };
+        let rename_guard = row_guard(&rename_change, &shown);
+        std::fs::remove_dir_all(repo.0.join("other")).unwrap();
+        repo.write("other", "other file\n");
+        assert!(probe(&rename_guard).unwrap().contains("'other/b.tex': 'other' is in its place"));
+        std::fs::remove_file(repo.0.join("other")).unwrap();
+        let _ = std::fs::remove_file(repo.0.join("notes"));
+        repo.write("notes", "notes file\n");
+        assert!(probe(&rename_guard).unwrap().contains("'notes/a.tex': 'notes' is in its place"));
     }
 }

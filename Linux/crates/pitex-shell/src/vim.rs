@@ -30,11 +30,15 @@ enum Change {
     Other,
     /// A change `.` does not repeat.
     Unrepeated,
+    /// `=`, which `.` does not repeat and must not delete trailing blank lines.
+    Indent,
     /// `r`, which `.` repeats in some versions only.
     Replace,
     Join,
     /// `dip` and its kind.
     Paragraph,
+    /// `cw` / `cW` (acts like `ce` / `cE` on a non-blank, keeping trailing space).
+    ChangeWord,
     /// Space goes on past the end of a line.
     Space,
 }
@@ -55,6 +59,9 @@ struct State {
     view: glib::WeakRef<sourceview5::View>,
     buffer: TextBuffer,
     handlers: OnceCell<Vec<glib::SignalHandlerId>>,
+    view_handler: OnceCell<glib::SignalHandlerId>,
+    /// The view's own input method holds an uncommitted preedit string.
+    has_preedit: Cell<bool>,
     /// What the key Vim is working on does. None for an edit that is not Vim's.
     doing: Cell<Option<Change>>,
     /// What `.` does.
@@ -100,6 +107,9 @@ impl Drop for State {
         for handler in self.handlers.take().into_iter().flatten() {
             self.buffer.disconnect(handler);
         }
+        if let (Some(view), Some(handler)) = (self.view.upgrade(), self.view_handler.take()) {
+            view.disconnect(handler);
+        }
     }
 }
 
@@ -110,6 +120,8 @@ impl State {
             view: view.downgrade(),
             buffer: view.buffer(),
             handlers: OnceCell::new(),
+            view_handler: OnceCell::new(),
+            has_preedit: Cell::new(false),
             doing: Cell::new(None),
             repeat: Cell::new(Change::Other),
             waits: Cell::new(None),
@@ -136,6 +148,12 @@ impl State {
             on("undo", |state, _| state.doing.set(None)),
             on("redo", |state, _| state.doing.set(None)),
         ]);
+        let weak = Rc::downgrade(&state);
+        let _ = state.view_handler.set(view.connect_preedit_changed(move |_, text| {
+            if let Some(state) = weak.upgrade() {
+                state.has_preedit.set(!text.is_empty());
+            }
+        }));
         // Vim opens a visual selection for one made with the mouse.
         let weak = Rc::downgrade(&state);
         im.connect_command_bar_text_notify(move |_| {
@@ -171,6 +189,11 @@ impl State {
         let Some(key) = event.downcast_ref::<gdk::KeyEvent>().filter(|key| !key.is_modifier()) else {
             return self.im.filter_keypress(event);
         };
+        // While the view's own input method is composing a syllable, give it
+        // the key first so it commits or cancels before Vim enters Normal mode.
+        if self.has_preedit.get() && view.im_context_filter_keypress(event) {
+            return true;
+        }
         let (letter, buffer) = (letter(event), &self.buffer);
         let (mode, waits) = (self.mode(), self.waits.get());
         let (line, text) = (self.im.get_property_command_bar_text(), self.command_text());
@@ -190,14 +213,19 @@ impl State {
 
         let enter = matches!(key.keyval(), gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter);
         let doing = match (mode, letter) {
-            (Mode::Typing, _) => self.repeat.get(),
+            (Mode::Typing, _) => match self.repeat.get() {
+                Change::ChangeWord => Change::Other,
+                other => other,
+            },
             (Mode::CommandLine, _) if enter && line.is_some_and(|line| is_join(&line)) => Change::Join,
             (Mode::CommandLine, _) => Change::Unrepeated,
             (Mode::Normal, 'J') if command => Change::Join,
             _ if repeats => self.repeat.get(),
             (Mode::Normal, 'p') if matches!(waits, Some('d' | 'c')) => Change::Paragraph,
-            (_, 'p' | 'P' | '=') if command => Change::Unrepeated,
-            _ if waits == Some('=') => Change::Unrepeated,
+            (Mode::Normal, 'w' | 'W') if waits == Some('c') => Change::ChangeWord,
+            (_, 'p' | 'P') if command => Change::Unrepeated,
+            (_, '=') if command => Change::Indent,
+            _ if waits == Some('=') => Change::Indent,
             _ if waits == Some('r') => Change::Replace,
             (_, ' ') => Change::Space,
             _ => Change::Other,
@@ -216,6 +244,9 @@ impl State {
         self.doing.set(Some(doing));
         // A view that cannot be edited makes Vim end the command and nothing else.
         let hangs = doing == Change::Join && !self.join_before_last_line() && view.is_editable();
+        if doing == Change::Indent {
+            self.indent_before_blank_lines();
+        }
         if hangs {
             view.set_editable(false);
         }
@@ -297,6 +328,36 @@ impl State {
         true
     }
 
+    /// GtkSourceView's `=` drops the trailing newline when its linewise range
+    /// ends on a blank line, deleting that blank line. Trim trailing blank
+    /// lines from the range before it formats.
+    fn indent_before_blank_lines(&self) {
+        let buffer = &self.buffer;
+        let (insert, bound) = (buffer.get_insert(), buffer.selection_bound());
+        let (caret, other) = (buffer.iter_at_mark(&insert), buffer.iter_at_mark(&bound));
+        if caret == other {
+            return;
+        }
+        let (start, mut end) = if caret > other { (other, caret) } else { (caret, other) };
+        let original = end;
+        while end > start && end.starts_line() && end.line() > start.line() {
+            let mut prev = end;
+            if !prev.backward_line() || !prev.ends_line() {
+                break;
+            }
+            end = prev;
+        }
+        if end > start && end.starts_line() && end.line() > start.line() {
+            end.backward_line();
+            if !end.ends_line() {
+                end.forward_to_line_end();
+            }
+        }
+        if end != original {
+            buffer.move_mark(if caret > other { &insert } else { &bound }, &end);
+        }
+    }
+
     /// Vim goes one character on from the end of a line, or back from the start
     /// of one, and is then between `\r` and `\n`. It reads the caret and the
     /// selection back from the buffer, so moving them there puts it right.
@@ -317,6 +378,8 @@ impl State {
         };
         if doing == Change::Join && (mark == insert || mark == bound) {
             self.join_before_last_line();
+        } else if doing == Change::Indent && (mark == insert || mark == bound) {
+            self.indent_before_blank_lines();
         }
         let mut at = buffer.iter_at_mark(&mark);
         if !splits_line_end(&at) {
@@ -346,7 +409,7 @@ impl State {
     /// The key whose edit this is, if Vim makes it.
     fn edits(&self) -> Option<Change> {
         let doing = self.doing.get()?;
-        if !matches!(doing, Change::Unrepeated | Change::Replace) {
+        if !matches!(doing, Change::Unrepeated | Change::Indent | Change::Replace) {
             self.repeat.set(doing);
         }
         Some(doing)
@@ -366,7 +429,9 @@ impl State {
         let last = at.line() + 1 == self.buffer.line_count();
         let line_break = if last { self.line_break.get() } else { line_break_after(at) };
         let replaced = self.deleted.take().filter(|(offset, old)| {
-            doing != Change::Unrepeated && *offset == at.offset() && old.chars().count() == text.chars().count()
+            !matches!(doing, Change::Unrepeated | Change::Indent)
+                && *offset == at.offset()
+                && old.chars().count() == text.chars().count()
         });
         let new = match replaced {
             Some((_, old)) => replaced_text(&old, text, line_break),
@@ -395,11 +460,25 @@ impl State {
         if inside.1 {
             end.backward_char();
         }
+        let mut trimmed = false;
+        if doing == Change::ChangeWord && !start.ends_line() && !start.char().is_whitespace() {
+            while end > start {
+                let mut prev = end;
+                if !prev.backward_char() || !matches!(prev.char(), ' ' | '\t') {
+                    break;
+                }
+                end = prev;
+                trimmed = true;
+            }
+        }
         self.deleted.replace(Some((start.offset(), start.slice(&end).into())));
-        if inside != (false, false) {
+        if inside != (false, false) || trimmed {
             self.buffer.stop_signal_emission_by_name("delete-range");
             self.doing.set(None);
             self.buffer.delete(&mut start, &mut end);
+            if trimmed {
+                self.buffer.place_cursor(&start);
+            }
             self.doing.set(Some(doing));
             (*from, *to) = (start, end);
         }
@@ -989,5 +1068,82 @@ mod vim_mode_tests {
         let editor = harness.open("ab\ncd\nef\ngh\n");
         select(&editor, 0, 4);
         assert_eq!(editor.type_keys("Vdv<Esc>.").0, "ef\ngh\n", "nobody knows how many lines the mouse took");
+    }
+
+    /// R22D-01: while the view's own input method has a preedit, Escape goes to
+    /// it first instead of entering Normal/overwrite mode early.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn vim_escape_lets_preedit_finish_before_normal_mode() {
+        crate::app_ui::on_shared_gtk_thread(escape_during_preedit);
+    }
+
+    fn escape_during_preedit() {
+        let harness = Harness::new();
+        let editor = harness.open("First line of text.\n");
+        let view = editor.adapter.view();
+        if let Some(multi) = crate::app_ui::key_controllers(view)
+            .find_map(|keys| keys.im_context())
+            .and_then(|im| im.downcast::<gtk4::IMMulticontext>().ok())
+        {
+            multi.set_context_id(Some("gtk-im-context-simple"));
+        }
+        editor.type_keys("Aa");
+        assert!(!view.overwrites(), "in INSERT mode");
+
+        // Start a real GTK preedit (`Ctrl+Shift+U` hex input).
+        editor.press("<C-U>");
+        editor.press("<Esc>");
+        assert!(!view.overwrites(), "Escape during preedit must go to the input method first");
+        assert_eq!(editor.text(), "First line of text.a\n");
+
+        // Typing continues in INSERT mode; Escape without preedit reaches Vim at once.
+        editor.press("b");
+        editor.press("<Esc>");
+        assert!(view.overwrites(), "Escape without preedit must enter Normal mode at once");
+        assert_eq!(editor.text(), "First line of text.ab\n");
+
+        // Single undo reverts the insertion and `.` repeats it.
+        editor.press("u");
+        assert_eq!(editor.text(), "First line of text.\n");
+        editor.press(".");
+        assert_eq!(editor.text(), "First line of text.ab\n");
+
+        // `cw` keeps the space behind the changed word, matching Vim and macOS.
+        leaves(&harness, "First line of text.\n", "0cwabc<Esc>", "abc line of text.\n");
+        leaves(&harness, "a b c\n", "0cwx<Esc>", "x b c\n");
+        leaves(&harness, "   First line\n", "0cwx<Esc>", "xFirst line\n");
+    }
+
+    /// R22D-09: `=` over whole lines keeps blank lines at the end of the range.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn vim_indent_keeps_trailing_blank_lines() {
+        crate::app_ui::on_shared_gtk_thread(indent_keeps_trailing_blank_lines);
+    }
+
+    fn indent_keeps_trailing_blank_lines() {
+        let harness = Harness::new();
+        let paragraphs = "One a.\nOne b.\n\nTwo a.\nTwo b.\n";
+        for (text, keys, expected) in [
+            (paragraphs, "V2j=", paragraphs),
+            (paragraphs, "V}=", paragraphs),
+            (paragraphs, "=2j", paragraphs),
+            (paragraphs, "=}", paragraphs),
+            (paragraphs, "Vj=", paragraphs),
+            (paragraphs, "gg=G", paragraphs),
+            (paragraphs, "2jV2k=", paragraphs),
+            (paragraphs, "jj==", paragraphs),
+            (paragraphs, "jjV=", paragraphs),
+            ("One a.\nOne b.\n\n\nTwo a.\n", "V3j=", "One a.\nOne b.\n\n\nTwo a.\n"),
+            ("One a.\nOne b.\n\n\n", "gg=G", "One a.\nOne b.\n\n\n"),
+            ("  One a.\nOne b.\n\n\n", "gg=G", "One a.\nOne b.\n\n\n"),
+            ("\n\n\nTwo\n", "V2j=", "\n\n\nTwo\n"),
+            ("  One a.\nOne b.\n\nTwo a.\n", "V2j=", "One a.\nOne b.\n\nTwo a.\n"),
+            ("  One a.\nOne b.\n\nTwo a.\n", "V2j=u", "  One a.\nOne b.\n\nTwo a.\n"),
+            (paragraphs, "V}>", "\tOne a.\n\tOne b.\n\nTwo a.\nTwo b.\n"),
+        ] {
+            leaves(&harness, text, keys, expected);
+        }
     }
 }
