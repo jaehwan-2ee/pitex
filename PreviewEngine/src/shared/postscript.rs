@@ -686,8 +686,11 @@ fn page_size(program: &[u8], first: [f64; 4], epstopdf: bool) -> (f64, f64) {
     let has = |word: &[u8]| program.windows(word.len()).any(|w| w == word);
     // Image data in hexadecimal is full of a4, which is no word there.
     let sets_page = has(b"setpage") || program
-        .split(|b| !b.is_ascii_alphanumeric())
-        .any(|word| operators::PAPERS.iter().any(|(name, _)| name.as_bytes() == word));
+        .split(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+        .any(|word| {
+            let base = word.strip_suffix(b"tray").unwrap_or(word);
+            operators::PAPERS.iter().any(|(name, _)| name.as_bytes() == base)
+        });
     if !sets_page || epstopdf && !has(b"showpage") {
         return start;
     }
@@ -1004,6 +1007,8 @@ pub struct Interpreter {
     /// Outlines of the fonts that programs define, by the address of their glyphs.
     embedded: BTreeMap<usize, fonts::Embedded>,
     dvi_global: bool,
+    /// `ps:` rotation special emitted by `dvips.def` counts angles in TeX's y-down axes.
+    tex_axes: bool,
     /// No special but figures ran, so nothing outside a figure changes what it draws.
     only_figures: bool,
     /// What setpagedevice starts a page with, and the size that the page has
@@ -1074,6 +1079,7 @@ impl Interpreter {
             unlike_fonts: BTreeMap::new(),
             embedded: BTreeMap::new(),
             dvi_global: false,
+            tex_axes: false,
             only_figures: true,
             new_page: None,
             probing: false,
@@ -1130,14 +1136,94 @@ impl Interpreter {
             ("product".into(), Value::String(PRODUCT.to_vec().into())),
         ]);
         if let Some(Value::Dict(status)) = s.system.borrow().get("statusdict") {
-            status.borrow_mut().insert("product".into(), Value::String(PRODUCT.to_vec().into()));
-            status.borrow_mut().insert("processcolors".into(), Value::Number(4.));
-            // width height shift orientation; dvips asks for its paper with it. In
-            // Ghostscript 1 is the orientation of the page as it comes.
-            let program = b"exch pop 3 1 roll 2 index 2 mod 1 ne {exch} if 2 array astore exch 1 xor \
-                << 3 1 roll /Orientation exch /PageSize 4 -1 roll >> setpagedevice";
-            let program = Reader { bytes: program, pos: 0, one: false }.values(None).unwrap();
-            status.borrow_mut().insert("setpageparams".into(), Value::Proc(program.into()));
+            let mut status = status.borrow_mut();
+            let proc_from = |program: &[u8]| {
+                Value::Proc(Reader { bytes: program, pos: 0, one: false }.values(None).unwrap().into())
+            };
+            status.extend([
+                ("product".into(), Value::String(PRODUCT.to_vec().into())),
+                ("processcolors".into(), Value::Number(4.)),
+                ("revision".into(), Value::Number(1000.)),
+                ("ramsize".into(), Value::Number(4_194_304.)),
+                ("hardwareiomode".into(), Value::Number(0.)),
+                ("softwareiomode".into(), Value::Number(0.)),
+                ("dosysstart".into(), Value::Bool(false)),
+                ("allowjobreset".into(), Value::Bool(true)),
+                ("defaultpaperfamily".into(), Value::Number(0.)),
+                ("defaultpapertray".into(), Value::Number(0.)),
+                ("defaulttrayswitch".into(), Value::Bool(false)),
+                ("paperfamily".into(), Value::Number(0.)),
+                ("papertray".into(), Value::Number(1.)),
+                ("trayswitch".into(), Value::Bool(false)),
+                ("appletalktype".into(), Value::String(b"LaserWriter".to_vec().into())),
+                ("dostartpage".into(), Value::Bool(true)),
+                ("jobname".into(), Value::String(Vec::new().into())),
+                ("jobtimeout".into(), Value::Number(0.)),
+                ("manualfeed".into(), Value::Bool(false)),
+                ("manualfeedtimeout".into(), Value::Number(60.)),
+                ("pagetype".into(), Value::Number(0.)),
+                ("prefeed".into(), Value::Bool(false)),
+                ("waittimeout".into(), Value::Number(300.)),
+                ("buildtime".into(), Value::Number(0.)),
+                ("byteorder".into(), Value::Bool(false)),
+                ("realformat".into(), Value::String(b"IEEE".to_vec().into())),
+                (".password".into(), Value::Number(0.)),
+                (".topmargin".into(), Value::Number(0.)),
+                (".leftmargin".into(), Value::Number(0.)),
+                (".printername".into(), Value::String(PRODUCT.to_vec().into())),
+                (".timeouts".into(), Value::Array(vec![Value::Number(0.), Value::Number(60.), Value::Number(30.)].into())),
+                (".idlefonts".into(), Value::Array(Vec::new().into())),
+            ]);
+            for &paper in operators::STATUS_TRAYS {
+                status.insert(format!("{paper}tray").into(), Value::Proc(vec![Value::Word(paper.into())].into()));
+            }
+            for (name, program) in [
+                // width height shift orientation; dvips asks for its paper with it. In
+                // Ghostscript 1 is the orientation of the page as it comes.
+                ("setpageparams", &b"exch pop 3 1 roll 2 index 2 mod 1 ne {exch} if 2 array astore exch 1 xor \
+                    << 3 1 roll /Orientation exch /PageSize 4 -1 roll >> setpagedevice"[..]),
+                ("setpage", b"1 ne {exch} if 2 array astore << /PageSize 3 -1 roll >> setpagedevice"),
+                ("setpagetype", b"dup 0 eq 1 index 1 eq or { statusdict exch /pagetype exch put letter } { pop } ifelse"),
+                ("pageparams", b"currentpagedevice /PageSize get aload pop 0 1"),
+                ("pagemargin", b"0"),
+                ("setpagemargin", b"pop"),
+                ("setresolution", b"dup 2 array astore << /HWResolution 3 -1 roll >> setpagedevice"),
+                ("setduplexmode", b"<< /Duplex 3 -1 roll >> setpagedevice"),
+                ("settumble", b"pop"),
+                ("sethardwareiomode", b"pop"),
+                ("setsoftwareiomode", b"pop"),
+                ("setdosysstart", b"pop"),
+                ("setallowjobreset", b"pop"),
+                ("setdefaultpaperfamily", b"pop"),
+                ("setdefaultpapertray", b"pop"),
+                ("setdefaulttrayswitch", b"pop"),
+                ("setpapertray", b"statusdict exch /papertray exch put"),
+                ("setdostartpage", b"statusdict exch /dostartpage exch put"),
+                ("setjobtimeout", b"statusdict exch /jobtimeout exch put"),
+                ("setmargins", b"statusdict exch /.leftmargin exch put statusdict exch /.topmargin exch put"),
+                ("margins", b"statusdict /.topmargin get statusdict /.leftmargin get"),
+                ("setdefaulttimeouts", b"statusdict /.timeouts get astore pop"),
+                ("defaulttimeouts", b"statusdict /.timeouts get aload pop"),
+                ("checkpassword", b"statusdict /.password get eq"),
+                ("setpassword", b"exch statusdict /checkpassword get exec { statusdict exch /.password exch put true } { pop false } ifelse"),
+                ("diskonline", b"false"),
+                ("diskstatus", b"10240 2097152"),
+                ("eescratch", b"pop 0"),
+                ("seteescratch", b"pop pop"),
+                ("idlefonts", b"mark statusdict /.idlefonts get aload pop"),
+                ("setidlefonts", b"] statusdict exch /.idlefonts exch put"),
+                ("pagecount", b"4711"),
+                ("pagestackorder", b"false"),
+                ("printererror", b"pop pop"),
+                ("printername", b"statusdict /.printername get exch copy"),
+                ("setprintername", b"dup length string copy statusdict exch /.printername exch put"),
+                ("sccbatch", b"pop 9600 0"),
+                ("sccinteractive", b"pop 9600 0"),
+                ("setsccbatch", b"pop pop pop"),
+                ("setsccinteractive", b"pop pop pop"),
+            ] {
+                status.insert(name.into(), proc_from(program));
+            }
         }
         if let Some(Value::Dict(error)) = s.system.borrow().get("$error") {
             error.borrow_mut().insert("newerror".into(), Value::Bool(false));
@@ -1255,6 +1341,7 @@ impl Interpreter {
         self.x = x;
         self.y = y;
         self.exit = false;
+        self.tex_axes = false;
         self.only_figures &= s.starts_with("PSfile=") || s.starts_with("psfile=");
         if let Some(file) = s.strip_prefix("header=") {
             let file = file.trim_matches('"');
@@ -1271,6 +1358,16 @@ impl Interpreter {
             }
             let (dicts, stack) = (self.dicts.len(), self.stack.len());
             let result = self.execute_loaded(&data, &mut load);
+            // xdvipdfmx clears `tx@Dict /STV` after loading headers; xdvipdfmx.cfg
+            // supplies the 72/72.27 factor via `\pstnodescale` and `NodeScale`.
+            if result.is_ok() {
+                if let Some(Value::Dict(tx)) = self.lookup("tx@Dict") {
+                    let mut tx = tx.borrow_mut();
+                    if tx.contains_key("STV") {
+                        tx.insert("STV".into(), Value::Proc(vec![].into()));
+                    }
+                }
+            }
             // The pages behind this one have its definitions, too.
             self.vm.forget_saves(0);
             self.state = hash((self.state, file, data));
@@ -1296,6 +1393,13 @@ impl Interpreter {
             || s.starts_with("PSfile=")
             || s.starts_with("psfile=");
         self.dvi_global = s.starts_with("PST:");
+        self.tex_axes = s.strip_prefix("ps:").is_some_and(|code| {
+            let mut words = code.split_whitespace();
+            let starts = ["gsave", "currentpoint", "currentpoint", "translate"]
+                .into_iter()
+                .all(|expected| words.next() == Some(expected));
+            starts && words.collect::<Vec<_>>().windows(2).any(|pair| pair == ["neg", "rotate"])
+        });
         // For xdvipdfmx, a drawing has the definitions of headers and `PST:`, not of other drawings.
         let job = isolated.then(|| self.vm.save(&self.graphics, &self.saved, true));
         if isolated {
@@ -2230,19 +2334,20 @@ impl Interpreter {
         }
         Ok(())
     }
-    /// `Rot` of pstricks.pro turns TeX's text: `neg rotate NET` counts in axes that
-    /// point down. The page here points up, as the drawings of PSTricks expect.
+    /// `Rot` of pstricks.pro and `dvips.def` rotations turn TeX's text in axes
+    /// that point down. The page here points up, as PostScript drawings expect.
     fn in_tex_axes(&self) -> bool {
-        self.dvi_global
-            && self.executing.last().is_some_and(|procedure| {
-                procedure.borrow().windows(3).any(|tokens| {
-                    tokens.iter().zip(["neg", "rotate", "NET"]).all(|(token, name)| match token {
-                        Value::Word(word) => word == name,
-                        Value::Op(op) => *op == name,
-                        _ => false,
+        self.tex_axes
+            || self.dvi_global
+                && self.executing.last().is_some_and(|procedure| {
+                    procedure.borrow().windows(3).any(|tokens| {
+                        tokens.iter().zip(["neg", "rotate", "NET"]).all(|(token, name)| match token {
+                            Value::Word(word) => word == name,
+                            Value::Op(op) => *op == name,
+                            _ => false,
+                        })
                     })
                 })
-            })
     }
     fn guard_operator(&self,op:&str)->Result<(),String>{
         let get=|depth:usize|self.stack.get(self.stack.len().checked_sub(depth+1).unwrap_or(usize::MAX)).ok_or_else(||"stackunderflow".to_string());
@@ -4518,5 +4623,92 @@ mod tests {
         i.execute_bytes(b"/a {1 pop} def /b {//a exec} def //a 0 //b put /c {//b exec} bind pop").unwrap();
         i.execute_bytes(b"/8#9 {5} def 8#9 8#17 add 20 eq (a) <~AH~> length 1 eq exch pop and").unwrap();
         assert!(i.stack.pop().unwrap().boolean().unwrap());
+    }
+    #[test]
+    fn statusdict_trays_and_printer_commands_match_ghostscript() {
+        let eps = |cmd: &str| {
+            format!("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 30 80 380 800\n%%EndComments\n{cmd}\n30 80 100 100 rectfill\nshowpage\n%%EOF\n")
+        };
+        assert_eq!(eps_page_size(eps("statusdict /a4tray get exec").as_bytes()), Some((595., 842.)));
+        assert_eq!(eps_page_size(eps("statusdict begin lettertray end").as_bytes()), Some((612., 792.)));
+        assert_eq!(eps_page_size(eps("statusdict begin 11x17tray end").as_bytes()), Some((792., 1224.)));
+        assert_eq!(eps_page_size(eps("statusdict begin 400 200 1 setpage end").as_bytes()), Some((400., 200.)));
+        assert_eq!(eps_page_size(eps("statusdict begin 400 200 0 setpage end").as_bytes()), Some((200., 400.)));
+        assert_eq!(eps_page_size(eps("statusdict /a4tray known pop").as_bytes()), Some((350., 720.)));
+        // Guardrail: an EPS without a tray keeps its bounding box and clip in xdvipdfmx mode,
+        // while one with a tray still clips to the requested viewport.
+        assert_eq!(cropped_as_repstopdf(eps("").as_bytes()), Some(false));
+        assert_eq!(cropped_as_repstopdf(eps("statusdict /a4tray get exec").as_bytes()), None);
+        let clipped = Interpreter::new()
+            .special("PSfile=\"f.eps\" llx=50 lly=100 urx=200 ury=300 clip", 0., 0., |_| Some(eps("statusdict /a4tray get exec").into_bytes()))
+            .unwrap()
+            .unwrap();
+        assert!(clipped.contains("150.000000 200.000000 l\n0.000000 200.000000 l\nh\nW n\n"), "{clipped}");
+        // Printer commands pop operands and push defaults cleanly without failing.
+        for cmd in [
+            "statusdict begin 60 setjobtimeout jobtimeout 60 ne {stop} if end",
+            "statusdict begin false setduplexmode true settumble end",
+            "statusdict begin 10 20 setmargins margins 20 ne {stop} if 10 ne {stop} if end",
+            "statusdict begin 1 2 3 setdefaulttimeouts defaulttimeouts 3 ne {stop} if 2 ne {stop} if 1 ne {stop} if end",
+            "statusdict begin 2 setpapertray papertray 2 ne {stop} if end",
+            "statusdict begin false setdostartpage dostartpage {stop} if end",
+            "statusdict begin (Laser) setprintername 16 string printername (Laser) ne {stop} if end",
+            "statusdict begin 0 42 setpassword not {stop} if 42 checkpassword not {stop} if end",
+            "statusdict begin mark 1 2 setidlefonts idlefonts counttomark 2 ne {stop} if cleartomark end",
+            "statusdict begin 0 sccbatch pop pop 0 sccinteractive pop pop 0 9600 0 setsccbatch 0 9600 0 setsccinteractive end",
+            "statusdict begin 0 sethardwareiomode 0 setsoftwareiomode false setdosysstart true setallowjobreset end",
+            "statusdict begin 0 setdefaultpaperfamily 0 setdefaultpapertray false setdefaulttrayswitch end",
+            "statusdict begin 0 eescratch pop 0 1 seteescratch 0 0 printererror 300 setresolution end",
+            "statusdict begin diskonline pop diskstatus pop pop pagecount pop pagestackorder pop pagemargin pop 0 setpagemargin end",
+            "statusdict begin pageparams pop pop pop pop ramsize pop waittimeout pop manualfeed pop manualfeedtimeout pop end",
+            "statusdict begin jobname pop revision pop appletalktype pop pagetype pop prefeed pop end",
+        ] {
+            let (out, err) = figure(cmd);
+            assert!(err.is_none(), "{cmd}: {err:?} {out}");
+        }
+    }
+    #[test]
+    fn dvips_rotation_special_turns_in_tex_axes() {
+        let mut i = Interpreter::new();
+        i.special("ps: gsave currentpoint currentpoint translate 90 neg rotate neg exch neg exch translate", 10., 20., |_| None).unwrap();
+        let [a, b, c, d, e, f] = i.text_matrix();
+        assert!(a.abs() < 1e-9 && (b - 1.).abs() < 1e-9 && (c + 1.).abs() < 1e-9 && d.abs() < 1e-9, "{a} {b} {c} {d}");
+        assert!((e - 30.).abs() < 1e-6 && (f - 10.).abs() < 1e-6, "{e} {f}");
+        i.special("ps: currentpoint grestore moveto", 10., 20., |_| None).unwrap();
+        let m = i.text_matrix();
+        assert!((m[0] - 1.).abs() < 1e-9 && m[1].abs() < 1e-9 && m[4].abs() < 1e-6 && m[5].abs() < 1e-6, "{m:?}");
+        // Plain ps: rotate without dvips.def's prefix stays in PostScript's y-up axes.
+        i.special("ps: gsave 90 neg rotate", 0., 0., |_| None).unwrap();
+        let [a, b, ..] = i.text_matrix();
+        assert!(a.abs() < 1e-9 && (b + 1.).abs() < 1e-9, "{a} {b}");
+    }
+    #[test]
+    fn pstricks_putbegin_clears_stv_to_avoid_double_nodescale() {
+        let mut i = Interpreter::new();
+        let header = br#"
+            /tx@Dict 32 dict def
+            tx@Dict begin
+              /CM { matrix currentmatrix } def
+              /CP /currentpoint load def
+              /T /translate load def
+              /TMatrix { } def
+              /STP { .996264 dup scale } def
+              /STV { SDict begin normalscale end STP } def
+              /PutCoor { gsave CP T CM STV exch exec moveto setmatrix CP grestore } def
+              /PutBegin { /TMatrix [ TMatrix CM ] cvx def CP 4 2 roll T moveto } def
+              /PutEnd { CP /TMatrix [ TMatrix setmatrix ] cvx def moveto } def
+            end
+        "#;
+        i.special("header=pstricks.pro", 0., 0., |_| Some(header.to_vec())).unwrap();
+        // 14 cm = 398.33841 pt -> 396.85039 bp, 24.5 cm = 697.09221 pt -> 694.48819 bp.
+        i.special("PST: tx@Dict begin { 398.33841 697.09221 72 72.27 div dup scale } PutCoor PutBegin end", 0., 0., |_| None).unwrap();
+        let [a, b, c, d, e, f] = i.text_matrix();
+        assert!((a - 1.).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && (d - 1.).abs() < 1e-9);
+        assert!((e - 398.33841 * 72. / 72.27).abs() < 1e-4, "e={e}");
+        assert!((f - 697.09221 * 72. / 72.27).abs() < 1e-4, "f={f}");
+        i.special("PST: tx@Dict begin PutEnd end", 0., 0., |_| None).unwrap();
+        // STP for pst: drawings is unaffected.
+        let drawn = i.special("pst: tx@Dict begin STP 0 0 100 100 rectfill end", 0., 0., |_| None).unwrap().unwrap();
+        assert!(drawn.contains("99.626"), "{drawn}");
     }
 }

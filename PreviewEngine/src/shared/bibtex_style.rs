@@ -701,9 +701,9 @@ pub(super) fn name_tokens(s: &str, separators: &str) -> Vec<(String, Option<char
         } else if depth == 0 && (c.is_whitespace() || separators.contains(c)) {
             if start < i {
                 out.push((s[start..i].into(), separator.take()));
-            }
-            if !c.is_whitespace() {
-                separator = Some(c);
+                if !c.is_whitespace() {
+                    separator = Some(c);
+                }
             }
             i += c.len_utf8();
             start = i;
@@ -1212,5 +1212,21 @@ mod tests {
         let prog = r#"ENTRY {} {} {} STRINGS { sep } MACRO {sep} {"Sept."} FUNCTION {init} { ", " 'sep := sep write$ } READ EXECUTE {init}"#;
         assert_eq!(render(prog, &[]).unwrap().0, ", ");
         assert_eq!(macros(prog).get("sep").map(String::as_str), Some("Sept."));
+    }
+
+    #[test]
+    fn consecutive_name_separators_keep_first_like_bibtex() {
+        let abbrv = "{f.~}{vv~}{ll}{, jj}";
+        let plain = "{ff~}{vv~}{ll}{, jj}";
+        assert_eq!(format_name("{Chen}, Y. -J.", 1, abbrv).unwrap(), "Y.~J. {Chen}");
+        assert_eq!(format_name("{Loison}, J. -C.", 1, abbrv).unwrap(), "J.~C. {Loison}");
+        assert_eq!(format_name("{Chen}, Y.-J.", 1, abbrv).unwrap(), "Y.-J. {Chen}");
+        assert_eq!(format_name("{Chen}, A.-~B.", 1, abbrv).unwrap(), "A.-B. {Chen}");
+        assert_eq!(format_name("{Chen}, A.~-B.", 1, abbrv).unwrap(), "A.~B. {Chen}");
+        assert_eq!(format_name("Alexander -Paul George Sartre", 1, plain).unwrap(), "Alexander Paul~George Sartre");
+        assert_eq!(format_name("Alexander~ Paul George Sartre", 1, plain).unwrap(), "Alexander~Paul~George Sartre");
+        assert_eq!(format_name("Alexander- Paul George Sartre", 1, plain).unwrap(), "Alexander-Paul~George Sartre");
+        assert_eq!(format_name("John Smith -Jones", 1, abbrv).unwrap(), "J.~S. Jones");
+        assert_eq!(format_name("John Smith- Jones", 1, abbrv).unwrap(), "J.~Smith-Jones");
     }
 }

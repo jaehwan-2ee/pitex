@@ -332,10 +332,11 @@ pub unsafe fn fake_space(c: *mut conv_ctx, x: f64, y: f64) {
         ensure_space_font(c);
     }
     text_end(c);
+    let mode = pdf_document::Document::text_mode(c);
     let out = &raw mut (*cur(c)).content;
     append(
         out,
-        &format!("BT /{resource} 1 Tf 3 Tr 1 0 0 1 {x:.6} {y:.6} Tm ( ) Tj 0 Tr ET\n"),
+        &format!("BT /{resource} 1 Tf 3 Tr 1 0 0 1 {x:.6} {y:.6} Tm ( ) Tj {mode} Tr ET\n"),
     );
 }
 pub unsafe fn write_extra_resources(c: *mut conv_ctx, out: *mut pbuf) {
@@ -376,6 +377,65 @@ mod tests {
             assert!((*ctx.font_output).space_object > 0);
 
             pbuf_free(&raw mut ctx.targets[0].content);
+            drop(Box::from_raw(ctx.font_output));
+            pdfw_free(pw);
+            pbuf_free(&raw mut pdf_out);
+        }
+    }
+
+    #[test]
+    fn fake_space_restores_active_text_rendering_mode() {
+        unsafe {
+            let mut pdf_out = pbuf {
+                data: std::ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            };
+            let pw = pdfw_new(&raw mut pdf_out);
+            let mut ctx: conv_ctx = std::mem::zeroed();
+            ctx.pw = pw;
+            ctx.render = true;
+            ctx.ntargets = 1;
+            ctx.font_output = Box::into_raw(Box::new(State::default()));
+            ctx.document = Box::into_raw(Box::new(pdf_document::Document::default()));
+
+            let raw = |ctx: &mut conv_ctx, s: &str| {
+                pdf_document::Document::track_raw(ctx, s.as_ptr().cast(), s.len());
+            };
+            let take = |ctx: &mut conv_ctx| -> String {
+                let slice = std::slice::from_raw_parts(
+                    ctx.targets[0].content.data,
+                    ctx.targets[0].content.len,
+                );
+                let out = std::str::from_utf8(slice).unwrap().to_string();
+                ctx.targets[0].content.len = 0;
+                out
+            };
+
+            // Outlined (2 Tr) and invisible (3 Tr) modes are restored after fake space.
+            raw(&mut ctx, "q 2 Tr 1 w 1 0 0 RG");
+            fake_space(&raw mut ctx, 10., 20.);
+            let outlined = take(&mut ctx);
+            assert!(outlined.contains("3 Tr 1 0 0 1 10.000000 20.000000 Tm ( ) Tj 2 Tr ET"), "{outlined}");
+
+            raw(&mut ctx, "3 Tr");
+            fake_space(&raw mut ctx, 12., 20.);
+            let invisible = take(&mut ctx);
+            assert!(invisible.contains("3 Tr 1 0 0 1 12.000000 20.000000 Tm ( ) Tj 3 Tr ET"), "{invisible}");
+
+            // Clip modes 4..=7 suppress fake_space completely.
+            raw(&mut ctx, "7 Tr");
+            fake_space(&raw mut ctx, 14., 20.);
+            assert!(take(&mut ctx).is_empty());
+
+            // Restoring graphics state returns to 0 Tr.
+            raw(&mut ctx, "Q");
+            fake_space(&raw mut ctx, 16., 20.);
+            let normal = take(&mut ctx);
+            assert!(normal.contains("( ) Tj 0 Tr ET"), "{normal}");
+
+            pbuf_free(&raw mut ctx.targets[0].content);
+            drop(Box::from_raw(ctx.document));
             drop(Box::from_raw(ctx.font_output));
             pdfw_free(pw);
             pbuf_free(&raw mut pdf_out);

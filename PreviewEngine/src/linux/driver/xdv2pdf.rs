@@ -345,10 +345,13 @@ pub struct pdf_image {
     pub height: ::core::ffi::c_int,
     pub xdpi: ::core::ffi::c_double,
     pub ydpi: ::core::ffi::c_double,
+    pub has_density: bool,
     pub dict: [::core::ffi::c_char; 192],
     pub dct: bool,
     pub data: pbuf,
     pub smask: pbuf,
+    pub icc: pbuf,
+    pub icc_n: ::core::ffi::c_int,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -479,6 +482,7 @@ pub struct xobj_use {
     pub w: ::core::ffi::c_double,
     pub h: ::core::ffi::c_double,
     pub bbox: [::core::ffi::c_double; 4],
+    pub extra: *mut ::core::ffi::c_char,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -1465,6 +1469,12 @@ unsafe extern "C" fn setup_tfm_slot(mut c: *mut conv_ctx, mut s: *mut font_slot)
         return;
     }
     let mut m: *const map_entry = font_map_lookup((*(*c).w).fonts, (*s).name);
+    if m.is_null() {
+        let name_bytes = std::ffi::CStr::from_ptr((*s).name).to_bytes();
+        if let Some(pos) = name_bytes.iter().rposition(|&b| b == b'/') {
+            m = font_map_lookup((*(*c).w).fonts, (*s).name.add(pos + 1));
+        }
+    }
     if m.is_null() || (*m).fontfile.is_null() {
         if bitmap_fonts::setup(c,s) { return; }
         (*s).kind = FS_MISSING;
@@ -1546,10 +1556,8 @@ unsafe extern "C" fn define_tfm_font(
     }
     let mut slot: *mut font_slot = new_slot(k);
     (*slot).name = xstrndup(
-        (q as *const ::core::ffi::c_char)
-            .offset(14 as ::core::ffi::c_int as isize)
-            .offset(a as isize),
-        l as size_t,
+        (q as *const ::core::ffi::c_char).offset(14 as ::core::ffi::c_int as isize),
+        (a + l) as size_t,
     );
     (*slot).size = s as ::core::ffi::c_double;
     setup_tfm_slot(c, slot);
@@ -1708,6 +1716,32 @@ unsafe extern "C" fn char_width(
     }
     return 0 as ::core::ffi::c_int as ::core::ffi::c_double;
 }
+unsafe fn ensure_extgstate(c: *mut conv_ctx, name: &str, fill: f64, stroke: f64) {
+    let resources = &raw mut (*cur(c)).res.cat[CAT_EXTGSTATE as usize];
+    let key = std::ffi::CString::new(name).unwrap();
+    for i in 0..(*resources).n {
+        if strcmp((*(*resources).items.offset(i as isize)).key, key.as_ptr()) == 0 {
+            return;
+        }
+    }
+    let object = pdfw_alloc((*c).pw);
+    let out = pdfw_out((*c).pw);
+    pdfw_begin((*c).pw, object);
+    pbuf_puts(out, b"<</Type/ExtGState/ca \0".as_ptr().cast());
+    pbuf_real(out, fill);
+    pbuf_puts(out, b"/CA \0".as_ptr().cast());
+    pbuf_real(out, stroke);
+    pbuf_puts(out, b">>\0".as_ptr().cast());
+    pdfw_end((*c).pw);
+    let reference = format!("{object} 0 R");
+    kv_set(
+        resources,
+        key.as_ptr(),
+        key.as_bytes().len(),
+        reference.as_ptr().cast(),
+        reference.len(),
+    );
+}
 unsafe extern "C" fn begin_native_style(mut c: *mut conv_ctx, mut s: *mut font_slot) {
     if !(*s).colored && (*s).embolden == 0 as ::core::ffi::c_int as ::core::ffi::c_double
     {
@@ -1727,6 +1761,15 @@ unsafe extern "C" fn begin_native_style(mut c: *mut conv_ctx, mut s: *mut font_s
         emit_num(o, (*s).rgba[1 as ::core::ffi::c_int as usize]);
         emit_num(o, (*s).rgba[2 as ::core::ffi::c_int as usize]);
         pbuf_puts(o, b"RG \0" as *const u8 as *const ::core::ffi::c_char);
+        let alpha = (*s).rgba[3 as ::core::ffi::c_int as usize];
+        if alpha < 1.0 - 1e-6 {
+            let byte = (alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let name = format!("PitexFA{byte:02X}");
+            ensure_extgstate(c, &name, alpha, alpha);
+            pbuf_putc(o, '/' as i32);
+            pbuf_append(o, name.as_ptr().cast(), name.len());
+            pbuf_puts(o, b" gs \0" as *const u8 as *const ::core::ffi::c_char);
+        }
     }
     if (*s).embolden != 0 as ::core::ffi::c_int as ::core::ffi::c_double {
         emit_num(o, fabs((*s).embolden));
@@ -2550,7 +2593,11 @@ unsafe extern "C" fn color_spec_ops(
             s = q;
         }
     }
-    let mut buf: [::core::ffi::c_char; 160] = [0; 160];
+    let mut out: pbuf = pbuf {
+        data: ::core::ptr::null_mut::<::core::ffi::c_uchar>(),
+        len: 0,
+        cap: 0,
+    };
     if mlen == 3 as size_t
         && strncmp(
             model,
@@ -2558,17 +2605,14 @@ unsafe extern "C" fn color_spec_ops(
             3 as size_t,
         ) == 0 || mlen == 0 as size_t && n == 3 as ::core::ffi::c_int
     {
-        snprintf(
-            &raw mut buf as *mut ::core::ffi::c_char,
-            ::core::mem::size_of::<[::core::ffi::c_char; 160]>() as size_t,
-            b"%g %g %g rg %g %g %g RG\0" as *const u8 as *const ::core::ffi::c_char,
-            v[0 as ::core::ffi::c_int as usize],
-            v[1 as ::core::ffi::c_int as usize],
-            v[2 as ::core::ffi::c_int as usize],
-            v[0 as ::core::ffi::c_int as usize],
-            v[1 as ::core::ffi::c_int as usize],
-            v[2 as ::core::ffi::c_int as usize],
-        );
+        emit_num(&raw mut out, v[0]);
+        emit_num(&raw mut out, v[1]);
+        emit_num(&raw mut out, v[2]);
+        pbuf_puts(&raw mut out, b"rg \0".as_ptr().cast());
+        emit_num(&raw mut out, v[0]);
+        emit_num(&raw mut out, v[1]);
+        emit_num(&raw mut out, v[2]);
+        pbuf_puts(&raw mut out, b"RG\0".as_ptr().cast());
     } else if mlen == 4 as size_t
         && strncmp(
             model,
@@ -2576,19 +2620,16 @@ unsafe extern "C" fn color_spec_ops(
             4 as size_t,
         ) == 0 || mlen == 0 as size_t && n == 4 as ::core::ffi::c_int
     {
-        snprintf(
-            &raw mut buf as *mut ::core::ffi::c_char,
-            ::core::mem::size_of::<[::core::ffi::c_char; 160]>() as size_t,
-            b"%g %g %g %g k %g %g %g %g K\0" as *const u8 as *const ::core::ffi::c_char,
-            v[0 as ::core::ffi::c_int as usize],
-            v[1 as ::core::ffi::c_int as usize],
-            v[2 as ::core::ffi::c_int as usize],
-            v[3 as ::core::ffi::c_int as usize],
-            v[0 as ::core::ffi::c_int as usize],
-            v[1 as ::core::ffi::c_int as usize],
-            v[2 as ::core::ffi::c_int as usize],
-            v[3 as ::core::ffi::c_int as usize],
-        );
+        emit_num(&raw mut out, v[0]);
+        emit_num(&raw mut out, v[1]);
+        emit_num(&raw mut out, v[2]);
+        emit_num(&raw mut out, v[3]);
+        pbuf_puts(&raw mut out, b"k \0".as_ptr().cast());
+        emit_num(&raw mut out, v[0]);
+        emit_num(&raw mut out, v[1]);
+        emit_num(&raw mut out, v[2]);
+        emit_num(&raw mut out, v[3]);
+        pbuf_puts(&raw mut out, b"K\0".as_ptr().cast());
     } else if mlen == 4 as size_t
         && strncmp(
             model,
@@ -2596,13 +2637,10 @@ unsafe extern "C" fn color_spec_ops(
             4 as size_t,
         ) == 0 || mlen == 0 as size_t && n == 1 as ::core::ffi::c_int
     {
-        snprintf(
-            &raw mut buf as *mut ::core::ffi::c_char,
-            ::core::mem::size_of::<[::core::ffi::c_char; 160]>() as size_t,
-            b"%g g %g G\0" as *const u8 as *const ::core::ffi::c_char,
-            v[0 as ::core::ffi::c_int as usize],
-            v[0 as ::core::ffi::c_int as usize],
-        );
+        emit_num(&raw mut out, v[0]);
+        pbuf_puts(&raw mut out, b"g \0".as_ptr().cast());
+        emit_num(&raw mut out, v[0]);
+        pbuf_puts(&raw mut out, b"G\0".as_ptr().cast());
     } else if mlen == 3 as size_t
         && strncmp(
             model,
@@ -2657,17 +2695,14 @@ unsafe extern "C" fn color_spec_ops(
                 b = q_0;
             }
         }
-        snprintf(
-            &raw mut buf as *mut ::core::ffi::c_char,
-            ::core::mem::size_of::<[::core::ffi::c_char; 160]>() as size_t,
-            b"%g %g %g rg %g %g %g RG\0" as *const u8 as *const ::core::ffi::c_char,
-            r,
-            g,
-            b,
-            r,
-            g,
-            b,
-        );
+        emit_num(&raw mut out, r);
+        emit_num(&raw mut out, g);
+        emit_num(&raw mut out, b);
+        pbuf_puts(&raw mut out, b"rg \0".as_ptr().cast());
+        emit_num(&raw mut out, r);
+        emit_num(&raw mut out, g);
+        emit_num(&raw mut out, b);
+        pbuf_puts(&raw mut out, b"RG\0".as_ptr().cast());
     } else if mlen == 5 as size_t
         && strncmp(
             model,
@@ -2675,24 +2710,27 @@ unsafe extern "C" fn color_spec_ops(
             5 as size_t,
         ) == 0
     {
-        snprintf(
-            &raw mut buf as *mut ::core::ffi::c_char,
-            ::core::mem::size_of::<[::core::ffi::c_char; 160]>() as size_t,
-            b"0 g 0 G\0" as *const u8 as *const ::core::ffi::c_char,
-        );
+        pbuf_puts(&raw mut out, b"0 g 0 G\0".as_ptr().cast());
     } else if let Some(k) = pdf_document::named_color(::core::slice::from_raw_parts(
         model.cast::<u8>(),
         mlen,
     )) {
-        let text = format!(
-            "{} {} {} {} k {} {} {} {} K\0",
-            k[0], k[1], k[2], k[3], k[0], k[1], k[2], k[3]
-        );
-        return strdup(text.as_ptr().cast());
+        emit_num(&raw mut out, k[0]);
+        emit_num(&raw mut out, k[1]);
+        emit_num(&raw mut out, k[2]);
+        emit_num(&raw mut out, k[3]);
+        pbuf_puts(&raw mut out, b"k \0".as_ptr().cast());
+        emit_num(&raw mut out, k[0]);
+        emit_num(&raw mut out, k[1]);
+        emit_num(&raw mut out, k[2]);
+        emit_num(&raw mut out, k[3]);
+        pbuf_puts(&raw mut out, b"K\0".as_ptr().cast());
     } else {
         return ::core::ptr::null_mut::<::core::ffi::c_char>()
     }
-    return strdup(&raw mut buf as *mut ::core::ffi::c_char);
+    let res = xstrndup(out.data.cast(), out.len);
+    pbuf_free(&raw mut out);
+    return res;
 }
 unsafe extern "C" fn do_pdfcolorstack(
     mut c: *mut conv_ctx,
@@ -2975,13 +3013,29 @@ unsafe extern "C" fn use_xobject(
     mut page: ::core::ffi::c_int,
     mut box_0: ::core::ffi::c_int,
 ) -> *mut xobj_use {
+    use_xobject_ex(c, ci, page, box_0, ::core::ptr::null())
+}
+unsafe fn use_xobject_ex(
+    mut c: *mut conv_ctx,
+    mut ci: *mut cached_image,
+    mut page: ::core::ffi::c_int,
+    mut box_0: ::core::ffi::c_int,
+    extra: *const ::core::ffi::c_char,
+) -> *mut xobj_use {
     let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while i < (*c).nxobjs {
-        if (*(*c).xobjs.offset(i as isize)).ci == ci
-            && (*(*c).xobjs.offset(i as isize)).page == page
-            && (*(*c).xobjs.offset(i as isize)).box_0 == box_0
+        let existing = (*c).xobjs.offset(i as isize);
+        let same_extra = match ((*existing).extra.is_null(), extra.is_null()) {
+            (true, true) => true,
+            (false, false) => strcmp((*existing).extra, extra) == 0,
+            _ => false,
+        };
+        if (*existing).ci == ci
+            && (*existing).page == page
+            && (*existing).box_0 == box_0
+            && same_extra
         {
-            return (*c).xobjs.offset(i as isize) as *mut xobj_use;
+            return existing as *mut xobj_use;
         }
         i += 1;
     }
@@ -3002,6 +3056,7 @@ unsafe extern "C" fn use_xobject(
         w: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
         h: 0 as ::core::ffi::c_int as ::core::ffi::c_double,
         bbox: [0 as ::core::ffi::c_int as ::core::ffi::c_double, 0., 0., 0.],
+        extra: ::core::ptr::null_mut(),
     };
     if (*ci).pdf {
         let mut info: pr_page_info = pr_page_info {
@@ -3040,6 +3095,9 @@ unsafe extern "C" fn use_xobject(
                 72 as ::core::ffi::c_int as ::core::ffi::c_double
             });
     }
+    if !extra.is_null() {
+        u.extra = strdup(extra);
+    }
     u.obj = pdfw_alloc((*c).pw);
     let mut name = format!("Im{}", (*c).nxobjs + 1);
     if (*(*c).document).backend.integer("pdfuniqueresname") > 0 {
@@ -3066,6 +3124,71 @@ unsafe extern "C" fn use_xobject(
     (*c).nxobjs = (*c).nxobjs + 1;
     return (*c).xobjs.offset(fresh13 as isize) as *mut xobj_use;
 }
+unsafe fn parse_image_dict_options(
+    p: *const ::core::ffi::c_char,
+    end: *const ::core::ffi::c_char,
+) -> Option<std::ffi::CString> {
+    let mut cur = skip_ws(p, end);
+    if end.offset_from(cur) < 4
+        || *cur != '<' as ::core::ffi::c_char
+        || *cur.add(1) != '<' as ::core::ffi::c_char
+    {
+        return None;
+    }
+    let dict_end = skip_value(cur, end);
+    if dict_end.offset_from(cur) < 4
+        || *dict_end.offset(-1) != '>' as ::core::ffi::c_char
+        || *dict_end.offset(-2) != '>' as ::core::ffi::c_char
+    {
+        return None;
+    }
+    cur = cur.add(2);
+    let inner_end = dict_end.offset(-2);
+    let mut out = String::new();
+    while cur < inner_end {
+        cur = skip_ws(cur, inner_end);
+        if cur >= inner_end || *cur != '/' as ::core::ffi::c_char {
+            break;
+        }
+        let key_start = cur.add(1);
+        let key_end = skip_value(cur, inner_end);
+        let key = std::slice::from_raw_parts(
+            key_start.cast::<u8>(),
+            key_end.offset_from(key_start) as usize,
+        );
+        let val_start = skip_ws(key_end, inner_end);
+        let val_end = skip_value(val_start, inner_end);
+        if val_end <= val_start {
+            break;
+        }
+        let val = std::str::from_utf8(std::slice::from_raw_parts(
+            val_start.cast::<u8>(),
+            val_end.offset_from(val_start) as usize,
+        ))
+        .unwrap_or("");
+        if key == b"Decode" && val.starts_with('[') && val.ends_with(']') {
+            let nums: Vec<&str> = val[1..val.len() - 1].split_whitespace().collect();
+            if !nums.is_empty()
+                && nums
+                    .iter()
+                    .all(|s| s.parse::<f64>().is_ok_and(|v| v.is_finite()))
+            {
+                out.push_str("/Decode[");
+                out.push_str(&nums.join(" "));
+                out.push(']');
+            }
+        } else if key == b"Interpolate" && (val == "true" || val == "false") {
+            out.push_str("/Interpolate ");
+            out.push_str(val);
+        }
+        cur = val_end;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        std::ffi::CString::new(out).ok()
+    }
+}
 unsafe extern "C" fn do_image(
     mut c: *mut conv_ctx,
     mut s: *const ::core::ffi::c_char,
@@ -3091,6 +3214,8 @@ unsafe extern "C" fn do_image(
     let mut box_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     let mut bbox: Option<[::core::ffi::c_double; 4]> = None;
     let mut clip: bool = false;
+    let mut pitex_res: ::core::ffi::c_double = 0.0;
+    let mut extra_opts: Option<std::ffi::CString> = None;
     let mut file: *mut ::core::ffi::c_char = ::core::ptr::null_mut::<
         ::core::ffi::c_char,
     >();
@@ -3112,6 +3237,7 @@ unsafe extern "C" fn do_image(
                 }) as size_t,
             );
             p = q;
+            extra_opts = parse_image_dict_options(p, end);
             break;
         } else if *p as ::core::ffi::c_int == '@' as i32 {
             while p < end
@@ -3248,6 +3374,23 @@ unsafe extern "C" fn do_image(
             p = q_3;
         } else if strncmp(
             p,
+            b"pitexresolution\0" as *const u8 as *const ::core::ffi::c_char,
+            15 as size_t,
+        ) == 0
+        {
+            let mut q_res: *mut ::core::ffi::c_char =
+                ::core::ptr::null_mut::<::core::ffi::c_char>();
+            let r = strtod(p.offset(15 as ::core::ffi::c_int as isize), &raw mut q_res);
+            if q_res as *const ::core::ffi::c_char
+                != p.offset(15 as ::core::ffi::c_int as isize)
+                && r.is_finite()
+                && r > 0.0
+            {
+                pitex_res = r;
+            }
+            p = q_res;
+        } else if strncmp(
+            p,
             b"hide\0" as *const u8 as *const ::core::ffi::c_char,
             4 as size_t,
         ) == 0
@@ -3271,8 +3414,11 @@ unsafe extern "C" fn do_image(
         return;
     }
     let mut ci: *mut cached_image = get_image(c, file);
+    let extra_ptr = extra_opts
+        .as_ref()
+        .map_or(::core::ptr::null(), |s| s.as_ptr());
     let mut u: *mut xobj_use = if !ci.is_null() {
-        use_xobject(c, ci, page, box_0)
+        use_xobject_ex(c, ci, page, box_0, extra_ptr)
     } else {
         ::core::ptr::null_mut::<xobj_use>()
     };
@@ -3282,13 +3428,44 @@ unsafe extern "C" fn do_image(
     }
     pdf_inclusion::used(c,ci,page,box_0);
     free(file as *mut ::core::ffi::c_void);
-    let natural = if (*ci).pdf { (*u).bbox } else { [0., 0., (*u).w, (*u).h] };
+    let natural = if (*ci).pdf {
+        (*u).bbox
+    } else if pitex_res > 0.0 && !(*ci).img.has_density {
+        [
+            0.0,
+            0.0,
+            (*ci).img.width as ::core::ffi::c_double * 72.0 / pitex_res,
+            (*ci).img.height as ::core::ffi::c_double * 72.0 / pitex_res,
+        ]
+    } else {
+        [0., 0., (*u).w, (*u).h]
+    };
+    let (mut eff_w, mut eff_h) = (width, height);
+    if !(*ci).pdf
+        && !(*(*c).document).inclusion.pdftex
+        && !have_matrix
+        && (*ci).img.width > 0
+        && (*ci).img.height > 0
+    {
+        let part = bbox.filter(|b| b[2] > b[0] && b[3] > b[1]).unwrap_or(natural);
+        let (pw, ph) = (part[2] - part[0], part[3] - part[1]);
+        let (nat_w, nat_h) = (natural[2], natural[3]);
+        let (px_w, px_h) = (
+            (*ci).img.width as ::core::ffi::c_double,
+            (*ci).img.height as ::core::ffi::c_double,
+        );
+        if eff_w > 0.0 && eff_h <= 0.0 && pw > 0.0 && nat_h > 0.0 {
+            eff_h = eff_w * (ph / pw) * (nat_w / nat_h) * (px_h / px_w);
+        } else if eff_h > 0.0 && eff_w <= 0.0 && ph > 0.0 && nat_w > 0.0 {
+            eff_w = eff_h * (pw / ph) * (nat_h / nat_w) * (px_w / px_h);
+        }
+    }
     let (place, part) = pdf_inclusion::image_placement(
         (*ci).pdf,
         natural,
         bbox,
-        width,
-        height,
+        eff_w,
+        eff_h,
         if have_matrix { Some(m) } else { None },
     );
     emit_q(c);
@@ -3609,16 +3786,7 @@ unsafe extern "C" fn do_special(
                 }
                 if !(*c).render {return;}
                 for (name,fill,stroke) in (*(*c).postscript).opacity_resources() {
-                    let resources=&raw mut (*cur(c)).res.cat[CAT_EXTGSTATE as usize];
-                    let key=std::ffi::CString::new(name).unwrap();
-                    // Reuse resource names across specials and pages.
-                    let mut present=false;
-                    for i in 0..(*resources).n {if strcmp((*(*resources).items.offset(i as isize)).key,key.as_ptr())==0 {present=true;break;}}
-                    if !present {
-                        let object=pdfw_alloc((*c).pw);let out=pdfw_out((*c).pw);
-                        pdfw_begin((*c).pw,object);pbuf_printf(out,b"<</Type/ExtGState/ca %g/CA %g>>\0".as_ptr().cast(),fill,stroke);pdfw_end((*c).pw);
-                        let reference=format!("{object} 0 R");kv_set(resources,key.as_ptr(),key.as_bytes().len(),reference.as_ptr().cast(),reference.len());
-                    }
+                    ensure_extgstate(c, &name, fill, stroke);
                 }
                 postscript_pdf::resources(c);
                 set_origin(c, 0., 0.);
@@ -5605,7 +5773,6 @@ unsafe extern "C" fn write_type1_font(mut c: *mut conv_ctx, mut p: *mut pdf_font
 unsafe extern "C" fn write_xobject(mut c: *mut conv_ctx, mut u: *mut xobj_use) {
     let mut ci: *mut cached_image = (*u).ci;
     if !(*ci).pdf {
-        let mut dict: [::core::ffi::c_char; 320] = [0; 320];
         let mut smask: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
         if (*ci).img.smask.len != 0 {
             smask = pdfw_alloc((*c).pw);
@@ -5627,14 +5794,48 @@ unsafe extern "C" fn write_xobject(mut c: *mut conv_ctx, mut u: *mut xobj_use) {
                 (*ci).img.smask.len,
             );
         }
-        if (*ci).img.dct {
-            snprintf(
-                &raw mut dict as *mut ::core::ffi::c_char,
-                ::core::mem::size_of::<[::core::ffi::c_char; 320]>() as size_t,
-                b"/Type/XObject/Subtype/Image%s/Filter/DCTDecode\0" as *const u8
-                    as *const ::core::ffi::c_char,
-                &raw mut (*ci).img.dict as *mut ::core::ffi::c_char,
+        let mut base = std::ffi::CStr::from_ptr((*ci).img.dict.as_ptr())
+            .to_string_lossy()
+            .into_owned();
+        if (*ci).img.icc.len != 0 && (*ci).img.icc_n != 0 {
+            let icc_obj = pdfw_alloc((*c).pw);
+            let icc_dict = std::ffi::CString::new(format!("/N {}", (*ci).img.icc_n)).unwrap();
+            pdfw_stream(
+                (*c).pw,
+                icc_obj,
+                icc_dict.as_ptr(),
+                (*ci).img.icc.data as *const ::core::ffi::c_void,
+                (*ci).img.icc.len,
+                true,
             );
+            let cs = format!("/ColorSpace[/ICCBased {icc_obj} 0 R]");
+            for old in [
+                "/ColorSpace/DeviceRGB",
+                "/ColorSpace/DeviceGray",
+                "/ColorSpace/DeviceCMYK",
+            ] {
+                if base.contains(old) {
+                    base = base.replacen(old, &cs, 1);
+                    break;
+                }
+            }
+        }
+        if !(*u).extra.is_null() {
+            let extra = std::ffi::CStr::from_ptr((*u).extra).to_string_lossy();
+            if extra.contains("/Decode") {
+                if let Some(start) = base.find("/Decode[") {
+                    if let Some(end_rel) = base[start..].find(']') {
+                        base.replace_range(start..start + end_rel + 1, "");
+                    }
+                }
+            }
+            base.push_str(&extra);
+        }
+        if (*ci).img.dct {
+            let dict = std::ffi::CString::new(format!(
+                "/Type/XObject/Subtype/Image{base}/Filter/DCTDecode"
+            ))
+            .unwrap();
             let image_dictionary = pdf_document::Document::image_dictionary(c, ci, dict.as_ptr());
             pdfw_stream(
                 (*c).pw,
@@ -5645,24 +5846,14 @@ unsafe extern "C" fn write_xobject(mut c: *mut conv_ctx, mut u: *mut xobj_use) {
                 false_0 != 0,
             );
         } else {
-            if smask != 0 {
-                snprintf(
-                    &raw mut dict as *mut ::core::ffi::c_char,
-                    ::core::mem::size_of::<[::core::ffi::c_char; 320]>() as size_t,
-                    b"/Type/XObject/Subtype/Image%s/SMask %d 0 R\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                    &raw mut (*ci).img.dict as *mut ::core::ffi::c_char,
-                    smask,
-                );
+            let dict = if smask != 0 {
+                std::ffi::CString::new(format!(
+                    "/Type/XObject/Subtype/Image{base}/SMask {smask} 0 R"
+                ))
+                .unwrap()
             } else {
-                snprintf(
-                    &raw mut dict as *mut ::core::ffi::c_char,
-                    ::core::mem::size_of::<[::core::ffi::c_char; 320]>() as size_t,
-                    b"/Type/XObject/Subtype/Image%s\0" as *const u8
-                        as *const ::core::ffi::c_char,
-                    &raw mut (*ci).img.dict as *mut ::core::ffi::c_char,
-                );
-            }
+                std::ffi::CString::new(format!("/Type/XObject/Subtype/Image{base}")).unwrap()
+            };
             let image_dictionary = pdf_document::Document::image_dictionary(c, ci, dict.as_ptr());
             pdfw_stream_deflated(
                 (*c).pw,
@@ -6509,6 +6700,11 @@ pub unsafe extern "C" fn xdv2pdf_write(
         i_9 += 1;
     }
     free((*c).pfonts as *mut ::core::ffi::c_void);
+    let mut i_xo: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+    while i_xo < (*c).nxobjs {
+        free((*(*c).xobjs.offset(i_xo as isize)).extra as *mut ::core::ffi::c_void);
+        i_xo += 1;
+    }
     free((*c).xobjs as *mut ::core::ffi::c_void);
     let mut i_10: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while i_10 < (*c).nnamed {

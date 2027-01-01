@@ -468,8 +468,19 @@ pub unsafe extern "C" fn _tt_abort(
     if !texpresso.is_null() {
         txp_flush(texpresso);
     }
-    print_backtrace();
-    abort();
+    // Engine bugs (confusion, internal invariant checks) remain real crashes;
+    // user-level fatal TeX errors exit cleanly so crash reporters do not fire.
+    let is_internal_fault = !format.is_null() && {
+        let msg = ::core::ffi::CStr::from_ptr(format).to_bytes();
+        msg == b"halted on confusion()"
+            || msg.starts_with(b"internal error")
+            || msg.starts_with(b"failed internal consistency check")
+    };
+    if is_internal_fault {
+        print_backtrace();
+        abort();
+    }
+    _exit(1 as ::core::ffi::c_int);
 }
 #[no_mangle]
 pub unsafe extern "C" fn ttstub_shell_escape(

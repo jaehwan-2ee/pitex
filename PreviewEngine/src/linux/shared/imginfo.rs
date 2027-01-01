@@ -7,6 +7,10 @@ static mut PICTURE_DEFAULT_DPI:f64=72.;
 pub unsafe extern "C" fn pitex_img_info_resolution(dpi:i32) {
     PICTURE_DEFAULT_DPI=if dpi<=0{72.}else{dpi.min(65535) as f64};
 }
+#[no_mangle]
+pub unsafe extern "C" fn pitex_img_info_current_resolution() -> i32 {
+    PICTURE_DEFAULT_DPI as i32
+}
 extern "C" {
     fn memset(
         __s: *mut ::core::ffi::c_void,
@@ -103,6 +107,8 @@ unsafe extern "C" fn png_info(
     mut d: *const ::core::ffi::c_uchar,
     mut n: size_t,
     mut out: *mut pitex_img_info,
+    pdftex: bool,
+    has_density: *mut bool,
 ) -> ::core::ffi::c_int {
     if n < 33 as size_t
         || memcmp(
@@ -162,10 +168,23 @@ unsafe extern "C" fn png_info(
                 if *p.offset(8 as ::core::ffi::c_int as isize) as ::core::ffi::c_int
                     == 1 as ::core::ffi::c_int
                 {
-                    (*out).xdpi = px * 0.0254f64;
-                    (*out).ydpi = py * 0.0254f64;
-                } else {
-                    (*out).ydpi = (*out).xdpi * py / px;
+                    let xd = if pdftex {
+                        (px * 0.0254f64).round()
+                    } else {
+                        px * 0.0254f64
+                    };
+                    let yd = if pdftex {
+                        (py * 0.0254f64).round()
+                    } else {
+                        py * 0.0254f64
+                    };
+                    if xd > 0.0 && yd > 0.0 {
+                        (*out).xdpi = xd;
+                        (*out).ydpi = yd;
+                        if !has_density.is_null() {
+                            *has_density = true;
+                        }
+                    }
                 }
             }
         }
@@ -188,6 +207,7 @@ unsafe extern "C" fn exif_resolution(
     mut n: size_t,
     mut out: *mut pitex_img_info,
     pdftex: bool,
+    has_density: *mut bool,
 ) {
     if n < 8 as size_t {
         return;
@@ -291,8 +311,15 @@ unsafe extern "C" fn exif_resolution(
         } else {
             1.0f64
         };
-        (*out).xdpi = density(xr * k, pdftex);
-        (*out).ydpi = density(yr * k, pdftex);
+        let xd = density(xr * k, pdftex);
+        let yd = density(yr * k, pdftex);
+        if xd > 0.0 && yd > 0.0 {
+            (*out).xdpi = xd;
+            (*out).ydpi = yd;
+            if !has_density.is_null() {
+                *has_density = true;
+            }
+        }
     }
 }
 pub unsafe extern "C" fn jpeg_info(
@@ -300,6 +327,15 @@ pub unsafe extern "C" fn jpeg_info(
     mut n: size_t,
     mut out: *mut pitex_img_info,
     pdftex: bool,
+) -> ::core::ffi::c_int {
+    jpeg_info_ex(d, n, out, pdftex, ::core::ptr::null_mut())
+}
+unsafe extern "C" fn jpeg_info_ex(
+    mut d: *const ::core::ffi::c_uchar,
+    mut n: size_t,
+    mut out: *mut pitex_img_info,
+    pdftex: bool,
+    has_density: *mut bool,
 ) -> ::core::ffi::c_int {
     let mut pos: size_t = 2 as size_t;
     let mut have_jfif: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
@@ -363,8 +399,15 @@ pub unsafe extern "C" fn jpeg_info(
                             } else {
                                 1.0f64
                             };
-                            (*out).xdpi = density(xd as ::core::ffi::c_double * k, pdftex);
-                            (*out).ydpi = density(yd as ::core::ffi::c_double * k, pdftex);
+                            let xd_val = density(xd as ::core::ffi::c_double * k, pdftex);
+                            let yd_val = density(yd as ::core::ffi::c_double * k, pdftex);
+                            if xd_val > 0.0 && yd_val > 0.0 {
+                                (*out).xdpi = xd_val;
+                                (*out).ydpi = yd_val;
+                                if !has_density.is_null() {
+                                    *has_density = true;
+                                }
+                            }
                         }
                     }
                 } else if m == 0xe1 as ::core::ffi::c_uint && slen >= 14 as size_t
@@ -380,6 +423,7 @@ pub unsafe extern "C" fn jpeg_info(
                         slen.wrapping_sub(6 as size_t),
                         out,
                         pdftex,
+                        has_density,
                     );
                 } else if m >= 0xc0 as ::core::ffi::c_uint
                     && m <= 0xcf as ::core::ffi::c_uint
@@ -408,6 +452,7 @@ unsafe extern "C" fn bmp_info(
     mut d: *const ::core::ffi::c_uchar,
     mut n: size_t,
     mut out: *mut pitex_img_info,
+    has_density: *mut bool,
 ) -> ::core::ffi::c_int {
     let mut hsize: ::core::ffi::c_ulong = le32(
         d.offset(14 as ::core::ffi::c_int as isize),
@@ -435,6 +480,9 @@ unsafe extern "C" fn bmp_info(
         if xppm > 0 as ::core::ffi::c_long && yppm > 0 as ::core::ffi::c_long {
             (*out).xdpi = xppm as ::core::ffi::c_double * 0.0254f64;
             (*out).ydpi = yppm as ::core::ffi::c_double * 0.0254f64;
+            if !has_density.is_null() {
+                *has_density = true;
+            }
         }
     } else {
         return -(1 as ::core::ffi::c_int)
@@ -446,11 +494,15 @@ unsafe extern "C" fn bmp_info(
     };
 }
 #[no_mangle]
-pub unsafe extern "C" fn pitex_img_info_read(
+pub unsafe extern "C" fn pitex_img_info_read_ex(
     mut d: *const ::core::ffi::c_uchar,
     mut n: size_t,
     mut out: *mut pitex_img_info,
+    has_density: *mut bool,
 ) -> ::core::ffi::c_int {
+    if !has_density.is_null() {
+        *has_density = false;
+    }
     memset(
         out as *mut ::core::ffi::c_void,
         0 as ::core::ffi::c_int,
@@ -459,10 +511,19 @@ pub unsafe extern "C" fn pitex_img_info_read(
     (*out).ydpi = PICTURE_DEFAULT_DPI;
     (*out).xdpi = (*out).ydpi;
     (*out).kind = pitex_img_sniff(d, n);
+    let pdftex = pitex_preview_engine::select_program(None) == "pdflatex";
     match (*out).kind as ::core::ffi::c_uint {
-        1 => return png_info(d, n, out),
-        2 => return jpeg_info(d, n, out, pitex_preview_engine::select_program(None) == "pdflatex"),
-        3 => return bmp_info(d, n, out),
+        1 => return png_info(d, n, out, pdftex, has_density),
+        2 => return jpeg_info_ex(d, n, out, pdftex, has_density),
+        3 => return bmp_info(d, n, out, has_density),
         _ => return -(1 as ::core::ffi::c_int),
     };
+}
+#[no_mangle]
+pub unsafe extern "C" fn pitex_img_info_read(
+    mut d: *const ::core::ffi::c_uchar,
+    mut n: size_t,
+    mut out: *mut pitex_img_info,
+) -> ::core::ffi::c_int {
+    pitex_img_info_read_ex(d, n, out, ::core::ptr::null_mut())
 }

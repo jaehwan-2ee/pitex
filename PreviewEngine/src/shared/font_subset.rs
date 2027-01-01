@@ -247,8 +247,14 @@ pub unsafe fn type1_descriptor(c: *mut conv_ctx, p: *mut pdf_font) -> i32 {
         let (binary, trailer) = rest.split_at((*t).len2);
         let keep = names.iter().map(String::as_bytes).collect::<BTreeSet<_>>();
         let subset = complete.then(|| subset_type1(binary, &keep)).flatten();
-        program.lengths = [clear.len(), subset.as_ref().map_or(binary.len(), Vec::len), trailer.len()];
-        program.deflated = subset.map(|binary| deflate(&[clear, &binary, trailer].concat()));
+        let expanded_clear = expand_builtin_encoding(clear);
+        let clear_out = expanded_clear.as_deref().unwrap_or(clear);
+        program.lengths = [clear_out.len(), subset.as_ref().map_or(binary.len(), Vec::len), trailer.len()];
+        program.deflated = match (&subset, &expanded_clear) {
+            (Some(binary), _) => Some(deflate(&[clear_out, binary, trailer].concat())),
+            (None, Some(_)) => Some(deflate(&[clear_out, binary, trailer].concat())),
+            (None, None) => None,
+        };
         program.key = key;
     }
     let (fd, ff) = (pdfw_alloc((*c).pw), pdfw_alloc((*c).pw));
@@ -1111,12 +1117,39 @@ pub fn builtin_encoding(clear: &[u8]) -> Vec<Option<String>> {
     let text = String::from_utf8_lossy(clear);
     let mut names = vec![None; 256];
     let words = text.split_ascii_whitespace().collect::<Vec<_>>();
-    for row in words.windows(4) {
-        if let ("dup", Ok(code), Some(name), "put") = (row[0], row[1].parse::<usize>(), row[2].strip_prefix('/'), row[3]) {
-            if code < 256 {
-                names[code] = Some(name.to_string());
+    let mut i = 0;
+    while i < words.len() {
+        if let Some(["dup", "dup", src, len, "getinterval", dst, "exch", "putinterval"]) = words.get(i..i + 8) {
+            if let (Ok(src), Ok(len), Ok(dst)) = (src.parse::<usize>(), len.parse::<usize>(), dst.parse::<usize>()) {
+                if src.checked_add(len).is_some_and(|end| end <= 256)
+                    && dst.checked_add(len).is_some_and(|end| end <= 256)
+                {
+                    let copied = names[src..src + len].to_vec();
+                    names[dst..dst + len].clone_from_slice(&copied);
+                    i += 8;
+                    continue;
+                }
             }
         }
+        if let Some(["dup", "dup", dst, "exch", src, "get", "put"]) = words.get(i..i + 7) {
+            if let (Ok(dst), Ok(src)) = (dst.parse::<usize>(), src.parse::<usize>()) {
+                if dst < 256 && src < 256 {
+                    names[dst] = names[src].clone();
+                    i += 7;
+                    continue;
+                }
+            }
+        }
+        if let Some(["dup", code, glyph, "put"]) = words.get(i..i + 4) {
+            if let (Ok(code), Some(name)) = (code.parse::<usize>(), glyph.strip_prefix('/')) {
+                if code < 256 {
+                    names[code] = (name != ".notdef").then(|| name.to_string());
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        i += 1;
     }
     if names.iter().all(Option::is_none) && text.contains("StandardEncoding") {
         for (code, name) in STANDARD.iter().enumerate().filter(|(_, n)| !n.is_empty()) {
@@ -1124,6 +1157,58 @@ pub fn builtin_encoding(clear: &[u8]) -> Vec<Option<String>> {
         }
     }
     names
+}
+/// FreeType and CoreGraphics Type 1 loaders only parse `dup N /name put`,
+/// ignoring `putinterval` / `get put` encoding fills (e.g. BaKoMa `cmcyr`).
+/// Rewrite such `/Encoding ... def` blocks into explicit `dup N /name put` lines.
+fn expand_builtin_encoding(clear: &[u8]) -> Option<Vec<u8>> {
+    if !clear.windows(11).any(|w| w == b"putinterval") && !clear.windows(7).any(|w| w == b"get put") {
+        return None;
+    }
+    let enc_start = clear.windows(9).position(|w| w == b"/Encoding")?;
+    let mut pos = enc_start + 9;
+    let mut brace_depth = 0usize;
+    let mut def_end = None;
+    while pos < clear.len() {
+        while pos < clear.len() && clear[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= clear.len() {
+            break;
+        }
+        if clear[pos] == b'{' {
+            brace_depth += 1;
+            pos += 1;
+            continue;
+        }
+        if clear[pos] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            pos += 1;
+            continue;
+        }
+        let tok_start = pos;
+        while pos < clear.len() && !clear[pos].is_ascii_whitespace() && clear[pos] != b'{' && clear[pos] != b'}' {
+            pos += 1;
+        }
+        if brace_depth == 0 && &clear[tok_start..pos] == b"def" {
+            def_end = Some(pos);
+            break;
+        }
+    }
+    let def_end = def_end?;
+    let names = builtin_encoding(&clear[enc_start..def_end]);
+    let mut rebuilt = String::from("/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n");
+    for (code, name) in names.iter().enumerate() {
+        if let Some(name) = name {
+            rebuilt.push_str(&format!("dup {code} /{name} put\n"));
+        }
+    }
+    rebuilt.push_str("readonly def");
+    let mut out = Vec::with_capacity(clear.len() + rebuilt.len());
+    out.extend_from_slice(&clear[..enc_start]);
+    out.extend_from_slice(rebuilt.as_bytes());
+    out.extend_from_slice(&clear[def_end..]);
+    Some(out)
 }
 /// Adobe StandardEncoding (PostScript Language Reference, E.6).
 const STANDARD: [&str; 256] = {
@@ -1251,6 +1336,39 @@ mod tests {
         assert_eq!(standard[39].as_deref(), Some("quoteright"));
         assert_eq!(standard[194].as_deref(), Some("acute"));
         assert_eq!(standard[1], None);
+    }
+
+    #[test]
+    fn builtin_encoding_handles_putinterval_get_put_and_overrides() {
+        let cmcb = br#"
+            /Encoding 256 array
+            0 1 255 {1 index exch /.notdef put} for
+            dup 32 /space put
+            dup 188 /afii61352 put
+            dup 192 /guillemotleft put
+            dup 193 /guillemotright put
+            dup 196 /afii10044 put
+            dup dup 161 10 getinterval 0 exch putinterval
+            dup dup 173 23 getinterval 10 exch putinterval
+            dup dup 127 exch 196 get put
+            dup 30 /override put
+            readonly def
+        "#;
+        let enc = builtin_encoding(cmcb);
+        assert_eq!(enc[25].as_deref(), Some("afii61352"));
+        assert_eq!(enc[29].as_deref(), Some("guillemotleft"));
+        assert_eq!(enc[30].as_deref(), Some("override"));
+        assert_eq!(enc[127].as_deref(), Some("afii10044"));
+        // 173 + 22 = 195 is /.notdef, which overwrites code 32 = 10 + 22.
+        assert_eq!(enc[32], None);
+        let expanded = expand_builtin_encoding(cmcb).expect("putinterval encoding is expanded");
+        let expanded_text = String::from_utf8(expanded).unwrap();
+        assert!(!expanded_text.contains("putinterval"));
+        assert!(expanded_text.contains("dup 25 /afii61352 put"));
+        assert!(expanded_text.contains("dup 29 /guillemotleft put"));
+        assert!(expanded_text.contains("dup 30 /override put"));
+        assert!(expanded_text.contains("dup 127 /afii10044 put"));
+        assert!(!expanded_text.contains("dup 32 /space put"));
     }
 
     fn index(objects: &[&[u8]]) -> Vec<u8> {
