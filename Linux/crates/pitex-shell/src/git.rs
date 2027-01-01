@@ -8243,4 +8243,83 @@ mod tests {
         assert!(err.contains("'notes/a.tex': 'notes' is in its place"), "{err}");
         assert_eq!(std::fs::read_to_string(project.0.join("notes")).unwrap(), "MY RENAMED NOTES\n");
     }
+
+    /// R22D-02 nested-submodule regression: discarding a staged file-to-submodule
+    /// type change must refuse when a nested submodule (`lib/inner`) holds an
+    /// untracked draft hidden by `status.showUntrackedFiles=no`, preserving both
+    /// the draft bytes and the staged `lib` row, while still allowing genuinely
+    /// clean replacements and non-recursive recorded-commit resets.
+    #[test]
+    fn r22d02_discard_preserves_hidden_untracked_file_in_nested_submodule() {
+        let leaf = TestProject::new();
+        leaf.init();
+        run_git(&leaf.0, ["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::write(leaf.0.join("main.tex"), "seed\n").unwrap();
+        leaf.commit("seed");
+
+        let middle = TestProject::new();
+        middle.init();
+        run_git(&middle.0, ["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::write(middle.0.join("main.tex"), "seed\n").unwrap();
+        middle.commit("seed");
+        add_submodule(&middle, &leaf, "inner");
+        middle.commit("nested");
+        let middle_v1 = run_git(&middle.0, ["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        std::fs::write(middle.0.join("main.tex"), "seed two\n").unwrap();
+        middle.commit("second");
+
+        let paper = TestProject::new();
+        paper.init();
+        run_git(&paper.0, ["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::write(paper.0.join("main.tex"), "seed\n").unwrap();
+        std::fs::write(paper.0.join("lib"), "plain\n").unwrap();
+        paper.commit("plain");
+
+        run_git(&paper.0, ["rm", "-q", "lib"]).unwrap();
+        add_submodule(&paper, &middle, "lib");
+        run_git(&paper.0, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"]).unwrap();
+        let inner = paper.0.join("lib").join("inner");
+        run_git(&inner, ["config", "status.showUntrackedFiles", "no"]).unwrap();
+
+        let draft = inner.join("draft.tex");
+        std::fs::write(&draft, "MY EDIT\n").unwrap();
+
+        let confirmed: fn(&mut WorkspaceModel, &GitChange) = |model, change| {
+            let snapshot = model.git_row_snapshot(change).unwrap()();
+            model.git_discard_confirmed(change, Some(snapshot));
+        };
+
+        // Trigger: staged file-to-submodule type change with hidden nested draft must refuse.
+        let err = changes_row(&paper, "lib", true, confirmed).unwrap();
+        assert!(err.contains("holds work that would be lost"), "{err}");
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "MY EDIT\n");
+        let (status, row) = listed_row(&paper, "lib", true);
+        assert_eq!(row.kind, GitChangeKind::TypeChanged);
+        assert!(status.staged.iter().any(|c| c.path == "lib"));
+
+        // Control 1: genuinely clean nested submodule type change can be discarded to restore file `lib`.
+        std::fs::remove_file(&draft).unwrap();
+        assert_eq!(changes_row(&paper, "lib", true, confirmed), None);
+        assert!(paper.0.join("lib").is_file());
+        assert_eq!(std::fs::read_to_string(paper.0.join("lib")).unwrap(), "plain\n");
+
+        // Control 2: recorded-commit reset of a committed submodule with `submodule.recurse=true`
+        // and a hidden nested draft resets the gitlink without touching the nested draft.
+        add_submodule(&paper, &middle, "sub");
+        run_git(&paper.0, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"]).unwrap();
+        run_git(&paper.0.join("sub"), ["checkout", "-q", &middle_v1]).unwrap();
+        paper.commit("add sub at v1");
+        run_git(&paper.0.join("sub"), ["checkout", "-q", "-"]).unwrap();
+        run_git(&paper.0, ["add", "sub"]).unwrap();
+        run_git(&paper.0, ["config", "submodule.recurse", "true"]).unwrap();
+        let sub_inner = paper.0.join("sub").join("inner");
+        run_git(&sub_inner, ["config", "status.showUntrackedFiles", "no"]).unwrap();
+        let sub_draft = sub_inner.join("draft.tex");
+        std::fs::write(&sub_draft, "MY EDIT\n").unwrap();
+
+        assert_eq!(changes_row(&paper, "sub", true, confirmed), None);
+        assert_eq!(std::fs::read_to_string(&sub_draft).unwrap(), "MY EDIT\n");
+        let stage = run_git(&paper.0, ["ls-files", "--stage", "--", "sub"]).unwrap();
+        assert!(stage.contains(&format!("160000 {middle_v1} 0\tsub")), "{stage}");
+    }
 }

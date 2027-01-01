@@ -662,7 +662,7 @@ pub fn submodule_work_args(path: &str, keeps_history: bool) -> Vec<String> {
         "alias.pitex-submodule-work=!f() { shift; unset $(git rev-parse --local-env-vars); ",
         "if [ -L \"$2\" ] || [ ! -d \"$2\" ]; then exit 0; ",
         "elif [ \"$1\" \"$2/.git\" ]; then ",
-        "s=$(git --no-optional-locks -C \"$2\" status --porcelain --untracked-files=all --ignore-submodules=none); ",
+        "s=$(git -c status.showUntrackedFiles=all --no-optional-locks -C \"$2\" status --porcelain --untracked-files=all --ignore-submodules=none); ",
         "else s=$(ls -A -- \"$2\"); fi && [ -z \"$s\" ]; }; f"
     );
     let repository = if keeps_history { "-e" } else { "-f" };
@@ -4530,5 +4530,71 @@ mod tests {
         let _ = std::fs::remove_file(repo.0.join("notes"));
         repo.write("notes", "notes file\n");
         assert!(probe(&rename_guard).unwrap().contains("'notes/a.tex': 'notes' is in its place"));
+    }
+
+    /// R22D-02 nested-submodule guardrail: `submodule_work_args` must propagate
+    /// `-c status.showUntrackedFiles=all` into nested submodules so a file-to-submodule
+    /// type change never deletes an untracked draft hidden by `status.showUntrackedFiles=no`
+    /// in an inner submodule, while permitting genuinely clean nested submodules.
+    #[test]
+    fn r22d02_submodule_work_args_catches_nested_hidden_untracked_file() {
+        let leaf = TempRepo::new("r22d02-leaf");
+        leaf.write("main.tex", "seed\n");
+        leaf.git(&[], &["add", "main.tex"]);
+        leaf.git(&[], &["commit", "-qm", "seed"]);
+
+        let middle = TempRepo::new("r22d02-middle");
+        middle.write("main.tex", "seed\n");
+        middle.git(&[], &["add", "main.tex"]);
+        middle.git(&[], &["commit", "-qm", "seed"]);
+        let leaf_url = leaf.0.to_str().unwrap().replace('\\', "/");
+        middle.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &leaf_url, "inner"]);
+        middle.git(&[], &["commit", "-qam", "nested"]);
+
+        let paper = TempRepo::new("r22d02-paper");
+        paper.write("main.tex", "seed\n");
+        paper.write("lib", "plain\n");
+        paper.git(&[], &["add", "main.tex", "lib"]);
+        paper.git(&[], &["commit", "-qm", "plain"]);
+        paper.git(&[], &["rm", "-q", "lib"]);
+        let middle_url = middle.0.to_str().unwrap().replace('\\', "/");
+        paper.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &middle_url, "lib"]);
+        paper.git(&[], &["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"]);
+
+        let inner = paper.0.join("lib").join("inner");
+        let hide = std::process::Command::new("git")
+            .args(["-C", inner.to_str().unwrap(), "config", "status.showUntrackedFiles", "no"])
+            .output()
+            .unwrap();
+        assert!(hide.status.success(), "{}", String::from_utf8_lossy(&hide.stderr));
+
+        let check = |keeps_history: bool| -> bool {
+            let args = submodule_work_args("lib", keeps_history);
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&paper.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        // Genuinely clean nested submodule: allowed.
+        assert!(check(false), "clean nested submodule must be allowed");
+        assert!(check(true), "clean nested submodule (keeps_history) must be allowed");
+
+        // Untracked draft inside nested submodule with showUntrackedFiles=no: must refuse.
+        let draft = inner.join("draft.tex");
+        std::fs::write(&draft, "MY EDIT\n").unwrap();
+        assert!(!check(false), "hidden untracked file in nested submodule must refuse type-change discard");
+        assert!(!check(true), "hidden untracked file in nested submodule must refuse keeps_history check");
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "MY EDIT\n");
+
+        // Tracked edit inside nested submodule with showUntrackedFiles=no: must also refuse.
+        std::fs::remove_file(&draft).unwrap();
+        std::fs::write(inner.join("main.tex"), "tracked edit\n").unwrap();
+        assert!(!check(false), "tracked edit in nested submodule must refuse");
+        std::fs::write(inner.join("main.tex"), "seed\n").unwrap();
+        assert!(check(false), "restored clean nested submodule must be allowed again");
     }
 }
