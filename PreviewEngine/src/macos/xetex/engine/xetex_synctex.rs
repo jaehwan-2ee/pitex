@@ -400,6 +400,7 @@ pub unsafe extern "C" fn synctex_teehs() {
 #[no_mangle]
 pub unsafe extern "C" fn synctex_vlist(mut this_box: int32_t) {
     if synctex_ctxt.flags.off() as ::core::ffi::c_int != 0
+        || synctex_ctxt.form_depth > 0
         || (*eqtb.offset((INT_BASE + INT_PAR__synctex) as isize))
             .b32
             .s1
@@ -425,6 +426,7 @@ pub unsafe extern "C" fn synctex_vlist(mut this_box: int32_t) {
 #[no_mangle]
 pub unsafe extern "C" fn synctex_tsilv(mut this_box: int32_t) {
     if synctex_ctxt.flags.off() as ::core::ffi::c_int != 0
+        || synctex_ctxt.form_depth > 0
         || (*eqtb.offset((INT_BASE + INT_PAR__synctex) as isize))
             .b32
             .s1
@@ -450,6 +452,7 @@ pub unsafe extern "C" fn synctex_tsilv(mut this_box: int32_t) {
 #[no_mangle]
 pub unsafe extern "C" fn synctex_void_vlist(mut p: int32_t, mut this_box: int32_t) {
     if synctex_ctxt.flags.off() as ::core::ffi::c_int != 0
+        || synctex_ctxt.form_depth > 0
         || (*eqtb.offset((INT_BASE + INT_PAR__synctex) as isize))
             .b32
             .s1
@@ -475,6 +478,7 @@ pub unsafe extern "C" fn synctex_void_vlist(mut p: int32_t, mut this_box: int32_
 #[no_mangle]
 pub unsafe extern "C" fn synctex_hlist(mut this_box: int32_t) {
     if synctex_ctxt.flags.off() as ::core::ffi::c_int != 0
+        || synctex_ctxt.form_depth > 0
         || (*eqtb.offset((INT_BASE + INT_PAR__synctex) as isize))
             .b32
             .s1
@@ -500,6 +504,7 @@ pub unsafe extern "C" fn synctex_hlist(mut this_box: int32_t) {
 #[no_mangle]
 pub unsafe extern "C" fn synctex_tsilh(mut this_box: int32_t) {
     if synctex_ctxt.flags.off() as ::core::ffi::c_int != 0
+        || synctex_ctxt.form_depth > 0
         || (*eqtb.offset((INT_BASE + INT_PAR__synctex) as isize))
             .b32
             .s1
@@ -525,6 +530,7 @@ pub unsafe extern "C" fn synctex_tsilh(mut this_box: int32_t) {
 #[no_mangle]
 pub unsafe extern "C" fn synctex_void_hlist(mut p: int32_t, mut this_box: int32_t) {
     if synctex_ctxt.flags.off() as ::core::ffi::c_int != 0
+        || synctex_ctxt.form_depth > 0
         || (*eqtb.offset((INT_BASE + INT_PAR__synctex) as isize))
             .b32
             .s1
@@ -934,87 +940,23 @@ unsafe extern "C" fn synctex_record_teehs(mut sheet: int32_t) -> ::core::ffi::c_
     synctexabort();
     return -(1 as ::core::ffi::c_int);
 }
+/// pdfTeX records the text of a form, at its place in the form, but none of the boxes.
 #[no_mangle]
-pub unsafe extern "C" fn synctex_pdfxform(mut p: int32_t) {
-    if synctex_ctxt.flags.off() != 0 {
-        if (*eqtb.offset((INT_BASE + INT_PAR__synctex) as isize))
-            .b32
-            .s1
-            != 0
-            && synctex_ctxt.flags.warn() == 0
-        {
-            synctex_ctxt
-                .flags
-                .set_warn(1 as ::core::ffi::c_uint as ::core::ffi::c_uint);
-            ttstub_issue_warning(
-                b"SyncTeX was disabled - changing the value of \\synctex has no effect\0"
-                    as *const u8 as *const ::core::ffi::c_char,
-            );
-        }
-        return;
-    }
-    if !synctex_prepare_content().is_null() {
-        synctex_record_pdfxform(p);
+pub unsafe extern "C" fn synctex_pdfxform() {
+    synctex_ctxt.form_depth += 1;
+    if synctex_ctxt.flags.off() == 0 {
+        synctex_prepare_content();
     }
 }
 #[no_mangle]
 pub unsafe extern "C" fn synctex_mrofxfdp() {
-    if !synctex_ctxt.file.is_null() {
-        synctex_record_mrofxfdp();
-    }
+    synctex_ctxt.form_depth -= 1;
 }
 #[no_mangle]
 pub unsafe extern "C" fn synctex_pdfrefxform(mut objnum: ::core::ffi::c_int) {
     if !synctex_ctxt.file.is_null() {
         synctex_record_node_pdfrefxform(objnum);
     }
-}
-#[inline]
-unsafe extern "C" fn synctex_record_pdfxform(mut form: int32_t) -> ::core::ffi::c_int {
-    if synctex_ctxt.flags.off() as ::core::ffi::c_int != 0
-        || (*eqtb.offset((INT_BASE + INT_PAR__synctex) as isize))
-            .b32
-            .s1
-            == 0
-        || synctex_ctxt.file.is_null()
-    {
-        return 0 as ::core::ffi::c_int;
-    } else {
-        let mut len: ::core::ffi::c_int = 0;
-        synctex_ctxt.form_depth += 1;
-        len = ttstub_fprintf(
-            synctex_ctxt.file,
-            b"<%i\n\0" as *const u8 as *const ::core::ffi::c_char,
-            synctex_ctxt.form_depth,
-        );
-        if len > 0 as ::core::ffi::c_int {
-            synctex_ctxt.total_length =
-                (synctex_ctxt.total_length as ::core::ffi::c_int + len) as int32_t;
-            synctex_ctxt.count += 1;
-            return 0 as ::core::ffi::c_int;
-        }
-    }
-    synctexabort();
-    return -(1 as ::core::ffi::c_int);
-}
-#[inline]
-unsafe extern "C" fn synctex_record_mrofxfdp() -> ::core::ffi::c_int {
-    if 0 as ::core::ffi::c_int == synctex_record_anchor() {
-        let mut len: ::core::ffi::c_int = 0;
-        synctex_ctxt.form_depth -= 1;
-        len = ttstub_fprintf(
-            synctex_ctxt.file,
-            b">\n\0" as *const u8 as *const ::core::ffi::c_char,
-        );
-        if len > 0 as ::core::ffi::c_int {
-            synctex_ctxt.total_length =
-                (synctex_ctxt.total_length as ::core::ffi::c_int + len) as int32_t;
-            synctex_ctxt.count += 1;
-            return 0 as ::core::ffi::c_int;
-        }
-    }
-    synctexabort();
-    return -(1 as ::core::ffi::c_int);
 }
 #[inline]
 unsafe extern "C" fn synctex_record_node_pdfrefxform(

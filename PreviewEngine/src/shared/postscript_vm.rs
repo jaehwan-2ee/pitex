@@ -1,6 +1,6 @@
 // Pitex-authored PostScript VM, following Adobe PLRM §§3.3, 3.7.
 // Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
-use super::{Dict, Graphics, Value};
+use super::{Dict, Entries, Graphics, Value};
 use std::{
     cell::{Ref, RefCell, RefMut},
     collections::{BTreeMap, BTreeSet},
@@ -40,6 +40,8 @@ pub(super) struct Sequence<T> {
     length: usize,
     pub access: Access,
     pub packed: bool,
+    /// `cvx` made the string a program; an array says it by being a `Proc`.
+    pub executable: bool,
 }
 impl<T> From<Rc<RefCell<Vec<T>>>> for Sequence<T> {
     fn from(data: Rc<RefCell<Vec<T>>>) -> Self {
@@ -50,6 +52,7 @@ impl<T> From<Rc<RefCell<Vec<T>>>> for Sequence<T> {
             length,
             access: Access::Unlimited,
             packed: false,
+            executable: false,
         }
     }
 }
@@ -114,12 +117,14 @@ impl<T> Sequence<T> {
 pub(super) struct File {
     pub data: Rc<RefCell<(Vec<u8>, usize)>>,
     pub access: Access,
+    pub executable: bool,
 }
 impl From<Rc<RefCell<(Vec<u8>, usize)>>> for File {
     fn from(data: Rc<RefCell<(Vec<u8>, usize)>>) -> Self {
         Self {
             data,
             access: Access::ReadOnly,
+            executable: false,
         }
     }
 }
@@ -152,8 +157,8 @@ impl Storage {
     fn weight(&self) -> Option<usize> {
         const VALUE: usize = std::mem::size_of::<Value>();
         Some(OVERHEAD + match self {
-            Self::Array(a) => a.borrow().len() * VALUE,
-            Self::Dict(d) => d.borrow().len() * OVERHEAD,
+            Self::Array(a) => a.borrow().iter().map(|v| VALUE + long_name(v)).sum(),
+            Self::Dict(d) => d.borrow().iter().map(|(key, v)| OVERHEAD.max(key.len()) + long_name(v)).sum(),
             Self::String(s) => s.upgrade()?.borrow().len(),
             Self::File(f) => f.upgrade()?.borrow().0.len(),
             Self::State(s) => s.upgrade()?.borrow().weight(),
@@ -174,6 +179,13 @@ impl Storage {
             Self::Dict(d) => d.take().into_values().collect(),
             _ => vec![],
         }
+    }
+}
+/// What a name takes beside its value. A string of any length can become one.
+pub(super) fn long_name(value: &Value) -> usize {
+    match value {
+        Value::Name(name) | Value::Word(name) if name.len() > 64 => name.len(),
+        _ => 0,
     }
 }
 /// About what an object, or an entry of a dictionary, costs besides its data.
@@ -197,7 +209,7 @@ struct Contents {
 }
 enum Values {
     Array(Rc<RefCell<Vec<Value>>>, Vec<Value>),
-    Dict(Dict, BTreeMap<String, Value>),
+    Dict(Dict, Entries),
 }
 struct Save {
     id: u64,
@@ -281,6 +293,7 @@ impl Vm {
     }
     pub fn track(&mut self, value: &Value) {
         let Some(key) = Self::key(value) else {
+            self.allocated += long_name(value);
             return;
         };
         let recent = &mut self.recent[key.1 / 32 % 32];
@@ -414,8 +427,12 @@ impl Vm {
         active: &mut BTreeSet<Key>,
         memo: &mut BTreeMap<Key, usize>,
     ) -> Result<usize, ()> {
-        if !matches!(value, Value::Array(_) | Value::Proc(_) | Value::Dict(_)) {
-            return Ok(0);
+        let holds = |v: &Value| matches!(v, Value::Array(_) | Value::Proc(_) | Value::Dict(_));
+        match value {
+            // Most arrays hold numbers only, as the points of a solid do.
+            Value::Array(a) | Value::Proc(a) if limit > 0 && !a.borrow().iter().any(holds) => return Ok(1),
+            _ if !holds(value) => return Ok(0),
+            _ => {}
         }
         let Some(key) = Self::key(value) else {
             return Ok(0);

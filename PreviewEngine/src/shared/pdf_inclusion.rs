@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub struct Policy {
     pub fatal: bool,
+    /// The document is pdfLaTeX's.
+    pub pdftex: bool,
     pub page_groups: BTreeMap<i32, usize>,
     font_programs: BTreeMap<String, i32>,
 }
@@ -132,6 +134,46 @@ unsafe fn font_dictionary(
         pbuf_putc(out, b'\n' as i32);
     }
 }
+/// Whether a font dictionary names an encoding for all codes, and the names it gives for single ones.
+unsafe fn encoding(doc: *mut pr_doc, font: *mut pr_obj) -> (bool, Vec<(usize, String)>) {
+    let encoding = pr_get(doc, font, b"Encoding\0".as_ptr().cast());
+    if encoding.is_null() || (*encoding).type_0 != PR_DICT {
+        return (!encoding.is_null() && (*encoding).type_0 == PR_NAME, Vec::new());
+    }
+    let list = pr_get(doc, encoding, b"Differences\0".as_ptr().cast());
+    let (mut names, mut code) = (Vec::new(), 0);
+    if !list.is_null() && (*list).type_0 == PR_ARRAY {
+        for i in 0..(*list).u.arr.n as usize {
+            let item = pr_resolve(doc, *(*list).u.arr.items.add(i));
+            if item.is_null() {
+                continue;
+            }
+            if (*item).type_0 == PR_INT {
+                code = (*item).u.i;
+            } else if (*item).type_0 == PR_NAME {
+                if (0..256).contains(&code) {
+                    let name = std::slice::from_raw_parts((*item).u.str_0.s.cast::<u8>(), (*item).u.str_0.len);
+                    names.push((code as usize, String::from_utf8_lossy(name).into_owned()));
+                }
+                code = code.saturating_add(1);
+            }
+        }
+    }
+    (name(doc, encoding, b"BaseEncoding\0").is_some(), names)
+}
+unsafe fn embedded_program(doc: *mut pr_doc, descriptor: *mut pr_obj) -> Option<*mut pr_obj> {
+    [&b"FontFile\0"[..], b"FontFile3\0"]
+        .into_iter()
+        .map(|key| pr_get(doc, descriptor, key.as_ptr().cast()))
+        .find(|file| !file.is_null() && (**file).type_0 == PR_STREAM)
+}
+unsafe fn embedded_encoding(doc: *mut pr_doc, descriptor: *mut pr_obj) -> Option<Vec<Option<String>>> {
+    let mut data = pbuf { data: std::ptr::null_mut(), len: 0, cap: 0 };
+    let decoded = pr_stream_decode(doc, embedded_program(doc, descriptor)?, &raw mut data) && data.len > 0;
+    let codes = decoded.then(|| font_subset::program_encoding(std::slice::from_raw_parts(data.data, data.len))).flatten();
+    pbuf_free(&raw mut data);
+    codes
+}
 pub unsafe fn fonts(
     c: *mut conv_ctx,
     doc: *mut pr_doc,
@@ -192,6 +234,17 @@ pub unsafe fn fonts(
         if descriptor.is_null() || (*descriptor).type_0 != PR_DICT {
             continue;
         }
+        // Codes without a name mean the order of the embedded program, and the installed one may have another.
+        let (named, differences) = encoding(doc, source);
+        // Figures of cairo name an encoding that their fonts do not have; viewers then take the order of the
+        // embedded program. pdfTeX loses these glyphs, xdvipdfmx does not.
+        if named && !(*(*c).document).inclusion.pdftex {
+            continue;
+        }
+        let codes = if named { None } else { embedded_encoding(doc, descriptor) };
+        if codes.is_none() && !named && differences.is_empty() && embedded_program(doc, descriptor).is_some() {
+            continue;
+        }
         // Embed only the glyphs the included page lists in its CharSet.
         let charset = pr_get(doc, descriptor, b"CharSet\0".as_ptr().cast());
         let charset = (!charset.is_null() && (*charset).type_0 == PR_STRING)
@@ -205,7 +258,7 @@ pub unsafe fn fonts(
             let (clear, rest) = data.split_at((*local).len1);
             let (binary, trailer) = rest.split_at((*local).len2);
             let subset = charset.and_then(|names| {
-                font_subset::subset_type1(binary, &names.split(|&b| b == b'/').filter(|n| !n.is_empty()).collect())
+                font_subset::subset_type1(binary, &names.split(|&b| b == b'/' || b.is_ascii_whitespace()).filter(|n| !n.is_empty()).collect())
             });
             let binary = subset.as_deref().unwrap_or(binary);
             let dict = std::ffi::CString::new(format!(
@@ -247,7 +300,20 @@ pub unsafe fn fonts(
         let output_font = pdfw_alloc((*c).pw);
         pdfw_begin((*c).pw, output_font);
         pbuf_puts(out, b"<<\0".as_ptr().cast());
-        font_dictionary(imp, out, source, &["BaseFont", "FontDescriptor"]);
+        let replaced: &[&str] = if codes.is_some() { &["BaseFont", "FontDescriptor", "Encoding"] } else { &["BaseFont", "FontDescriptor"] };
+        font_dictionary(imp, out, source, replaced);
+        if let Some(mut codes) = codes {
+            for (code, name) in differences {
+                codes[code] = Some(name);
+            }
+            pbuf_puts(out, b"/Encoding<</Type/Encoding/Differences[\0".as_ptr().cast());
+            for (code, name) in codes.into_iter().enumerate() {
+                let Some(name) = name.and_then(|name| std::ffi::CString::new(name).ok()) else { continue };
+                pbuf_printf(out, b" %d\0".as_ptr().cast(), code as ::core::ffi::c_int);
+                pdfw_name(out, name.as_ptr());
+            }
+            pbuf_puts(out, b"]>>\0".as_ptr().cast());
+        }
         pbuf_puts(out, b"/BaseFont\0".as_ptr().cast());
         pdfw_name(out, (*local).fontname.as_ptr());
         pbuf_printf(

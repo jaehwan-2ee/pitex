@@ -27,6 +27,8 @@ pub struct Document {
     logical_pages: BTreeMap<i32,usize>,
     image_attributes: BTreeMap<usize, BTreeMap<String,String>>,
     color_stacks: Vec<PitexColorStack>,
+    /// The stacks of the forms while a page is written, and those of the page inside a form.
+    other_color_stacks: Vec<PitexColorStack>,
     version_request: Option<(i32,i32)>,
     page_dicts: BTreeMap<i32, BTreeMap<String, String>>,
     annotations: BTreeMap<i32, Vec<i32>>,
@@ -35,13 +37,27 @@ pub struct Document {
     names: BTreeMap<String, String>,
     name_trees: BTreeMap<String, BTreeMap<Vec<u8>, (String, String)>>,
     ctm: [f64; 6],
-    graphics_stack: Vec<([f64; 6], f64, f64)>,
+    graphics_stack: Vec<([f64; 6], f64, f64, i32)>,
+    text_mode: i32,
     outlines: Vec<Outline>,
     /// Set while the specials between the last page and the postamble run.
     pub after_last_page: bool,
     links: Vec<Link>,
     phantom: Phantom,
     tpic: TpicState,
+    /// The open boxes that turn, scale or clip what is in them.
+    boxes: Vec<PostscriptBox>,
+    ps: PostscriptBox,
+    /// Resource categories made of the entries of some objects and entries of their own.
+    joined_resources: Vec<(i32, Vec<i32>, BTreeMap<String, String>)>,
+}
+/// What the page content around already has of the state of the PostScript interpreter.
+#[derive(Clone, Copy, Default)]
+struct PostscriptBox {
+    matrix: Option<[f64; 6]>,
+    clips: usize,
+    /// How many states the interpreter had saved when the box began.
+    saved: Option<usize>,
 }
 struct TpicState {
     pen: f64,
@@ -161,6 +177,31 @@ unsafe fn dictionary(value: &str) -> BTreeMap<String, String> {
     }
     dict
 }
+/// The object numbers of `5 0 R 9 0 R`.
+unsafe fn references(value: *const ::core::ffi::c_char) -> Vec<i32> {
+    let value = std::ffi::CStr::from_ptr(value).to_string_lossy();
+    value.split_ascii_whitespace().step_by(3).filter_map(|n| n.parse().ok()).collect()
+}
+/// Pages share their resources: one that names another object for a category adds it to those before.
+pub unsafe fn add_reference(all: *mut *mut ::core::ffi::c_char, value: *const ::core::ffi::c_char) {
+    let mut objects = if (*all).is_null() { Vec::new() } else { references(*all) };
+    for object in references(value) {
+        objects.retain(|o| *o != object);
+        objects.push(object);
+    }
+    free((*all).cast());
+    let text = objects.iter().map(|o| format!("{o} 0 R ")).collect::<String>();
+    *all = strdup(std::ffi::CString::new(if objects.is_empty() { "null" } else { text.trim() }).unwrap().as_ptr());
+}
+unsafe fn entries(list: &kvlist) -> impl Iterator<Item = (String, String)> + '_ {
+    let text = |s| std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned();
+    (0..list.n as usize).map(move |i| &*list.items.add(i)).map(move |e| (text(e.key), text(e.value)))
+}
+/// The entries of the named objects with these numbers, as far as they are known now.
+unsafe fn named_entries(c: *mut conv_ctx, objects: &[i32]) -> BTreeMap<String, String> {
+    let named = || (0..(*c).nnamed as usize).map(|i| &*(*c).named.add(i));
+    objects.iter().flat_map(|number| named().filter(move |o| o.obj == *number)).flat_map(|o| entries(&o.dict)).collect()
+}
 unsafe fn body(out: *mut pbuf, dict: &BTreeMap<String, String>) {
     for (key, value) in dict {
         append(out, &format!("/{key} {value}\n"));
@@ -207,7 +248,10 @@ impl Document {
         let doc = &mut *(*c).document;
         doc.ctm = [1., 0., 0., 1., 0., 0.];
         doc.graphics_stack.clear();
+        doc.text_mode = 0;
         doc.tpic.reset();
+        doc.boxes.clear();
+        doc.ps = PostscriptBox::default();
         pdf_threads::Threads::page(c);
     }
     pub unsafe fn form_resource(c:*mut conv_ctx,object:i32)->String {
@@ -219,12 +263,13 @@ impl Document {
     pub unsafe fn save(c: *mut conv_ctx) {
         let doc = &mut *(*c).document;
         let t = cur(c);
-        doc.graphics_stack.push((doc.ctm, (*t).literal_x, (*t).literal_y));
+        doc.graphics_stack.push((doc.ctm, (*t).literal_x, (*t).literal_y, doc.text_mode));
     }
     pub unsafe fn restore(c: *mut conv_ctx) {
         let doc = &mut *(*c).document;
-        if let Some((matrix, lx, ly)) = doc.graphics_stack.pop() {
+        if let Some((matrix, lx, ly, mode)) = doc.graphics_stack.pop() {
             doc.ctm = matrix;
+            doc.text_mode = mode;
             let t = cur(c);
             (*t).literal_x = lx;
             (*t).literal_y = ly;
@@ -263,6 +308,11 @@ impl Document {
             points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
         ]
     }
+    /// Does the text go into the clip path (`4 Tr` to `7 Tr`)? The clip is what one text object holds, and the
+    /// graphics state around it must stay, so nothing may end the object between two words.
+    pub unsafe fn text_clips(c: *mut conv_ctx) -> bool {
+        (*c).document.as_ref().is_some_and(|document| document.text_mode >= 4)
+    }
     pub unsafe fn track_raw(c: *mut conv_ctx, raw: *const ::core::ffi::c_char, len: usize) {
         let mut p = raw;
         let end = raw.add(len);
@@ -286,6 +336,7 @@ impl Document {
                 match word.as_str() {
                     "q" => Self::save(c),
                     "Q" => Self::restore(c),
+                    "Tr" => (*(*c).document).text_mode = operands.last().map_or(0, |mode| *mode as i32),
                     "cm" if operands.len() == 6 => {
                         Self::concat(c, operands[..].try_into().unwrap())
                     }
@@ -300,7 +351,7 @@ impl Document {
         if let Some(bytes)=pdf_string_bytes(&name) {
             let doc=&mut *(*c).document;
             if doc.destinations.contains_key(&bytes){if doc.backend.integer("pdfsuppresswarningdupdest")<=0{diagnostic(c,"duplicate-destination","duplicate destination ignored; the first definition is kept");}return;}
-            let margin=doc.backend.dimension("pdfdestmargin");
+            let margin=doc.backend.dimension("pdfdestmargin")*(*c).page_mag;
             let elements=pdf_array_elements(&value);
             if elements.len()==6&&elements[1]=="/FitR" {
                 if let Some(mut r)=elements[2..].iter().map(|s|s.parse::<f64>().ok()).collect::<Option<Vec<_>>>(){r[0]-=margin;r[1]-=margin;r[2]+=margin;r[3]+=margin;value=format!("[{} /FitR {} {} {} {}]",elements[0],r[0],r[1],r[2],r[3]);}
@@ -469,6 +520,15 @@ impl Document {
         (*(*c).document).color_stacks.clear();
         let mut main=PitexColorStack::default();main.page=true;main.direct=true;
         (*(*c).document).color_stacks.push(main);
+        (*(*c).document).other_color_stacks=(*(*c).document).color_stacks.clone();
+    }
+    /// At both ends of a \pdfxform: as in pdfTeX, forms and pages do not see each other's colors.
+    pub unsafe fn switch_colors(c:*mut conv_ctx) {
+        let form=target_form(c,cur(c));
+        if !form.is_null()&&std::ffi::CStr::from_ptr((*form).name).to_bytes().starts_with(b"@pitexform") {
+            let document=&mut *(*c).document;
+            std::mem::swap(&mut document.color_stacks,&mut document.other_color_stacks);
+        }
     }
     pub unsafe fn restore_colors(c:*mut conv_ctx) {
         let values=(*(*c).document).color_stacks.iter().filter(|stack|stack.page)
@@ -487,8 +547,11 @@ impl Document {
             let value=paren_content(pointer,pointer.add(remainder.len()));
             let value_string=std::ffi::CStr::from_ptr(value).to_string_lossy().into_owned();free(value.cast());
             if number> (*(*c).document).color_stacks.len() {diagnostic(c,"colorstack","color stacks must be initialized in order");return;}
-            if number==(*(*c).document).color_stacks.len() {(*(*c).document).color_stacks.push(PitexColorStack::default());}
-            (*(*c).document).color_stacks[number]=PitexColorStack {initial:value_string.clone(),values:Vec::new(),page,direct};
+            let stack=PitexColorStack {initial:value_string.clone(),values:Vec::new(),page,direct};
+            let document=&mut *(*c).document;
+            for stacks in [&mut document.color_stacks,&mut document.other_color_stacks] {
+                if number==stacks.len() {stacks.push(stack.clone());} else {stacks[number]=stack.clone();}
+            }
             if page {Self::color_operations(c,&value_string,direct,x,y);}
             return;
         }
@@ -513,6 +576,17 @@ impl Document {
     unsafe fn color_operations(c:*mut conv_ctx,value:&str,direct:bool,x:f64,y:f64) {
         if !direct {set_origin(c,x,y);}
         emit_raw(c,value.as_ptr().cast(),value.len());
+    }
+    /// The value of a resource category that refers to `objects` and has `own` entries. A name of its own
+    /// comes first; the objects stay as they are, because other pages and forms use them too.
+    pub unsafe fn resource_category(c: *mut conv_ctx, objects: *const ::core::ffi::c_char, own: &kvlist) -> std::ffi::CString {
+        let numbers = references(objects);
+        if own.n == 0 && numbers.len() < 2 {
+            return std::ffi::CStr::from_ptr(objects).to_owned();
+        }
+        let joined = pdfw_alloc((*c).pw);
+        (*(*c).document).joined_resources.push((joined, numbers, entries(own).collect()));
+        std::ffi::CString::new(format!("{joined} 0 R")).unwrap()
     }
     pub unsafe fn finish_version(c:*mut conv_ctx) {
         let actual=pdfw_effective_version((*c).pw);
@@ -587,7 +661,8 @@ impl Document {
             "pitexorigin" => {
                 let values = raw.split_whitespace().filter_map(|s|s.parse::<i32>().ok()).collect::<Vec<_>>();
                 if values.len()>=2 {
-                    let scale = if values.get(2) == Some(&1) { (*c).mag } else { 1. };
+                    (*(*c).document).inclusion.pdftex = values.get(2) == Some(&1);
+                    let scale = if values.get(2) == Some(&1) { (*c).page_mag } else { 1. };
                     (*(*c).document).origin=Some([values[0] as f64 * 72. / 72.27 / 65536. * scale, values[1] as f64 * 72. / 72.27 / 65536. * scale]);
                 }
                 true
@@ -914,7 +989,6 @@ impl Document {
                 let ne = skip_value(ptr, end).offset_from(ptr) as usize;
                 if ne > 0 {
                     let name = raw[..ne].to_owned();
-                    let (x, y) = Self::point(c, x, y);
                     let value = substitute(c, raw[ne..].trim(), x, y);
                     Self::destination(c,name,value);
                 }
@@ -1092,6 +1166,12 @@ impl Document {
         if font_map_duplicate_count((*(*c).w).fonts)>0&&(*(*c).document).backend.integer("pdfsuppresswarningdupmap")<=0{diagnostic(c,"duplicate-font-map","duplicate font map entry ignored; use replacement mode to override it");}
         pdf_threads::Threads::finish(c);
         let doc = &mut *(*c).document;
+        // The named objects are complete now.
+        for (joined, objects, own) in &doc.joined_resources {
+            let mut dict = named_entries(c, objects);
+            dict.extend(own.clone());
+            write_object(c, *joined, &dict);
+        }
         // Arrays are written after every page, including links ending on a
         // later page; page dictionaries already hold these stable references.
         for (page, object) in &doc.annotation_arrays {
@@ -1470,6 +1550,10 @@ pub unsafe fn object_stream(value: &[u8]) -> Option<(usize, &[u8])> {
 }
 
 #[cfg(test)]
+#[path = "pdf_writer_tests.rs"]
+mod pdf_writer_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1524,6 +1608,156 @@ mod tests {
         assert!((dimension("72.27pt").unwrap() - 72.).abs() < 1e-10);
         assert!((dimension("25.4mm").unwrap() - 72.).abs() < 1e-10);
         assert!((dimension("65536sp").unwrap() - 72. / 72.27).abs() < 1e-10);
+    }
+    /// What the specials write into a page whose origin is its lower left corner. Between
+    /// them, "rule" stands for a rule of TeX, 5 wide and 2 high, "text" for a letter and
+    /// "glyph" for one of a font.
+    fn page(steps: &[(&str, f64)]) -> String {
+        unsafe {
+            let mut c: conv_ctx = std::mem::zeroed();
+            (c.render, c.ntargets, c.page_mag, c.conv) = (true, 1, 1., 1.);
+            let mut font: pdf_font = std::mem::zeroed();
+            c.pfonts = &raw mut font;
+            c.document = Box::into_raw(Box::new(Document { origin: Some([0., 0.]), ..Document::default() }));
+            c.font_output = Box::into_raw(Box::new(font_output::State::default()));
+            c.postscript = Box::into_raw(Box::new(crate::shared_postscript::Interpreter::new()));
+            let c = &raw mut c;
+            for (step, h) in steps {
+                match *step {
+                    "rule" => emit_rule(c, *h, 0., 5., 2.),
+                    "glyph" => emit_glyph(c, 0, 10., 1., 0., *h, 0., b"A".as_ptr(), 1, 500.),
+                    "text" if (*c).in_bt => pbuf_puts(&raw mut (*cur(c)).content, b"more\n\0".as_ptr().cast()),
+                    "text" => {
+                        pbuf_puts(&raw mut (*cur(c)).content, b"BT\n\0".as_ptr().cast());
+                        (*c).in_bt = true;
+                    }
+                    special => {
+                        let special = std::ffi::CString::new(special).unwrap();
+                        do_special(c, special.as_ptr(), special.as_bytes().len(), *h, 0.);
+                    }
+                }
+            }
+            let content = &(*c).targets[0].content;
+            let text = String::from_utf8(std::slice::from_raw_parts(content.data, content.len).to_vec()).unwrap();
+            pbuf_free(&raw mut (*c).targets[0].content);
+            drop(Box::from_raw((*c).document));
+            drop(Box::from_raw((*c).font_output));
+            drop(Box::from_raw((*c).postscript));
+            text
+        }
+    }
+    /// Two opposite corners of every rule and every drawn rectangle on the page.
+    fn rectangles(content: &str) -> Vec<[f64; 4]> {
+        let (mut m, mut saved, mut n) = (mat_1(), vec![], vec![]);
+        let (mut path, mut found) = (vec![], vec![]);
+        for word in content.split_whitespace() {
+            if let Ok(number) = word.parse::<f64>() {
+                n.push(number);
+                continue;
+            }
+            let at = |m: mat, x: f64, y: f64| (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f);
+            match (word, &n[..]) {
+                ("q", _) => saved.push(m),
+                ("Q", _) => m = saved.pop().unwrap(),
+                ("cm", &[a, b, c, d, e, f]) => m = unsafe { mat_mul(mat { a, b, c, d, e, f }, m) },
+                ("re", &[x, y, w, h]) => path = vec![at(m, x, y), at(m, x + w, y), at(m, x + w, y + h)],
+                ("m" | "l", &[x, y]) => path.push(at(m, x, y)),
+                ("f", _) => {
+                    let (p, q) = (path[0], path[2]);
+                    found.push([p.0, p.1, q.0, q.1].map(|v| (v * 100.).round() / 100.));
+                }
+                _ => {}
+            }
+            if matches!(word, "f" | "n" | "S") {
+                path.clear();
+            }
+            n.clear();
+        }
+        found
+    }
+    fn mat_1() -> mat {
+        mat { a: 1., b: 0., c: 0., d: 1., e: 0., f: 0. }
+    }
+    // As \rput does it.
+    const PUT: &str = "PST: /outer matrix currentmatrix def 100 50 translate /PutBegin {} def";
+    const END: &str = "PST: outer setmatrix /PutEnd {} def";
+    #[test]
+    fn a_box_in_moved_text_grows_and_turns_about_its_own_place() {
+        let plain = rectangles(&page(&[(PUT, 0.), ("rule", 10.), (END, 0.), ("rule", 10.)]));
+        assert_eq!(plain, [[110., 50., 115., 52.], [10., 0., 15., 2.]]);
+        for (open, close) in [("x:bscale 2 2", "x:escale"), ("pdf:btrans scale 2", "pdf:etrans"), ("pdf:bt xscale 2 yscale 2", "pdf:et")] {
+            let content = page(&[(PUT, 0.), (open, 10.), ("rule", 10.), (close, 0.), ("rule", 10.), (END, 0.), ("rule", 10.)]);
+            assert_eq!(rectangles(&content), [[110., 50., 120., 54.], [110., 50., 115., 52.], [10., 0., 15., 2.]], "{open}");
+        }
+        let turned = page(&[(PUT, 0.), ("x:gsave", 0.), ("x:rotate 90", 10.), ("rule", 10.), ("x:grestore", 0.), (END, 0.)]);
+        assert_eq!(rectangles(&turned), [[110., 50., 108., 55.]]);
+        // Boxes in each other, and moved text in the inner one: 2 * (100, 50) from there.
+        let nested = page(&[("x:bscale 2 2", 0.), (PUT, 0.), ("pdf:btrans", 0.), ("x:scale 3 3", 10.), ("rule", 10.), ("pdf:etrans", 0.), (END, 0.), ("rule", 0.), ("x:escale", 0.), ("rule", 0.)]);
+        assert_eq!(rectangles(&nested), [[220., 100., 250., 112.], [0., 0., 10., 4.], [0., 0., 5., 2.]]);
+    }
+    #[test]
+    fn drawings_and_nodes_in_a_box_are_where_its_text_is() {
+        let square = "pst: 0 0 5 2 rectfill";
+        let content = page(&[(PUT, 0.), ("x:bscale 2 2", 10.), (square, 10.), ("PST: /here matrix currentmatrix def", 0.), ("x:escale", 0.), (END, 0.),
+            ("PST: here setmatrix 10 0 5 2 rectfill", 0.), ("rule", 0.)]);
+        assert_eq!(rectangles(&content), [[110., 50., 120., 54.], [110., 50., 120., 54.], [0., 0., 5., 2.]]);
+    }
+    #[test]
+    fn a_figure_moves_with_the_text_around_it() {
+        // The figure is missing here: what counts is the matrix around its drawing.
+        unsafe {
+            let mut c: conv_ctx = std::mem::zeroed();
+            let figure = |c: &mut conv_ctx| { let m = drawing_matrix(c, true); [m.a, m.d, m.e, m.f] };
+            assert_eq!(figure(&mut c), [1., 1., 0., 0.]);
+            (c.ps_has_mat, c.ps_mat) = (true, mat { a: 3., b: 0., c: 0., d: 3., e: 100., f: 50. });
+            assert_eq!(figure(&mut c), [3., 3., 100., 50.]);
+        }
+    }
+    #[test]
+    fn a_clip_cuts_the_text_in_its_box_and_nothing_behind_it() {
+        let clip = "PST: newpath 0 0 20 20 rectclip";
+        let content = page(&[("pst: 0 0 5 2 rectfill", 0.), ("x: gsave", 0.), (clip, 0.), ("rule", 0.), ("x: grestore", 0.), ("rule", 0.), ("pst: 0 0 5 2 rectfill", 0.)]);
+        let clipped = content.find("W n").expect("no clip");
+        let rule = content.find("re f").unwrap();
+        assert!(clipped < rule && !content[clipped..rule].contains('Q'), "{content}");
+        assert!(!content[content.find("re f\nQ").unwrap()..].contains('W'), "{content}");
+        assert_eq!(rectangles(&content).len(), 4);
+        assert!(!page(&[("x: gsave", 0.), ("PST: newpath 5 5 moveto clip", 0.), ("rule", 0.), ("x: grestore", 0.)]).contains('W'));
+        // One without a path is for the next drawing or the next clip only.
+        let empty = "PST: newpath 5 5 moveto clip";
+        assert_eq!(rectangles(&page(&[(empty, 0.), ("pst: 0 0 5 2 rectfill", 0.), ("rule", 0.), ("pst: 0 0 5 2 rectfill", 0.)])).len(), 2);
+        assert_eq!(page(&[(empty, 0.), (clip, 0.), ("pst: 0 0 5 2 rectfill", 0.)]).matches('W').count(), 0);
+        // Without PostScript, only the page content is told of the box.
+        assert_eq!(page(&[("x:gsave", 0.), ("rule", 0.), ("x:grestore", 0.)]).split_whitespace().collect::<Vec<_>>().join(" "), "q 0 0 5 2 re f Q");
+    }
+    #[test]
+    fn an_arc_ends_whatever_its_angles_are() {
+        let arc = |angles: &str| page(&[("sh 1", 0.), (&format!("ia 0 0 9000 9000 {angles}"), 0.)]);
+        assert_eq!(arc("3 1").matches(" c\n").count(), 3);
+        for angles in ["1e11 1", "1e30 -1e30", "0 -1e300"] {
+            assert!(arc(angles).contains(" c\n"), "{angles}");
+        }
+    }
+    #[test]
+    fn moved_text_starts_a_new_text_object_and_other_text_does_not() {
+        let ends = |special: &str| page(&[("text", 0.), (special, 0.), ("text", 0.)]).contains("ET");
+        assert!(ends(PUT));
+        assert!(!ends("PST: /a 1 def"));
+        assert!(!ends("PST: gsave 10 0 translate grestore"));
+    }
+    #[test]
+    fn a_clip_of_moved_text_lasts_until_the_document_ends_it() {
+        let shown = |mode: &str| page(&[(PUT, 0.), (mode, 0.), ("glyph", 10.), ("pdf:literal direct (end)", 0.)]);
+        let clip = shown("pdf:literal direct q 7 Tr");
+        assert!(clip.contains("1 0 0 1 110 50 Tm") && !clip.contains("Q\n"), "{clip}");
+        assert!(shown("pdf:literal direct q 0 Tr").contains("1 0 0 1 10 0 Tm"));
+    }
+    #[test]
+    fn a_colour_of_pstricks_is_not_the_colour_of_text() {
+        assert!(!page(&[("PST: 0 setgray", 0.), ("rule", 0.)]).contains('g'));
+        assert!(!page(&[("PST: 1 0 0 setrgbcolor", 0.), ("rule", 0.)]).contains("rg"));
+        assert!(page(&[("ps: 1 0 0 setrgbcolor", 0.), ("rule", 0.)]).contains("rg"));
+        assert!(page(&[("pst: 1 0 0 setrgbcolor 0 0 5 2 rectfill", 0.), ("rule", 0.)]).contains("rg"));
     }
     #[test]
     fn deep_outline_visibility_computes_bottom_up() {
@@ -1758,6 +1992,140 @@ const DVIPS_NAMED_COLORS: &[(&str, [f64; 4])] = &[
     ("White", [0.0, 0.0, 0.0, 0.0]),
 ];
 
+/// The paper of a document that names none, as xdvipdfmx reads it from `dvipdfmx.cfg`: `p letter` or
+/// `p 8.5in,11in`, `l` for landscape, `i FILE` for more settings.
+pub fn default_paper() -> (f64, f64) {
+    static PAPER: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+    *PAPER.get_or_init(|| {
+        configured_paper(&|name| unsafe {
+            use crate::xetex_common_texlive_provider::{texlive_file_path, texlive_user_file};
+            use std::io::Read;
+            let name = std::ffi::CString::new(name).ok()?;
+            let path = texlive_user_file(&name, Some("other text files")).or_else(|| {
+                let path = texlive_file_path(name.as_ptr(), std::ptr::null_mut());
+                (!path.is_null()).then(|| std::ffi::CStr::from_ptr(path).to_owned())
+            })?;
+            // The document's folder may hold such a file too, of any size.
+            let mut text = Vec::new();
+            std::fs::File::open(path.to_str().ok()?).ok()?.take(1 << 20).read_to_end(&mut text).ok()?;
+            Some(String::from_utf8_lossy(&text).into_owned())
+        })
+    })
+}
+fn configured_paper(read: &dyn Fn(&str) -> Option<String>) -> (f64, f64) {
+    let (mut paper, mut landscape, mut files) = (paper_size("a4").unwrap(), false, 0);
+    // The settings still to read, the next one last.
+    let mut lines = vec!["i dvipdfmx.cfg".to_string()];
+    while let Some(line) = lines.pop() {
+        let line = line.trim();
+        let (option, value) = line.split_once(|b: char| b.is_ascii_whitespace()).unwrap_or((line, ""));
+        let value = value.trim();
+        let value = match value.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next(),
+            None => value.split_ascii_whitespace().next(),
+        }
+        .unwrap_or_default();
+        match option {
+            "p" => paper = paper_size(value).unwrap_or(paper),
+            "l" => landscape = true,
+            // A file may include itself.
+            "i" if files < 16 => {
+                files += 1;
+                lines.extend(read(value).unwrap_or_default().lines().rev().map(str::to_owned));
+            }
+            _ => {}
+        }
+    }
+    if landscape { (paper.1, paper.0) } else { paper }
+}
+fn paper_size(name: &str) -> Option<(f64, f64)> {
+    let name = name.to_ascii_lowercase();
+    // ISO sizes: each is half of the one before, in whole millimetres.
+    let first = match name.as_bytes().first()? {
+        b'a' => (841, 1189),
+        b'b' => (1000, 1414),
+        b'c' => (917, 1297),
+        _ => (0, 0),
+    };
+    if let Some(step) = name.get(1..).and_then(|step| step.parse::<u32>().ok()).filter(|step| first.0 > 0 && *step <= 10) {
+        let (width, height) = (0..step).fold(first, |(width, height), _| (height / 2, width));
+        return Some((width as f64 * 72. / 25.4, height as f64 * 72. / 25.4));
+    }
+    let known = match name.as_str() {
+        "letter" | "note" => (612., 792.),
+        "legal" => (612., 1008.),
+        "executive" => (522., 756.),
+        "halfletter" | "statement" => (396., 612.),
+        "halfexecutive" => (378., 522.),
+        "tabloid" | "11x17" => (792., 1224.),
+        "ledger" => (1224., 792.),
+        "folio" | "flsa" | "flse" => (612., 936.),
+        "quarto" => (610., 780.),
+        "10x14" => (720., 1008.),
+        "dl" => (311.81, 623.62),
+        "comm10" => (297., 684.),
+        "monarch" => (279., 540.),
+        _ => {
+            let (width, height) = name.split_once(',')?;
+            let length = |text: &str| read_dimension(text.trim()).map(|(length, _)| length).filter(|length| *length > 0.);
+            (length(width)?, length(height)?)
+        }
+    };
+    Some(known)
+}
+/// Operators of a colour of a `color` special. `spot` names a colour space, which must be one of this
+/// page or form: an unknown space would hide what is painted with it, so the current colour stays then.
+pub unsafe fn color_ops(c: *mut conv_ctx, start: *const ::core::ffi::c_char, end: *const ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
+    let raw = text(start, end.offset_from(start) as usize).replace('\0', " ");
+    let mut words = raw.split_ascii_whitespace();
+    if words.next() != Some("spot") {
+        return color_spec_ops(start, end);
+    }
+    let name = words.next().map_or("", |name| &name[..token_end(name)]);
+    let tint = words.next().and_then(|tint| tint.parse::<f64>().ok()).filter(|tint| tint.is_finite());
+    let resources = &(*cur(c)).res;
+    let space = CAT_COLORSPACE as usize;
+    let objects = resources.cat_ref[space];
+    let known = entries(&resources.cat[space]).any(|(key, _)| key == name)
+        || !objects.is_null() && named_entries(c, &references(objects)).contains_key(name);
+    let ops = match tint {
+        Some(tint) if known => format!("/{name} cs {tint} scn /{name} CS {tint} SCN\0"),
+        _ => {
+            diagnostic(c, "spot-color", &format!("the spot colour {name} is not defined on this page"));
+            return strdup(match (*c).old_depth {
+                0 => b"0 g 0 G\0".as_ptr().cast(),
+                depth => (*c).old_colors[depth as usize - 1].cast_const(),
+            });
+        }
+    };
+    strdup(ops.as_ptr().cast())
+}
+/// Operators of `pdf:bcolor` and `pdf:scolor`: one colour, or one to fill and one for lines.
+pub unsafe fn fill_and_line_ops(start: *const ::core::ffi::c_char, end: *const ::core::ffi::c_char) -> *mut ::core::ffi::c_char {
+    let raw = text(start, end.offset_from(start) as usize).replace('\0', " ");
+    let ops = |color: &str| {
+        let color = std::ffi::CString::new(color.trim_matches(|b: char| b == '[' || b == ']' || b.is_ascii_whitespace())).unwrap();
+        let ops = color_spec_ops(color.as_ptr(), color.as_ptr().add(color.as_bytes().len()));
+        let found = (!ops.is_null()).then(|| std::ffi::CStr::from_ptr(ops).to_string_lossy().into_owned());
+        free(ops.cast());
+        found
+    };
+    let raw = raw.trim();
+    let word = raw.find(|b: char| !b.is_ascii_alphabetic()).unwrap_or(raw.len());
+    let (first, second) = raw.split_at(match &raw[..word] {
+        "" if raw.starts_with('[') => raw.find(']').map_or(raw.len(), |i| i + 1),
+        "" => raw.find(|b: char| b == '[' || b.is_ascii_alphabetic()).unwrap_or(raw.len()),
+        // Not dvipdfmx's, but a colour of the `color` special.
+        "rgb" | "cmyk" | "gray" | "hsb" => raw.len(),
+        name => name.len(),
+    });
+    let Some(first) = ops(first) else { return std::ptr::null_mut() };
+    // Each is the operands and the operator to fill, then the same for lines.
+    let half = |ops: &str| ops.find(|b: char| b.is_ascii_alphabetic() && b != 'e').map_or(ops.len(), |i| i + ops[i..].find(' ').unwrap_or(0));
+    let line = ops(second).unwrap_or_else(|| first.clone());
+    let both = format!("{}{}\0", &first[..half(&first)], &line[half(&line)..]);
+    strdup(both.as_ptr().cast())
+}
 pub fn named_color(name: &[u8]) -> Option<[f64; 4]> {
     DVIPS_NAMED_COLORS
         .iter()
@@ -1819,60 +2187,103 @@ pub fn pdf_header_slice(bytes: &[u8]) -> Option<(usize, usize)> {
     Some((off, bytes.len() - off))
 }
 
-/// Inspect the PostScript interpreter's live CTM and colour state via an isolated
-/// `pst:` probe so TeX text, rules, and images between `PST:`/`ps:` specials inherit
-/// matrix and colour without holding an open `q ... Q` across other specials.
-pub unsafe fn probe_postscript_state(c: *mut conv_ctx) {
-    (*c).ps_has_mat = false;
-    (*c).ps_has_color = false;
-    (*c).ps_color = [0; 128];
-    let Ok(Some(probe)) = (*(*c).postscript).special(
-        "pst: newpath 0 0 moveto 1 0 lineto 0 1 lineto fill",
-        0.,
-        0.,
-        |_| None,
-    ) else {
+/// From the page as the interpreter knows it to the page content, where the matrix of
+/// the box around is in effect already.
+unsafe fn into_box(c: *mut conv_ctx) -> mat {
+    let around = (*(*c).document).ps.matrix.and_then(inverse_matrix);
+    let [a, b, cc, d, e, f] = around.unwrap_or([1., 0., 0., 1., 0., 0.]);
+    mat { a, b, c: cc, d, e, f }
+}
+
+/// The same for what the interpreter draws.
+/// Figures are drawn where TeX puts them and move with the text around.
+pub unsafe fn drawing_matrix(c: *mut conv_ctx, figure: bool) -> mat {
+    match figure {
+        true if (*c).ps_has_mat => (*c).ps_mat,
+        true => mat_translate(0., 0.),
+        false => into_box(c),
+    }
+}
+
+/// A box that TeX turns, scales or clips begins.
+pub unsafe fn begin_box(c: *mut conv_ctx) {
+    emit_q(c);
+    let doc = &mut *(*c).document;
+    doc.boxes.push(doc.ps);
+    doc.ps.saved = (*(*c).postscript).begin_box();
+    doc.ps.clips = (*(*c).postscript).clips();
+}
+
+/// Turn or scale the box, also for the interpreter: a node in it is where its text is.
+pub unsafe fn transform_box(c: *mut conv_ctx, m: mat) {
+    let doc = &mut *(*c).document;
+    if doc.ps.saved.is_some() && inverse_matrix([m.a, m.b, m.c, m.d, m.e, m.f]).is_some() {
+        if (*c).ps_has_mat {
+            emit_cm(c, (*c).ps_mat);
+        }
+        (*(*c).postscript).transform([m.a, m.b, m.c, m.d, m.e, m.f]);
+        doc.ps.matrix = Some((*(*c).postscript).text_matrix());
+        inherit_postscript_matrix(c);
+    }
+    emit_cm(c, m);
+}
+
+pub unsafe fn end_box(c: *mut conv_ctx) {
+    emit_Q(c);
+    let doc = &mut *(*c).document;
+    if let Some(around) = doc.boxes.pop() {
+        if let Some(saved) = doc.ps.saved {
+            (*(*c).postscript).end_box(saved);
+        }
+        doc.ps = around;
+        inherit_postscript_matrix(c);
+    }
+}
+
+/// TeX's text in a box is cut by the clip that a special leaves, until the box ends.
+pub unsafe fn clip_box(c: *mut conv_ctx) {
+    let doc = &mut *(*c).document;
+    if doc.boxes.is_empty() {
         return;
+    }
+    let m = drawing_matrix(c, false);
+    let clips = (*(*c).postscript).clips_behind(doc.ps.clips, [m.a, m.b, m.c, m.d, m.e, m.f]);
+    doc.ps.clips = (*(*c).postscript).clips();
+    if !clips.is_empty() {
+        emit_raw(c, clips.as_ptr().cast(), clips.len());
+    }
+}
+
+/// TeX text, rules, and images behind a special inherit the matrix that it leaves,
+/// without an open `q ... Q` across other specials.
+pub unsafe fn inherit_postscript_matrix(c: *mut conv_ctx) {
+    let [a, b, cc, d, e, f] = (*(*c).postscript).text_matrix();
+    let m = mat_mul(mat { a, b, c: cc, d, e, f }, into_box(c));
+    let old = if (*c).ps_has_mat { (*c).ps_mat } else { mat_translate(0., 0.) };
+    let differs = |o: mat| {
+        [m.a - o.a, m.b - o.b, m.c - o.c, m.d - o.d, m.e - o.e, m.f - o.f].iter().any(|v| v.abs() > 1e-6)
     };
-    let lines: Vec<&str> = probe.lines().collect();
-    if let Some(w_idx) = lines.iter().position(|l| l.ends_with(" w")) {
-        if w_idx > 0 {
-            let color_line = lines[w_idx - 1].trim();
-            if !color_line.is_empty() && color_line != "0 g 0 G" && color_line.len() < 128 {
-                for (to, from) in (*c).ps_color.iter_mut().zip(color_line.bytes()) {
-                    *to = from as ::core::ffi::c_char;
-                }
-                (*c).ps_has_color = true;
-            }
+    // An open text object goes on where the last glyph ended.
+    if differs(old) {
+        text_end(c);
+        (*c).ps_mat = m;
+        (*c).ps_has_mat = differs(mat_translate(0., 0.));
+    }
+}
+
+/// The same for the colour. PSTricks sets one in `PST:` for its own drawings only.
+pub unsafe fn inherit_postscript_color(c: *mut conv_ctx) {
+    let line = (*(*c).postscript).text_color();
+    let mut color = [0; 128];
+    if line != "0 g 0 G" && line.len() < color.len() {
+        for (to, from) in color.iter_mut().zip(line.bytes()) {
+            *to = from as ::core::ffi::c_char;
         }
     }
-    let parse_pt = |line: &str, op: &str| -> Option<(f64, f64)> {
-        let mut parts = line.split_whitespace();
-        let x: f64 = parts.next()?.parse().ok()?;
-        let y: f64 = parts.next()?.parse().ok()?;
-        (parts.next()? == op).then_some((x, y))
-    };
-    if let Some(f_idx) = lines.iter().rposition(|l| l.trim() == "f") {
-        if f_idx >= 3 {
-            if let (Some((e, f)), Some((x1, y1)), Some((x2, y2))) = (
-                parse_pt(lines[f_idx - 3], "m"),
-                parse_pt(lines[f_idx - 2], "l"),
-                parse_pt(lines[f_idx - 1], "l"),
-            ) {
-                let mag = (*c).mag;
-                let (a, b, cc, d, te, tf) = (x1 - e, y1 - f, x2 - e, y2 - f, e * mag, f * mag);
-                if (a - 1.).abs() > 1e-6
-                    || b.abs() > 1e-6
-                    || cc.abs() > 1e-6
-                    || (d - 1.).abs() > 1e-6
-                    || te.abs() > 1e-6
-                    || tf.abs() > 1e-6
-                {
-                    (*c).ps_mat = mat { a, b, c: cc, d, e: te, f: tf };
-                    (*c).ps_has_mat = true;
-                }
-            }
-        }
+    if color != (*c).ps_color {
+        text_end(c);
+        (*c).ps_color = color;
+        (*c).ps_has_color = color[0] != 0;
     }
 }
 
@@ -1881,7 +2292,7 @@ pub unsafe fn tpic_special(c: *mut conv_ctx, text: &str, cx: f64, cy: f64) -> bo
     let mut words = text.split_whitespace();
     let Some(cmd) = words.next() else { return false };
     let nums: Vec<f64> = words.filter_map(|w| w.parse::<f64>().ok()).collect();
-    let unit = 72.0 / 1000.0 * (*c).mag;
+    let unit = 72.0 / 1000.0;
     let doc = &mut *(*c).document;
     match cmd {
         "pn" => {
@@ -1922,12 +2333,12 @@ pub unsafe fn tpic_special(c: *mut conv_ctx, text: &str, cx: f64, cy: f64) -> bo
             out.push_str(&format!("{lw:.4} w 1 J 1 j\n"));
             let dash_len = nums.first().copied().unwrap_or(0.0);
             if cmd == "da" || (cmd == "sp" && dash_len > 0.0) {
-                let d = dash_len.abs() * 72.0 * (*c).mag;
+                let d = dash_len.abs() * 72.0;
                 if d > 1e-4 {
                     out.push_str(&format!("[{d:.4} {d:.4}] 0 d\n"));
                 }
             } else if cmd == "dt" || (cmd == "sp" && dash_len < 0.0) {
-                let d = dash_len.abs() * 72.0 * (*c).mag;
+                let d = dash_len.abs() * 72.0;
                 if d > 1e-4 {
                     out.push_str(&format!("[0 {d:.4}] 0 d\n"));
                 }
@@ -1988,12 +2399,11 @@ pub unsafe fn tpic_special(c: *mut conv_ctx, text: &str, cx: f64, cy: f64) -> bo
                 return true;
             }
             let sa = nums[4];
-            let mut ea = nums[5];
             let two_pi = std::f64::consts::TAU;
-            while ea < sa {
-                ea += two_pi;
+            let mut sweep = nums[5] - sa;
+            if sweep < 0. {
+                sweep = sweep.rem_euclid(two_pi);
             }
-            let mut sweep = ea - sa;
             if sweep < 1e-6 || sweep > two_pi {
                 sweep = two_pi;
             }

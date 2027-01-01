@@ -23716,19 +23716,10 @@ pub unsafe extern "C" fn alter_box_dimen() {
         (*mem.offset((b + c as int32_t) as isize)).b32.s1 = cur_val;
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn new_font(mut a: small_number) {
-    let mut current_block: u64;
-    let mut u: int32_t = 0;
-    let mut s: scaled_t = 0;
-    let mut f: internal_font_number = 0;
-    let mut t: str_number = 0;
-    let mut old_setting_0: ::core::ffi::c_uchar = 0;
-    if job_name == 0 as str_number {
-        open_log_file();
-    }
-    get_r_token();
-    u = cur_cs;
+/// The name of the control sequence `u`, which \the shows for the font that it defines.
+pub unsafe fn font_identifier(u: int32_t) -> str_number {
+    let t: str_number;
+    let old_setting_0: ::core::ffi::c_uchar;
     if u >= HASH_BASE as int32_t {
         t = (*hash.offset(u as isize)).s1 as str_number;
     } else if u >= SINGLE_BASE as int32_t {
@@ -23752,6 +23743,21 @@ pub unsafe extern "C" fn new_font(mut a: small_number) {
         }
         t = make_string();
     }
+    t
+}
+#[no_mangle]
+pub unsafe extern "C" fn new_font(mut a: small_number) {
+    let mut current_block: u64;
+    let mut u: int32_t = 0;
+    let mut s: scaled_t = 0;
+    let mut f: internal_font_number = 0;
+    let mut t: str_number = 0;
+    if job_name == 0 as str_number {
+        open_log_file();
+    }
+    get_r_token();
+    u = cur_cs;
+    t = font_identifier(u);
     if a as ::core::ffi::c_int >= 4 as ::core::ffi::c_int {
         geq_define(u, SET_FONT as uint16_t, FONT_BASE as int32_t);
     } else {
@@ -24265,6 +24271,7 @@ pub unsafe extern "C" fn pitex_special_node(text: *const ::core::ffi::c_char) ->
     (*mem.offset(node as isize)).b16.s1 = WHATSIT_NODE as uint16_t;
     (*mem.offset(node as isize)).b16.s0 = SPECIAL_NODE as uint16_t;
     (*mem.offset(node as isize)).b32.s1 = TEX_NULL as int32_t;
+    // Specials of the engine have 1 here, plus the object number of a form that they place.
     (*mem.offset((node + 1) as isize)).b32.s0 = 1;
     (*mem.offset((node + 1) as isize)).b32.s1 = reference;
     node
@@ -24379,17 +24386,19 @@ static mut PITEX_PDF_LAST_IMAGE: int32_t = 0;
 static mut PITEX_PDF_IMAGE_PAGES: int32_t = 0;
 static mut PITEX_PDF_IMAGE_COLOR_DEPTH: int32_t = 0;
 static mut PITEX_PDF_IMAGE_BOXES: std::collections::BTreeMap<i32,[i32;4]> = std::collections::BTreeMap::new();
-static mut PITEX_PDF_FORMS: Vec<(int32_t, int32_t)> = Vec::new();
+// Object number, size (width, depth, height) and, until it is written, the box of each \pdfxform.
+pub static mut PITEX_PDF_FORMS: Vec<(int32_t, [int32_t; 3], int32_t)> = Vec::new();
 static mut PITEX_PDF_IMAGES: Vec<(int32_t, int32_t)> = Vec::new();
-static mut PITEX_PDF_PENDING_FORMS: Vec<int32_t> = Vec::new();
 static mut PITEX_PDF_OUTLINE_COUNTS: Vec<i32> = Vec::new();
 
-#[no_mangle]
-pub unsafe extern "C" fn pitex_pending_form_count() -> usize { PITEX_PDF_PENDING_FORMS.len() }
-#[no_mangle]
-pub unsafe extern "C" fn pitex_pending_form_at(index: usize) -> int32_t { PITEX_PDF_PENDING_FORMS[index] }
-#[no_mangle]
-pub unsafe extern "C" fn pitex_pending_forms_clear() { PITEX_PDF_PENDING_FORMS.clear(); }
+/// Size and box of a form that is not written yet; the caller writes it.
+pub unsafe fn pitex_take_form(id: int32_t) -> Option<([int32_t; 3], int32_t)> {
+    let form = PITEX_PDF_FORMS.iter_mut().find(|form| form.0 == id && form.2 != TEX_NULL as i32)?;
+    Some((form.1, std::mem::replace(&mut form.2, TEX_NULL as i32)))
+}
+pub unsafe fn pitex_forms_wait() -> bool {
+    PITEX_PDF_FORMS.iter().any(|form| form.2 != TEX_NULL as i32)
+}
 
 pub unsafe fn pitex_insert_text(text: &str) {
     let begin = pool_ptr;
@@ -24422,7 +24431,7 @@ unsafe fn pitex_pdf_query(code:i32) {
             pitex_insert_text(&reference.to_string());
         }
         176=> {
-            let Some(index)=PITEX_PDF_FORMS.iter().position(|(id,_)|*id==object) else {
+            let Some(index)=PITEX_PDF_FORMS.iter().position(|form|form.0==object) else {
                 error_here_with_diagnostic(b"Unknown PDF form object\0".as_ptr().cast());capture_to_diagnostic(std::ptr::null_mut());error();pitex_insert_text("0");return;
             };
             pitex_insert_text(&(index+1).to_string());
@@ -24461,16 +24470,15 @@ unsafe fn pitex_read_file(name:&str,format:ttbc_file_format)->Option<Vec<u8>> {
 // Raster image objects expose a zero box; their bit depth is read from the
 // actual PNG/JPEG source header, independently of output codec policy.
 unsafe fn pitex_image_metadata(path:&str,is_pdf:bool,page:i32,box_number:i32)->([i32;4],i32) {
-    let Some(data)=pitex_read_file(path,TTBC_FILE_FORMAT_PICT) else {return ([0;4],0)};
     if is_pdf {
-        let doc=crate::shared_pdfread::pr_open(data.as_ptr(),data.len());
-        if doc.is_null(){return ([0;4],0);}
-        let page=crate::shared_pdfread::pr_normalize_page(doc,page);
-        let mut info:crate::shared_pdfread::pr_page_info=std::mem::zeroed();
-        let valid=crate::shared_pdfread::pr_page(doc,page-1,box_number,&mut info);
-        let bbox=if valid{info.box_0.map(|bp|(bp*72.27/72.*65536.).round() as i32)}else{[0;4]};
-        crate::shared_pdfread::pr_close(doc);return (bbox,0);
+        let Ok(name)=std::ffi::CString::new(pitex_text_bytes(path)) else {return ([0;4],0)};
+        let handle=ttstub_input_open(name.as_ptr(),TTBC_FILE_FORMAT_PICT,0);
+        if handle.is_null(){return ([0;4],0);}
+        let found=crate::xetex_engine_xetex_pic::pages_of_opened_pdf(handle as *mut _).page_box(page,box_number);
+        ttstub_input_close(handle);
+        return (found.map_or([0;4],|(bbox,_)|bbox.map(|bp|(bp*72.27/72.*65536.).round() as i32)),0);
     }
+    let Some(data)=pitex_read_file(path,TTBC_FILE_FORMAT_PICT) else {return ([0;4],0)};
     let mut depth=0;
     if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.len()>=29 && &data[12..16]==b"IHDR" {
         depth=data[24] as i32;
@@ -24553,22 +24561,18 @@ unsafe fn pitex_append_node(node: int32_t) {
     cur_list.tail = node;
 }
 
-unsafe fn pitex_make_xform() {
+unsafe fn pitex_make_xform(immediate: bool) {
     let attr = if scan_keyword(b"attr\0".as_ptr().cast()) { pitex_scan_pdf_text() } else { String::new() };
     let resources = if scan_keyword(b"resources\0".as_ptr().cast()) { pitex_scan_pdf_text() } else { String::new() };
     scan_register_num();
-    let node = pitex_take_box(cur_val);
-    if node == TEX_NULL as i32 { error_here_with_diagnostic(b"Cannot create a PDF form from a void box\0".as_ptr().cast()); capture_to_diagnostic(std::ptr::null_mut()); error(); return; }
+    let content = pitex_take_box(cur_val);
+    if content == TEX_NULL as i32 { error_here_with_diagnostic(b"Cannot create a PDF form from a void box\0".as_ptr().cast()); capture_to_diagnostic(std::ptr::null_mut()); error(); return; }
     let id = pitex_allocate_object();
     PITEX_PDF_LAST_FORM = id;
-    PITEX_PDF_FORMS.push((id, node));
-    pitex_append_global_special(&format!("pdf:pitexformbind {} {} @pitexform{}", id, PITEX_PDF_FORMS.len(), id));
-    let width = (*mem.offset((node + 1) as isize)).b32.s1 as f64 / 65536.0;
-    let height = (*mem.offset((node + 3) as isize)).b32.s1 as f64 / 65536.0;
-    let depth = (*mem.offset((node + 2) as isize)).b32.s1 as f64 / 65536.0;
+    let size = [1, 2, 3].map(|part| (*mem.offset((content + part) as isize)).b32.s1);
+    let [width, depth, height] = size.map(|part| part as f64 / 65536.0);
     let text = std::ffi::CString::new(format!("pdf:bxobj @pitexform{} width {:.6}pt height {:.6}pt depth {:.6}pt", id, width, height, depth)).unwrap();
     let begin = pitex_special_node(text.as_ptr());
-    let content = copy_node_list(node);
     let ending = std::ffi::CString::new(format!("pdf:exobj << {} >>", attr)).unwrap();
     let end = pitex_special_node(ending.as_ptr());
     if resources.is_empty() { (*mem.offset(begin as isize)).b32.s1 = content; }
@@ -24581,22 +24585,24 @@ unsafe fn pitex_make_xform() {
     (*mem.offset(content as isize)).b32.s1 = end;
     let container = new_null_box();
     (*mem.offset((container + 5) as isize)).b32.s1 = begin;
-    PITEX_PDF_PENDING_FORMS.push(container);
+    PITEX_PDF_FORMS.push((id, size, container));
+    pitex_append_global_special(&format!("pdf:pitexformbind {} {} @pitexform{}", id, PITEX_PDF_FORMS.len(), id));
+    // Without \immediate, the page that places the form first writes it.
+    if immediate { crate::xetex_engine_xetex_shipout::ship_forms(vec![id]); }
 }
 
 unsafe fn pitex_use_xform() {
     scan_int();
     let id = cur_val;
-    let Some((_, original)) = PITEX_PDF_FORMS.iter().find(|(candidate,_)| *candidate == id) else {
+    let Some((_, size, _)) = PITEX_PDF_FORMS.iter().find(|form| form.0 == id) else {
         error_here_with_diagnostic(b"Unknown PDF form object\0".as_ptr().cast()); capture_to_diagnostic(std::ptr::null_mut()); error(); return;
     };
-    let original = *original;
     let node = new_null_box();
-    (*mem.offset((node + 1) as isize)).b32.s1 = (*mem.offset((original + 1) as isize)).b32.s1;
-    (*mem.offset((node + 2) as isize)).b32.s1 = (*mem.offset((original + 2) as isize)).b32.s1;
-    (*mem.offset((node + 3) as isize)).b32.s1 = (*mem.offset((original + 3) as isize)).b32.s1;
+    for (part, value) in (1..).zip(*size) { (*mem.offset((node + part) as isize)).b32.s1 = value; }
     let special = std::ffi::CString::new(format!("pdf:uxobj @pitexform{}", id)).unwrap();
-    (*mem.offset((node + 5) as isize)).b32.s1 = pitex_special_node(special.as_ptr());
+    let special = pitex_special_node(special.as_ptr());
+    (*mem.offset((special + 1) as isize)).b32.s0 += id;
+    (*mem.offset((node + 5) as isize)).b32.s1 = special;
     pitex_append_node(node);
 }
 
@@ -24680,43 +24686,56 @@ unsafe fn pitex_use_ximage() {
     pitex_append_node(node);
 }
 
+/// The level of the next outline item, where `open` has how many items those above it still expect.
+fn pitex_outline_level(open: &mut Vec<i32>, count: i32) -> usize {
+    while open.last() == Some(&0) { open.pop(); }
+    let level = open.len() + 1;
+    // A count is that of the items directly below, not of those further down.
+    if let Some(remaining) = open.last_mut() { *remaining -= 1; }
+    if count != 0 { open.push(count.saturating_abs()); }
+    level
+}
 unsafe fn pitex_outline() {
     let attr = if scan_keyword(b"attr\0".as_ptr().cast()) { pitex_scan_pdf_text() } else { String::new() };
     let action = pitex_pdf_action();
     let count = if scan_keyword(b"count\0".as_ptr().cast()) { scan_int(); cur_val } else { 0 };
     let title = pitex_scan_pdf_text();
-    while PITEX_PDF_OUTLINE_COUNTS.last() == Some(&0) { PITEX_PDF_OUTLINE_COUNTS.pop(); }
-    let level = PITEX_PDF_OUTLINE_COUNTS.len() + 1;
-    for remaining in PITEX_PDF_OUTLINE_COUNTS.iter_mut() { *remaining -= 1; }
-    if count != 0 { PITEX_PDF_OUTLINE_COUNTS.push(count.saturating_abs()); }
+    let level = pitex_outline_level(&mut PITEX_PDF_OUTLINE_COUNTS, count);
     // A negative count closes the item; the writer takes dvipdfmx's [-] marker.
     let closed = if count < 0 { "[-] " } else { "" };
     pitex_append_global_special(&format!("pdf:outline {}{} << /Title {} /Count {} {} /A {} >>", closed, level, pitex_pdf_print_str(&title), count, attr, action));
 }
 
 
-unsafe fn pitex_parameter_location(name: *const ::core::ffi::c_char, command: i32) -> Option<int32_t> {
-    let name=std::ffi::CStr::from_ptr(name).to_string_lossy().encode_utf16().collect::<Vec<_>>();
-    for index in 1..=PRIM_SIZE as usize {
+/// The command and the place of the parameter that the primitive `name` stands for.
+unsafe fn pitex_parameter(name: *const ::core::ffi::c_char) -> Option<(i32, int32_t)> {
+    let name=std::ffi::CStr::from_ptr(name).to_bytes();
+    // prim_lookup's hash and chain, without making a string of the name.
+    let mut index=name.iter().fold(0,|h,&byte|(2*h+byte as i32)%PRIM_PRIME)+1;
+    while index>0 {
         // prim_lookup encodes both one-character and string names as s+1.
         // Decode before consulting str_start; otherwise the next name is read
         // while retaining this entry's definition (often a hidden storage CS).
-        let number=prim[index].s1-1;
-        if number < TOO_BIG_CHAR as i32 || number >= str_ptr {continue;}
-        let begin=*str_start.offset((number-TOO_BIG_CHAR as i32) as isize);
-        let end=*str_start.offset((number+1-TOO_BIG_CHAR as i32) as isize);
-        if end-begin != name.len() as i32 {continue;}
-        if std::slice::from_raw_parts(str_pool.offset(begin as isize),name.len()) != name {continue;}
-        let definition=&*eqtb.offset((PRIM_EQTB_BASE + index as i32) as isize);
-        let location=definition.b32.s1;
-        if definition.b16.s1 as i32==command && location>=HASH_BASE && location<=eqtb_top {return Some(location);}
-        return None;
+        let number=prim[index as usize].s1-1;
+        if number >= TOO_BIG_CHAR as i32 && number < str_ptr {
+            let begin=*str_start.offset((number-TOO_BIG_CHAR as i32) as isize);
+            let end=*str_start.offset((number+1-TOO_BIG_CHAR as i32) as isize);
+            if std::slice::from_raw_parts(str_pool.offset(begin as isize),(end-begin) as usize).iter().copied().eq(name.iter().map(|&byte|byte as u16)) {
+                let definition=&*eqtb.offset((PRIM_EQTB_BASE + index) as isize);
+                let location=definition.b32.s1;
+                return (location>=HASH_BASE && location<=eqtb_top).then(||(definition.b16.s1 as i32,location));
+            }
+        }
+        index=prim[index as usize].s0;
     }
     None
 }
+unsafe fn pitex_parameter_location(name: *const ::core::ffi::c_char, command: i32) -> Option<int32_t> {
+    pitex_parameter(name).filter(|parameter|parameter.0==command).map(|parameter|parameter.1)
+}
 #[no_mangle]
 pub unsafe extern "C" fn pitex_output_parameter(name: *const ::core::ffi::c_char) -> int32_t {
-    if let Some(location)=pitex_parameter_location(name,ASSIGN_INT).or_else(||pitex_parameter_location(name,ASSIGN_DIMEN)) {
+    if let Some((ASSIGN_INT|ASSIGN_DIMEN,location))=pitex_parameter(name) {
         return (*eqtb.offset(location as isize)).b32.s1;
     }
     match std::ffi::CStr::from_ptr(name).to_bytes() {
@@ -24955,7 +24974,7 @@ unsafe fn pitex_pdf_extension(code: int32_t) {
                 else { scan_keyword(b"fit\0".as_ptr().cast()); "Fit" };
             if !structure { pitex_append_special(&format!("pdf:dest {} [ @thispage /{} ]", name, view)); }
         }
-        112 => pitex_make_xform(),
+        112 => pitex_make_xform(false),
         113 => pitex_use_xform(),
         114 => pitex_make_ximage(),
         115 => pitex_use_ximage(),
@@ -25035,6 +25054,8 @@ pub unsafe extern "C" fn do_extension() {
                 flush_node_list(cur_list.tail);
                 cur_list.tail = p;
                 (*mem.offset(p as isize)).b32.s1 = TEX_NULL as int32_t;
+            } else if cur_cmd as i32 == EXTENSION && cur_chr == 112 {
+                pitex_make_xform(true);
             } else {
                 back_input();
             }
@@ -28742,3 +28763,14 @@ pub const EMPTY_STRING: ::core::ffi::c_long = 65536 as ::core::ffi::c_long
 pub const EOF: ::core::ffi::c_int = -(1 as ::core::ffi::c_int);
 pub const true_0: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
 pub const false_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+
+#[cfg(test)]
+mod outline_tests {
+    #[test]
+    fn an_item_with_items_below_it_counts_once_for_the_item_above() {
+        let mut open = Vec::new();
+        // A section with three subsections, the first of which has two items, and the next section.
+        let levels = [3, -2, 0, 0, 0, 0, 1, 0, 0].map(|count| super::pitex_outline_level(&mut open, count));
+        assert_eq!(levels, [1, 2, 3, 3, 2, 2, 1, 2, 1]);
+    }
+}

@@ -21,12 +21,12 @@ mod unix {
 
     fn cache_filename() -> &'static str {
         match crate::select_program(None) {
-            "pdflatex" => "lsr-index-v4-pdflatex.bin",
-            _ => "lsr-index-v4-xelatex.bin",
+            "pdflatex" => "lsr-index-v5-pdflatex.bin",
+            _ => "lsr-index-v5-xelatex.bin",
         }
     }
 
-    const MAGIC: [u8; 8] = *b"PITXLSR4";
+    const MAGIC: [u8; 8] = *b"PITXLSR5";
     const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
     const MAX_POW: u32 = 26;
     /// shortcut: a recursive search path is read up to this many directories;
@@ -440,7 +440,7 @@ mod unix {
             return false;
         }
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = cache_dir.join(format!("lsr-index-v4.{}.{}.tmp", std::process::id(), seq));
+        let tmp = cache_dir.join(format!("lsr-index-v5.{}.{}.tmp", std::process::id(), seq));
         let zeros = [0u8; 16];
         let write_ok = (|| -> std::io::Result<()> {
             let mut f = OpenOptions::new()
@@ -465,7 +465,7 @@ mod unix {
             let _ = fs::remove_file(&tmp);
             return false;
         }
-        for old in ["v1", "v2", "v3-pdflatex", "v3-xelatex"] {
+        for old in ["v1", "v2", "v3-pdflatex", "v3-xelatex", "v4-pdflatex", "v4-xelatex"] {
             let _ = fs::remove_file(cache_dir.join(format!("lsr-index-{old}.bin")));
         }
         true
@@ -557,6 +557,8 @@ mod unix {
         (".pfb", "T1FONTS"), (".enc", "ENCFONTS"), ("ofm", "OFMFONTS"),
         ("ovf", "OVFFONTS"), (".sfd", "SFDFONTS"), ("cmap", "CMAPFONTS"),
         ("pk", "PKFONTS"), (".pro", "TEXPSHEADERS"),
+        // dvipdfmx.cfg and the files it includes.
+        ("other text files", "DVIPDFMXINPUTS"),
     ];
 
     /// Sentinel path element placed between variables in `index_command`.

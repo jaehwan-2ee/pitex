@@ -92,7 +92,7 @@ unsafe fn setup_at(c: *mut conv_ctx, slot: *mut font_slot, base: i32, make: bool
         .trim()
         .to_owned();
     let design_points = (*(*slot).tfm).design as f64 / 1048576.;
-    let size_ratio = (*slot).size * (*c).conv / (design_points * 72. / 72.27);
+    let size_ratio = (*slot).size * (*c).conv * (*c).page_mag / (design_points * 72. / 72.27);
     let dpi = (base as f64 * size_ratio).round().clamp(1., 100000.) as i32;
     let dpi = magstep_dpi(dpi, base);
     let mut candidates = Vec::new();

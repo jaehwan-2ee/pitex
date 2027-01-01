@@ -274,11 +274,17 @@ pub unsafe fn type1_unicode(c: *mut conv_ctx, font: *mut pdf_font) -> Option<i32
         return None;
     }
     let object = pdfw_alloc((*c).pw);
-    let mut content=String::from("/CIDInit/ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo<</Registry(Adobe)/Ordering(UCS)/Supplement 0>>def /CMapName/PitexType1Unicode def /CMapType 2 def 1 begincodespacerange <00><FF> endcodespacerange\n");
+    write_unicode(c, object, 2, &mappings);
+    Some(object)
+}
+/// Writes a ToUnicode CMap for codes of `digits` hexadecimal digits.
+pub unsafe fn write_unicode(c: *mut conv_ctx, object: i32, digits: usize, mappings: &[(usize, String)]) {
+    let range = format!("<{}><{}>", "0".repeat(digits), "F".repeat(digits));
+    let mut content = format!("/CIDInit/ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo<</Registry(Adobe)/Ordering(UCS)/Supplement 0>>def /CMapName/PitexType1Unicode def /CMapType 2 def 1 begincodespacerange {range} endcodespacerange\n");
     for chunk in mappings.chunks(100) {
         content += &format!("{} beginbfchar\n", chunk.len());
         for (code, value) in chunk {
-            content += &format!("<{code:02X}><{value}>\n")
+            content += &format!("<{code:0digits$X}><{value}>\n")
         }
         content += "endbfchar\n"
     }
@@ -291,7 +297,6 @@ pub unsafe fn type1_unicode(c: *mut conv_ctx, font: *mut pdf_font) -> Option<i32
         content.len(),
         true,
     );
-    Some(object)
 }
 #[cfg(test)]
 mod tests {

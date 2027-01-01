@@ -86,9 +86,9 @@ fn enabled() -> bool {
         })
 }
 
-/// Waits for the child and stops its process group at the limit.
-fn finish(child: &mut Child, limit: Duration) -> bool {
-    let end = Instant::now() + limit;
+/// Waits for the child and stops its process group at the limit, or when `full` says so.
+pub fn finish(child: &mut Child, limit: Duration, full: impl Fn() -> bool) -> bool {
+    let mut end = Instant::now() + limit;
     let group = child.id() as libc::pid_t;
     let mut stopping = false;
     loop {
@@ -107,7 +107,8 @@ fn finish(child: &mut Child, limit: Duration) -> bool {
             let _ = child.wait();
             return false;
         }
-        if !stopping && Instant::now() >= end {
+        if !stopping && (Instant::now() >= end || full()) {
+            end = end.min(Instant::now());
             // The script removes its temporary folder when it is asked to stop.
             unsafe { libc::killpg(group, libc::SIGTERM) };
             stopping = true;
@@ -150,7 +151,7 @@ fn run(program: &OsStr, request: &Request, project: &Path, folder: &Path, limit:
         });
     }
     let mut child = command.spawn().ok()?;
-    if !finish(&mut child, limit) {
+    if !finish(&mut child, limit, || false) {
         return None;
     }
     // Read without waiting for a process that might still hold the pipe.
@@ -284,7 +285,7 @@ mod tests {
         let folder = scratch("hang");
         let program = script(&folder, "trap '' TERM\nsleep 600 &\necho $! > child\nwait\nwhile :; do sleep 600; done");
         let start = Instant::now();
-        assert_eq!(run(program.as_os_str(), &request("a"), &folder.join("project"), &folder, Duration::from_millis(500)), None);
+        assert_eq!(run(program.as_os_str(), &request("a"), &folder.join("project"), &folder, Duration::from_secs(3)), None);
         assert!(start.elapsed() < Duration::from_secs(10));
         let child: libc::pid_t = std::fs::read_to_string(folder.join("child")).unwrap().trim().parse().unwrap();
         // The orphan is reaped by init, which may take a moment.
