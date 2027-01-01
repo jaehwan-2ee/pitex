@@ -22902,6 +22902,7 @@ mod split_editor_tests {
         let _ = std::fs::remove_dir_all(&root);
 
         typing_edits_only_what_changed_in_the_passive_pane();
+        super::r22_focus_tests::r22d04_and_r22d06_editor_focus_returns_after_find_banners_tab_close_and_same_doc_split();
     }
 
     /// P2: a typing pause must not rewrite the passive pane. The pane takes
@@ -25971,9 +25972,7 @@ mod r22_focus_tests {
         None
     }
 
-    #[test]
-    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
-    fn r22d04_and_r22d06_editor_focus_returns_after_find_banners_tab_close_and_same_doc_split() {
+    pub(super) fn r22d04_and_r22d06_editor_focus_returns_after_find_banners_tab_close_and_same_doc_split() {
         let root = std::env::temp_dir().join(format!("pitex-r22-focus-test-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let a = root.join("main.tex");
