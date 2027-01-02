@@ -757,6 +757,46 @@ mod tests {
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
             "ab한\r\ncd글"
         );
+        // Overwriting the final character at EOF without trailing newline works cleanly.
+        buffer.set_text("ab");
+        buffer.place_cursor(&buffer.iter_at_offset(1));
+        im.emit_by_name::<()>("commit", &[&"한"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "a한"
+        );
+        // When an external handler (e.g., Vim `r`/`R` IM cancellation) stops
+        // `delete-range` and `insert-text`, `commit_overwrite` leaves text and undo intact.
+        buffer.set_text("abcde\n");
+        buffer.place_cursor(&buffer.start_iter());
+        im.emit_by_name::<()>("commit", &[&"한"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "한bcde\n"
+        );
+        let stop_del = buffer.connect_local("delete-range", false, |vals| {
+            let b: sourceview5::Buffer = vals[0].get().unwrap();
+            b.stop_signal_emission_by_name("delete-range");
+            None
+        });
+        let stop_ins = buffer.connect_local("insert-text", false, |vals| {
+            let b: sourceview5::Buffer = vals[0].get().unwrap();
+            b.stop_signal_emission_by_name("insert-text");
+            None
+        });
+        im.emit_by_name::<()>("commit", &[&"ㄱ"]);
+        buffer.disconnect(stop_del);
+        buffer.disconnect(stop_ins);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "한bcde\n"
+        );
+        assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 1);
+        buffer.undo();
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "abcde\n"
+        );
 
         // Active selection is replaced without deleting the char after it.
         buffer.set_text("First line\n");

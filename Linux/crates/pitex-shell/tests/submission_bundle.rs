@@ -4047,3 +4047,54 @@ fn r25d01_skipped_conditional_operands_strip_secret_draft_and_input() {
         }
     }
 }
+
+/// R26 Stage-3 regression: `\let\mydef\def` before `\iffalse` (both adjacent
+/// and separated by `\noindent PRETEXT`) must strip `SECRETBODY`, exclude
+/// `secret.tex` (`SECRETFILE`), and preserve `LIVEBODY` and `live.tex`.
+#[test]
+fn r26_let_def_operand_before_iffalse_strips_secret_and_keeps_live() {
+    for (name, prefix) in [
+        ("pretext", "\\let\\mydef\\def\n\\noindent PRETEXT\n"),
+        ("adjacent", "\\let\\mydef\\def\n"),
+        ("adjacent_eq", "\\let\\mydef=\\def\n"),
+    ] {
+        let main_tex = format!(
+            "\\documentclass{{article}}\n\\begin{{document}}\n{prefix}\\iffalse\nSECRETBODY\n\\input{{secret}}\n\\fi\nLIVEBODY\n\\input{{live}}\n\\end{{document}}\n"
+        );
+        let (dir, main) = project(
+            &format!("r26-let-def-{name}"),
+            &[
+                ("main.tex", &main_tex),
+                ("secret.tex", "SECRETFILE\n"),
+                ("live.tex", "LIVEFILE\n"),
+            ],
+        );
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(report.removed_text, "{name}: expected removed_text=true");
+        let Some(read) = read_zip(&zip) else { return };
+        let main_out = String::from_utf8_lossy(&read["main.tex"]);
+        assert!(
+            !read.contains_key("secret.tex")
+                && !main_out.contains("SECRETBODY")
+                && !main_out.contains("SECRETFILE"),
+            "{name}: leaked secret: keys={:?}, main={main_out}",
+            read.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            main_out.contains("LIVEBODY")
+                && (read.contains_key("live.tex") || main_out.contains("LIVEFILE")),
+            "{name}: dropped live content: keys={:?}, main={main_out}",
+            read.keys().collect::<Vec<_>>()
+        );
+        if let Some(exp_txt) = compiled_text(&read) {
+            assert!(
+                exp_txt.contains("LIVEBODY")
+                    && exp_txt.contains("LIVEFILE")
+                    && !exp_txt.contains("SECRETBODY")
+                    && !exp_txt.contains("SECRETFILE"),
+                "{name}: exp txt={exp_txt}"
+            );
+        }
+    }
+}

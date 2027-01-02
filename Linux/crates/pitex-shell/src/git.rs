@@ -673,6 +673,34 @@ fn parse_file_frames(mut rest: &[u8], count: usize) -> Result<Vec<Option<Vec<u8>
     Ok(files)
 }
 
+/// Reads the 5 frames returned by the remote `pitex-conflict` alias:
+/// `O\n` (absent/empty), `D\n` (non-empty real directory -> refusal), or
+/// `F <size>\n<bytes>`.
+fn parse_conflict_frames(mut rest: &[u8], path: &str) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let bad = || "The device sent unreadable file contents.".to_string();
+    let mut files = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let end = rest.iter().position(|&b| b == b'\n').ok_or_else(bad)?;
+        let header = std::str::from_utf8(&rest[..end]).map_err(|_| bad())?;
+        rest = &rest[end + 1..];
+        if header == "O" {
+            files.push(None);
+            continue;
+        }
+        if header == "D" {
+            return Err(git_core::non_empty_folder_conflict_message(path));
+        }
+        let size: usize = header.strip_prefix("F ").and_then(|n| n.trim().parse().ok()).ok_or_else(bad)?;
+        if rest.len() < size {
+            return Err(bad());
+        }
+        let (body, tail) = rest.split_at(size);
+        files.push(Some(body.to_vec()));
+        rest = tail;
+    }
+    Ok(files)
+}
+
 fn collect_working_diff(
     runner: &GitRunner,
     root: &str,
@@ -933,8 +961,122 @@ fn nested_repository_refusal(
     }
 }
 
+/// Conservatively treats an unreadable directory as non-empty so guards fail
+/// closed instead of deleting unseen files.
+fn local_dir_is_non_empty(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(_) => true,
+    }
+}
+
+/// Returns which of `paths` currently exist in the worktree as non-empty (or
+/// unreadable) real directories (not symlinks).
+fn non_empty_dirs(runner: &GitRunner, root: &str, paths: &[&str]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if runner.is_remote() {
+        let output = runner.output(root, &git_core::non_empty_dir_check_args(paths))?;
+        if output.code != 0 {
+            return Err(output.error_text());
+        }
+        return Ok(git_core::parse_non_empty_dir_output(&output.stdout));
+    }
+    let root_path = Path::new(root);
+    let mut offending = Vec::new();
+    for &path in paths {
+        let full = remote_core::join_relative(root_path, path);
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta)
+                if meta.file_type().is_dir()
+                    && !meta.file_type().is_symlink()
+                    && local_dir_is_non_empty(&full) =>
+            {
+                offending.push(path.to_string());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{path}: {error}")),
+        }
+    }
+    Ok(offending)
+}
+
+/// Refuses Discard before rewriting the worktree when a non-submodule row's
+/// path on disk is a non-empty real directory (including a nested Git repo
+/// replacing a tracked file as `TypeChanged`).
+fn non_empty_directory_discard_refusal(
+    runner: &GitRunner,
+    root: &str,
+    steps: &[Vec<String>],
+    guard: Option<&git_core::RowGuard>,
+) -> Option<String> {
+    let guard = guard?;
+    if !steps.iter().any(|args| git_rewrites_worktree(args)) {
+        return None;
+    }
+    let paths = guard.worktree_paths();
+    if paths.is_empty() {
+        return None;
+    }
+    let offending = match non_empty_dirs(runner, root, &paths) {
+        Ok(dirs) if dirs.is_empty() => return None,
+        Ok(dirs) => dirs,
+        Err(error) => return Some(error),
+    };
+    let index = match runner.output(root, &guard.snapshot_index_args()) {
+        Ok(output) if output.code == 0 => output.stdout,
+        Ok(output) => return Some(output.error_text()),
+        Err(error) => return Some(error),
+    };
+    offending
+        .into_iter()
+        .find(|path| !git_core::lists_submodule(&index, path))
+        .map(|path| guard.non_empty_directory_message(&path))
+}
+
+/// The steps of Accept Ours/Theirs from the row's unmerged entries now, paired
+/// with whether any unmerged stage records a submodule (`160000`). A read that
+/// failed or no longer lists the conflict is an error, never a deletion.
+fn conflict_steps_inner(
+    runner: &GitRunner,
+    root: &str,
+    guard: &git_core::RowGuard,
+    path: &str,
+    ours: bool,
+) -> Result<(Vec<Vec<String>>, bool), String> {
+    let output = runner.output(root, &git_core::unmerged_args(path))?;
+    if output.code != 0 {
+        return Err(output.error_text());
+    }
+    let steps = git_core::resolve_conflict_steps(path, ours, &output.stdout)
+        .ok_or_else(|| guard.changed_message())?;
+    let is_submodule = git_core::lists_submodule(&output.stdout, path);
+    // Checking out a file deletes a folder that stands at its name.
+    if steps[0][0] == "checkout" {
+        if is_submodule {
+            if runner.output(root, &git_core::submodule_work_args(path, false))?.code != 0 {
+                return Err(guard.submodule_work_message());
+            }
+        } else if !non_empty_dirs(runner, root, &[path])?.is_empty() {
+            return Err(git_core::non_empty_folder_conflict_message(path));
+        }
+    } else if !is_submodule
+        && steps[0][0] == "rm"
+        && steps[0].get(1).map(String::as_str) != Some("--cached")
+        && !non_empty_dirs(runner, root, &[path])?.is_empty()
+    {
+        return Err(format!(
+            "'{path}' is a folder that is not empty. Move the folder away first; nothing was changed."
+        ));
+    }
+    Ok((steps, is_submodule))
+}
+
 /// The steps of Accept Ours/Theirs from the row's unmerged entries now. A read
 /// that failed or no longer lists the conflict is an error, never a deletion.
+#[cfg(test)]
 fn conflict_steps(
     runner: &GitRunner,
     root: &str,
@@ -942,19 +1084,7 @@ fn conflict_steps(
     path: &str,
     ours: bool,
 ) -> Result<Vec<Vec<String>>, String> {
-    let output = runner.output(root, &git_core::unmerged_args(path))?;
-    if output.code != 0 {
-        return Err(output.error_text());
-    }
-    let steps = git_core::resolve_conflict_steps(path, ours, &output.stdout).ok_or_else(|| guard.changed_message())?;
-    // Checking out a file deletes a submodule's folder that stands at its name.
-    if steps[0][0] == "checkout"
-        && git_core::lists_submodule(&output.stdout, path)
-        && runner.output(root, &git_core::submodule_work_args(path, false))?.code != 0
-    {
-        return Err(guard.submodule_work_message());
-    }
-    Ok(steps)
+    conflict_steps_inner(runner, root, guard, path, ours).map(|(steps, _)| steps)
 }
 
 /// The conflict's stages 1 to 3 as git holds them, then what lies at `path`
@@ -962,19 +1092,27 @@ fn conflict_steps(
 /// `git merge-file` makes of the stages.
 fn conflict_contents(runner: &GitRunner, root: &str, path: &str) -> Result<Vec<Option<Vec<u8>>>, String> {
     if runner.is_remote() {
-        // One round trip, in the frames of `read_small_files`.
+        // One round trip, in the frames of `read_small_files` plus `D\n` for a
+        // non-empty real directory.
         let alias = concat!(
-            "alias.pitex-conflict=!f() { shift; p=$1; t=$(mktemp -d) || exit 4; trap 'rm -rf \"$t\"' EXIT; ",
+            "alias.pitex-conflict=!f() { shift; p=$1; q=$p; case $p in -*) q=\"./$p\" ;; esac; ",
+            "t=$(mktemp -d) || exit 4; trap 'rm -rf \"$t\"' EXIT; ",
             "frame() { printf 'F %s\n' $(wc -c <\"$t/$1\"); cat -- \"$t/$1\"; }; ",
             "for s in 1 2 3; do if git cat-file blob \":$s:$p\" >\"$t/$s\" 2>/dev/null; then frame $s; else printf 'O\n'; fi; done; ",
-            "if [ -L \"$p\" ]; then readlink -n -- \"$p\" >\"$t/w\" || exit 5; frame w; ",
-            "elif [ -f \"$p\" ]; then cat -- \"$p\" >\"$t/w\" || exit 5; frame w; ",
+            "if [ -L \"$q\" ]; then readlink -n -- \"$q\" >\"$t/w\" || exit 5; frame w; ",
+            "elif [ -f \"$q\" ]; then cat -- \"$q\" >\"$t/w\" || exit 5; frame w; ",
+            "elif [ -d \"$q\" ]; then out=$(ls -A -- \"$q\" 2>&1 && printf x); ",
+            "if [ $? -ne 0 ] || [ \"$out\" != x ]; then printf 'D\n'; else printf 'O\n'; fi; ",
             "else printf 'O\n'; fi; ",
             "git merge-file -p -L ours -L base -L theirs \"$t/2\" \"$t/1\" \"$t/3\" >\"$t/m\" 2>/dev/null; ",
             "if [ $? -lt 128 ]; then frame m; else printf 'O\n'; fi; }; f"
         );
         let output = runner.output(root, &["-c", alias, "pitex-conflict", "--", path].map(String::from))?;
-        return if output.code == 0 { parse_file_frames(&output.stdout, 5) } else { Err(output.error_text()) };
+        return if output.code == 0 {
+            parse_conflict_frames(&output.stdout, path)
+        } else {
+            Err(output.error_text())
+        };
     }
     let mut contents = Vec::with_capacity(5);
     for stage in 1..=3 {
@@ -998,10 +1136,13 @@ fn conflict_contents(runner: &GitRunner, root: &str, path: &str) -> Result<Vec<O
 fn local_working_file(root: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
     let file = remote_core::join_relative(Path::new(root), path);
     Ok(match std::fs::symlink_metadata(&file) {
-        Ok(meta) if meta.is_symlink() => {
+        Ok(meta) if meta.file_type().is_symlink() => {
             Some(std::fs::read_link(&file).map_err(|e| e.to_string())?.as_os_str().as_encoded_bytes().to_vec())
         }
-        Ok(meta) if meta.is_file() => Some(std::fs::read(&file).map_err(|e| e.to_string())?),
+        Ok(meta) if meta.file_type().is_file() => Some(std::fs::read(&file).map_err(|e| e.to_string())?),
+        Ok(meta) if meta.file_type().is_dir() && local_dir_is_non_empty(&file) => {
+            return Err(git_core::non_empty_folder_conflict_message(path));
+        }
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
         _ => None,
     })
@@ -1250,20 +1391,7 @@ fn snapshot_local_entry_path(full: &Path, label: &str) -> Result<String, String>
         return Ok(format!("F:{exec}:{hash}"));
     }
     if ft.is_dir() {
-        if full.join(".git").exists() {
-            if let Ok(out) = local_git_output(
-                full,
-                &["rev-parse".into(), "-q".into(), "--verify".into(), "HEAD".into()],
-            ) {
-                if out.code == 0 {
-                    let oid = out.text().trim().to_string();
-                    if !oid.is_empty() {
-                        return Ok(format!("D:{oid}"));
-                    }
-                }
-            }
-        }
-        return Ok("D".to_string());
+        return Ok(snapshot_local_dir(full));
     }
     #[cfg(unix)]
     {
@@ -1276,17 +1404,185 @@ fn snapshot_local_entry_path(full: &Path, label: &str) -> Result<String, String>
     }
 }
 
+/// Deterministically fingerprints a local directory (and nested repo HEAD when
+/// present) without following symlinks or opening special files, so post-prompt
+/// writes inside a directory change `row_snapshot`.
+/// shortcut: capped at 16 levels / 2,000 entries / 8 MiB of hashed file bytes
+/// so a huge directory cannot stall the snapshot; widen if users report misses.
+fn snapshot_local_dir(full: &Path) -> String {
+    const MAX_DEPTH: usize = 16;
+    const MAX_ENTRIES: usize = 2_000;
+    const MAX_FILE_BYTES: u64 = 256 * 1024;
+    const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
+    let head = if std::fs::symlink_metadata(full.join(".git")).is_ok() {
+        local_git_output(
+            full,
+            &["rev-parse".into(), "-q".into(), "--verify".into(), "HEAD".into()],
+        )
+        .ok()
+        .filter(|out| out.code == 0)
+        .map(|out| out.text().trim().to_string())
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    struct WalkState {
+        buf: Vec<u8>,
+        entries: usize,
+        bytes_read: usize,
+        truncated: bool,
+    }
+
+    fn walk(dir: &Path, depth: usize, state: &mut WalkState) {
+        if depth > MAX_DEPTH || state.entries >= MAX_ENTRIES {
+            state.truncated = true;
+            return;
+        }
+        let read_dir = match std::fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                state.buf.extend_from_slice(b"ERR_DIR\0");
+                return;
+            }
+        };
+        let mut names: Vec<std::ffi::OsString> = Vec::new();
+        for entry in read_dir {
+            match entry {
+                Ok(e) => names.push(e.file_name()),
+                Err(_) => state.buf.extend_from_slice(b"ERR_ENTRY\0"),
+            }
+        }
+        names.sort_unstable_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
+        for name in names {
+            if state.entries >= MAX_ENTRIES {
+                state.truncated = true;
+                break;
+            }
+            state.entries += 1;
+            let name_bytes = name.as_encoded_bytes();
+            let child = dir.join(&name);
+            state.buf.extend_from_slice(name_bytes);
+            state.buf.push(0);
+            let meta = match std::fs::symlink_metadata(&child) {
+                Ok(m) => m,
+                Err(_) => {
+                    state.buf.extend_from_slice(b"ERR_STAT\0");
+                    continue;
+                }
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                state.buf.extend_from_slice(b"L:");
+                match std::fs::read_link(&child) {
+                    Ok(target) => state.buf.extend_from_slice(target.as_os_str().as_encoded_bytes()),
+                    Err(_) => state.buf.extend_from_slice(b"ERR"),
+                }
+                state.buf.push(0);
+            } else if ft.is_file() {
+                let (secs, nanos) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+                #[cfg(unix)]
+                let exec = {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.mode() & 0o100 != 0 { "755" } else { "644" }
+                };
+                #[cfg(not(unix))]
+                let exec = "644";
+                let len = meta.len();
+                state.buf.extend_from_slice(format!("F:{exec}:{len}:{secs}.{nanos}:").as_bytes());
+                if len <= MAX_FILE_BYTES && state.bytes_read.saturating_add(len as usize) <= MAX_TOTAL_BYTES {
+                    if let Ok(mut f) = std::fs::File::open(&child) {
+                        if matches!(f.metadata(), Ok(m) if m.file_type().is_file()) {
+                            let mut bytes = Vec::with_capacity(len as usize);
+                            if f.by_ref().take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).is_ok() {
+                                state.bytes_read = state.bytes_read.saturating_add(bytes.len());
+                                state.buf.extend_from_slice(remote_core::sha256_hex(&bytes).as_bytes());
+                            }
+                        }
+                    }
+                }
+                state.buf.push(0);
+            } else if ft.is_dir() {
+                state.buf.extend_from_slice(b"D:\0");
+                if name_bytes == b".git" {
+                    // Avoid walking thousands of .git/objects; capture HEAD & index state instead.
+                    for key in ["HEAD", "index"] {
+                        let p = child.join(key);
+                        if let Ok(m) = std::fs::symlink_metadata(&p) {
+                            if m.file_type().is_file() {
+                                let (secs, nanos) = m
+                                    .modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+                                state.buf.extend_from_slice(
+                                    format!("G:{key}:{}:{secs}.{nanos}\0", m.len()).as_bytes(),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    walk(&child, depth + 1, state);
+                    state.buf.extend_from_slice(b"END_D\0");
+                }
+            } else {
+                state.buf.extend_from_slice(b"S\0");
+            }
+        }
+    }
+
+    let mut state = WalkState {
+        buf: Vec::new(),
+        entries: 0,
+        bytes_read: 0,
+        truncated: false,
+    };
+    walk(full, 0, &mut state);
+    if state.truncated {
+        state.buf.extend_from_slice(b"TRUNC\0");
+    }
+    let tree_hash = remote_core::sha256_hex(&state.buf);
+    if head.is_empty() {
+        format!("D::{tree_hash}")
+    } else {
+        format!("D:{head}:{tree_hash}")
+    }
+}
+
 /// Snapshots remote worktree entries without following symlinks or opening
-/// FIFOs/special files. The loop is a git alias so that it runs as the
-/// pane's other device commands do, through the login shell, at the root.
+/// FIFOs/special files. Directory entries are walked with bounded depth/count
+/// and hashed via `git hash-object --stdin` so post-prompt writes inside a
+/// directory change `row_snapshot`. The loop is a git alias so that it runs as
+/// the pane's other device commands do, through the login shell, at the root.
 fn snapshot_remote_entries_raw(runner: &GitRunner, root: &str, files: &[String]) -> Result<Vec<u8>, String> {
     let alias = concat!(
-        "alias.pitex-snapshot=!f() { shift; ",
+        "alias.pitex-snapshot=!wd() { ",
+        "[ \"$2\" -le 16 ] && [ \"$n\" -lt 2000 ] || { printf 'T\\0'; return; }; ",
+        "[ -r \"$1\" ] && [ -x \"$1\" ] || { printf 'U\\0'; return; }; ",
+        "for e in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do ",
+        "[ -e \"$e\" ] || [ -L \"$e\" ] || continue; ",
+        "n=$((n + 1)); [ \"$n\" -le 2000 ] || { printf 'T\\0'; return; }; ",
+        "b=${e#\"$1/\"}; ",
+        "if [ -L \"$e\" ]; then t=$(readlink -- \"$e\" 2>/dev/null || printf '?'); printf 'L:%s:%s\\0' \"$b\" \"$t\"; ",
+        "elif [ -f \"$e\" ]; then if [ -x \"$e\" ]; then em=755; else em=644; fi; h=$(git hash-object --no-filters -- \"$e\" 2>/dev/null || printf '?'); printf 'F:%s:%s:%s\\0' \"$b\" \"$em\" \"$h\"; ",
+        "elif [ -d \"$e\" ]; then printf 'D:%s\\0' \"$b\"; ",
+        "if [ \"$b\" = .git ]; then for k in HEAD index; do if [ -f \"$e/$k\" ] && [ ! -L \"$e/$k\" ]; then kh=$(git hash-object --no-filters -- \"$e/$k\" 2>/dev/null || printf '?'); printf 'G:%s:%s\\0' \"$k\" \"$kh\"; fi; done; ",
+        "else wd \"$e\" $(($2 + 1)); printf 'E\\0'; fi; ",
+        "else printf 'S:%s\\0' \"$b\"; fi; ",
+        "done; }; ",
+        "f() { shift; ",
         "for p in \"$@\"; do ",
-        "if [ -L \"$p\" ]; then t=$(readlink -- \"$p\" 2>/dev/null) || exit 4; printf 'L:%s\\0' \"$t\"; ",
-        "elif [ -f \"$p\" ]; then if [ -x \"$p\" ]; then m=755; else m=644; fi; h=$(git hash-object --no-filters -- \"$p\") || exit 5; printf 'F:%s:%s\\0' \"$m\" \"$h\"; ",
-        "elif [ -d \"$p\" ]; then if [ -e \"$p/.git\" ]; then g=$(git -C \"$p\" rev-parse -q --verify HEAD 2>/dev/null || true); if [ -n \"$g\" ]; then printf 'D:%s\\0' \"$g\"; else printf 'D\\0'; fi; else printf 'D\\0'; fi; ",
-        "elif [ -e \"$p\" ]; then printf 'S\\0'; ",
+        "q=$p; case $p in -*) q=\"./$p\" ;; esac; ",
+        "if [ -L \"$q\" ]; then t=$(readlink -- \"$q\" 2>/dev/null) || exit 4; printf 'L:%s\\0' \"$t\"; ",
+        "elif [ -f \"$q\" ]; then if [ -x \"$q\" ]; then m=755; else m=644; fi; h=$(git hash-object --no-filters -- \"$p\") || exit 5; printf 'F:%s:%s\\0' \"$m\" \"$h\"; ",
+        "elif [ -d \"$q\" ]; then g=''; if [ -e \"$q/.git\" ] || [ -L \"$q/.git\" ]; then g=$(unset GIT_DIR GIT_WORK_TREE; git -C \"$q\" rev-parse -q --verify HEAD 2>/dev/null || true); fi; ",
+        "dh=$(n=0; wd \"$q\" 0 | git hash-object --stdin) || exit 7; printf 'D:%s:%s\\0' \"$g\" \"$dh\"; ",
+        "elif [ -e \"$q\" ]; then printf 'S\\0'; ",
         "else exit 6; fi; ",
         "done; }; f"
     );
@@ -2017,6 +2313,7 @@ impl WorkspaceModel {
         std::thread::spawn(move || {
             let refusal = guard_refusal(&runner, &root, guard.as_ref())
                 .or_else(|| nested_repository_refusal(&runner, &root, &steps, guard.as_ref()))
+                .or_else(|| non_empty_directory_discard_refusal(&runner, &root, &steps, guard.as_ref()))
                 .or_else(|| confirmed.and_then(|confirmed| confirmed.refusal(&runner, &root, guard.as_ref()?)))
                 .or_else(|| {
                     commit_guard.as_ref().and_then(|(expected, state)| {
@@ -2242,16 +2539,31 @@ impl WorkspaceModel {
             let mut kept = None;
             let steps = match guard_refusal(&runner, &root, Some(&guard)) {
                 Some(error) => Err(error),
-                None => conflict_steps(&runner, &root, &guard, path, ours),
+                None => conflict_steps_inner(&runner, &root, &guard, path, ours),
             };
             let steps = match (steps, confirmed) {
+                (Ok((steps, _)), _)
+                    if steps[0][0] == "update-index"
+                        || (steps[0][0] == "rm"
+                            && steps[0].get(1).map(String::as_str) == Some("--cached")) =>
+                {
+                    Ok(steps)
+                }
+                (Ok((steps, true)), None)
+                    if !non_empty_dirs(&runner, &root, &[path])
+                        .unwrap_or_default()
+                        .is_empty() =>
+                {
+                    // Submodule conflict whose folder was already verified clean by `submodule_work_args`.
+                    Ok(steps)
+                }
                 (Ok(_), None) if conflict_was_edited(&runner, &root, path) => {
                     let baseline = row_snapshot(&runner, &root, &guard);
                     let snapshot = GitRowSnapshot { root, baseline };
                     let _ = tx.send(WorkspaceMessage::GitResolveConfirm { context, change, ours, snapshot });
                     return;
                 }
-                (Ok(steps), Some(confirmed)) => match confirmed.refusal(&runner, &root, &guard) {
+                (Ok((steps, _)), Some(confirmed)) => match confirmed.refusal(&runner, &root, &guard) {
                     Some(error) => Err(error),
                     None => keep_working_file(&runner, &root, path)
                         .map(|copy| {
@@ -2260,7 +2572,8 @@ impl WorkspaceModel {
                         })
                         .map_err(|error| crate::l10n::tr1(language, "git.resolve_copy_failed", &error)),
                 },
-                (steps, _) => steps,
+                (Ok((steps, _)), None) => Ok(steps),
+                (Err(error), _) => Err(error),
             };
             let error = match steps {
                 Ok(steps) => {
@@ -8321,5 +8634,462 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&sub_draft).unwrap(), "MY EDIT\n");
         let stage = run_git(&paper.0, ["ls-files", "--stage", "--", "sub"]).unwrap();
         assert!(stage.contains(&format!("160000 {middle_v1} 0\tsub")), "{stage}");
+    }
+
+    /// Creates a nested Git repository with a commit (`paper.tex`) and an
+    /// untracked file (`untracked.tex`) at `dir`.
+    fn init_nested_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        run_git(dir, ["init", "-q"]).unwrap();
+        run_git(dir, ["config", "user.email", "test@example.com"]).unwrap();
+        run_git(dir, ["config", "user.name", "Test"]).unwrap();
+        std::fs::write(dir.join("paper.tex"), "PRECIOUS NESTED REPO WORK\n").unwrap();
+        run_git(dir, ["add", "paper.tex"]).unwrap();
+        run_git(dir, ["commit", "-q", "-m", "nested commit"]).unwrap();
+        std::fs::write(dir.join("untracked.tex"), "UNTRACKED WORK\n").unwrap();
+    }
+
+    /// R26D-01: Accepting Ours/Theirs on a conflicted file replaced on disk by
+    /// a non-empty real directory (or nested Git repository) must refuse before
+    /// `git checkout`, preserving `.git` and files, while empty directories,
+    /// missing files, symlinks, and edited regular files keep working cleanly.
+    #[test]
+    fn r26d01_conflict_resolve_refuses_non_empty_dir_and_preserves_controls() {
+        // 1. Conflicted file replaced by a nested Git repo -> refused (both Ours and Theirs).
+        for ours in [true, false] {
+            let project = conflicted_project(false);
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            init_nested_repo(&target);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut model = WorkspaceModel::new();
+            model.set_event_sink(tx);
+            model.project_url = Some(project.0.clone());
+            let (status, change) = listed_row(&project, "main.tex", false);
+            model.git_status = Some(status);
+            model.git_resolve_conflict(&change, ours, None);
+            let msg = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            match msg {
+                WorkspaceMessage::GitOpFinished { error: Some(err), .. } => {
+                    assert!(err.contains("folder that is not empty"), "ours={ours}: {err}");
+                }
+                other => panic!("expected refusal GitOpFinished for ours={ours}, got {other:?}"),
+            }
+            assert!(target.join(".git").is_dir(), "nested .git must survive");
+            assert_eq!(
+                std::fs::read_to_string(target.join("paper.tex")).unwrap(),
+                "PRECIOUS NESTED REPO WORK\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target.join("untracked.tex")).unwrap(),
+                "UNTRACKED WORK\n"
+            );
+            assert!(conflict_was_edited(&GitRunner::Local, project.0.to_str().unwrap(), "main.tex"));
+        }
+
+        // 2. Conflicted file replaced by a regular directory containing only an empty subdir -> refused.
+        {
+            let project = conflicted_project(false);
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            std::fs::create_dir_all(target.join("inner_empty")).unwrap();
+            let err = changes_row(&project, "main.tex", false, |m, c| m.git_resolve_conflict(c, true, None))
+                .expect("non-empty directory with empty subdir must be refused");
+            assert!(err.contains("folder that is not empty"), "{err}");
+            assert!(target.join("inner_empty").is_dir());
+        }
+
+        // 3. Unreadable directory is treated conservatively as non-empty (Unix, non-root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let project = conflicted_project(false);
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read_dir(&target).is_err() {
+                let err = changes_row(&project, "main.tex", false, |m, c| m.git_resolve_conflict(c, true, None))
+                    .expect("unreadable dir must be refused");
+                assert!(err.contains("folder that is not empty"), "{err}");
+                assert!(std::fs::symlink_metadata(&target).unwrap().file_type().is_dir());
+            }
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700));
+        }
+
+        // 4. Control: empty directory resolves cleanly.
+        {
+            let project = conflicted_project(false);
+            run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            assert_eq!(
+                changes_row(&project, "main.tex", false, |m, c| m.git_resolve_conflict(c, true, None)),
+                None
+            );
+            assert!(target.is_file());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "ours\n");
+        }
+
+        // 5. Control: missing file resolves cleanly.
+        {
+            let project = conflicted_project(false);
+            run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            assert_eq!(
+                changes_row(&project, "main.tex", false, |m, c| m.git_resolve_conflict(c, false, None)),
+                None
+            );
+            assert!(target.is_file());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs\n");
+        }
+
+        // 6. Control: edited regular file still triggers GitResolveConfirm.
+        {
+            let project = conflicted_project(false);
+            std::fs::write(project.0.join("main.tex"), "USER MANUAL MERGE\n").unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut model = WorkspaceModel::new();
+            model.set_event_sink(tx);
+            model.project_url = Some(project.0.clone());
+            let (status, change) = listed_row(&project, "main.tex", false);
+            model.git_status = Some(status);
+            model.git_resolve_conflict(&change, true, None);
+            let msg = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(
+                matches!(msg, WorkspaceMessage::GitResolveConfirm { .. }),
+                "edited regular file must still prompt: {msg:?}"
+            );
+        }
+
+        // 7. Control: symlink to a non-empty directory is treated as a symlink, not a folder.
+        #[cfg(unix)]
+        {
+            let project = conflicted_project(false);
+            let real_dir = project.0.join("real_nested");
+            init_nested_repo(&real_dir);
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            std::os::unix::fs::symlink("real_nested", &target).unwrap();
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut model = WorkspaceModel::new();
+            model.set_event_sink(tx);
+            model.project_url = Some(project.0.clone());
+            let (status, change) = listed_row(&project, "main.tex", false);
+            model.git_status = Some(status);
+            model.git_resolve_conflict(&change, true, None);
+            let snapshot = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                WorkspaceMessage::GitResolveConfirm { snapshot, .. } => snapshot,
+                other => panic!("symlink replacing conflict should prompt confirm, got {other:?}"),
+            };
+            model.git_busy = false;
+            model.git_resolve_conflict(&change, true, Some(snapshot));
+            let mut finished_err = Some("missing".to_string());
+            while let Ok(msg) = rx.recv_timeout(Duration::from_secs(10)) {
+                if let WorkspaceMessage::GitOpFinished { error, .. } = msg {
+                    finished_err = error;
+                    break;
+                }
+            }
+            assert_eq!(finished_err, None);
+            assert!(target.is_file());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "ours\n");
+            // The symlink target directory must remain completely untouched.
+            assert!(real_dir.join(".git").is_dir());
+            assert!(real_dir.join("paper.tex").is_file());
+        }
+
+        // 8. Frame parser unit check (runs on all platforms including Windows).
+        assert_eq!(
+            parse_conflict_frames(b"O\nF 1\naF 1\nbO\nO\n", "main.tex").unwrap(),
+            vec![None, Some(b"a".to_vec()), Some(b"b".to_vec()), None, None]
+        );
+        let dir_err = parse_conflict_frames(b"O\nF 1\naF 1\nbD\nO\n", "main.tex").unwrap_err();
+        assert!(dir_err.contains("folder that is not empty"), "{dir_err}");
+    }
+
+    /// R26D-01 remote/SSH: `pitex-conflict`, `conflict_contents`, `conflict_was_edited`,
+    /// and `conflict_steps` over an SSH runner refuse a non-empty real directory
+    /// (including nested Git repos and leading-dash paths) while allowing empty dirs,
+    /// missing files, and symlinks.
+    #[cfg(unix)]
+    #[test]
+    fn r26d01_remote_conflict_refuses_non_empty_dir_and_allows_empty_or_symlink() {
+        for name in ["main.tex", "-x.tex"] {
+            let project = two_conflicts("merge", name, &[]);
+            let root = project.0.to_str().unwrap();
+            let file = project.0.join(name);
+            let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
+            let (status, change) = listed_row(&project, name, false);
+            let guard = git_core::row_guard(&change, &status);
+
+            // Replace conflicted file with a nested Git repository.
+            std::fs::remove_file(&file).unwrap();
+            init_nested_repo(&file);
+
+            let contents_err = conflict_contents(&remote, root, name).unwrap_err();
+            assert!(contents_err.contains("folder that is not empty"), "{name}: {contents_err}");
+            assert!(conflict_was_edited(&remote, root, name), "{name}");
+            let steps_err = conflict_steps(&remote, root, &guard, name, true).unwrap_err();
+            assert!(steps_err.contains("folder that is not empty"), "{name}: {steps_err}");
+            assert!(file.join(".git").is_dir() && file.join("paper.tex").is_file());
+
+            // Replace with an empty directory -> allowed cleanly.
+            std::fs::remove_dir_all(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            assert_eq!(conflict_contents(&remote, root, name).unwrap()[3], None, "{name}");
+            assert!(!conflict_was_edited(&remote, root, name), "{name}");
+            assert!(conflict_steps(&remote, root, &guard, name, true).is_ok(), "{name}");
+
+            // Replace with a symlink to a non-empty directory -> treated as symlink, not folder.
+            let target_dir = project.0.join("real_target");
+            init_nested_repo(&target_dir);
+            std::fs::remove_dir(&file).unwrap();
+            std::os::unix::fs::symlink("real_target", &file).unwrap();
+            assert_eq!(
+                conflict_contents(&remote, root, name).unwrap()[3].as_deref(),
+                Some(&b"real_target"[..]),
+                "{name}"
+            );
+            assert!(conflict_steps(&remote, root, &guard, name, true).is_ok(), "{name}");
+
+            let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+        }
+    }
+
+    /// R26D-02: Discarding a non-submodule row replaced on disk by a nested Git
+    /// repo (`TypeChanged`) or non-empty regular directory must refuse before
+    /// `git checkout`; `row_snapshot` must detect post-prompt writes inside
+    /// directories (both local and remote); controls (submodule `TypeChanged`,
+    /// file-to-symlink `TypeChanged`, empty directory, and untracked nested repo)
+    /// must behave cleanly.
+    #[test]
+    fn r26d02_discard_refuses_non_empty_dir_and_hardens_row_snapshot() {
+        let confirmed: fn(&mut WorkspaceModel, &GitChange) = |model, change| {
+            let snapshot = model.git_row_snapshot(change).unwrap()();
+            model.git_discard_confirmed(change, Some(snapshot));
+        };
+
+        // 1. Tracked file replaced by a nested Git repo (`TypeChanged`) -> refused, preserved.
+        {
+            let project = TestProject::new();
+            project.init();
+            std::fs::write(project.0.join("main.tex"), "original\n").unwrap();
+            project.commit("init");
+
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            init_nested_repo(&target);
+
+            let (status, change) = listed_row(&project, "main.tex", false);
+            assert_eq!(change.kind, GitChangeKind::TypeChanged);
+            let guard = git_core::row_guard(&change, &status);
+            let root = project.0.to_str().unwrap();
+
+            // Local `row_snapshot` must detect a post-prompt write inside `main.tex/`.
+            let snap1 = row_snapshot(&GitRunner::Local, root, &guard).unwrap();
+            let snap1_repeat = row_snapshot(&GitRunner::Local, root, &guard).unwrap();
+            assert_eq!(snap1, snap1_repeat, "local directory snapshot must be deterministic");
+            std::fs::write(target.join("after_prompt.tex"), "WRITTEN AFTER PROMPT\n").unwrap();
+            let snap2 = row_snapshot(&GitRunner::Local, root, &guard).unwrap();
+            assert_ne!(snap1, snap2, "local row_snapshot must detect new file inside directory");
+            std::fs::write(target.join("after_prompt.tex"), "EDITED AFTER PROMPT!\n").unwrap();
+            let snap3 = row_snapshot(&GitRunner::Local, root, &guard).unwrap();
+            assert_ne!(snap2, snap3, "local row_snapshot must detect edit inside directory");
+
+            // Remote `row_snapshot` and remote `non_empty_directory_discard_refusal`.
+            #[cfg(unix)]
+            {
+                // Include a symlink loop and broken symlink to verify remote & local walkers never hang/fail.
+                std::os::unix::fs::symlink(".", target.join("loop")).unwrap();
+                std::os::unix::fs::symlink("missing", target.join("broken")).unwrap();
+                let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
+                let r1 = row_snapshot(&remote, root, &guard).unwrap();
+                let r1_repeat = row_snapshot(&remote, root, &guard).unwrap();
+                assert_eq!(r1, r1_repeat, "remote directory snapshot must be deterministic");
+                std::fs::write(target.join("remote_after.tex"), "REMOTE WRITE\n").unwrap();
+                let r2 = row_snapshot(&remote, root, &guard).unwrap();
+                assert_ne!(r1, r2, "remote row_snapshot must detect new file inside directory");
+                std::fs::write(target.join("remote_after.tex"), "REMOTE EDIT!\n").unwrap();
+                let r3 = row_snapshot(&remote, root, &guard).unwrap();
+                assert_ne!(r2, r3, "remote row_snapshot must detect edit inside directory");
+
+                let remote_refusal = non_empty_directory_discard_refusal(
+                    &remote,
+                    root,
+                    &git_core::discard_steps(&change),
+                    Some(&guard),
+                )
+                .expect("remote discard must refuse TypeChanged nested repo");
+                assert!(remote_refusal.contains("non-empty folder"), "{remote_refusal}");
+                let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+            }
+
+            // Local Discard (both unconfirmed and confirmed) must refuse and preserve everything.
+            for discard in [WorkspaceModel::git_discard, confirmed] {
+                let err = changes_row(&project, "main.tex", false, discard)
+                    .expect("TypeChanged nested repo discard must be refused");
+                assert!(err.contains("non-empty folder"), "{err}");
+            }
+            assert!(target.join(".git").is_dir());
+            assert_eq!(
+                std::fs::read_to_string(target.join("paper.tex")).unwrap(),
+                "PRECIOUS NESTED REPO WORK\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target.join("after_prompt.tex")).unwrap(),
+                "EDITED AFTER PROMPT!\n"
+            );
+        }
+
+        // 2. Tracked file replaced by a regular non-empty directory (both with files and subdir-only) -> refused.
+        {
+            let project = TestProject::new();
+            project.init();
+            std::fs::write(project.0.join("main.tex"), "original\n").unwrap();
+            project.commit("init");
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            std::fs::create_dir_all(target.join("nested_empty")).unwrap();
+            let err = changes_row(&project, "main.tex", false, confirmed)
+                .expect("regular directory with empty subdir must be refused");
+            assert!(err.contains("non-empty folder"), "{err}");
+            assert!(target.join("nested_empty").is_dir());
+
+            std::fs::write(target.join("draft.tex"), "MY DRAFT\n").unwrap();
+            let err = changes_row(&project, "main.tex", false, confirmed)
+                .expect("regular directory with file must be refused");
+            assert!(err.contains("is in its place") || err.contains("non-empty folder"), "{err}");
+            assert_eq!(std::fs::read_to_string(target.join("draft.tex")).unwrap(), "MY DRAFT\n");
+        }
+
+        // 3. Control: empty directory replacing tracked file does NOT trigger non-empty folder refusal.
+        {
+            let project = TestProject::new();
+            project.init();
+            std::fs::write(project.0.join("main.tex"), "original\n").unwrap();
+            project.commit("init");
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            let (status, change) = listed_row(&project, "main.tex", false);
+            let guard = git_core::row_guard(&change, &status);
+            assert_eq!(
+                non_empty_directory_discard_refusal(
+                    &GitRunner::Local,
+                    project.0.to_str().unwrap(),
+                    &git_core::discard_steps(&change),
+                    Some(&guard),
+                ),
+                None
+            );
+            #[cfg(unix)]
+            {
+                let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
+                assert_eq!(
+                    non_empty_directory_discard_refusal(
+                        &remote,
+                        project.0.to_str().unwrap(),
+                        &git_core::discard_steps(&change),
+                        Some(&guard),
+                    ),
+                    None
+                );
+                let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+            }
+        }
+
+        // 4. Control: file-to-symlink TypeChanged (including symlink to non-empty dir) discards cleanly.
+        #[cfg(unix)]
+        {
+            let project = TestProject::new();
+            project.init();
+            std::fs::write(project.0.join("main.tex"), "original\n").unwrap();
+            project.commit("init");
+            let real_dir = project.0.join("target_repo");
+            init_nested_repo(&real_dir);
+            let target = project.0.join("main.tex");
+            std::fs::remove_file(&target).unwrap();
+            std::os::unix::fs::symlink("target_repo", &target).unwrap();
+
+            let (status, change) = listed_row(&project, "main.tex", false);
+            assert_eq!(change.kind, GitChangeKind::TypeChanged);
+            let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
+            assert_eq!(
+                non_empty_directory_discard_refusal(
+                    &remote,
+                    project.0.to_str().unwrap(),
+                    &git_core::discard_steps(&change),
+                    Some(&git_core::row_guard(&change, &status)),
+                ),
+                None
+            );
+            let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+
+            assert_eq!(changes_row(&project, "main.tex", false, confirmed), None);
+            assert!(target.is_file());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+            assert!(real_dir.join(".git").is_dir() && real_dir.join("paper.tex").is_file());
+        }
+
+        // 5. Control: clean submodule TypeChanged (mode 160000) still discards cleanly.
+        {
+            let (source, _) = submodule_source();
+            let project = TestProject::new();
+            project.init();
+            run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+            std::fs::write(project.0.join("lib"), "plain file\n").unwrap();
+            project.commit("base");
+            run_git(&project.0, ["rm", "-q", "lib"]).unwrap();
+            add_submodule(&project, &source, "lib");
+
+            let (status, change) = listed_row(&project, "lib", true);
+            assert_eq!(change.kind, GitChangeKind::TypeChanged);
+            let guard = git_core::row_guard(&change, &status);
+            assert_eq!(
+                non_empty_directory_discard_refusal(
+                    &GitRunner::Local,
+                    project.0.to_str().unwrap(),
+                    &git_core::discard_steps(&change),
+                    Some(&guard),
+                ),
+                None
+            );
+            #[cfg(unix)]
+            {
+                let (remote, _mirror, _calls) = local_shell_remote(&project.0, "");
+                assert_eq!(
+                    non_empty_directory_discard_refusal(
+                        &remote,
+                        project.0.to_str().unwrap(),
+                        &git_core::discard_steps(&change),
+                        Some(&guard),
+                    ),
+                    None
+                );
+                let _ = std::fs::remove_dir_all(project.0.with_extension("store"));
+            }
+            assert_eq!(changes_row(&project, "lib", true, confirmed), None);
+            assert!(project.0.join("lib").is_file());
+            assert_eq!(std::fs::read_to_string(project.0.join("lib")).unwrap(), "plain file\n");
+        }
+
+        // 6. Control: untracked nested Git repo is still refused by Discard.
+        {
+            let project = TestProject::new();
+            project.init();
+            std::fs::write(project.0.join("main.tex"), "orig\n").unwrap();
+            project.commit("init");
+            let sub = project.0.join("sub");
+            init_nested_repo(&sub);
+            let err = changes_row(&project, "sub/", false, confirmed)
+                .expect("untracked nested repo must still be refused");
+            assert!(err.contains("separate Git repository"), "{err}");
+            assert!(sub.join(".git").is_dir() && sub.join("paper.tex").is_file());
+        }
     }
 }

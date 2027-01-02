@@ -161,6 +161,11 @@ struct State {
     view_handler: OnceCell<glib::SignalHandlerId>,
     /// The view's own input method holds an uncommitted preedit string.
     has_preedit: Cell<bool>,
+    /// Current IM preedit text from `view`'s `preedit-changed` signal.
+    preedit_text: RefCell<String>,
+    /// Suppress buffer edits from an IM commit flushed while cancelling an
+    /// incomplete Hangul jamo preedit on `Escape` in Vim Replace (`R`) mode.
+    suppress_im_commit: Cell<bool>,
     /// What the key Vim is working on does. None for an edit that is not Vim's.
     doing: Cell<Option<Change>>,
     /// What `.` does.
@@ -169,12 +174,19 @@ struct State {
     waits: Cell<Option<char>>,
     /// Count typed before a pending `c` operator (`2c` -> `Some(2)`).
     change_count: Cell<Option<usize>>,
+    /// Count typed before a pending `y` operator (`2y` -> `Some(2)`).
+    yank_count: Cell<Option<usize>>,
+    /// Pending uppercase-append text-object yank (`(count, around, reg)`) after
+    /// `"Ay[count]i`/`a`, intercepted before `GtkSourceVimIMContext`.
+    pending_yank_text_obj: Cell<Option<(usize, bool, Option<char>)>>,
     /// Count typed before a pending `r` command (`3r` -> `Some(3)`).
     replace_count: Cell<Option<usize>>,
     /// Explicit register typed before a pending `d`/`c`/`y` operator (`"ac` -> `Some('a')`).
     op_reg: Cell<Option<char>>,
     /// Explicit register for the key currently executing inside `im.filter_keypress`.
     doing_reg: Cell<Option<char>>,
+    /// Whether the delete/change currently executing inside `im.filter_keypress` is linewise.
+    doing_linewise: Cell<bool>,
     /// Effective `(count, big)` word motion for the currently executing
     /// `<count1>c<count2>w`/`W`.
     change_words: Cell<Option<(usize, bool)>>,
@@ -279,13 +291,18 @@ impl State {
             handlers: OnceCell::new(),
             view_handler: OnceCell::new(),
             has_preedit: Cell::new(false),
+            preedit_text: RefCell::new(String::new()),
+            suppress_im_commit: Cell::new(false),
             doing: Cell::new(None),
             repeat: Cell::new(Change::Other),
             waits: Cell::new(None),
             change_count: Cell::new(None),
+            yank_count: Cell::new(None),
+            pending_yank_text_obj: Cell::new(None),
             replace_count: Cell::new(None),
             op_reg: Cell::new(None),
             doing_reg: Cell::new(None),
+            doing_linewise: Cell::new(false),
             change_words: Cell::new(None),
             active_change_word: RefCell::new(None),
             repeat_change_word: RefCell::new(None),
@@ -324,6 +341,9 @@ impl State {
         let _ = state.view_handler.set(view.connect_preedit_changed(move |_, text| {
             if let Some(state) = weak.upgrade() {
                 state.has_preedit.set(!text.is_empty());
+                let mut preedit = state.preedit_text.borrow_mut();
+                preedit.clear();
+                preedit.push_str(text);
             }
         }));
         // Vim opens a visual selection for one made with the mouse.
@@ -349,6 +369,16 @@ impl State {
         } else {
             Mode::Visual
         }
+    }
+
+    fn is_replace_mode(&self) -> bool {
+        self.im.get_property_command_bar_text().as_deref()
+            == Some(glib::dgettext(Some("gtksourceview-5"), "-- REPLACE --").as_str())
+    }
+
+    fn is_visual_line(&self) -> bool {
+        self.im.get_property_command_bar_text().as_deref()
+            == Some(glib::dgettext(Some("gtksourceview-5"), "-- VISUAL LINE --").as_str())
     }
 
     fn command_text(&self) -> glib::GString {
@@ -378,7 +408,26 @@ impl State {
         // While the view's own input method is composing a syllable, give it
         // the key first so it commits or cancels before Vim enters Normal mode.
         if self.has_preedit.get() {
+            let cancel_jamo_on_esc = key.keyval() == gdk::Key::Escape
+                && self.replace_im.get().is_none()
+                && self.is_replace_mode()
+                && is_hangul_jamo(&self.preedit_text.borrow());
+            if cancel_jamo_on_esc {
+                self.suppress_im_commit.set(true);
+            }
             let used = view.im_context_filter_keypress(event);
+            if cancel_jamo_on_esc {
+                self.suppress_im_commit.set(false);
+            }
+            if matches!(self.replace_im.get(), Some(ReplaceIm::Committed(_))) {
+                if self.has_preedit.get() {
+                    view.reset_im_context();
+                    self.has_preedit.set(false);
+                    self.preedit_text.borrow_mut().clear();
+                }
+                self.finish_replace_im();
+                return true;
+            }
             if !self.has_preedit.get() && self.finish_replace_im() && key.keyval() == gdk::Key::Escape {
                 return true;
             }
@@ -400,12 +449,47 @@ impl State {
             self.start_text_obj_change(pending, letter);
             return true;
         }
+        if let Some((count, around, reg)) = self.pending_yank_text_obj.take() {
+            self.reset_im();
+            if key.keyval() == gdk::Key::Escape {
+                return true;
+            }
+            let at = buffer.iter_at_mark(&buffer.get_insert());
+            if let Some(range) = text_object_range(buffer, at, count, around, letter) {
+                let s = buffer.iter_at_offset(range.start);
+                let e = buffer.iter_at_offset(range.end);
+                self.record_delete(reg, s.slice(&e).to_string(), range.linewise);
+                buffer.place_cursor(&s);
+            }
+            return true;
+        }
         let (mode, waits) = (self.mode(), self.waits.get());
         let (line, text) = (self.im.get_property_command_bar_text(), self.command_text());
         if waits == Some('r')
             && matches!(mode, Mode::Normal | Mode::Visual)
             && self.probe_replace_im(&view, key, event, mode)
         {
+            return true;
+        }
+        if waits == Some('y')
+            && is_yank_motion_prefix(&text)
+            && matches!(letter, 'a' | 'i')
+            && self
+                .op_reg
+                .get()
+                .filter(|c| c.is_ascii_uppercase())
+                .is_some_and(|c| self.named_regs.borrow().contains_key(&c.to_ascii_lowercase()))
+        {
+            let pre = self.yank_count.get().unwrap_or(1);
+            let post = yank_post_count(&text);
+            self.pending_yank_text_obj.set(Some((
+                pre.saturating_mul(post),
+                letter == 'a',
+                self.op_reg.get(),
+            )));
+            self.waits.set(None);
+            self.yank_count.set(None);
+            self.op_reg.set(None);
             return true;
         }
         if waits == Some('c') && is_change_word_prefix(&text) && matches!(letter, 'a' | 'i') {
@@ -451,9 +535,18 @@ impl State {
             self.repeat_replace_im(&view, leading_count(&text));
             return true;
         }
-        if command && mode == Mode::Normal && matches!(letter, 'p' | 'P') {
+        if command
+            && is_count(&text)
+            && matches!(mode, Mode::Normal | Mode::Visual)
+            && matches!(letter, 'p' | 'P')
+        {
             if let Some(reg) = self.lookup_paste_reg(extract_register(&text)) {
-                self.paste_reg(&reg, letter == 'p', leading_count(&text).unwrap_or(1));
+                let count = leading_count(&text).unwrap_or(1);
+                if mode == Mode::Visual {
+                    self.paste_visual_reg(&reg, letter == 'p', count);
+                } else {
+                    self.paste_reg(&reg, letter == 'p', count);
+                }
                 return true;
             }
         }
@@ -522,6 +615,26 @@ impl State {
         } else {
             None
         };
+        let append_tracked = active_reg
+            .filter(|c| c.is_ascii_uppercase())
+            .is_some_and(|c| self.named_regs.borrow().contains_key(&c.to_ascii_lowercase()));
+        let pending_append_yank = if append_tracked && key.keyval() != gdk::Key::Escape {
+            let at = buffer.iter_at_mark(&buffer.get_insert());
+            if mode == Mode::Normal && command && letter == 'Y' {
+                yank_lines_text(buffer, at.line(), leading_count(&text).unwrap_or(1))
+                    .map(|s| (s, true))
+            } else if mode == Mode::Visual && command && is_count(&text) && matches!(letter, 'y' | 'Y') {
+                self.visual_yank_slice(letter == 'Y')
+            } else if waits == Some('y') && !is_motion_count_digit(&text, letter) {
+                let pre = self.yank_count.get().unwrap_or(1);
+                let post = yank_post_count(&text);
+                yank_motion_slice(buffer, at, letter, pre.saturating_mul(post))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let cw_spec = if doing == Change::ChangeWord && !repeats {
             let pre = self.change_count.get();
             let post = is_positive_count(&text).then(|| text.parse::<usize>().unwrap_or(1));
@@ -532,10 +645,23 @@ impl State {
         } else {
             None
         };
+        let doing_linewise = doing == Change::Paragraph
+            || (mode == Mode::Visual && self.is_visual_line())
+            || (mode == Mode::Normal && command && letter == 'S')
+            || (waits == Some('c')
+                && ((letter == 'c' && (text.ends_with('c') || is_positive_count(&text)))
+                    || matches!(letter, 'j' | 'k' | 'G' | '_' | '+' | '-')
+                    || (letter == 'g' && text.ends_with('g'))))
+            || (waits == Some('d')
+                && ((letter == 'd' && (text.ends_with('d') || is_positive_count(&text)))
+                    || matches!(letter, 'j' | 'k' | 'G' | '_' | '+' | '-')
+                    || (letter == 'g' && text.ends_with('g'))));
         self.doing_reg.set(active_reg);
+        self.doing_linewise.set(doing_linewise);
         let used = self.filter_im_keypress(event);
         self.change_words.set(None);
         self.doing_reg.set(None);
+        self.doing_linewise.set(false);
         if hangs {
             view.set_editable(true);
         }
@@ -565,13 +691,22 @@ impl State {
             || (mode == Mode::Visual && command && is_count(&text) && matches!(letter, 'y' | 'Y'))
             || (waits == Some('y') && next_waits != Some('y') && key.keyval() != gdk::Key::Escape)
         {
-            self.clear_native_reg(active_reg);
+            if let Some((yanked, linewise)) = pending_append_yank {
+                self.record_delete(active_reg, yanked, linewise);
+            } else {
+                self.clear_native_reg(active_reg);
+            }
         }
         self.waits.set(next_waits);
         if letter == 'c' && command && mode == Mode::Normal {
             self.change_count.set(leading_count(&text));
         } else if next_waits != Some('c') {
             self.change_count.set(None);
+        }
+        if letter == 'y' && command && mode == Mode::Normal {
+            self.yank_count.set(leading_count(&text));
+        } else if next_waits != Some('y') {
+            self.yank_count.set(None);
         }
         if matches!(letter, 'd' | 'c' | 'y') && command && mode == Mode::Normal {
             self.op_reg.set(extract_register(&text));
@@ -619,10 +754,7 @@ impl State {
                 let mut regs = self.named_regs.borrow_mut();
                 let entry = regs
                     .entry(lower)
-                    .and_modify(|existing| {
-                        existing.text.push_str(&text);
-                        existing.linewise |= linewise;
-                    })
+                    .and_modify(|existing| append_yank_reg(existing, &text, linewise))
                     .or_insert(YankReg { text, linewise })
                     .clone();
                 self.unnamed_reg.replace(Some(entry));
@@ -1069,17 +1201,25 @@ impl State {
             let chunk = lines.repeat(count);
             let mut at = buffer.iter_at_mark(&buffer.get_insert());
             if after {
-                if at.forward_line() && at.starts_line() {
+                if at.is_end() && at.starts_line() && at.offset() > 0 {
                     let target = at.offset();
                     buffer.insert(&mut at, &chunk);
                     buffer.place_cursor(&buffer.iter_at_offset(target));
                 } else {
-                    let mut end = buffer.end_iter();
-                    let body = chunk.strip_suffix(line_break).unwrap_or(&chunk);
-                    let to_insert = format!("{line_break}{body}");
-                    let target = end.offset() + line_break.chars().count() as i32;
-                    buffer.insert(&mut end, &to_insert);
-                    buffer.place_cursor(&buffer.iter_at_offset(target));
+                    let line_before = at.line();
+                    at.forward_line();
+                    if at.line() > line_before && at.starts_line() {
+                        let target = at.offset();
+                        buffer.insert(&mut at, &chunk);
+                        buffer.place_cursor(&buffer.iter_at_offset(target));
+                    } else {
+                        let mut end = buffer.end_iter();
+                        let body = chunk.strip_suffix(line_break).unwrap_or(&chunk);
+                        let to_insert = format!("{line_break}{body}");
+                        let target = end.offset() + line_break.chars().count() as i32;
+                        buffer.insert(&mut end, &to_insert);
+                        buffer.place_cursor(&buffer.iter_at_offset(target));
+                    }
                 }
             } else {
                 at.set_line_offset(0);
@@ -1089,6 +1229,112 @@ impl State {
             }
         }
         buffer.end_user_action();
+    }
+
+    fn visual_yank_slice(&self, force_linewise: bool) -> Option<(String, bool)> {
+        let buffer = &self.buffer;
+        let (mut start, mut end) = buffer.selection_bounds()?;
+        let visual_linewise = self.is_visual_line();
+        if force_linewise && !visual_linewise {
+            let first_line = start.line();
+            let last_line = if end > start && end.starts_line() {
+                (end.line() - 1).max(first_line)
+            } else {
+                end.line()
+            };
+            start = buffer.iter_at_line(first_line)?;
+            let next_line = last_line + 1;
+            end = if next_line < buffer.line_count() {
+                buffer.iter_at_line(next_line)?
+            } else {
+                buffer.end_iter()
+            };
+        }
+        Some((start.slice(&end).to_string(), visual_linewise || force_linewise))
+    }
+
+    fn paste_visual_reg(&self, reg: &YankReg, replace_unnamed: bool, count: usize) {
+        let buffer = &self.buffer;
+        let Some((sel_start, sel_end)) = buffer.selection_bounds() else {
+            self.paste_reg(reg, replace_unnamed, count);
+            return;
+        };
+        let visual_linewise = self.is_visual_line();
+        let line_break = if buffer.line_count() > 1 {
+            document_line_break(buffer)
+        } else {
+            self.line_break.get()
+        };
+        let s_off = sel_start.offset();
+        let e_off = sel_end.offset();
+        let deleted: String = sel_start.slice(&sel_end).into();
+        let deleted_ends_break = deleted.ends_with('\n') || deleted.ends_with('\r');
+        let normalized = with_line_break(&reg.text, line_break);
+
+        self.reset_im();
+        self.selecting.set(false);
+        buffer.begin_user_action();
+        let mut start = buffer.iter_at_offset(s_off);
+        let mut end = buffer.iter_at_offset(e_off);
+        if start < end {
+            buffer.delete(&mut start, &mut end);
+        }
+        match (visual_linewise, reg.linewise) {
+            (false, false) => {
+                let chunk = normalized.repeat(count);
+                if !chunk.is_empty() {
+                    buffer.insert(&mut start, &chunk);
+                    if start.offset() > s_off {
+                        start.backward_char();
+                    }
+                }
+                buffer.place_cursor(&start);
+            }
+            (true, false) => {
+                let body = normalized.repeat(count);
+                let chunk = if deleted_ends_break {
+                    format!("{body}{line_break}")
+                } else {
+                    body
+                };
+                if !chunk.is_empty() {
+                    buffer.insert(&mut start, &chunk);
+                }
+                buffer.place_cursor(&buffer.iter_at_offset(s_off));
+            }
+            (true, true) => {
+                let lines = if normalized.ends_with(line_break) {
+                    normalized
+                } else {
+                    format!("{normalized}{line_break}")
+                };
+                let repeated = lines.repeat(count);
+                let chunk = if deleted_ends_break {
+                    repeated.as_str()
+                } else {
+                    repeated.strip_suffix(line_break).unwrap_or(&repeated)
+                };
+                if !chunk.is_empty() {
+                    buffer.insert(&mut start, chunk);
+                }
+                buffer.place_cursor(&buffer.iter_at_offset(s_off));
+            }
+            (false, true) => {
+                let lines = if normalized.ends_with(line_break) {
+                    normalized
+                } else {
+                    format!("{normalized}{line_break}")
+                };
+                let chunk = format!("{line_break}{}", lines.repeat(count));
+                buffer.insert(&mut start, &chunk);
+                let target = s_off + line_break.chars().count() as i32;
+                buffer.place_cursor(&buffer.iter_at_offset(target));
+            }
+        }
+        buffer.end_user_action();
+        if replace_unnamed {
+            self.record_delete(None, deleted, visual_linewise);
+        }
     }
 
     /// Notes that a visual selection has opened or closed. `by_key` when the
@@ -1235,6 +1481,10 @@ impl State {
     }
 
     fn insert(&self, values: &[glib::Value]) {
+        if self.suppress_im_commit.get() {
+            self.buffer.stop_signal_emission_by_name("insert-text");
+            return;
+        }
         match self.replace_im.get() {
             Some(ReplaceIm::Probing) => {
                 self.buffer.stop_signal_emission_by_name("insert-text");
@@ -1257,7 +1507,10 @@ impl State {
                 self.replace_im.set(Some(ReplaceIm::Committed(cursor)));
                 return;
             }
-            Some(ReplaceIm::Committed(_)) => return,
+            Some(ReplaceIm::Committed(_)) => {
+                self.buffer.stop_signal_emission_by_name("insert-text");
+                return;
+            }
             None => {}
         }
         let Some(doing) = self.edits() else { return };
@@ -1291,10 +1544,12 @@ impl State {
     }
 
     fn delete(&self, values: &[glib::Value]) {
-        if matches!(
-            self.replace_im.get(),
-            Some(ReplaceIm::Probing | ReplaceIm::Composing(_) | ReplaceIm::Committed(_))
-        ) {
+        if self.suppress_im_commit.get()
+            || matches!(
+                self.replace_im.get(),
+                Some(ReplaceIm::Probing | ReplaceIm::Composing(_) | ReplaceIm::Committed(_))
+            )
+        {
             self.buffer.stop_signal_emission_by_name("delete-range");
             return;
         }
@@ -1324,7 +1579,26 @@ impl State {
                 self.record_delete(self.doing_reg.get(), deleted_text.clone(), false);
             }
         } else if !matches!(doing, Change::Replace | Change::Join | Change::Indent | Change::Unrepeated) {
-            self.clear_native_reg(self.doing_reg.get());
+            let append_tracked = self
+                .doing_reg
+                .get()
+                .filter(|c| c.is_ascii_uppercase())
+                .is_some_and(|c| self.named_regs.borrow().contains_key(&c.to_ascii_lowercase()));
+            if append_tracked && !deleted_text.is_empty() {
+                let linewise = self.doing_linewise.get();
+                let recorded = if linewise && !start.starts_line() && start.ends_line() && end.is_end() {
+                    deleted_text
+                        .strip_prefix("\r\n")
+                        .or_else(|| deleted_text.strip_prefix('\n'))
+                        .unwrap_or(&deleted_text)
+                        .to_owned()
+                } else {
+                    deleted_text.clone()
+                };
+                self.record_delete(self.doing_reg.get(), recorded, linewise);
+            } else {
+                self.clear_native_reg(self.doing_reg.get());
+            }
         }
         self.deleted.replace(Some((start.offset(), deleted_text)));
         if inside != (false, false) || trimmed {
@@ -1440,11 +1714,239 @@ fn extract_register(text: &str) -> Option<char> {
 fn advance_line_chars(start: TextIter, count: usize) -> Option<TextIter> {
     let mut end = start;
     for _ in 0..count {
-        if end.ends_line() || end.is_end() || !end.forward_char() {
+        if end.ends_line() || end.is_end() {
+            return None;
+        }
+        let before = end.offset();
+        end.forward_char();
+        if end.offset() == before {
             return None;
         }
     }
     Some(end)
+}
+
+/// Whether `text` consists exclusively of incomplete Hangul jamo characters
+/// (left behind when `BackSpace` decomposes a syllable in `ibus-hangul`).
+fn is_hangul_jamo(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|ch| {
+            matches!(
+                ch,
+                '\u{1100}'..='\u{11FF}'
+                    | '\u{3131}'..='\u{318E}'
+                    | '\u{A960}'..='\u{A97C}'
+                    | '\u{D7B0}'..='\u{D7FB}'
+            )
+        })
+}
+
+/// Appends `text` to an existing named register, matching Vim 9.1's charwise
+/// and linewise combination rules (mixing linewise with charwise inserts a
+/// newline boundary and promotes the register to linewise).
+fn append_yank_reg(existing: &mut YankReg, text: &str, linewise: bool) {
+    let combined_linewise = existing.linewise || linewise;
+    if combined_linewise {
+        if !existing.text.ends_with('\n') {
+            existing.text.push('\n');
+        }
+        existing.text.push_str(text);
+        if !existing.text.ends_with('\n') {
+            existing.text.push('\n');
+        }
+    } else {
+        existing.text.push_str(text);
+    }
+    existing.linewise = combined_linewise;
+}
+
+/// Whether `text`, while waiting on `y`, is at the start of a motion/text-object
+/// (`""`, `y`, `"Ay`, `2y`, `y2`, or GtkSourceView's motion-count-only `2`) rather
+/// than a character-search or `g`-prefix (`f`, `t`, `F`, `T`, `g`).
+fn is_yank_motion_prefix(text: &str) -> bool {
+    if text.is_empty() || is_positive_count(text) {
+        return true;
+    }
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == 'y' {
+            let rest = chars.as_str();
+            return rest.is_empty() || is_positive_count(rest);
+        }
+        if !ch.is_ascii_digit() && (ch != '"' || chars.next().is_none()) {
+            return false;
+        }
+    }
+    false
+}
+
+/// Extracts the post-operator motion count from `text` while waiting on `y`
+/// (`"2"`, `"y2"`, `"\"Ay2"` -> `2`; otherwise `1`).
+fn yank_post_count(text: &str) -> usize {
+    if is_positive_count(text) {
+        return text.parse::<usize>().unwrap_or(1);
+    }
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == 'y' {
+            let rest = chars.as_str();
+            if is_positive_count(rest) {
+                return rest.parse::<usize>().unwrap_or(1);
+            }
+            return 1;
+        }
+        if !ch.is_ascii_digit() && (ch != '"' || chars.next().is_none()) {
+            break;
+        }
+    }
+    1
+}
+
+/// Whether `letter` continues or starts a motion count after an operator (`y2w`).
+fn is_motion_count_digit(text: &str, letter: char) -> bool {
+    matches!(letter, '1'..='9') || (letter == '0' && is_positive_count(text))
+}
+
+fn yank_lines_text(buffer: &TextBuffer, start_line: i32, count: usize) -> Option<String> {
+    let total_lines = buffer.line_count();
+    if total_lines == 0 || count == 0 {
+        return None;
+    }
+    let real_lines = if total_lines > 1 && buffer.end_iter().starts_line() {
+        total_lines - 1
+    } else {
+        total_lines
+    };
+    if real_lines <= 0 {
+        return None;
+    }
+    let first = start_line.clamp(0, real_lines - 1);
+    let last_exclusive = first.saturating_add(count.min(i32::MAX as usize) as i32).min(real_lines);
+    let s = buffer.iter_at_line(first)?;
+    let e = if last_exclusive < total_lines {
+        buffer.iter_at_line(last_exclusive)?
+    } else {
+        buffer.end_iter()
+    };
+    Some(s.slice(&e).to_string())
+}
+
+fn yank_word_end(start: TextIter, count: usize, big: bool) -> TextIter {
+    let mut end = start;
+    if count == 0 || end.is_end() {
+        return end;
+    }
+    let skip_hws = |it: &mut TextIter| {
+        while !it.ends_line() && matches!(it.char(), ' ' | '\t') {
+            it.forward_char();
+        }
+    };
+    let consume_word = |it: &mut TextIter| {
+        let cls = word_class(it.char(), big);
+        while !it.ends_line() && word_class(it.char(), big) == cls {
+            it.forward_char();
+        }
+    };
+    for i in 0..count {
+        if end.is_end() {
+            break;
+        }
+        if end.ends_line() {
+            if i + 1 < count && end.forward_line() {
+                skip_hws(&mut end);
+            } else {
+                break;
+            }
+        } else if matches!(end.char(), ' ' | '\t') {
+            skip_hws(&mut end);
+            if end.ends_line() && i + 1 < count && end.forward_line() {
+                skip_hws(&mut end);
+            }
+        } else {
+            consume_word(&mut end);
+            skip_hws(&mut end);
+            if end.ends_line() && i + 1 < count && end.forward_line() {
+                skip_hws(&mut end);
+            }
+        }
+    }
+    end
+}
+
+fn yank_motion_slice(buffer: &TextBuffer, at: TextIter, motion: char, count: usize) -> Option<(String, bool)> {
+    let count = count.max(1);
+    match motion {
+        'y' => yank_lines_text(buffer, at.line(), count).map(|s| (s, true)),
+        'w' | 'W' => {
+            let end = yank_word_end(at, count, motion == 'W');
+            (end > at).then(|| (at.slice(&end).to_string(), false))
+        }
+        'e' | 'E' => {
+            let end = word_motion_end(at, count, motion == 'E');
+            (end > at).then(|| (at.slice(&end).to_string(), false))
+        }
+        '$' => {
+            let mut end = at;
+            for _ in 1..count {
+                if !end.forward_line() {
+                    break;
+                }
+            }
+            if !end.ends_line() {
+                end.forward_to_line_end();
+            }
+            (end > at).then(|| (at.slice(&end).to_string(), false))
+        }
+        '0' => {
+            let mut start = at;
+            start.set_line_offset(0);
+            (at > start).then(|| (start.slice(&at).to_string(), false))
+        }
+        '^' => {
+            let mut target = at;
+            target.set_line_offset(0);
+            while !target.ends_line() && matches!(target.char(), ' ' | '\t') {
+                target.forward_char();
+            }
+            let (s, e) = (at.min(target), at.max(target));
+            (e > s).then(|| (s.slice(&e).to_string(), false))
+        }
+        'l' | ' ' => {
+            let mut end = at;
+            for _ in 0..count {
+                if end.ends_line() || end.is_end() {
+                    break;
+                }
+                end.forward_char();
+            }
+            (end > at).then(|| (at.slice(&end).to_string(), false))
+        }
+        'h' => {
+            let mut start = at;
+            for _ in 0..count {
+                if start.starts_line() {
+                    break;
+                }
+                start.backward_char();
+            }
+            (at > start).then(|| (start.slice(&at).to_string(), false))
+        }
+        'j' => yank_lines_text(buffer, at.line(), count.saturating_add(1)).map(|s| (s, true)),
+        'k' => {
+            let first = at.line().saturating_sub(count.min(i32::MAX as usize) as i32).max(0);
+            let lines = (at.line() - first) as usize + 1;
+            yank_lines_text(buffer, first, lines).map(|s| (s, true))
+        }
+        'G' => {
+            let total = buffer.line_count();
+            let real = if total > 1 && buffer.end_iter().starts_line() { total - 1 } else { total };
+            let target_last = (real - 1).max(0);
+            let first = at.line().min(target_last);
+            let lines = (target_last - first) as usize + 1;
+            yank_lines_text(buffer, first, lines).map(|s| (s, true))
+        }
+        _ => None,
+    }
 }
 
 fn word_class(ch: char, big: bool) -> u8 {
@@ -1970,6 +2472,35 @@ mod tests {
         assert_eq!(replaced_text("ab\r\nc", "xxx\nx", "\r\n"), "xx\r\nx");
         assert_eq!(replaced_text("ab\r\nc", "\n\n\n\n\n", "\r\n"), "\r\n\r\n\r\n\r\n");
         assert_eq!(replaced_text("a\nb\r\n", "A\nB\r\n", "\r\n"), "A\nB\r\n", "a file with both");
+    }
+
+    #[test]
+    fn hangul_jamo_classifier_distinguishes_lone_jamo_from_syllables() {
+        for jamo in ["ㄱ", "ㅎ", "ㅏ", "ㄱㅏ", "\u{1100}", "\u{314F}"] {
+            assert!(is_hangul_jamo(jamo), "{jamo:?}");
+        }
+        for other in ["", "한", "가", "한ㄱ", "a", " "] {
+            assert!(!is_hangul_jamo(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn append_yank_reg_matches_vim_charwise_and_linewise_rules() {
+        let mut r = YankReg { text: "one two ".into(), linewise: false };
+        append_yank_reg(&mut r, "Xthree\n", true);
+        assert_eq!((r.text.as_str(), r.linewise), ("one two \nXthree\n", true));
+
+        let mut r = YankReg { text: "one two".into(), linewise: false };
+        append_yank_reg(&mut r, "X three\n", true);
+        assert_eq!((r.text.as_str(), r.linewise), ("one two\nX three\n", true));
+
+        let mut r = YankReg { text: "p1\n\n".into(), linewise: true };
+        append_yank_reg(&mut r, "p2", false);
+        assert_eq!((r.text.as_str(), r.linewise), ("p1\n\np2\n", true));
+
+        let mut r = YankReg { text: "one two ".into(), linewise: false };
+        append_yank_reg(&mut r, "Xthree", false);
+        assert_eq!((r.text.as_str(), r.linewise), ("one two Xthree", false));
     }
 }
 
@@ -2636,6 +3167,52 @@ mod vim_mode_tests {
             ("a b c d e f\n", "0c2w<Esc>w.", "  e f\n"),
             ("a, b c d e f\n", "0cwX<CR>Y<Esc>ww3.", "X\nY, X\nY e f\n"),
             ("foo\n\nbar\n", "0cwX<Esc>j.", "X\nX\nbar\n"),
+            // R26D-07: Visual-mode paste (`p`/`P`/`2p`, charwise & linewise) with Pitex shadow registers.
+            ("one two three\n", "0\"acwX<Esc>$\"ap", "X two threeone\n"),
+            ("one two three\n", "0\"ac2wX<Esc>ftvll\"ap", "X one twoee\n"),
+            ("one two three\n", "0c2awX<Esc>ftvllp", "Xone two ee\n"),
+            ("one two three\n", "0\"ac2awX<Esc>ftvll\"ap", "Xone two ee\n"),
+            ("one two three\n", "0c2awX<Esc>ftvllP", "Xone two ee\n"),
+            ("one two three\n", "0\"ac2awX<Esc>ftvll\"aP", "Xone two ee\n"),
+            ("one two three\n", "0c2awX<Esc>ftvllp$p", "Xone two eethr\n"),
+            ("one two three\n", "0c2awX<Esc>ftvllP$p", "Xone two eeone two \n"),
+            ("one two three\n", "0\"ac2awX<Esc>ftvll\"ap$p", "Xone two eethr\n"),
+            ("one two three\n", "0\"ac2awX<Esc>ftvll\"aP$p", "Xone two eeone two \n"),
+            ("one two three\n", "0c2awX<Esc>ftvll2p", "Xone two one two ee\n"),
+            ("one two three\nsecond\n", "0c2awX<Esc>jVp", "Xthree\none two \n"),
+            ("one two three\nsecond\n", "0c2awX<Esc>jVP", "Xthree\none two \n"),
+            ("p1\n\np2\n\np3\n", "0c2ipX<Esc>jVp", "X\np1\n\n\np3\n"),
+            ("p1\n\np2\n\np3\n", "0c2ipX<Esc>jvlp", "X\n\np1\n\n\n\np3\n"),
+            // R26D-07: Uppercase register append (`"Ayy`, `"Add`, `"Ayw`, `"Adw`, `"AY`, `"AD`, `"AC`, `"Ax`, `"Acw`, Visual `"Ay`, `"Ayiw`).
+            ("one two three\n", "0\"ac2awX<Esc>\"Ayy\"ap", "Xthree\none two \nXthree\n"),
+            ("one two three\n", "0\"ac2wX<Esc>\"Ayy\"ap", "X three\none two\nX three\n"),
+            ("one two three\n", "0\"ac2awX<Esc>\"Ayyp", "Xthree\none two \nXthree\n"),
+            ("one two three\nsecond\nthird\n", "0\"ac2awX<Esc>j\"Add\"ap", "Xthree\nthird\none two \nsecond\n"),
+            ("one two three\nsecond\n", "0\"ac2awX<Esc>j\"Add\"ap", "Xthree\none two \nsecond"),
+            ("one two three\n", "0\"ac2awX<Esc>\"Ayw\"ap", "Xone two Xthreethree\n"),
+            ("one two three four\n", "0\"ac2awX<Esc>\"Adw\"ap", "fone two Xthree our\n"),
+            ("p1\n\np2\n\np3\n", "0\"ac2ipX<Esc>j\"Ayw\"ap", "X\np2\np1\n\np2\n\np3\n"),
+            ("one two three\nsecond\n", "0\"ac2awX<Esc>jV\"Ay\"ap", "Xthree\nsecond\none two \nsecond\n"),
+            ("one two three\n", "0\"ac2awX<Esc>ftvll\"Ay\"ap", "Xtone two thrhree\n"),
+            ("one two three\n", "0\"ac2awX<Esc>\"AY\"ap", "Xthree\none two \nXthree\n"),
+            ("one two three\n", "0\"ac2awX<Esc>\"AD\"ap", "one two Xthree\n"),
+            ("one two three\n", "0\"ac2awX<Esc>\"ACZ<Esc>\"ap", "Zone two Xthree\n"),
+            ("one two three\n", "0\"ac2awX<Esc>\"Ax\"ap", "tone two Xhree\n"),
+            ("one two three\n", "0\"ac2awX<Esc>\"AcwZ<Esc>\"ap", "Zone two Xthree\n"),
+            ("one two three\n", "0\"ac2awX<Esc>\"Ay$\"ap", "Xone two Xthreethree\n"),
+            ("one two three\nsecond\n", "0\"ac2awX<Esc>\"A2yy\"ap", "Xthree\none two \nXthree\nsecond\nsecond\n"),
+            ("p1\n\np2 two three\n", "0\"ac2ipX<Esc>j\"Ac2awY<Esc>\"ap", "X\nYthree\np1\n\np2 two \n"),
+            ("one two three\n\np2\n\np3\n", "0\"ac2awX<Esc>jj\"Ac2ipY<Esc>\"ap", "Xthree\n\nY\none two \np2\n\np3\n"),
+            // R26D-07 Stage-3: Uppercase register append with text objects (`"Ayiw`, `"Ayaw`, `"A2yiw`, `"Ay2iw`, `"Ay2aw`, `"Ayip`, `"Ayib`, `"Ayab`, `"Ayi"`).
+            ("one two three\n", "0\"ac2awX<Esc>ft\"Ayiw$\"ap", "Xthreeone two Xthree\n"),
+            ("one two three\n", "0\"ac2awX<Esc>ft\"Ayaw$\"ap", "Xthreeone two Xthree\n"),
+            ("one two three four\n", "0\"acwX<Esc>ft\"A2yiw$\"ap", "X two three fouronetwo \n"),
+            ("one two three four\n", "0\"acwX<Esc>ft\"Ay2iw$\"ap", "X two three fouronetwo \n"),
+            ("one two three four\n", "0\"acwX<Esc>ft\"Ay2aw$\"ap", "X two three fouronetwo three \n"),
+            ("p1\n\np2\np3\n", "0\"acwX<Esc>jj\"AyipG\"ap", "X\n\np2\np3\np1\np2\np3\n"),
+            ("a (foo bar) b\n", "0\"acwX<Esc>f(\"Ayib$\"ap", "X (foo bar) bafoo bar\n"),
+            ("a (foo bar) b\n", "0\"acwX<Esc>f(\"Ayab$\"ap", "X (foo bar) ba(foo bar)\n"),
+            ("a \"foo bar\" b\n", "0\"acwX<Esc>f\"\"Ayi\"$\"ap", "X \"foo bar\" bafoo bar\n"),
         ] {
             leaves(&harness, text, keys, expected);
         }
@@ -2704,7 +3281,7 @@ mod vim_mode_tests {
             assert_eq!(buf_text(&buffer), "First line\n");
         }
 
-        // Case 2: `0r` + `한` + `<Space>` -> `"한 irst line\n"` (space must not overwrite `'i'`).
+        // Case 2 (R26D-06 Vector A): `0r` + `한` + `<Space>` -> `"한irst line\n"` (no stray space leaked in Normal mode).
         {
             let (buffer, view, _mc, _vim_im, state, view_im) = make_env("First line\n");
             state.waits.set(Some('r'));
@@ -2714,12 +3291,15 @@ mod vim_mode_tests {
             view_im.emit_by_name::<()>("commit", &[&"한"]);
             view_im.emit_by_name::<()>("commit", &[&" "]);
             assert!(state.finish_replace_im());
-            assert_eq!(buf_text(&buffer), "한 irst line\n");
+            assert_eq!(buf_text(&buffer), "한irst line\n");
             assert!(view.overwrites());
             assert_eq!(state.waits.get(), None);
+            assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 0);
+            buffer.undo();
+            assert_eq!(buf_text(&buffer), "First line\n");
         }
 
-        // Case 3: `0r` + `한글` + `<Esc>` -> `"한글irst line\n"` (second syllable must not overwrite `'i'`).
+        // Case 3 (R26D-06 Vector A): `0r` + `한글` + `<Esc>` -> `"한irst line\n"` (2nd syllable does not leak in Normal mode).
         {
             let (buffer, view, _mc, _vim_im, state, view_im) = make_env("First line\n");
             state.waits.set(Some('r'));
@@ -2731,8 +3311,41 @@ mod vim_mode_tests {
             state.has_preedit.set(false);
             view_im.emit_by_name::<()>("commit", &[&"글"]);
             assert!(state.finish_replace_im());
-            assert_eq!(buf_text(&buffer), "한글irst line\n");
+            assert_eq!(buf_text(&buffer), "한irst line\n");
             assert!(view.overwrites());
+            assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 0);
+        }
+
+        // Case 3b (R26D-06 Vector A): Visual `vllr` + `한` + `<Space>` or 2nd syllable `'가'` does not prepend stray chars.
+        for extra in [" ", "가"] {
+            let (buffer, view, _mc, _vim_im, state, view_im) = make_env("abcde");
+            buffer.select_range(&buffer.iter_at_offset(3), &buffer.iter_at_offset(0));
+            state.waits.set(Some('r'));
+            state.selecting.set(true);
+            state.replace_im.set(Some(super::ReplaceIm::Composing(super::ReplaceTarget::Visual { start: 0, end: 3 })));
+            state.has_preedit.set(true);
+            view_im.emit_by_name::<()>("commit", &[&"한"]);
+            view_im.emit_by_name::<()>("commit", &[&extra]);
+            state.has_preedit.set(false);
+            assert!(state.finish_replace_im());
+            assert_eq!(buf_text(&buffer), "한한한de", "extra={extra:?}");
+            assert!(view.overwrites());
+            assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 0);
+        }
+
+        // Case 3c (R26D-06 Vector C): Vim `R` mode backspaced jamo preedit cancelled on `Escape` does not overwrite `'b'`.
+        {
+            let (buffer, view, _mc, _vim_im, state, view_im) = make_env("abcde\n");
+            assert!(view.overwrites());
+            view_im.emit_by_name::<()>("commit", &[&"한"]);
+            assert_eq!(buf_text(&buffer), "한bcde\n");
+            state.suppress_im_commit.set(true);
+            view_im.emit_by_name::<()>("commit", &[&"ㄱ"]);
+            state.suppress_im_commit.set(false);
+            assert_eq!(buf_text(&buffer), "한bcde\n");
+            assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 1);
+            buffer.undo();
+            assert_eq!(buf_text(&buffer), "abcde\n");
         }
 
         // Case 4: cancel preedit without commit leaves `"First line\n"` untouched.
@@ -2959,6 +3572,23 @@ mod vim_mode_tests {
             assert_eq!(buf_text(&buffer), "한한한d 한한한h ijkl mnop\n");
             send_keys(&view, "w2.w.");
             assert_eq!(buf_text(&buffer), "한한한d 한한한h 한한kl 한한op\n");
+        }
+
+        // R26D-06 Vector B: `3r` + `한` + `l.` at EOF without trailing newline replaces final 3 chars.
+        {
+            let (buffer, view, _mc, _vim_im, state, view_im) = open_im_editor("abcdef");
+            send_keys(&view, "03r");
+            commit_hangul(&state, &view_im, super::Mode::Normal, "한");
+            assert_eq!(buf_text(&buffer), "한한한def");
+            send_keys(&view, "l.");
+            assert_eq!(buf_text(&buffer), "한한한한한한");
+            assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 5);
+        }
+        {
+            let (buffer, view, _mc, _vim_im, state, view_im) = open_im_editor("abc");
+            send_keys(&view, "0llr");
+            commit_hangul(&state, &view_im, super::Mode::Normal, "한");
+            assert_eq!(buf_text(&buffer), "ab한");
         }
 
         // Real Visual `vllr` + `한` and `Vr` + `한` exit cleanly to Normal mode.
