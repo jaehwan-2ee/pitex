@@ -1189,18 +1189,35 @@ public enum GitSupport {
     }
 
     /// Exits with 0 when deleting the submodule folder at `path` loses nothing: it
-    /// is missing or empty, or its repository has no changes and no untracked files,
-    /// even when `status.showUntrackedFiles=no` (including inside nested submodules).
-    /// Without `keepsHistory` the repository must also use a gitfile (`-f "$p/.git"`)
-    /// so embedded `.git` history is not lost.
+    /// is missing or empty, or its repository and every nested repository inside it
+    /// have no changes, no untracked files, and no ignored entries, even when
+    /// `status.showUntrackedFiles=no` or an inner `.gitmodules` sets `submodule.<name>.ignore`.
+    /// Symlinked `.git` entries are always refused, every regular gitfile must resolve
+    /// outside `path`, and nested `.git` entries must always be regular gitfiles; an
+    /// unabsorbed `.git` directory is allowed only at `path/.git` when `keepsHistory` is true.
     public static func submoduleWorkArgs(_ path: String, keepsHistory: Bool) -> [String] {
         let alias =
-            #"alias.pitex-submodule-work=!f() { shift; unset $(git rev-parse --local-env-vars); "#
-            + #"p=$2; case $p in -*) p="./$p" ;; esac; "#
+            #"alias.pitex-submodule-work=!f() { shift; unset $(git rev-parse --local-env-vars) CDPATH; "#
+            + #"p=$2; [ -n "$p" ] || exit 0; "#
+            + #"while :; do case $p in */) [ "$p" = / ] && break; p=${p%/} ;; *) break ;; esac; done; "#
+            + #"case $p in /*|./*) ;; *) p="./$p" ;; esac; "#
             + #"if [ -L "$p" ] || [ ! -d "$p" ]; then exit 0; "#
-            + #"elif [ "$1" "$p/.git" ]; then "#
-            + #"s=$(git --no-optional-locks -c status.showUntrackedFiles=all -C "$p" status --porcelain --untracked-files=all --ignore-submodules=none); "#
-            + #"else s=$(ls -A -- "$p"); fi && [ -z "$s" ]; }; f"#
+            + #"elif [ -e "$p/.git" ] || [ -L "$p/.git" ]; then "#
+            + #"rp=$(cd -- "$p" && pwd -P) || exit 1; "#
+            + #"bad=$(find "$p" -name .git -prune -exec sh -c '"#
+            + #"m=$1; p=$2; rp=$3; shift 3; for g in "$@"; do "#
+            + #"if [ -L "$g" ] || [ ! -e "$g" ]; then printf x; exit 1; fi; "#
+            + #"r=${g%/.git}; "#
+            + #"if [ -f "$g" ]; then "#
+            + #"gd=$(git --no-optional-locks -C "$r" rev-parse --git-dir) || { printf x; exit 1; }; "#
+            + #"rgd=$(cd -- "$r" && cd -- "$gd" && pwd -P) || { printf x; exit 1; }; "#
+            + #"case "$rgd/" in "$rp/"*) printf x; exit 1 ;; esac; "#
+            + #"elif [ "$m" = -e ] && [ "$g" = "$p/.git" ] && [ -d "$g" ]; then :; "#
+            + #"else printf x; exit 1; fi; "#
+            + #"s=$(git --no-optional-locks -c status.showUntrackedFiles=all -C "$r" status --porcelain --untracked-files=all --ignored=matching --ignore-submodules=none) || { printf x; exit 1; }; "#
+            + #"if [ -n "$s" ]; then printf x; exit 1; fi; "#
+            + #"done' sh "$1" "$p" "$rp" {} +) && [ -z "$bad" ]; "#
+            + #"else s=$(ls -A -- "$p") && [ -z "$s" ]; fi; }; f"#
         let repository = keepsHistory ? "-e" : "-f"
         return ["-c", alias, "pitex-submodule-work", "--", repository, path]
     }

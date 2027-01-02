@@ -17,6 +17,20 @@ fn wants_pdflatex(requested: Option<&str>, source: &[u8]) -> bool {
     }
 }
 
+/// True when the project's build program or the document's `% !TEX program`
+/// comment requests LuaLaTeX (which the embedded Unix preview does not run).
+pub fn requests_lualatex(requested: Option<&str>, source: &[u8]) -> bool {
+    if let Some(req) = requested {
+        if req.eq_ignore_ascii_case("lualatex") {
+            return true;
+        }
+        if req.eq_ignore_ascii_case("pdflatex") || req.eq_ignore_ascii_case("xelatex") {
+            return false;
+        }
+    }
+    magic_program(source).as_deref() == Some("lualatex")
+}
+
 /// `% !TEX program = x` or `% !TEX TS-program = x` among the leading comment lines.
 fn magic_program(source: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(source);
@@ -75,6 +89,26 @@ mod format_tests {
         assert_eq!(magic_program(b"\xef\xbb\xbf% !TEX program = pdflatex\n\\documentclass{article}\n").as_deref(), Some("pdflatex"));
         assert_eq!(magic_program(b"\xef\xbb\xbf\n% !TeX TS-program = pdflatex\n").as_deref(), Some("pdflatex"));
         assert!(wants_pdflatex(None, b"\xef\xbb\xbf% !TEX program = pdflatex\n\\documentclass{article}\n"));
+    }
+
+    #[test]
+    fn detects_lualatex_request_from_env_or_magic_comment() {
+        let lua = b"% !TEX program = lualatex\n\\documentclass{article}";
+        let ts_lua = b"\xef\xbb\xbf% !TeX TS-program = LuaLaTeX\n\\documentclass{article}";
+        let pdf = b"% !TEX program = pdflatex\n\\documentclass{article}";
+        let plain = b"\\documentclass{article}";
+
+        assert!(requests_lualatex(Some("lualatex"), plain));
+        assert!(requests_lualatex(Some("LuaLaTeX"), pdf));
+        assert!(!requests_lualatex(Some("pdflatex"), lua));
+        assert!(!requests_lualatex(Some("pdfLaTeX"), lua));
+        assert!(!requests_lualatex(Some("xelatex"), lua));
+        assert!(!requests_lualatex(Some("XeLaTeX"), lua));
+        assert!(requests_lualatex(None, lua));
+        assert!(requests_lualatex(None, ts_lua));
+        assert!(requests_lualatex(Some(""), lua));
+        assert!(!requests_lualatex(None, pdf));
+        assert!(!requests_lualatex(None, plain));
     }
 }
 

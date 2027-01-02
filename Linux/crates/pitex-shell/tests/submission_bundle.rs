@@ -3591,7 +3591,7 @@ fn export_keeps_and_names_text_that_tex_may_read() {
         // TeX does not count the undefined `\ifnope`, so it reads the WORD.
         ("", "A \\iftrue\\iffalse \\ifnope a\\fi WORD \\fi B", "", true),
         ("", "A \\if0 WORD\\fi B", "", true),
-        ("", "A \\unless\\iffalse WORD\\fi B", "", true),
+        ("", "A \\unless\\iffalse WORD\\fi B", "", false),
         // An environment, or a name for `\\verb`, that may print its text.
         ("\\usepackage{moreverb}\n", "\\begin{listing}{1}\n\\iffalse WORD \\fi\n\\end{listing}", "", true),
         ("\\usepackage{fancyvrb}\n\\newcommand{\\code}{\\Verb}\n", "\\code|\\iffalse WORD \\fi|", "", true),
@@ -3908,4 +3908,142 @@ fn export_ships_the_fonts_named_by_their_file() {
     assert_eq!(export(&dir.0, &main, &zip).unwrap().missing_figures, ["fonts/Paper-Italic"]);
     let Some(read) = read_zip(&zip) else { return };
     assert_eq!(read.keys().collect::<Vec<_>>(), ["fonts/Paper-Bold.otf", "fonts/Paper.otf", "main.tex"]);
+}
+
+/// R23D-03 F1: `\unless` directly after `\endcsname` must still negate the
+/// following conditional so active inputs are exported and dead ones are not.
+#[test]
+fn export_keeps_active_inputs_under_unless_after_endcsname() {
+    for (name, body) in [
+        ("ifnum-lt", "\\csname small\\endcsname\n\\unless\\ifnum2<1\n\\input{f1}\n\\fi\nEND"),
+        ("ifnum-eq-else", "\\csname small\\endcsname\n\\unless\\ifnum1=1\n\\input{f2}\n\\else\n\\input{f1}\n\\fi\nEND"),
+        ("if11-else", "\\csname small\\endcsname\n\\unless\\if11\\input{f2}\\else\\input{f1}\\fi\nEND"),
+        ("iffalse", "\\csname small\\endcsname\n\\unless\\iffalse\n\\input{f1}\n\\fi\nEND"),
+        (
+            "newif-endcsname-iffalse",
+            "\\expandafter\\newif\\csname ifmyflag\\endcsname\n\\unless\\iffalse\n\\input{f1}\n\\fi\nEND",
+        ),
+        ("relax-control", "\\relax\n\\unless\\iffalse\n\\input{f1}\n\\fi\nEND"),
+    ] {
+        let main_tex = paper("", body);
+        let (dir, main) = project(
+            &format!("unless-endcsname-{name}"),
+            &[("main.tex", &main_tex), ("f1.tex", "FILEONE\n"), ("f2.tex", "FILETWO\n")],
+        );
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        let main_out = String::from_utf8_lossy(&read["main.tex"]);
+        let has_f1 = read.contains_key("f1.tex") || main_out.contains("FILEONE");
+        assert!(has_f1, "{name}: f1.tex missing from export: keys={:?}, main={main_out}", read.keys().collect::<Vec<_>>());
+        assert!(
+            !read.contains_key("f2.tex") && !main_out.contains("FILETWO"),
+            "{name}: dead f2.tex leaked into export: keys={:?}",
+            read.keys().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// R25D-01 Vector A: `\let`/`\string`/`\ifx`/`\ifdefined` operands inside skipped
+/// `\iffalse`/`\unless\iftrue` branches are counted lexically by TeX; an
+/// `\end{document}` inside the skipped branch must not cut off live `\input{live}`
+/// or break `pdflatex` compilation of the exported bundle.
+#[test]
+fn r25d01_skipped_conditional_operands_keep_live_input_and_compile() {
+    let cases = [
+        ("iffalse_let", "\\iffalse\n\\let\\foo\\iftrue\n\\fi\n\\end{document}\n\\fi\n"),
+        ("iffalse_string", "\\iffalse\n\\string\\iftrue\n\\fi\n\\end{document}\n\\fi\n"),
+        ("iffalse_ifx", "\\iffalse\n\\ifx\\foo\\iftrue\n\\fi\n\\fi\n\\end{document}\n\\fi\n"),
+        ("iffalse_ifdefined", "\\iffalse\n\\ifdefined\\iftrue\n\\fi\n\\fi\n\\end{document}\n\\fi\n"),
+        ("unless_iftrue_let", "\\unless\\iftrue\n\\let\\foo\\iftrue\n\\fi\n\\end{document}\n\\fi\n"),
+    ];
+    for (name, skipped) in cases {
+        let main_tex = format!(
+            "\\documentclass{{article}}\n\\begin{{document}}\nBEFORE\n{skipped}LIVEAFTEREND\n\\input{{live}}\n\\end{{document}}\n"
+        );
+        let live_tex = "LIVEFILECONTENT\n";
+        let orig_files: BTreeMap<String, Vec<u8>> = [
+            ("main.tex".to_string(), main_tex.as_bytes().to_vec()),
+            ("live.tex".to_string(), live_tex.as_bytes().to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        if let Some(orig_txt) = compiled_text(&orig_files) {
+            assert!(orig_txt.contains("LIVEFILECONTENT"), "{name}: orig txt={orig_txt}");
+        }
+
+        let (dir, main) = project(
+            &format!("r25d01-a-{name}"),
+            &[("main.tex", &main_tex), ("live.tex", live_tex)],
+        );
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        let main_out = String::from_utf8_lossy(&read["main.tex"]);
+        let has_live = read.contains_key("live.tex") || main_out.contains("LIVEFILECONTENT");
+        assert!(
+            has_live && main_out.contains("LIVEAFTEREND"),
+            "{name}: live content missing from export: keys={:?}, main={main_out}",
+            read.keys().collect::<Vec<_>>()
+        );
+        if let Some(exp_txt) = compiled_text(&read) {
+            assert!(exp_txt.contains("LIVEFILECONTENT"), "{name}: exp txt={exp_txt}");
+        }
+    }
+}
+
+/// R25D-01 Vector B: confidential draft text and `\input{secret}` after a
+/// skipped `\let`/`\string`/`\ifx`/`\ifdefined` conditional operand must be
+/// stripped from the exported bundle.
+#[test]
+fn r25d01_skipped_conditional_operands_strip_secret_draft_and_input() {
+    let cases = [
+        ("iffalse_let", "\\iffalse\n\\let\\foo\\iftrue\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi\n"),
+        ("iffalse_string", "\\iffalse\n\\string\\iftrue\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi\n"),
+        ("iffalse_ifx", "\\iffalse\n\\ifx\\foo\\iftrue\n\\fi\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi\n"),
+        ("iffalse_ifdefined", "\\iffalse\n\\ifdefined\\iftrue\n\\fi\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi\n"),
+    ];
+    for (name, skipped) in cases {
+        let main_tex = format!(
+            "\\documentclass{{article}}\n\\begin{{document}}\nBEFORE\n{skipped}AFTER\n\\end{{document}}\n"
+        );
+        let secret_tex = "SECRETFILE\n";
+        let orig_files: BTreeMap<String, Vec<u8>> = [
+            ("main.tex".to_string(), main_tex.as_bytes().to_vec()),
+            ("secret.tex".to_string(), secret_tex.as_bytes().to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        if let Some(orig_txt) = compiled_text(&orig_files) {
+            assert!(
+                !orig_txt.contains("SECRETTEXT") && !orig_txt.contains("SECRETFILE"),
+                "{name}: orig txt={orig_txt}"
+            );
+        }
+
+        let (dir, main) = project(
+            &format!("r25d01-b-{name}"),
+            &[("main.tex", &main_tex), ("secret.tex", secret_tex)],
+        );
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        let main_out = String::from_utf8_lossy(&read["main.tex"]);
+        assert!(
+            !read.contains_key("secret.tex")
+                && !main_out.contains("SECRETTEXT")
+                && !main_out.contains("SECRETFILE"),
+            "{name}: skipped-branch secret leaked: keys={:?}, main={main_out}",
+            read.keys().collect::<Vec<_>>()
+        );
+        if let Some(exp_txt) = compiled_text(&read) {
+            assert!(
+                exp_txt.contains("BEFORE")
+                    && exp_txt.contains("AFTER")
+                    && !exp_txt.contains("SECRETTEXT")
+                    && !exp_txt.contains("SECRETFILE"),
+                "{name}: exp txt={exp_txt}"
+            );
+        }
+    }
 }

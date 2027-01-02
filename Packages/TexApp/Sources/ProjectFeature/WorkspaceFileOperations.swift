@@ -503,7 +503,8 @@ public enum TeXReferenceUpdater {
                 regex?.matches(in: cleanSource, range: range) ?? []
             }
             func group(_ match: NSTextCheckingResult) -> String {
-                ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let raw = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return TeXReferenceUpdater.decodeTeXUnderscores(raw)?.decoded ?? raw
             }
             let parsedLists = matches(TeXReferenceUpdater.graphicspathRegex).map {
                 (match: $0, paths: matches(TeXReferenceUpdater.bracedPathRegex, in: $0.range(at: 1)).map(group))
@@ -1843,12 +1844,16 @@ public enum TeXReferenceUpdater {
             }
             func name(_ target: String) -> String { target.replacingOccurrences(of: "\"", with: "") }
             let offset = match.range.location
-            if let command = group(3), let folder = group(4), let file = group(5) {
+            if let command = group(3), let rawFolder = group(4), let rawFile = group(5) {
+                let folder = decodeTeXUnderscores(rawFolder)?.decoded ?? rawFolder
+                let file = decodeTeXUnderscores(rawFile)?.decoded ?? rawFile
                 return Input(offset: offset, command: .importPair(isRelative: command.hasPrefix("sub"), folder: folder),
                              target: (folder.isEmpty || folder.hasSuffix("/") ? folder : folder + "/") + file)
             }
             if let target = group(2) {
-                return Input(offset: offset, command: group(1) == nil ? .input : .subfile, target: name(target))
+                let cleaned = name(target)
+                let decoded = decodeTeXUnderscores(cleaned)?.decoded ?? cleaned
+                return Input(offset: offset, command: group(1) == nil ? .input : .subfile, target: decoded)
             }
             guard let target = group(6) else { return nil }
             let afterMatch = NSMaxRange(match.range)
@@ -2020,6 +2025,13 @@ public enum TeXReferenceUpdater {
             ))
         }
 
+        func rewriteEscaped(_ raw: String, _ transform: (String) -> String?) -> String? {
+            guard let (decoded, escape) = decodeTeXUnderscores(raw),
+                  let replacement = transform(decoded) else { return nil }
+            let formatted = encodeTeXUnderscores(replacement, escape: escape)
+            return formatted != raw ? formatted : nil
+        }
+
         while index < bytes.count {
             let byte = bytes[index]
             if byte == 10 || byte == 13 {
@@ -2077,7 +2089,7 @@ public enum TeXReferenceUpdater {
                             }
                             if trimStart < trimEnd {
                                 let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
-                                if !target.contains("\\"), let replacement = rewrite(target, .graphics, nameStart - 1), replacement != target {
+                                if let replacement = rewriteEscaped(target, { rewrite($0, .graphics, nameStart - 1) }) {
                                     appendEdit(start: trimStart, end: trimEnd, oldTarget: target, newTarget: replacement, at: beginLine)
                                 }
                             }
@@ -2174,7 +2186,7 @@ public enum TeXReferenceUpdater {
                     if cursor == contentEnd || bytes[cursor] == 44 {
                         if let (trimStart, trimEnd) = trimTeXArgument(from: tokenStart, to: cursor, bytes: bytes) {
                             let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
-                            if !target.contains("\\"), let replacement = rewrite(target, kind, nameStart - 1), replacement != target {
+                            if let replacement = rewriteEscaped(target, { rewrite($0, kind, nameStart - 1) }) {
                                 appendEdit(start: trimStart, end: trimEnd, oldTarget: target, newTarget: replacement, at: commandLine)
                             }
                         }
@@ -2192,7 +2204,7 @@ public enum TeXReferenceUpdater {
                           inner.end <= contentEnd else { break }
                     if let (trimStart, trimEnd) = trimTeXArgument(from: inner.contentStart, to: inner.contentEnd, bytes: bytes) {
                         let entry = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
-                        if !entry.contains("\\"), let replacement = rewriteDirectory(entry), replacement != entry {
+                        if let replacement = rewriteEscaped(entry, rewriteDirectory) {
                             appendEdit(start: trimStart, end: trimEnd, oldTarget: entry, newTarget: replacement, at: commandLine)
                         }
                     }
@@ -2213,13 +2225,20 @@ public enum TeXReferenceUpdater {
                 }
                 let dirEntry = String(decoding: bytes[dirSpan.start..<dirSpan.end], as: UTF8.self)
                 let fileEntry = String(decoding: bytes[fileSpan.start..<fileSpan.end], as: UTF8.self)
-                if !dirEntry.contains("\\"), !fileEntry.contains("\\") {
-                    let rewritten = rewriteImport(dirEntry, fileEntry, isRelative)
-                    if let newDir = rewritten.dir, newDir != dirEntry {
-                        appendEdit(start: dirSpan.start, end: dirSpan.end, oldTarget: dirEntry, newTarget: newDir, at: commandLine)
+                if let (decodedDir, dirEscape) = decodeTeXUnderscores(dirEntry),
+                   let (decodedFile, fileEscape) = decodeTeXUnderscores(fileEntry) {
+                    let rewritten = rewriteImport(decodedDir, decodedFile, isRelative)
+                    if let newDir = rewritten.dir {
+                        let formattedDir = encodeTeXUnderscores(newDir, escape: dirEscape)
+                        if formattedDir != dirEntry {
+                            appendEdit(start: dirSpan.start, end: dirSpan.end, oldTarget: dirEntry, newTarget: formattedDir, at: commandLine)
+                        }
                     }
-                    if let newFile = rewritten.file, newFile != fileEntry {
-                        appendEdit(start: fileSpan.start, end: fileSpan.end, oldTarget: fileEntry, newTarget: newFile, at: commandLine)
+                    if let newFile = rewritten.file {
+                        let formattedFile = encodeTeXUnderscores(newFile, escape: fileEscape)
+                        if formattedFile != fileEntry {
+                            appendEdit(start: fileSpan.start, end: fileSpan.end, oldTarget: fileEntry, newTarget: formattedFile, at: commandLine)
+                        }
                     }
                 }
 
@@ -2247,29 +2266,35 @@ public enum TeXReferenceUpdater {
                                 }
                                 if optTrimStart < optTrimEnd {
                                     let optTarget = String(decoding: bytes[optTrimStart..<optTrimEnd], as: UTF8.self)
-                                    if !optTarget.contains("\\"), let replacement = rewriteSubfilesOption(optTarget), replacement != optTarget {
+                                    if let replacement = rewriteEscaped(optTarget, rewriteSubfilesOption) {
                                         appendEdit(start: optTrimStart, end: optTrimEnd, oldTarget: optTarget, newTarget: replacement, at: commandLine)
                                     }
                                 }
                             }
                         }
                     }
-                    guard !target.contains("\\") else { continue }
-                    if kind == .graphics, let (stem, rest) = bracedStem(target) {
+                    guard let (decoded, escape) = decodeTeXUnderscores(target) else { continue }
+                    if kind == .graphics, let (stem, rest) = bracedStem(decoded) {
                         if let replacement = rewrite(stem + rest, kind, nameStart - 1) {
                             let end = rest.isEmpty ? replacement.endIndex : replacement.lastIndex(of: ".") ?? replacement.endIndex
-                            appendEdit(
-                                start: trimStart, end: trimEnd, oldTarget: target,
-                                newTarget: "{\(replacement[..<end])}\(replacement[end...])", at: commandLine
-                            )
+                            let formatted = "{\(encodeTeXUnderscores(String(replacement[..<end]), escape: escape))}\(encodeTeXUnderscores(String(replacement[end...]), escape: escape))"
+                            if formatted != target {
+                                appendEdit(
+                                    start: trimStart, end: trimEnd, oldTarget: target,
+                                    newTarget: formatted, at: commandLine
+                                )
+                            }
                         }
                         continue
                     }
-                    if let replacement = rewrite(target, kind, nameStart - 1), replacement != target {
-                        if command == "include", replacement.hasPrefix("../"), !target.hasPrefix("../") {
-                            onOutsideInclude()
+                    if let replacement = rewrite(decoded, kind, nameStart - 1) {
+                        let formatted = encodeTeXUnderscores(replacement, escape: escape)
+                        if formatted != target {
+                            if command == "include", replacement.hasPrefix("../"), !decoded.hasPrefix("../") {
+                                onOutsideInclude()
+                            }
+                            appendEdit(start: trimStart, end: trimEnd, oldTarget: target, newTarget: formatted, at: commandLine)
                         }
-                        appendEdit(start: trimStart, end: trimEnd, oldTarget: target, newTarget: replacement, at: commandLine)
                     }
                 }
 
@@ -2311,7 +2336,7 @@ public enum TeXReferenceUpdater {
                             }
                             if valStart < valEnd {
                                 let target = String(decoding: bytes[valStart..<valEnd], as: UTF8.self)
-                                if !target.contains("\\"), let replacement = rewrite(target, kind, nameStart - 1), replacement != target {
+                                if let replacement = rewriteEscaped(target, { rewrite($0, kind, nameStart - 1) }) {
                                     appendEdit(start: valStart, end: valEnd, oldTarget: target, newTarget: replacement, at: commandLine)
                                 }
                             }
@@ -2326,6 +2351,46 @@ public enum TeXReferenceUpdater {
             }
         }
         return edits
+    }
+
+    /// Decodes TeX underscore escapes (`\_` and `\string_`) in a path argument.
+    /// Returns `nil` if `raw` contains any other backslash/macro sequence so
+    /// callers never rewrite paths with unknown macros. Also returns the escape
+    /// sequence used (if any) so rewrites preserve it.
+    static func decodeTeXUnderscores(_ raw: String) -> (decoded: String, escape: String?)? {
+        guard raw.contains("\\") else { return (raw, nil) }
+        var out = ""
+        out.reserveCapacity(raw.count)
+        var style: String?
+        var rest = raw[...]
+        while let slash = rest.firstIndex(of: "\\") {
+            out.append(contentsOf: rest[..<slash])
+            let after = rest[rest.index(after: slash)...]
+            if after.hasPrefix("_") {
+                out.append("_")
+                if style == nil { style = "\\_" }
+                rest = after.dropFirst()
+            } else if after.hasPrefix("string") {
+                let afterString = after.dropFirst(6)
+                let trimmed = afterString.drop { $0 == " " || $0 == "\t" }
+                if trimmed.hasPrefix("_") {
+                    out.append("_")
+                    style = "\\string_"
+                    rest = trimmed.dropFirst()
+                } else {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+        }
+        out.append(contentsOf: rest)
+        return (out, style)
+    }
+
+    private static func encodeTeXUnderscores(_ path: String, escape: String?) -> String {
+        guard let escape else { return path }
+        return path.replacingOccurrences(of: "_", with: escape)
     }
 
     /// The project-relative path `target` names from `baseDirectory`, or nil when it climbs above the project.

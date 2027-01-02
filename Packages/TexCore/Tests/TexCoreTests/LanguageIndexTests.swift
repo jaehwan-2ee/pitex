@@ -738,8 +738,8 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertTrue(try ProjectLanguageIndex(snapshots: [snapCustom]).diagnostics.isEmpty)
     }
 
-    /// R16M-04: `\unless` turns the test around, and a macro after the second number can add
-    /// digits to it: neither has a static result, so both branches stay.
+    /// R16M-04 / R23D-03 / R24D-02: `\unless` negates static conditionals (even across comments),
+    /// while a macro or comment splitting digits after the second number stays dynamic.
     func testUnlessAndAMacroAfterTheNumberKeepBothBranches() throws {
         func hidden(_ test: String) throws -> [String] {
             let source = test + "\n\\input{yes}\\else\\input{no}\\fi\n"
@@ -747,14 +747,15 @@ final class LanguageIndexTests: XCTestCase {
             return try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
                 .inactiveBranches.map { String(decoding: bytes[$0], as: UTF8.self) }
         }
-        for test in [#"\unless\ifnum1=1"#, #"\unless \iffalse"#, #"\ifnum10=1\zero\relax"#,
-                     "\\unless% why\n\\iffalse", "\\ifnum10=1%\n0\\relax"] { // R17M-10: a comment ends neither
+        for test in [#"\ifnum10=1\zero\relax"#, "\\ifnum10=1%\n0\\relax"] { // R17M-10: a comment ends neither
             XCTAssertEqual(try hidden(test), [], test)
         }
-        for test in [#"\ifnum1=1"#, #"\ifnum1=1\relax"#] {
+        for test in [#"\ifnum1=1"#, #"\ifnum1=1\relax"#, #"\unless \iffalse"#, "\\unless% why\n\\iffalse", #"\unless\ifnum0=1"#] {
             XCTAssertEqual(try hidden(test), [#"\input{no}"#], test)
         }
-        XCTAssertEqual(try hidden(#"\ifnum0=1"#), ["\n\\input{yes}"])
+        for test in [#"\ifnum0=1"#, #"\unless\ifnum1=1"#, #"\unless\iftrue"#, "\\unless % why\n\\iftrue"] {
+            XCTAssertEqual(try hidden(test), ["\n\\input{yes}"], test)
+        }
     }
 
     /// R19M-26: text after `\end{document}` or `\endinput` is ignored, `\iftoggle` branches are alternatives,
@@ -831,5 +832,184 @@ final class LanguageIndexTests: XCTestCase {
         let renewSnap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: renew)
         XCTAssertTrue(renewSnap.references.contains { $0.kind == .label && $0.key == "tab:x" })
         XCTAssertTrue(try ProjectLanguageIndex(snapshots: [renewSnap]).diagnostics.isEmpty)
+    }
+
+    /// R24D-02: `\csname...\endcsname` before conditionals only makes the next token an operand
+    /// when `\csname` itself is preceded by `\let` or `\ifx`, and `\unless` negates static tests.
+    func testR24D02CsnameConditionalsAndUnlessParity() throws {
+        func inactiveSlices(_ source: String) throws -> [String] {
+            let snap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source, includeTokens: false)
+            let bytes = Array(source.utf8)
+            return snap.inactiveBranches.map { String(decoding: bytes[$0], as: UTF8.self) }
+        }
+
+        // Vector A: `\csname small\endcsname \ifmmode` must open a conditional so `\input{f1}` stays active.
+        let vecA = "\\documentclass{article}\n\\begin{document}\n\\ifnum1=1 \\csname small\\endcsname \\ifmmode x\\else\\input{f1}\\fi \\fi\n\\end{document}\n"
+        XCTAssertEqual(try inactiveSlices(vecA), [])
+
+        // Vector B: `\iffalse \csname small\endcsname \ifmmode x\fi SECRET \input{secret}\fi` keeps everything inactive until the outer `\fi`.
+        let vecB = "\\documentclass{article}\n\\begin{document}\nLIVE\n\\iffalse \\csname small\\endcsname \\ifmmode x\\fi\nSECRET_AFTER_CSNAME_IF\n\\input{secret}\\fi\n\\end{document}\n"
+        let slicesB = try inactiveSlices(vecB)
+        XCTAssertEqual(slicesB.count, 1)
+        XCTAssertTrue(slicesB[0].contains("SECRET_AFTER_CSNAME_IF"))
+        XCTAssertTrue(slicesB[0].contains("\\input{secret}"))
+
+        // Vector C: `\unless\iftrue` marks its first branch inactive; `\unless\iffalse` keeps its body active and marks `\else` inactive.
+        let vecC = "\\documentclass{article}\n\\begin{document}\n\\unless\\iftrue\nSECRET_UNLESS\n\\input{secret}\n\\else\n\\input{live}\n\\fi\n\\end{document}\n"
+        let slicesC = try inactiveSlices(vecC)
+        XCTAssertEqual(slicesC, ["\nSECRET_UNLESS\n\\input{secret}\n"])
+
+        let vecCComment = "\\unless % flip\n  % next\n  \\iftrue\nDEAD\\fi\n"
+        XCTAssertEqual(try inactiveSlices(vecCComment), ["\nDEAD"])
+
+        let vecCFalse = "\\unless\\iffalse\n\\section{Live}\n\\else\n\\section{Dead}\n\\fi\n"
+        let snapCFalse = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: vecCFalse)
+        XCTAssertEqual(snapCFalse.outline.map(\.title), ["Live"])
+        XCTAssertEqual(try inactiveSlices(vecCFalse), ["\n\\section{Dead}\n"])
+
+        // Dynamic `\unless\ifmmode` keeps both branches active.
+        XCTAssertEqual(try inactiveSlices("\\unless\\ifmmode a\\else b\\fi"), [])
+
+        // Controls: `\let`/`\ifx` with `\csname...\endcsname` still treat the following conditional as an operand.
+        for control in [
+            "\\expandafter\\let\\csname iffoo\\endcsname\\iffalse\n\\section{Live}\n",
+            "\\expandafter\\let\\csname iffoo\\endcsname=\\iffalse\n\\section{Live}\n",
+            "\\expandafter\\ifx\\csname iffoo\\endcsname\\iftrue\\section{Live}\\fi\n",
+            "\\expandafter\\let\\csname a\\csname b\\endcsname c\\endcsname\\iffalse\n\\section{Live}\n",
+            "\\expandafter\\let % comment\n\\csname iffoo\\endcsname\\iffalse\n\\section{Live}\n",
+            "\\expandafter\\let\\csname iffoo\\endcsname\\expandafter\\iffalse\n\\section{Live}\n",
+        ] {
+            let snap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: control)
+            XCTAssertTrue(snap.inactiveBranches.isEmpty, control)
+            XCTAssertEqual(snap.outline.map(\.title), ["Live"], control)
+        }
+
+        // `\expandafter\newif\csname ifmyflag\endcsname` takes one operand, so a following `\unless\iffalse` still runs.
+        XCTAssertEqual(
+            try inactiveSlices("\\expandafter\\newif\\csname ifmyflag\\endcsname\n\\unless\\iffalse \\input{f1}\\fi\n"),
+            []
+        )
+        // `\let\foo\unless` names `\unless` as an operand, so `\iftrue` is NOT negated.
+        XCTAssertEqual(
+            try inactiveSlices("\\let\\foo\\unless\\iftrue \\input{yes}\\else\\input{no}\\fi"),
+            ["\\input{no}"]
+        )
+    }
+
+    /// R25D-01: skipped TeX conditional branches (`\iffalse` / `\unless\iftrue`) do not execute
+    /// `\let`/`\string`/`\ifx`/`\ifdefined` and count every nested conditional token lexically,
+    /// while active-mode operands still do not open conditionals.
+    func testR25D01SkippedConditionalsCountNestedTokensLexically() throws {
+        func inactiveSlices(_ source: String) throws -> [String] {
+            let snap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source, includeTokens: false)
+            let bytes = Array(source.utf8)
+            return snap.inactiveBranches.map { String(decoding: bytes[$0], as: UTF8.self) }
+        }
+
+        let skippedFixtures: [(name: String, block: String)] = [
+            ("iffalse_let", "\\iffalse\n\\let\\foo\\iftrue\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+            ("iffalse_string", "\\iffalse\n\\string\\iftrue\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+            ("iffalse_ifx", "\\iffalse\n\\ifx\\foo\\iftrue\n\\fi\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+            ("iffalse_ifdefined", "\\iffalse\n\\ifdefined\\iftrue\n\\fi\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+            ("unless_iftrue_let", "\\unless\\iftrue\n\\let\\foo\\iftrue\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+        ]
+        for (name, block) in skippedFixtures {
+            let source = "\\documentclass{article}\n\\begin{document}\n\(block)\n\\section{Live}\n\\label{live:1}\n\\end{document}\n"
+            let snap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source, includeTokens: false)
+            let bytes = Array(source.utf8)
+            let slices = snap.inactiveBranches.map { String(decoding: bytes[$0], as: UTF8.self) }
+            XCTAssertEqual(slices.count, 1, name)
+            XCTAssertTrue(slices[0].contains("SECRETTEXT"), name)
+            XCTAssertTrue(slices[0].contains("\\input{secret}"), name)
+            XCTAssertEqual(snap.outline.map(\.title), ["Live"], name)
+            XCTAssertEqual(snap.references.filter { $0.kind == .label }.map(\.key), ["live:1"], name)
+        }
+
+        // `iffalse_let` with `\end{document}` inside the skipped branch must not cut off live `\input{live}` or labels after `\fi`.
+        let endDocVariant = """
+        \\documentclass{article}
+        \\begin{document}
+        See \\ref{live:after}.
+        \\iffalse
+        \\let\\foo\\iftrue
+        \\fi
+        \\end{document}
+        \\fi
+        \\input{live}
+        \\section{LiveAfter}
+        \\label{live:after}
+        \\end{document}
+        """
+        let endSnap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: endDocVariant, includeTokens: false)
+        let endSlices = try inactiveSlices(endDocVariant)
+        XCTAssertEqual(endSlices.count, 1)
+        XCTAssertTrue(endSlices[0].contains("\\end{document}"))
+        XCTAssertEqual(endSnap.includes.map(\.target), ["live"])
+        XCTAssertEqual(endSnap.outline.map(\.title), ["LiveAfter"])
+        XCTAssertTrue(try ProjectLanguageIndex(snapshots: [endSnap]).diagnostics.isEmpty)
+
+        // Active-mode controls: operand conditionals at top level must NOT open conditionals or hide live sections/inputs.
+        for control in [
+            "\\let\\foo\\iftrue\n\\section{Live}\n\\input{live}\n\\else\n\\section{AlsoLive}\n\\fi\n",
+            "\\let\\foo\\iffalse\n\\section{Live}\n\\input{live}\n\\fi\n",
+            "\\ifx\\foo\\iftrue\n\\section{Live}\n\\input{live}\n\\else\n\\section{AlsoLive}\n\\fi\n",
+            "\\string\\iftrue\n\\section{Live}\n\\input{live}\n\\else\n\\section{AlsoLive}\n\\fi\n",
+            "\\ifdefined\\iftrue\n\\section{Live}\n\\input{live}\n\\else\n\\section{AlsoLive}\n\\fi\n",
+            "\\expandafter\\let\\csname iffoo\\endcsname\\iffalse\n\\section{Live}\n\\input{live}\n\\fi\n",
+        ] {
+            let snap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: control, includeTokens: false)
+            XCTAssertTrue(snap.inactiveBranches.isEmpty, control)
+            XCTAssertTrue(snap.outline.map(\.title).contains("Live"), control)
+            XCTAssertEqual(snap.includes.map(\.target), ["live"], control)
+        }
+
+        // Undefined custom `\if...` operands inside skipped branches are not conditionals in TeX,
+        // while TeX/e-TeX conditional primitives still count lexically.
+        let undefFixtures: [(name: String, block: String)] = [
+            ("iffalse_newif_undef", "\\iffalse\n\\newif\\ifdraft\n\\section{Dead}\n\\label{dead:1}\n\\input{secret}\n\\fi"),
+            ("iffalse_let_undef_iftrue", "\\iffalse\n\\let\\ifdraft\\iftrue\n\\fi\n\\section{Dead}\n\\label{dead:1}\n\\input{secret}\n\\fi"),
+            ("iffalse_ifdefined_undef", "\\iffalse\n\\ifdefined\\ifdraft\n\\fi\n\\section{Dead}\n\\label{dead:1}\n\\input{secret}\n\\fi"),
+        ]
+        for (name, block) in undefFixtures {
+            let source = "\\documentclass{article}\n\\begin{document}\nBEFORE\n\(block)\n\\section{Live}\n\\label{live:1}\n\\input{live}\n\\end{document}\n"
+            let snap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source, includeTokens: false)
+            let bytes = Array(source.utf8)
+            let slices = snap.inactiveBranches.map { String(decoding: bytes[$0], as: UTF8.self) }
+            XCTAssertEqual(slices.count, 1, name)
+            XCTAssertTrue(slices[0].contains("\\section{Dead}"), name)
+            XCTAssertTrue(slices[0].contains("\\input{secret}"), name)
+            XCTAssertFalse(slices[0].contains("\\section{Live}"), name)
+            XCTAssertFalse(slices[0].contains("\\input{live}"), name)
+            XCTAssertEqual(snap.outline.map(\.title), ["Live"], name)
+            XCTAssertEqual(snap.references.filter { $0.kind == .label }.map(\.key), ["live:1"], name)
+            let secretInc = try XCTUnwrap(snap.includes.first { $0.target == "secret" }, name)
+            let liveInc = try XCTUnwrap(snap.includes.first { $0.target == "live" }, name)
+            XCTAssertTrue(snap.inactiveBranches[0].contains(secretInc.range.utf8Offset), name)
+            XCTAssertFalse(snap.inactiveBranches[0].contains(liveInc.range.utf8Offset), name)
+        }
+
+        let nestedUndef = """
+        \\documentclass{article}
+        \\begin{document}
+        BEFORE
+        \\iftrue
+        \\iffalse
+        \\newif\\ifdraft
+        DEAD
+        \\fi
+        LIVEOUT
+        \\section{Live}
+        \\input{live}
+        \\fi
+        \\end{document}
+        """
+        let nestedSnap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: nestedUndef, includeTokens: false)
+        let nestedSlices = try inactiveSlices(nestedUndef)
+        XCTAssertEqual(nestedSlices.count, 1, "iftrue_iffalse_newif_undef")
+        XCTAssertTrue(nestedSlices[0].contains("DEAD"), "iftrue_iffalse_newif_undef")
+        XCTAssertFalse(nestedSlices[0].contains("LIVEOUT"), "iftrue_iffalse_newif_undef")
+        XCTAssertFalse(nestedSlices[0].contains("\\input{live}"), "iftrue_iffalse_newif_undef")
+        XCTAssertEqual(nestedSnap.outline.map(\.title), ["Live"], "iftrue_iffalse_newif_undef")
+        XCTAssertEqual(nestedSnap.includes.map(\.target), ["live"], "iftrue_iffalse_newif_undef")
     }
 }

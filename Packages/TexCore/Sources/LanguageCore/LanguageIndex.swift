@@ -730,14 +730,17 @@ enum LanguageParser {
             guard sectioning[command] != nil || referenceCommand || citationCommand
                     || ["include", "input", "subfile", "label", "linelabel", "nllabel", "zlabel", "bibitem", "begin", "bibliography", "addbibresource"]
                         .contains(command) else {
-                if command == "unless" {
+                if inactive == nil, command == "unless", !isOperand(bytes, at: commandStart) {
                     // e-TeX's `\unless` turns the next test around; comments may stand between.
                     negatedTest = index
                     while negatedTest < bytes.count, isWhitespace(bytes[negatedTest]) || bytes[negatedTest] == 37 {
                         negatedTest = bytes[negatedTest] == 37 ? TeXSourceScan.contentEnd(bytes, from: negatedTest) : negatedTest + 1
                     }
                 } else if inactive == nil, opensConditional(bytes, name: nameStart..<index) {
-                    let staticResult = commandStart == negatedTest ? nil : staticConditional(bytes, command: command, after: index)
+                    let negated = commandStart == negatedTest
+                    negatedTest = -1
+                    let staticResult = staticConditional(bytes, command: command, after: index)
+                        .map { (truth: negated ? !$0.truth : $0.truth, bodyStart: $0.bodyStart) }
                     if let staticResult, !staticResult.truth,
                        !readsInactive, let end = inactiveEnd(bytes, from: staticResult.bodyStart) {
                         if end > staticResult.bodyStart {
@@ -1131,20 +1134,35 @@ enum LanguageParser {
         return false
     }
 
-    /// Whether the control word at `name` starts a conditional that a `\fi`
+    /// Always-defined TeX/e-TeX conditional primitives that TeX counts lexically
+    /// even when skipping a false branch, regardless of preceding operands.
+    private static let texConditionalPrimitives: Set<String> = [
+        "if", "ifcat", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode",
+        "ifinner", "ifvoid", "ifhbox", "ifvbox", "ifx", "ifeof", "iftrue",
+        "iffalse", "ifcase", "ifdefined", "ifcsname", "iffontchar",
+    ]
+
+    /// Whether the control word at `name` is a conditional token that a `\fi`
     /// ends. `\iff` is a relation; a word before two groups
     /// (`\ifthenelse{…}{…}{…}`) and etoolbox's `\ifdefempty\x{…}{…}` take
     /// arguments. In doubt this says no: a block that ends too early hides less.
-    private static func opensConditional(_ bytes: [UInt8], name: Range<Int>) -> Bool {
+    private static func isConditional(_ bytes: [UInt8], name: Range<Int>) -> Bool {
         guard name.count > 1, bytes[name.lowerBound] == 105, bytes[name.lowerBound + 1] == 102 else { return false }
         let word = text(bytes, name.lowerBound, name.upperBound)
+        if texConditionalPrimitives.contains(word) { return true }
         if word == "iff" || word == "ifundef" || word.hasPrefix("ifdef") && word != "ifdefined" { return false }
         var next = name.upperBound
         while next < bytes.count, isWhitespace(bytes[next]) { next += 1 }
-        if !["iffalse", "iftrue", "if"].contains(word), next < bytes.count, bytes[next] == 123 {
+        if next < bytes.count, bytes[next] == 123 {
             guard let first = group(after: next, bytes: bytes), group(after: first.end, bytes: bytes) == nil else { return false }
         }
-        return !isOperand(bytes, at: name.lowerBound - 1)
+        return true
+    }
+
+    /// Whether the control word at `name` starts an active conditional that a
+    /// `\fi` ends, excluding tokens only named as operands (`\let\foo\iftrue`).
+    private static func opensConditional(_ bytes: [UInt8], name: Range<Int>) -> Bool {
+        isConditional(bytes, name: name) && !isOperand(bytes, at: name.lowerBound - 1)
     }
 
     /// Evaluates statically known TeX conditionals: `\iffalse`, `\iftrue`,
@@ -1210,19 +1228,147 @@ enum LanguageParser {
         return (truth, cursor)
     }
 
+    /// Index of the first unescaped `%` in `bytes[lineStart..<lineEnd]`, or `lineEnd`.
+    private static func lineCodeEnd(_ bytes: [UInt8], lineStart: Int, lineEnd: Int) -> Int {
+        var i = lineStart
+        while i < lineEnd {
+            if bytes[i] == 37 { return i }
+            if bytes[i] == 92 {
+                i += 1
+                if i < lineEnd {
+                    if isLetter(bytes[i]) || bytes[i] == 64 {
+                        while i < lineEnd, isLetter(bytes[i]) || bytes[i] == 64 { i += 1 }
+                    } else {
+                        i += 1
+                    }
+                }
+            } else {
+                i += 1
+            }
+        }
+        return lineEnd
+    }
+
+    /// Skips ASCII whitespace, optional `=` bytes, and preceding-line `%` comments backwards from `pos`.
+    private static func skipBackwardSpaceAndComments(_ bytes: [UInt8], before pos: Int, skipEquals: Bool = false) -> Int {
+        var end = pos
+        while end > 0 {
+            var crossedLine = false
+            while end > 0, isWhitespace(bytes[end - 1]) || (skipEquals && bytes[end - 1] == 61) {
+                if bytes[end - 1] == 10 || bytes[end - 1] == 13 { crossedLine = true }
+                end -= 1
+            }
+            guard crossedLine, end > 0 else { break }
+            var lineStart = end
+            while lineStart > 0, bytes[lineStart - 1] != 10, bytes[lineStart - 1] != 13 {
+                lineStart -= 1
+            }
+            let codeEnd = lineCodeEnd(bytes, lineStart: lineStart, lineEnd: end)
+            if codeEnd < end {
+                end = codeEnd
+                continue
+            }
+            break
+        }
+        return end
+    }
+
+    /// Reads the control word (`\[A-Za-z@]+`, with an odd backslash run) immediately ending at `end`.
+    private static func precedingControlWord(_ bytes: [UInt8], endingAt end: Int) -> (start: Int, name: String)? {
+        var word = end
+        while word > 0, isLetter(bytes[word - 1]) || bytes[word - 1] == 64 { word -= 1 }
+        guard word > 0, word < end, bytes[word - 1] == 92 else { return nil }
+        var slashes = 0
+        var s = word
+        while s > 0, bytes[s - 1] == 92 { slashes += 1; s -= 1 }
+        guard slashes % 2 == 1 else { return nil }
+        return (word - 1, text(bytes, word, end))
+    }
+
+    /// Whether the `\endcsname` at `endcsnameStart` closes a `\csname...\endcsname`
+    /// that is itself preceded (skipping whitespace, `%` comments, and optional
+    /// `\expandafter` tokens) by `\let` or `\ifx`.
+    private static func csnameIsLetOrIfxOperand(_ bytes: [UInt8], endcsnameStart: Int) -> Bool {
+        let limit = max(0, endcsnameStart - 4096)
+        var depth = 0
+        var csnameStart: Int?
+        var segEnd = endcsnameStart
+        while segEnd > limit {
+            var lineStart = segEnd
+            while lineStart > 0, bytes[lineStart - 1] != 10, bytes[lineStart - 1] != 13 {
+                lineStart -= 1
+            }
+            let codeEnd = lineCodeEnd(bytes, lineStart: lineStart, lineEnd: segEnd)
+            var tokens: [(start: Int, isOpen: Bool)] = []
+            var p = lineStart
+            while p < codeEnd {
+                if bytes[p] == 92 {
+                    let cmdStart = p
+                    p += 1
+                    if p < codeEnd {
+                        if isLetter(bytes[p]) || bytes[p] == 64 {
+                            let wStart = p
+                            while p < codeEnd, isLetter(bytes[p]) || bytes[p] == 64 { p += 1 }
+                            let len = p - wStart
+                            if len == 6, TeXSourceScan.matches(bytes, wStart..<p, "csname") {
+                                tokens.append((cmdStart, true))
+                            } else if len == 9, TeXSourceScan.matches(bytes, wStart..<p, "endcsname") {
+                                tokens.append((cmdStart, false))
+                            }
+                        } else {
+                            p += 1
+                        }
+                    }
+                } else {
+                    p += 1
+                }
+            }
+            for token in tokens.reversed() {
+                if token.isOpen {
+                    if depth == 0 {
+                        csnameStart = token.start
+                        break
+                    }
+                    depth -= 1
+                } else {
+                    depth += 1
+                }
+            }
+            if csnameStart != nil { break }
+            segEnd = lineStart
+            while segEnd > limit, bytes[segEnd - 1] == 10 || bytes[segEnd - 1] == 13 {
+                segEnd -= 1
+            }
+        }
+        guard var cursor = csnameStart else { return false }
+        while true {
+            cursor = skipBackwardSpaceAndComments(bytes, before: cursor)
+            guard let prev = precedingControlWord(bytes, endingAt: cursor) else { return false }
+            if prev.name == "expandafter" {
+                cursor = prev.start
+                continue
+            }
+            return prev.name == "let" || prev.name == "ifx"
+        }
+    }
+
     /// Whether the control word at `start` is only named there, not run:
-    /// `\newif\ifdraft`, `\let\ifdraft\iffalse`, `\ifx\ifdraft\iftrue`.
+    /// `\newif\ifdraft`, `\let\ifdraft\iffalse`, `\ifx\ifdraft\iftrue`,
+    /// or `\expandafter\let\csname iffoo\endcsname\iffalse`.
     private static func isOperand(_ bytes: [UInt8], at start: Int) -> Bool {
         var end = start
+        var sawExpandafter = false
         for distance in 1...2 {
-            while end > 0, isWhitespace(bytes[end - 1]) || bytes[end - 1] == 61 { end -= 1 }
-            var word = end
-            while word > 0, isLetter(bytes[word - 1]) || bytes[word - 1] == 64 { word -= 1 }
-            guard word > 0, word < end, bytes[word - 1] == 92 else { return false }
-            switch text(bytes, word, end) {
+            end = skipBackwardSpaceAndComments(bytes, before: end, skipEquals: true)
+            guard let prev = precedingControlWord(bytes, endingAt: end) else { return false }
+            switch prev.name {
             case "let", "ifx": return true
-            case "newif", "ifdefined", "string", "endcsname": return distance == 1
-            default: end = word - 1
+            case "newif", "ifdefined", "string": return distance == 1
+            case "endcsname":
+                return (distance == 1 || sawExpandafter) && csnameIsLetOrIfxOperand(bytes, endcsnameStart: prev.start)
+            default:
+                if distance == 1, prev.name == "expandafter" { sawExpandafter = true }
+                end = prev.start
             }
         }
         return false
@@ -1250,7 +1396,7 @@ enum LanguageParser {
                 depth -= 1
             } else if stopAtElse, depth == 0, alternative == nil, TeXSourceScan.matches(bytes, name, "else") {
                 alternative = nameStart - 1
-            } else if opensConditional(bytes, name: name) {
+            } else if texConditionalPrimitives.contains(text(bytes, name.lowerBound, name.upperBound)) || opensConditional(bytes, name: name) {
                 depth += 1
             }
         }

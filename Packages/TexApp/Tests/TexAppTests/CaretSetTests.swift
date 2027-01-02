@@ -229,4 +229,97 @@ final class CaretSetTests: XCTestCase {
         let lone = "a\rb\nc"
         XCTAssertEqual(apply(lone, carets([2, 4]).deletingBackward(in: lone as NSString).edits), "abc")
     }
+
+    /// R23D-05: resolving marked text shifts downstream carets before checking
+    /// bounds, so a secondary selection reaching EOF survives when marked text
+    /// is shorter than the replaced primary selection.
+    func testResolvingMarkedPrimaryHandlesShortenedEOFAndReverseOrder() throws {
+        // Control: secondary not at EOF.
+        var text = "First line\nFirst tail" as NSString
+        var set = CaretSet(ranges: [r(0, 5), r(11, 5)], primaryIndex: 0)
+        text = text.replacingCharacters(in: r(0, 5), with: "ㅎ") as NSString
+        var resolved = try XCTUnwrap(set.resolvingMarkedPrimary(r(0, 1), inLength: text.length))
+        XCTAssertEqual(resolved.ranges, [r(0, 1), r(7, 5)])
+        var (edits, next) = resolved.inserting("한")
+        XCTAssertEqual(apply(text as String, edits), "한 line\n한 tail")
+        XCTAssertEqual(next.ranges, [r(1), r(8)])
+
+        // R23D-05 EOF case: pre-marked NSMaxRange(secondary) == 16 > length 12.
+        text = "First line\nFirst" as NSString
+        set = CaretSet(ranges: [r(0, 5), r(11, 5)], primaryIndex: 0)
+        text = text.replacingCharacters(in: r(0, 5), with: "ㅎ") as NSString
+        XCTAssertEqual(text.length, 12)
+        resolved = try XCTUnwrap(set.resolvingMarkedPrimary(r(0, 1), inLength: text.length))
+        XCTAssertEqual(resolved.ranges, [r(0, 1), r(7, 5)])
+        (edits, next) = resolved.inserting("한")
+        XCTAssertEqual(apply(text as String, edits), "한 line\n한")
+        XCTAssertEqual(next.ranges, [r(1), r(8)])
+
+        // Reverse order: primary at EOF, secondary before it.
+        text = "First line\nFirst" as NSString
+        set = CaretSet(ranges: [r(0, 5), r(11, 5)], primaryIndex: 1)
+        text = text.replacingCharacters(in: r(11, 5), with: "ㅎ") as NSString
+        XCTAssertEqual(text.length, 12)
+        resolved = try XCTUnwrap(set.resolvingMarkedPrimary(r(11, 1), inLength: text.length))
+        XCTAssertEqual(resolved.ranges, [r(0, 5), r(11, 1)])
+        XCTAssertEqual(resolved.primaryIndex, 1)
+        (edits, next) = resolved.inserting("한")
+        XCTAssertEqual(apply(text as String, edits), "한 line\n한")
+        XCTAssertEqual(next.ranges, [r(1), r(8)])
+        XCTAssertEqual(next.primaryIndex, 1)
+
+        // Marked text longer than primary selection (empty caret + 2-unit marked text, secondary at EOF).
+        text = " line\nFirst" as NSString
+        set = CaretSet(ranges: [r(0), r(11)], primaryIndex: 0)
+        text = text.replacingCharacters(in: r(0), with: "ab") as NSString
+        XCTAssertEqual(text.length, 13)
+        resolved = try XCTUnwrap(set.resolvingMarkedPrimary(r(0, 2), inLength: text.length))
+        XCTAssertEqual(resolved.ranges, [r(0, 2), r(13)])
+        (edits, next) = resolved.inserting("ab")
+        XCTAssertEqual(apply(text as String, edits), "ab line\nFirstab")
+        XCTAssertEqual(next.ranges, [r(2), r(15)])
+    }
+
+    /// R23D-05 safety guardrail: genuinely stale carets or invalid marked ranges fail closed.
+    func testResolvingMarkedPrimaryRejectsStaleOrInvalidRanges() {
+        let set = CaretSet(ranges: [r(0, 5), r(11, 5)], primaryIndex: 0)
+        // Outside edit shrank the buffer so even the shifted secondary (7..<12) exceeds length 10.
+        XCTAssertNil(set.resolvingMarkedPrimary(r(0, 1), inLength: 10))
+        XCTAssertNil(set.resolvingMarkedPrimary(NSRange(location: NSNotFound, length: 0), inLength: 12))
+        XCTAssertNil(set.resolvingMarkedPrimary(r(12, 1), inLength: 12))
+        XCTAssertNil(set.resolvingMarkedPrimary(r(-1, 1), inLength: 12))
+        XCTAssertNil(set.resolvingMarkedPrimary(r(0, 1), inLength: -1))
+    }
+
+    /// R23D-06: committing active marked text before clearing multi-cursor on
+    /// click-away delivers the final syllable to secondary carets without
+    /// duplicating it at the primary caret.
+    func testCommittingMarkedTextPlanBeforeClickAwayClear() throws {
+        let text = "한글 line\n한 second" as NSString
+        let set = CaretSet(ranges: [r(1), r(8)], primaryIndex: 0)
+        let marked = r(1, 1)
+        let committed = text.substring(with: marked)
+        let resolved = try XCTUnwrap(set.resolvingMarkedPrimary(marked, inLength: text.length))
+        XCTAssertEqual(resolved.ranges, [r(1, 1), r(9)])
+        let (edits, next) = resolved.inserting(committed)
+        XCTAssertEqual(apply(text as String, edits), "한글 line\n한글 second")
+        XCTAssertEqual(next.ranges, [r(2), r(10)])
+
+        // EOF secondary caret variant ("한 line\n한" has length 8 -> "한글 line\n한" has length 9).
+        let eofText = "한글 line\n한" as NSString
+        let eofSet = CaretSet(ranges: [r(1), r(8)], primaryIndex: 0)
+        let eofResolved = try XCTUnwrap(eofSet.resolvingMarkedPrimary(marked, inLength: eofText.length))
+        XCTAssertEqual(eofResolved.ranges, [r(1, 1), r(9)])
+        let (eofEdits, eofNext) = eofResolved.inserting(eofText.substring(with: marked))
+        XCTAssertEqual(apply(eofText as String, eofEdits), "한글 line\n한글")
+        XCTAssertEqual(eofNext.ranges, [r(2), r(10)])
+
+        // Combined R23D-05 + R23D-06: shortened primary selection + EOF secondary on click-away.
+        let combinedText = "ㅎ line\nFirst" as NSString
+        let combinedSet = CaretSet(ranges: [r(0, 5), r(11, 5)], primaryIndex: 0)
+        let combinedMarked = r(0, 1)
+        let combinedResolved = try XCTUnwrap(combinedSet.resolvingMarkedPrimary(combinedMarked, inLength: combinedText.length))
+        let (combinedEdits, _) = combinedResolved.inserting(combinedText.substring(with: combinedMarked))
+        XCTAssertEqual(apply(combinedText as String, combinedEdits), "ㅎ line\nㅎ")
+    }
 }
