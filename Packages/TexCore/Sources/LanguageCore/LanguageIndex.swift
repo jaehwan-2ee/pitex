@@ -1002,6 +1002,11 @@ enum LanguageParser {
     /// `\\def` parameter text, and the arguments `command` takes (exact counts
     /// for standard definition commands so a following group is not eaten).
     private static func skipDefinition(command: String?, after start: Int, bytes: [UInt8]) -> Int {
+        // E.g. `\def@foo` or `\let@bar`: `command` was only a prefix of a
+        // `@`-containing control word, not a definition command itself.
+        if command != nil, start < bytes.count, bytes[start] == 64 { // '@'
+            return start
+        }
         func isDefinitionNameByte(_ b: UInt8) -> Bool {
             isLetter(b) || b == 64 || b == 95 || b == 58 // `@`, `_`, `:`
         }
@@ -1071,16 +1076,28 @@ enum LanguageParser {
                     scan = end + TeXSourceScan.lineBreakLength(bytes, at: end)
                     continue
                 }
-                if b == 10 || b == 13 { // bare newline: accept only if `{` follows
-                    let next = skipSpaceAndComments(from: scan)
-                    if next < bytes.count, bytes[next] == 123, let body = group(after: next, bytes: bytes) {
+                if b == 10 || b == 13 { // single non-blank line break directly before `{`
+                    var probe = scan + TeXSourceScan.lineBreakLength(bytes, at: scan)
+                    while true {
+                        while probe < bytes.count, bytes[probe] == 32 || bytes[probe] == 9 {
+                            probe += 1
+                        }
+                        if probe < bytes.count, bytes[probe] == 37 { // '%' comment line bridges to next line
+                            let end = TeXSourceScan.contentEnd(bytes, from: probe)
+                            let lb = TeXSourceScan.lineBreakLength(bytes, at: end)
+                            probe = end + lb
+                            if lb > 0 { continue }
+                        }
+                        break
+                    }
+                    if probe < bytes.count, bytes[probe] == 123, let body = group(after: probe, bytes: bytes) {
                         return body.end
                     }
                     return index
                 }
                 if b == 92 { // '\'
                     scan += 1
-                    guard scan < bytes.count else { return index }
+                    guard scan < bytes.count, bytes[scan] != 10, bytes[scan] != 13 else { return index }
                     if isDefinitionNameByte(bytes[scan]) {
                         while scan < bytes.count, isDefinitionNameByte(bytes[scan]) { scan += 1 }
                     } else {

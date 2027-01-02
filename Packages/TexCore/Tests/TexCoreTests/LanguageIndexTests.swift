@@ -1068,6 +1068,27 @@ final class LanguageIndexTests: XCTestCase {
             XCTAssertEqual(res.labels, ["sec:intro"], midEdit)
         }
 
+        // R26D-03 Stage-3 parity: `@`-prefixed control words like `\def@foo{...}` are not `\def`,
+        // and unclosed `\def\foo` must not skip across a blank line (`\par`) into a following group.
+        let defAtFoo = "\\makeatletter\n\\def@foo{\\section{Keep}\\input{live}}\n\\makeatother\n"
+        let defAtFooSnap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: defAtFoo, includeTokens: false)
+        XCTAssertEqual(defAtFooSnap.outline.map(\.title), ["Keep"])
+        XCTAssertEqual(defAtFooSnap.includes.map(\.target), ["live"])
+
+        for afterBlank in [
+            "\\def\\foo\n\n{\\section{AfterBlank}}\n",
+            "\\def\\foo\r\n\r\n{\\section{AfterBlank}}\n",
+            "\\def\\foo#1\n\n{\\section{AfterBlank}}\n",
+        ] {
+            let res = try parse(afterBlank)
+            XCTAssertEqual(res.outline, ["AfterBlank"], afterBlank)
+        }
+        // Control: a single line break (or comment line) directly before `{` still skips the definition body.
+        let commentBridged = "\\def\\foo\n  % body follows\n  {\\iffalse}\\section{LiveOne}\\def\\bar\n{\\fi}\n"
+        let commentBridgedRes = try parse(commentBridged)
+        XCTAssertEqual(commentBridgedRes.outline, ["LiveOne"])
+        XCTAssertEqual(commentBridgedRes.inactive, [])
+
         // R26D-04: active-mode `\else`, `\or`, `\fi` operands inside `\iftrue` / `\ifcase` do not flip or close branches.
         let elseOperands = [
             "\\let\\myelse\\else",
