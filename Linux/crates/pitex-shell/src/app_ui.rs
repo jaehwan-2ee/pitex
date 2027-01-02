@@ -2561,7 +2561,7 @@ impl AppState {
             if !state.contains(gdk::ModifierType::CONTROL_MASK) {
                 if !state.contains(gdk::ModifierType::ALT_MASK) {
                     if let Some(mc) = mc.as_ref().and_then(std::rc::Weak::upgrade) {
-                        mc.clear();
+                        mc.commit_and_clear();
                     }
                 }
                 return;

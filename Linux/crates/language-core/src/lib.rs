@@ -1879,9 +1879,11 @@ mod language_parser {
         let mut verbatim_body: Option<(usize, usize)> = None;
         // Environments of `\newlist`, whose `label=` is an item mark.
         let mut custom_lists: Vec<String> = Vec::new();
-        // The open conditionals: their finished branches, where the current one starts, and whether it is `\iftrue`.
+        // The open conditionals: their finished branches, where the current one starts, and whether it is statically true.
         let mut conditionals: Vec<(Vec<SourceRange>, usize, bool)> = Vec::new();
         let mut inactive: Option<Inactive> = None;
+        // Byte offset of the conditional control sequence negated by an immediately preceding `\unless`.
+        let mut negated_test: Option<usize> = None;
         // Open braces, and open environments inside `document`.
         let (mut braces, mut environments) = (0i64, 0i64);
         // The open braces and conditionals at `\begin{document}`.
@@ -1903,6 +1905,7 @@ mod language_parser {
                 braces = skipped.braces;
                 index = skipped.end;
                 verbatim_body = None;
+                negated_test = None;
                 continue;
             }
             if let Some((_, end)) = verbatim_body.filter(|&(start, _)| index >= start) {
@@ -2033,29 +2036,42 @@ mod language_parser {
                 let reference_command = range_command || CompletionContextDetector::REFERENCE_COMMANDS.contains(&command);
                 let citation_command = !reference_command && CompletionContextDetector::CITATION_COMMANDS.contains(&command);
                 if !reference_command && !citation_command {
-                    if inactive.is_none() && opens_conditional(bytes, command_start, command) {
-                        if let Some(body_start) = always_false_body_start(bytes, command, index) {
-                            if !reads_inactive {
-                                if let Some(end) = inactive_end(bytes, body_start, true) {
-                                    if end > body_start {
-                                        result.inactive_branches.push(SourceRange::new(
-                                            body_start as i64,
-                                            (end - body_start) as i64,
-                                        )?);
-                                        let before = std::mem::take(&mut result);
-                                        inactive = Some(Inactive {
-                                            end,
-                                            before,
-                                            custom_verbatim: custom_verbatim.clone(),
-                                            custom_lists: custom_lists.clone(),
-                                            braces,
-                                        });
+                    if inactive.is_none() && command == "unless" && !is_operand(bytes, command_start) {
+                        negated_test = Some(skip_comments(index, bytes));
+                    } else if inactive.is_none() && opens_conditional(bytes, command_start, command) {
+                        let negated = negated_test.take() == Some(command_start);
+                        let static_result = static_conditional(bytes, command, index)
+                            .map(|(truth, body_start)| (if negated { !truth } else { truth }, body_start));
+                        let mut is_true = false;
+                        if let Some((truth, body_start)) = static_result {
+                            if !truth {
+                                if !reads_inactive {
+                                    if let Some(end) = inactive_end(bytes, body_start, true) {
+                                        if end > body_start {
+                                            result.inactive_branches.push(SourceRange::new(
+                                                body_start as i64,
+                                                (end - body_start) as i64,
+                                            )?);
+                                            let before = std::mem::take(&mut result);
+                                            inactive = Some(Inactive {
+                                                end,
+                                                before,
+                                                custom_verbatim: custom_verbatim.clone(),
+                                                custom_lists: custom_lists.clone(),
+                                                braces,
+                                            });
+                                        }
+                                        index = body_start;
                                     }
+                                } else {
                                     index = body_start;
                                 }
+                            } else {
+                                is_true = true;
+                                index = body_start;
                             }
                         }
-                        conditionals.push((Vec::new(), index, command == "iftrue"));
+                        conditionals.push((Vec::new(), index, is_true));
                     } else if inactive.is_none() && matches!(command, "else" | "or" | "fi") {
                         if let Some((branches, start, is_true)) = conditionals.last_mut() {
                             branches.push(SourceRange::new(*start as i64, (command_start - *start) as i64)?);
@@ -2933,30 +2949,98 @@ mod language_parser {
         !takes_arguments && !is_operand(bytes, start)
     }
 
-    /// Start of the skipped body for `\iffalse` and always-false `\if0` forms
-    /// (such as `\if0 `, `\if0\n`, `\if01`, `\if0{`); `None` for `\if00`,
-    /// `\if0\macro`, or any other conditional.
-    fn always_false_body_start(bytes: &[u8], command: &str, after: usize) -> Option<usize> {
+    /// Evaluates statically known TeX conditionals: `\iffalse`, `\iftrue`,
+    /// `\if0…` / `\if1…` literal character tests, and literal integer `\ifnum`
+    /// (`0=1`, `1=1`, `1<2`, …). Returns `(truth, body_start)` or `None` when
+    /// dynamic.
+    fn static_conditional(bytes: &[u8], command: &str, after: usize) -> Option<(bool, usize)> {
         if command == "iffalse" {
-            return Some(after);
+            return Some((false, after));
         }
-        if command != "if" {
+        if command == "iftrue" {
+            return Some((true, after));
+        }
+        if command == "if" {
+            let mut cursor = after;
+            while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+                cursor += 1;
+            }
+            let &first = bytes.get(cursor)?;
+            let after_first = cursor + 1;
+            let &next = bytes.get(after_first)?;
+            if first == b'0' {
+                if next == b'0' {
+                    return Some((true, after_first + 1));
+                }
+                if is_whitespace(next) || (b'1'..=b'9').contains(&next) || is_letter(next) || next == b'{' {
+                    return Some((false, after_first + 1));
+                }
+            } else if first == b'1' {
+                if next == b'1' {
+                    return Some((true, after_first + 1));
+                }
+                if is_whitespace(next) || next == b'0' || (b'2'..=b'9').contains(&next) || is_letter(next) || next == b'{' {
+                    return Some((false, after_first + 1));
+                }
+            }
+            return None;
+        }
+        if command != "ifnum" {
             return None;
         }
         let mut cursor = after;
-        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
-            cursor += 1;
-        }
-        if bytes.get(cursor) != Some(&b'0') {
+        let skip_spaces = |c: &mut usize| {
+            while *c < bytes.len() && matches!(bytes[*c], b' ' | b'\t') {
+                *c += 1;
+            }
+        };
+        let read_int = |c: &mut usize| -> Option<i64> {
+            skip_spaces(c);
+            let negative = bytes.get(*c) == Some(&b'-');
+            if negative {
+                *c += 1;
+            }
+            let start = *c;
+            let mut value: i64 = 0;
+            while *c < bytes.len() && bytes[*c].is_ascii_digit() {
+                let digit = i64::from(bytes[*c] - b'0');
+                value = value.checked_mul(10)?;
+                value = if negative { value.checked_sub(digit)? } else { value.checked_add(digit)? };
+                *c += 1;
+            }
+            (*c > start).then_some(value)
+        };
+        let lhs = read_int(&mut cursor)?;
+        skip_spaces(&mut cursor);
+        let &op = bytes.get(cursor)?;
+        if !matches!(op, b'<' | b'=' | b'>') {
             return None;
         }
-        let after_zero = cursor + 1;
-        let &next = bytes.get(after_zero)?;
-        if is_whitespace(next) || (b'1'..=b'9').contains(&next) || is_letter(next) || next == b'{' {
-            Some(after_zero)
-        } else {
-            None
+        cursor += 1;
+        let rhs = read_int(&mut cursor)?;
+        // A `#1` parameter, or a comment, after which the digits may go on.
+        if matches!(bytes.get(cursor), Some(b'#' | b'%')) {
+            return None;
         }
+        if bytes.get(cursor) == Some(&b'\\') {
+            // TeX expands what follows a number: a macro there can add digits.
+            let mut end = cursor + 1;
+            while end < bytes.len() && is_letter(bytes[end]) {
+                end += 1;
+            }
+            if !matches!(&bytes[cursor + 1..end], b"relax" | b"else" | b"or" | b"fi") {
+                return None;
+            }
+        }
+        if matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+            cursor += 1;
+        }
+        let truth = match op {
+            b'=' => lhs == rhs,
+            b'<' => lhs < rhs,
+            _ => lhs > rhs,
+        };
+        Some((truth, cursor))
     }
 
     /// Whether the control word at `start` is only named there, not run:
@@ -3218,5 +3302,55 @@ mod conditional_and_verbatim_tests {
         assert!(parsed.bibliography_resources.is_empty());
         assert!(parsed.includes.is_empty());
         assert!(parsed.references.is_empty());
+    }
+
+    #[test]
+    fn unless_inverts_static_conditionals_and_preserves_dynamic_and_nesting() {
+        // `\unless\iffalse` keeps its body active and marks its `\else` branch inactive.
+        let uf = "\\unless\\iffalse\n\\section{ActiveUF}\n\\bibliography{live}\n\\else\n\\section{DeadUFElse}\n\\bibliography{dead}\n\\fi\n";
+        let parsed = parse(uf);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["ActiveUF"]);
+        assert_eq!(parsed.bibliography_resources, ["live"]);
+        assert_eq!(parsed.inactive_branches.len(), 1);
+
+        // Whitespace and `%`-comments between `\unless` and `\iffalse` still negate it.
+        let commented = "\\unless % flip\n  % next line\n  \\iffalse\n\\section{CommentedActive}\n\\fi\n";
+        let parsed = parse(commented);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["CommentedActive"]);
+        assert!(parsed.inactive_branches.is_empty());
+
+        // `\unless\iftrue ... \else ... \fi` marks the first branch inactive and keeps `\else` active.
+        let ut_else = "\\unless\\iftrue\n\\section{DeadUT}\n\\bibliography{dead}\n\\else\n\\section{ActiveUTE}\n\\bibliography{live}\n\\fi\n";
+        let parsed = parse(ut_else);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["ActiveUTE"]);
+        assert_eq!(parsed.bibliography_resources, ["live"]);
+        assert_eq!(parsed.inactive_branches.len(), 1);
+
+        // `\unless\iftrue ... \fi` without `\else` marks the entire body inactive.
+        let ut_only = "\\unless\\iftrue\n\\section{DeadOnly}\n\\fi\n\\section{After}\n";
+        let parsed = parse(ut_only);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["After"]);
+        assert_eq!(parsed.inactive_branches.len(), 1);
+
+        // Dynamic `\unless\ifx` and `\unless\ifdefined` keep both branches active.
+        let dynamic = "\\unless\\ifx\\a\\b\n\\section{BranchA}\n\\else\n\\section{BranchB}\n\\fi\n\\unless\\ifdefined\\foo\n\\section{BranchC}\n\\fi\n";
+        let parsed = parse(dynamic);
+        assert_eq!(
+            parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+            ["BranchA", "BranchB", "BranchC"]
+        );
+        assert!(parsed.inactive_branches.is_empty());
+
+        // Nested `\unless\iffalse` inside an outer `\iffalse` stays balanced and inactive.
+        let nested = "\\iffalse\n\\unless\\iffalse\n\\section{InnerDead}\n\\fi\n\\section{OuterDead}\n\\fi\n\\section{Live}\n";
+        let parsed = parse(nested);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Live"]);
+        assert_eq!(parsed.inactive_branches.len(), 1);
+
+        // Static `\ifnum` and `\unless\ifnum` invert cleanly.
+        let ifnum = "\\unless\\ifnum 1=1 \\section{DeadNum}\\else\\section{LiveNum}\\fi\n\\unless\\ifnum 1=2 \\section{LiveNum2}\\else\\section{DeadNum2}\\fi\n";
+        let parsed = parse(ifnum);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["LiveNum", "LiveNum2"]);
+        assert_eq!(parsed.inactive_branches.len(), 2);
     }
 }

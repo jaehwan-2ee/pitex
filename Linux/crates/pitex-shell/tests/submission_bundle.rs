@@ -3591,7 +3591,7 @@ fn export_keeps_and_names_text_that_tex_may_read() {
         // TeX does not count the undefined `\ifnope`, so it reads the WORD.
         ("", "A \\iftrue\\iffalse \\ifnope a\\fi WORD \\fi B", "", true),
         ("", "A \\if0 WORD\\fi B", "", true),
-        ("", "A \\unless\\iffalse WORD\\fi B", "", true),
+        ("", "A \\unless\\iffalse WORD\\fi B", "", false),
         // An environment, or a name for `\\verb`, that may print its text.
         ("\\usepackage{moreverb}\n", "\\begin{listing}{1}\n\\iffalse WORD \\fi\n\\end{listing}", "", true),
         ("\\usepackage{fancyvrb}\n\\newcommand{\\code}{\\Verb}\n", "\\code|\\iffalse WORD \\fi|", "", true),

@@ -6921,99 +6921,503 @@ pub mod pi_installer {
             .map_err(|error| format!("The install command could not be started: {error}"))
     }
 
-    const BUNDLED_SKILL_MANIFEST: &str = ".pitex-bundled-manifest.json";
+    pub(super) const BUNDLED_SKILL_MANIFEST: &str = ".pitex-bundled-manifest.json";
+    pub(super) const BUNDLED_SKILL_LEGACY_MARKER: &str = ".pitex-bundled-skill";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BundledEntryKind {
+        Missing,
+        Regular { mode: Option<u32> },
+        Directory,
+        Other,
+    }
+
+    struct BundledFile {
+        source_path: PathBuf,
+        mode: Option<u32>,
+    }
+
+    #[cfg(windows)]
+    fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+
+    #[cfg(not(windows))]
+    fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+        false
+    }
+
+    fn bundled_entry_kind(path: &Path) -> BundledEntryKind {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return BundledEntryKind::Missing;
+            }
+            Err(_) => return BundledEntryKind::Other,
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() || is_reparse_point(&meta) {
+            return BundledEntryKind::Other;
+        }
+        if file_type.is_file() {
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                Some(meta.permissions().mode())
+            };
+            #[cfg(not(unix))]
+            let mode = None;
+            BundledEntryKind::Regular { mode }
+        } else if file_type.is_dir() {
+            BundledEntryKind::Directory
+        } else {
+            BundledEntryKind::Other
+        }
+    }
+
+    fn is_regular_bundled_file(path: &Path) -> bool {
+        matches!(bundled_entry_kind(path), BundledEntryKind::Regular { .. })
+    }
+
+    pub(super) fn safe_relative_components(relative_path: &str) -> Option<Vec<&str>> {
+        if relative_path.is_empty()
+            || relative_path.contains('\0')
+            || relative_path.contains('\\')
+            || relative_path.starts_with('/')
+        {
+            return None;
+        }
+        let parts: Vec<&str> = relative_path.split('/').collect();
+        if parts.is_empty() {
+            return None;
+        }
+        for &part in &parts {
+            if part.is_empty() || part == "." || part == ".." {
+                return None;
+            }
+            let bytes = part.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return None;
+            }
+        }
+        let mut parsed = 0usize;
+        for component in Path::new(relative_path).components() {
+            match component {
+                std::path::Component::Normal(segment) => {
+                    if parts.get(parsed).copied() != segment.to_str() {
+                        return None;
+                    }
+                    parsed += 1;
+                }
+                _ => return None,
+            }
+        }
+        if parsed != parts.len() {
+            return None;
+        }
+        if parts.len() == 1
+            && (parts[0] == BUNDLED_SKILL_MANIFEST || parts[0] == BUNDLED_SKILL_LEGACY_MARKER)
+        {
+            return None;
+        }
+        Some(parts)
+    }
+
+    fn resolved_bundled_path(root: &Path, components: &[&str]) -> PathBuf {
+        let mut path = root.to_path_buf();
+        for component in components {
+            path.push(component);
+        }
+        path
+    }
+
+    fn has_safe_ancestors(root: &Path, components: &[&str], require_existing: bool) -> bool {
+        if bundled_entry_kind(root) != BundledEntryKind::Directory {
+            return false;
+        }
+        let mut current = root.to_path_buf();
+        for &component in &components[..components.len().saturating_sub(1)] {
+            current.push(component);
+            match bundled_entry_kind(&current) {
+                BundledEntryKind::Directory => continue,
+                BundledEntryKind::Missing => {
+                    if require_existing {
+                        return false;
+                    }
+                }
+                BundledEntryKind::Regular { .. } | BundledEntryKind::Other => return false,
+            }
+        }
+        true
+    }
+
+    fn ensure_safe_parent_dirs(root: &Path, components: &[&str]) -> std::io::Result<bool> {
+        if bundled_entry_kind(root) != BundledEntryKind::Directory {
+            return Ok(false);
+        }
+        let mut current = root.to_path_buf();
+        for &component in &components[..components.len().saturating_sub(1)] {
+            current.push(component);
+            match bundled_entry_kind(&current) {
+                BundledEntryKind::Directory => continue,
+                BundledEntryKind::Missing => match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if bundled_entry_kind(&current) != BundledEntryKind::Directory {
+                            return Ok(false);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                },
+                BundledEntryKind::Regular { .. } | BundledEntryKind::Other => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    fn write_bundled_file_atomically(
+        destination: &Path,
+        bytes: &[u8],
+        source_mode: Option<u32>,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let parent = destination.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
+        })?;
+        if bundled_entry_kind(parent) != BundledEntryKind::Directory {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "parent directory is not a regular directory",
+            ));
+        }
+
+        let pid = std::process::id();
+        let mut created = None;
+        for _ in 0..16 {
+            let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = parent.join(format!(".pitex-skill-tmp-{pid}-{seq}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let (temp_path, mut file) = created.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate temporary file",
+            )
+        })?;
+
+        let write_result = file.write_all(bytes);
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+
+        #[cfg(unix)]
+        if let Some(mode) = source_mode {
+            if (mode & 0o111) != 0 {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &temp_path,
+                    std::fs::Permissions::from_mode((mode & 0o777) | 0o200),
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = source_mode;
+
+        let rename_result = match std::fs::rename(&temp_path, destination) {
+            Ok(()) => Ok(()),
+            #[cfg(windows)]
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                if is_regular_bundled_file(destination) {
+                    if let Ok(meta) = std::fs::symlink_metadata(destination) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            perms.set_readonly(false);
+                            let _ = std::fs::set_permissions(destination, perms);
+                            std::fs::rename(&temp_path, destination)
+                        } else {
+                            Err(err)
+                        }
+                    } else {
+                        Err(err)
+                    }
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        };
+        if let Err(err) = rename_result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn read_bundled_manifest(path: &Path) -> std::collections::BTreeMap<String, String> {
+        if !is_regular_bundled_file(path) {
+            return std::collections::BTreeMap::new();
+        }
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn prune_empty_parents(root: &Path, components: &[&str]) {
+        if components.len() <= 1 {
+            return;
+        }
+        for depth in (1..components.len()).rev() {
+            let dir = resolved_bundled_path(root, &components[..depth]);
+            if bundled_entry_kind(&dir) != BundledEntryKind::Directory {
+                break;
+            }
+            if std::fs::remove_dir(&dir).is_err() {
+                break;
+            }
+        }
+    }
 
     /// Sync bundled skills into the agent skills dir without deleting user
-    /// additions or overwriting user-modified files.
+    /// additions, clobbering user-owned skills, or following symlinks.
     pub fn install_bundled_skills() -> Result<(), String> {
         let Some(bundled) = bundled_skills_directory() else { return Ok(()) };
         let destination = pi_paths::skills_directory();
         install_bundled_skills_from(&bundled, &destination)
     }
 
-    pub(super) fn install_bundled_skills_from(bundled: &Path, destination: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(destination).map_err(|e| e.to_string())?;
-        let entries = std::fs::read_dir(bundled).map_err(|e| e.to_string())?;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+    pub(super) fn install_bundled_skills_from(
+        bundled: &Path,
+        destination: &Path,
+    ) -> Result<(), String> {
+        match bundled_entry_kind(destination) {
+            BundledEntryKind::Directory => {}
+            BundledEntryKind::Missing => {
+                std::fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+                if bundled_entry_kind(destination) != BundledEntryKind::Directory {
+                    return Ok(());
+                }
+            }
+            BundledEntryKind::Regular { .. } | BundledEntryKind::Other => return Ok(()),
+        }
+
+        let mut entries = Vec::<(String, PathBuf)>::new();
+        for entry in std::fs::read_dir(bundled).map_err(|e| e.to_string())? {
+            let Ok(entry) = entry else { continue };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || safe_relative_components(&name).is_none() {
+                continue;
+            }
+            entries.push((name, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, source) in entries {
+            if bundled_entry_kind(&source) != BundledEntryKind::Directory {
                 continue;
             }
             let target = destination.join(&name);
-            sync_bundled_skill(&entry.path(), &target).map_err(|e| e.to_string())?;
+            match bundled_entry_kind(&target) {
+                BundledEntryKind::Missing => {
+                    sync_bundled_skill(&source, &target).map_err(|e| e.to_string())?;
+                }
+                BundledEntryKind::Directory => {
+                    let is_managed = is_regular_bundled_file(&target.join(BUNDLED_SKILL_MANIFEST))
+                        || is_regular_bundled_file(&target.join(BUNDLED_SKILL_LEGACY_MARKER));
+                    if !is_managed {
+                        continue;
+                    }
+                    sync_bundled_skill(&source, &target).map_err(|e| e.to_string())?;
+                }
+                BundledEntryKind::Regular { .. } | BundledEntryKind::Other => continue,
+            }
         }
         Ok(())
     }
 
     fn sync_bundled_skill(from: &Path, to: &Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(to)?;
-        let manifest_path = to.join(BUNDLED_SKILL_MANIFEST);
-        let prev_manifest: std::collections::HashMap<String, String> = std::fs::read(&manifest_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let mut bundled_files = std::collections::BTreeMap::<String, PathBuf>::new();
-        collect_relative_files(from, from, &mut bundled_files)?;
+        let mut bundled_files = std::collections::BTreeMap::<String, BundledFile>::new();
+        collect_relative_files(from, "", &mut bundled_files)?;
 
+        match bundled_entry_kind(to) {
+            BundledEntryKind::Missing => {
+                match std::fs::create_dir(to) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let is_managed = bundled_entry_kind(to) == BundledEntryKind::Directory
+                            && (is_regular_bundled_file(&to.join(BUNDLED_SKILL_MANIFEST))
+                                || is_regular_bundled_file(&to.join(BUNDLED_SKILL_LEGACY_MARKER)));
+                        if !is_managed {
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+                if bundled_entry_kind(to) != BundledEntryKind::Directory {
+                    return Ok(());
+                }
+            }
+            BundledEntryKind::Directory => {}
+            BundledEntryKind::Regular { .. } | BundledEntryKind::Other => return Ok(()),
+        }
+
+        let manifest_path = to.join(BUNDLED_SKILL_MANIFEST);
+        let prev_manifest = read_bundled_manifest(&manifest_path);
         let mut new_manifest = std::collections::BTreeMap::<String, String>::new();
-        for (rel, src_path) in &bundled_files {
-            let dest_path = to.join(rel);
-            let src_bytes = std::fs::read(src_path)?;
+
+        for (rel, bundled) in &bundled_files {
+            let Some(components) = safe_relative_components(rel) else {
+                continue;
+            };
+            let src_bytes = std::fs::read(&bundled.source_path)?;
             let src_hash = hex(&tex_domain::sha256(&src_bytes));
-            if !dest_path.exists() {
-                if let Some(parent) = dest_path.parent() {
-                    std::fs::create_dir_all(parent)?;
+            if !has_safe_ancestors(to, &components, false) {
+                continue;
+            }
+            let dest_path = resolved_bundled_path(to, &components);
+            match bundled_entry_kind(&dest_path) {
+                BundledEntryKind::Missing => {
+                    let written = ensure_safe_parent_dirs(to, &components).and_then(|safe| {
+                        if !safe {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "unsafe parent directory",
+                            ));
+                        }
+                        write_bundled_file_atomically(&dest_path, &src_bytes, bundled.mode)
+                    });
+                    if written.is_ok() {
+                        new_manifest.insert(rel.clone(), src_hash);
+                    }
                 }
-                std::fs::write(&dest_path, &src_bytes)?;
-                new_manifest.insert(rel.clone(), src_hash);
-            } else if dest_path.is_file() {
-                let dest_bytes = std::fs::read(&dest_path)?;
-                let dest_hash = hex(&tex_domain::sha256(&dest_bytes));
-                if dest_hash == src_hash {
-                    new_manifest.insert(rel.clone(), src_hash);
-                } else if prev_manifest.get(rel).is_some_and(|h| h == &dest_hash) {
-                    // Unmodified older bundled file: safe to update.
-                    std::fs::write(&dest_path, &src_bytes)?;
-                    new_manifest.insert(rel.clone(), src_hash);
+                BundledEntryKind::Regular { .. } => {
+                    let Ok(dest_bytes) = std::fs::read(&dest_path) else {
+                        if let Some(prev_hash) = prev_manifest.get(rel) {
+                            new_manifest.insert(rel.clone(), prev_hash.clone());
+                        }
+                        continue;
+                    };
+                    let dest_hash = hex(&tex_domain::sha256(&dest_bytes));
+                    if dest_hash == src_hash {
+                        new_manifest.insert(rel.clone(), src_hash);
+                    } else if prev_manifest.get(rel).is_some_and(|h| h == &dest_hash) {
+                        if write_bundled_file_atomically(&dest_path, &src_bytes, bundled.mode).is_ok() {
+                            new_manifest.insert(rel.clone(), src_hash);
+                        } else {
+                            new_manifest.insert(rel.clone(), dest_hash);
+                        }
+                    }
                 }
-                // Otherwise the user created or edited this file: preserve it.
+                BundledEntryKind::Directory | BundledEntryKind::Other => continue,
             }
         }
-        // Remove obsolete bundled files only if the user has not modified them.
+
+        // Remove obsolete bundled files only if unmodified and safely inside `to`.
         for (rel, old_hash) in &prev_manifest {
             if bundled_files.contains_key(rel) {
                 continue;
             }
-            let obsolete = to.join(rel);
-            if obsolete.is_file() {
-                if let Ok(bytes) = std::fs::read(&obsolete) {
-                    if hex(&tex_domain::sha256(&bytes)) == *old_hash {
-                        let _ = std::fs::remove_file(&obsolete);
-                    }
+            let Some(components) = safe_relative_components(rel) else {
+                continue;
+            };
+            if !has_safe_ancestors(to, &components, true) {
+                continue;
+            }
+            let obsolete = resolved_bundled_path(to, &components);
+            if !is_regular_bundled_file(&obsolete) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&obsolete) else {
+                continue;
+            };
+            if hex(&tex_domain::sha256(&bytes)) != *old_hash {
+                continue;
+            }
+            match std::fs::remove_file(&obsolete) {
+                Ok(()) => prune_empty_parents(to, &components),
+                Err(_) => {
+                    new_manifest.insert(rel.clone(), old_hash.clone());
                 }
             }
         }
-        if let Ok(json) = serde_json::to_vec_pretty(&new_manifest) {
-            let _ = std::fs::write(&manifest_path, json);
+
+        let can_write_manifest = matches!(
+            bundled_entry_kind(&manifest_path),
+            BundledEntryKind::Missing | BundledEntryKind::Regular { .. }
+        );
+        if can_write_manifest {
+            if let Ok(json) = serde_json::to_vec_pretty(&new_manifest) {
+                if write_bundled_file_atomically(&manifest_path, &json, None).is_ok() {
+                    let legacy_path = to.join(BUNDLED_SKILL_LEGACY_MARKER);
+                    if is_regular_bundled_file(&legacy_path) {
+                        let _ = std::fs::remove_file(&legacy_path);
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     fn collect_relative_files(
-        root: &Path,
         dir: &Path,
-        out: &mut std::collections::BTreeMap<String, PathBuf>,
+        prefix: &str,
+        out: &mut std::collections::BTreeMap<String, BundledFile>,
     ) -> std::io::Result<()> {
+        let mut entries = Vec::<(String, PathBuf)>::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                collect_relative_files(root, &path, out)?;
-            } else if entry.file_type()?.is_file() {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    let key = rel.to_string_lossy().replace('\\', "/");
-                    out.insert(key, path);
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name == BUNDLED_SKILL_MANIFEST || name == BUNDLED_SKILL_LEGACY_MARKER {
+                continue;
+            }
+            entries.push((name, entry.path()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in entries {
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match bundled_entry_kind(&path) {
+                BundledEntryKind::Directory => {
+                    if safe_relative_components(&rel).is_some() {
+                        collect_relative_files(&path, &rel, out)?;
+                    }
                 }
+                BundledEntryKind::Regular { mode } => {
+                    if safe_relative_components(&rel).is_some() {
+                        out.insert(
+                            rel,
+                            BundledFile {
+                                source_path: path,
+                                mode,
+                            },
+                        );
+                    }
+                }
+                BundledEntryKind::Missing | BundledEntryKind::Other => continue,
             }
         }
         Ok(())
@@ -11430,6 +11834,294 @@ mod wave2d_tests {
         assert_eq!(std::fs::read_to_string(installed.join("SKILL.md")).unwrap(), "my edited skill");
         assert_eq!(std::fs::read_to_string(installed.join("helper.txt")).unwrap(), "v2 helper");
         assert_eq!(std::fs::read_to_string(installed.join("new.txt")).unwrap(), "v2 new");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_skills_remove_obsolete_unmodified_files_and_prune_empty_parents() {
+        let root = temp_dir("skills-obsolete");
+        let bundled_v1 = root.join("bundled-v1/doctor");
+        let bundled_v2 = root.join("bundled-v2/doctor");
+        let dest = root.join("skills");
+
+        std::fs::create_dir_all(bundled_v1.join("obsolete/deep")).unwrap();
+        std::fs::create_dir_all(bundled_v1.join("kept")).unwrap();
+        std::fs::create_dir_all(bundled_v1.join("shared")).unwrap();
+        std::fs::write(bundled_v1.join("SKILL.md"), "v1 skill\n").unwrap();
+        std::fs::write(bundled_v1.join("obsolete/deep/unmodified.txt"), "old untouched\n").unwrap();
+        std::fs::write(bundled_v1.join("kept/edited.txt"), "old edited\n").unwrap();
+        std::fs::write(bundled_v1.join("shared/drop.txt"), "old sibling\n").unwrap();
+
+        pi_installer::install_bundled_skills_from(&root.join("bundled-v1"), &dest).unwrap();
+
+        let installed = dest.join("doctor");
+        std::fs::write(installed.join("kept/edited.txt"), "user changed\n").unwrap();
+        std::fs::write(installed.join("shared/keep-me.txt"), "user file\n").unwrap();
+
+        std::fs::create_dir_all(&bundled_v2).unwrap();
+        std::fs::write(bundled_v2.join("SKILL.md"), "v2 skill\n").unwrap();
+
+        pi_installer::install_bundled_skills_from(&root.join("bundled-v2"), &dest).unwrap();
+
+        assert_eq!(std::fs::read_to_string(installed.join("SKILL.md")).unwrap(), "v2 skill\n");
+        assert!(std::fs::symlink_metadata(installed.join("obsolete/deep/unmodified.txt")).is_err());
+        assert!(std::fs::symlink_metadata(installed.join("obsolete")).is_err());
+        assert_eq!(std::fs::read_to_string(installed.join("kept/edited.txt")).unwrap(), "user changed\n");
+        assert!(std::fs::symlink_metadata(installed.join("shared/drop.txt")).is_err());
+        assert_eq!(std::fs::read_to_string(installed.join("shared/keep-me.txt")).unwrap(), "user file\n");
+        assert!(std::fs::symlink_metadata(&installed).unwrap().is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_skills_never_adopt_user_owned_dir_and_migrate_legacy_marker() {
+        let root = temp_dir("skills-v1-legacy");
+        let bundled_v1 = root.join("bundled-v1/humanizer");
+        let bundled_v2 = root.join("bundled-v2/humanizer");
+        std::fs::create_dir_all(bundled_v1.join("scripts")).unwrap();
+        std::fs::write(bundled_v1.join("SKILL.md"), "v1 skill\n").unwrap();
+        std::fs::write(bundled_v1.join("scripts/helper.py"), "v1 helper\n").unwrap();
+        std::fs::write(bundled_v1.join("extra.txt"), "v1 extra\n").unwrap();
+
+        // User-owned directory without manifest or legacy marker must remain completely untouched.
+        let dest_user = root.join("user-skills");
+        let user_skill = dest_user.join("humanizer");
+        std::fs::create_dir_all(&user_skill).unwrap();
+        std::fs::write(user_skill.join("SKILL.md"), "my own skill\n").unwrap();
+
+        pi_installer::install_bundled_skills_from(&root.join("bundled-v1"), &dest_user).unwrap();
+        assert_eq!(std::fs::read_to_string(user_skill.join("SKILL.md")).unwrap(), "my own skill\n");
+        assert!(std::fs::symlink_metadata(user_skill.join("scripts/helper.py")).is_err());
+        assert!(std::fs::symlink_metadata(user_skill.join(pi_installer::BUNDLED_SKILL_MANIFEST)).is_err());
+
+        // Legacy Pitex installation carrying `.pitex-bundled-skill` migrates cleanly.
+        let dest_legacy = root.join("legacy-skills");
+        let legacy_skill = dest_legacy.join("humanizer");
+        std::fs::create_dir_all(legacy_skill.join("scripts")).unwrap();
+        std::fs::write(legacy_skill.join(pi_installer::BUNDLED_SKILL_LEGACY_MARKER), "pitex-bundled-skill\n").unwrap();
+        std::fs::write(legacy_skill.join("SKILL.md"), "user edited skill\n").unwrap();
+        std::fs::write(legacy_skill.join("scripts/helper.py"), "v1 helper\n").unwrap();
+        std::fs::write(legacy_skill.join("custom.md"), "user notes\n").unwrap();
+
+        pi_installer::install_bundled_skills_from(&root.join("bundled-v1"), &dest_legacy).unwrap();
+        assert_eq!(std::fs::read_to_string(legacy_skill.join("SKILL.md")).unwrap(), "user edited skill\n");
+        assert_eq!(std::fs::read_to_string(legacy_skill.join("scripts/helper.py")).unwrap(), "v1 helper\n");
+        assert_eq!(std::fs::read_to_string(legacy_skill.join("extra.txt")).unwrap(), "v1 extra\n");
+        assert_eq!(std::fs::read_to_string(legacy_skill.join("custom.md")).unwrap(), "user notes\n");
+        assert!(std::fs::symlink_metadata(legacy_skill.join(pi_installer::BUNDLED_SKILL_LEGACY_MARKER)).is_err());
+        assert!(std::fs::symlink_metadata(legacy_skill.join(pi_installer::BUNDLED_SKILL_MANIFEST)).unwrap().is_file());
+
+        // Subsequent update updates unmodified files and removes obsolete ones while preserving edits.
+        std::fs::create_dir_all(bundled_v2.join("scripts")).unwrap();
+        std::fs::write(bundled_v2.join("SKILL.md"), "v2 skill\n").unwrap();
+        std::fs::write(bundled_v2.join("scripts/helper.py"), "v2 helper\n").unwrap();
+        pi_installer::install_bundled_skills_from(&root.join("bundled-v2"), &dest_legacy).unwrap();
+        assert_eq!(std::fs::read_to_string(legacy_skill.join("SKILL.md")).unwrap(), "user edited skill\n");
+        assert_eq!(std::fs::read_to_string(legacy_skill.join("scripts/helper.py")).unwrap(), "v2 helper\n");
+        assert!(std::fs::symlink_metadata(legacy_skill.join("extra.txt")).is_err());
+        assert_eq!(std::fs::read_to_string(legacy_skill.join("custom.md")).unwrap(), "user notes\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_skills_reject_manifest_path_traversal_and_unsafe_relative_paths() {
+        assert_eq!(
+            pi_installer::safe_relative_components("scripts/helper.py"),
+            Some(vec!["scripts", "helper.py"])
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape.txt",
+            "../../outside/victim.tex",
+            "sub/../escape.txt",
+            "sub/./file.txt",
+            "/etc/passwd",
+            "a//b.txt",
+            "a/",
+            "sub\\..\\escape.txt",
+            "C:escape.txt",
+            "C:/escape.txt",
+            "bad\0name.txt",
+            pi_installer::BUNDLED_SKILL_MANIFEST,
+            pi_installer::BUNDLED_SKILL_LEGACY_MARKER,
+        ] {
+            assert_eq!(
+                pi_installer::safe_relative_components(bad),
+                None,
+                "expected unsafe relative path to be rejected: {bad:?}"
+            );
+        }
+
+        let root = temp_dir("skills-v5-traversal");
+        let bundled = root.join("bundled");
+        let dest = root.join("skills");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(bundled.join("humanizer")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(bundled.join("humanizer/SKILL.md"), "v1\n").unwrap();
+        std::fs::write(bundled.join("humanizer/probe.tex"), "precious\n").unwrap();
+
+        let victim = outside.join("victim.tex");
+        std::fs::write(&victim, "precious\n").unwrap();
+
+        pi_installer::install_bundled_skills_from(&bundled, &dest).unwrap();
+        let manifest_path = dest.join("humanizer").join(pi_installer::BUNDLED_SKILL_MANIFEST);
+        let mut manifest: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        let victim_hash = manifest.remove("probe.tex").unwrap();
+        std::fs::remove_file(bundled.join("humanizer/probe.tex")).unwrap();
+
+        for bad_key in [
+            "../../outside/victim.tex",
+            "sub/../../../outside/victim.tex",
+            "..\\..\\outside\\victim.tex",
+            victim.to_string_lossy().as_ref(),
+            pi_installer::BUNDLED_SKILL_MANIFEST,
+        ] {
+            manifest.insert(bad_key.to_string(), victim_hash.clone());
+        }
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+        pi_installer::install_bundled_skills_from(&bundled, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious\n");
+        assert!(std::fs::symlink_metadata(&manifest_path).unwrap().is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_skills_never_follow_directory_dangling_or_hash_matched_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = temp_dir("skills-v2-v3-v4");
+        let bundled = root.join("bundled");
+        std::fs::create_dir_all(bundled.join("my-skill/scripts")).unwrap();
+        std::fs::write(bundled.join("my-skill/SKILL.md"), "bundled\n").unwrap();
+        std::fs::write(bundled.join("my-skill/scripts/helper.py"), "print('v1')\n").unwrap();
+        std::fs::set_permissions(
+            bundled.join("my-skill/scripts/helper.py"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        // Source-side symlinks must be skipped.
+        let src_outside = root.join("src-outside");
+        std::fs::create_dir_all(&src_outside).unwrap();
+        std::fs::write(src_outside.join("leak.txt"), "secret\n").unwrap();
+        symlink(src_outside.join("leak.txt"), bundled.join("my-skill/leaked-link.txt")).unwrap();
+        symlink(&src_outside, bundled.join("my-skill/leaked-dir")).unwrap();
+        symlink(&src_outside, bundled.join("linked-skill")).unwrap();
+
+        // V2a: Symlinked destination root (existing or dangling) must not be followed.
+        let dest_sym_outside = root.join("dest-sym-outside");
+        std::fs::create_dir_all(&dest_sym_outside).unwrap();
+        let dest_sym = root.join("dest-sym-link");
+        symlink(&dest_sym_outside, &dest_sym).unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest_sym).unwrap();
+        assert!(std::fs::symlink_metadata(dest_sym_outside.join("my-skill")).is_err());
+
+        let dest_dangling_target = root.join("dest-dangling-target");
+        let dest_dangling = root.join("dest-dangling-link");
+        symlink(&dest_dangling_target, &dest_dangling).unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest_dangling).unwrap();
+        assert!(std::fs::symlink_metadata(&dest_dangling_target).is_err());
+
+        // Symlinked legacy marker in a user-owned skill directory does not grant ownership.
+        let dest_sym_marker = root.join("d-sym-marker/skills");
+        let sym_marker_skill = dest_sym_marker.join("my-skill");
+        let marker_outside = root.join("d-sym-marker/outside-marker");
+        std::fs::create_dir_all(&sym_marker_skill).unwrap();
+        std::fs::write(&marker_outside, "legacy\n").unwrap();
+        std::fs::write(sym_marker_skill.join("SKILL.md"), "user owned\n").unwrap();
+        symlink(&marker_outside, sym_marker_skill.join(pi_installer::BUNDLED_SKILL_LEGACY_MARKER)).unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest_sym_marker).unwrap();
+        assert_eq!(std::fs::read_to_string(sym_marker_skill.join("SKILL.md")).unwrap(), "user owned\n");
+        assert!(std::fs::symlink_metadata(sym_marker_skill.join("scripts/helper.py")).is_err());
+        assert!(std::fs::symlink_metadata(sym_marker_skill.join(pi_installer::BUNDLED_SKILL_MANIFEST)).is_err());
+
+        // V2b: Symlinked skill directory must not be followed.
+        let dest2 = root.join("d2/skills");
+        let outside2 = root.join("d2/outside-dotfiles");
+        std::fs::create_dir_all(&dest2).unwrap();
+        std::fs::create_dir_all(&outside2).unwrap();
+        std::fs::write(outside2.join("SKILL.md"), "dotfiles\n").unwrap();
+        symlink(&outside2, dest2.join("my-skill")).unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest2).unwrap();
+        assert_eq!(std::fs::read_to_string(outside2.join("SKILL.md")).unwrap(), "dotfiles\n");
+        assert!(std::fs::symlink_metadata(outside2.join("scripts/helper.py")).is_err());
+        assert!(std::fs::symlink_metadata(outside2.join(pi_installer::BUNDLED_SKILL_MANIFEST)).is_err());
+
+        // V2c: Symlinked intermediate subdirectory and symlinked manifest must not be followed.
+        let dest2c = root.join("d2c/skills");
+        let outside2c = root.join("d2c/outside");
+        let skill2c = dest2c.join("my-skill");
+        std::fs::create_dir_all(outside2c.join("scripts")).unwrap();
+        std::fs::create_dir_all(&skill2c).unwrap();
+        std::fs::write(outside2c.join("scripts/helper.py"), "outside script\n").unwrap();
+        std::fs::write(outside2c.join("manifest.json"), "{}\n").unwrap();
+        std::fs::write(skill2c.join(pi_installer::BUNDLED_SKILL_LEGACY_MARKER), "legacy\n").unwrap();
+        symlink(outside2c.join("scripts"), skill2c.join("scripts")).unwrap();
+        symlink(outside2c.join("manifest.json"), skill2c.join(pi_installer::BUNDLED_SKILL_MANIFEST)).unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest2c).unwrap();
+        assert_eq!(std::fs::read_to_string(outside2c.join("scripts/helper.py")).unwrap(), "outside script\n");
+        assert_eq!(std::fs::read_to_string(outside2c.join("manifest.json")).unwrap(), "{}\n");
+        assert_eq!(std::fs::read_to_string(skill2c.join("SKILL.md")).unwrap(), "bundled\n");
+
+        // V3: Dangling leaf symlink must not create a file outside the skills directory.
+        let dest3 = root.join("d3/skills");
+        let outside3 = root.join("d3/outside");
+        std::fs::create_dir_all(&outside3).unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest3).unwrap();
+        // Verify source-side symlinks were skipped and executable bit preserved.
+        assert!(std::fs::symlink_metadata(dest3.join("my-skill/leaked-link.txt")).is_err());
+        assert!(std::fs::symlink_metadata(dest3.join("my-skill/leaked-dir")).is_err());
+        assert!(std::fs::symlink_metadata(dest3.join("linked-skill")).is_err());
+        let mode = std::fs::symlink_metadata(dest3.join("my-skill/scripts/helper.py"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "executable bit should be preserved on Unix");
+
+        std::fs::remove_file(dest3.join("my-skill/scripts/helper.py")).unwrap();
+        symlink(outside3.join("created-outside.py"), dest3.join("my-skill/scripts/helper.py")).unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest3).unwrap();
+        assert!(std::fs::symlink_metadata(outside3.join("created-outside.py")).is_err());
+
+        // V4a: Hash-matched leaf symlink must not be overwritten on bundled update.
+        let dest4 = root.join("d4/skills");
+        let outside4 = root.join("d4/outside");
+        std::fs::create_dir_all(&outside4).unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest4).unwrap();
+        std::fs::write(outside4.join("external.py"), "print('v1')\n").unwrap();
+        std::fs::remove_file(dest4.join("my-skill/scripts/helper.py")).unwrap();
+        symlink(outside4.join("external.py"), dest4.join("my-skill/scripts/helper.py")).unwrap();
+        std::fs::write(bundled.join("my-skill/scripts/helper.py"), "print('v2')\n").unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest4).unwrap();
+        assert_eq!(std::fs::read_to_string(outside4.join("external.py")).unwrap(), "print('v1')\n");
+
+        // V4b: Hash-matched leaf symlink must not be deleted (nor target deleted) when obsolete.
+        std::fs::remove_file(bundled.join("my-skill/scripts/helper.py")).unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest4).unwrap();
+        assert_eq!(std::fs::read_to_string(outside4.join("external.py")).unwrap(), "print('v1')\n");
+        assert!(
+            std::fs::symlink_metadata(dest4.join("my-skill/scripts/helper.py"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Read-only (0o444) unmodified file is atomically replaced via rename.
+        let ro_path = dest4.join("my-skill/SKILL.md");
+        std::fs::set_permissions(&ro_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::write(bundled.join("my-skill/SKILL.md"), "bundled-v2\n").unwrap();
+        pi_installer::install_bundled_skills_from(&bundled, &dest4).unwrap();
+        assert_eq!(std::fs::read_to_string(&ro_path).unwrap(), "bundled-v2\n");
 
         let _ = std::fs::remove_dir_all(&root);
     }

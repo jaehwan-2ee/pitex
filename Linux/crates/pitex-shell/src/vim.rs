@@ -68,6 +68,14 @@ struct State {
     repeat: Cell<Change>,
     /// The command that waits for its motion or character. Vim shows only some.
     waits: Cell<Option<char>>,
+    /// Count typed before a pending `c` operator (`2c` -> `Some(2)`).
+    change_count: Cell<Option<usize>>,
+    /// Effective `(count, big)` word motion for `<count1>c<count2>w`/`W`,
+    /// where GtkSourceView concatenates the two counts instead of multiplying.
+    change_words: Cell<Option<(usize, bool)>>,
+    /// Pending `(count, around)` text object for `c<count>a`/`i`, which
+    /// GtkSourceView rejects while stuck in insert mode.
+    pending_text_obj: Cell<Option<(usize, bool)>>,
     /// The document's line break before this key, or when it last had one.
     line_break: Cell<&'static str>,
     /// What this key took out last, for the commands that put it back changed.
@@ -133,6 +141,9 @@ impl State {
             doing: Cell::new(None),
             repeat: Cell::new(Change::Other),
             waits: Cell::new(None),
+            change_count: Cell::new(None),
+            change_words: Cell::new(None),
+            pending_text_obj: Cell::new(None),
             line_break: Cell::new("\n"),
             deleted: RefCell::new(None),
             selections: RefCell::new(Vec::new()),
@@ -203,8 +214,34 @@ impl State {
             return true;
         }
         let (letter, buffer) = (letter(event), &self.buffer);
+        if let Some((count, around)) = self.pending_text_obj.take() {
+            if matches!(letter, 'w' | 'W') {
+                let at = buffer.iter_at_mark(&buffer.get_insert());
+                if let Some((mut start, mut end)) = word_text_object_range(at, count, around, letter == 'W') {
+                    buffer.delete(&mut start, &mut end);
+                    buffer.place_cursor(&start);
+                } else {
+                    self.im.reset();
+                }
+                return true;
+            }
+            if key.keyval() == gdk::Key::Escape {
+                return self.im.filter_keypress(event);
+            }
+            self.im.reset();
+            return true;
+        }
         let (mode, waits) = (self.mode(), self.waits.get());
         let (line, text) = (self.im.get_property_command_bar_text(), self.command_text());
+        if waits == Some('c') && is_positive_count(&text) && matches!(letter, 'a' | 'i') {
+            let post = text.parse::<usize>().unwrap_or(1);
+            let count = self.change_count.get().unwrap_or(1).saturating_mul(post);
+            let _ = self.im.filter_keypress(event);
+            self.pending_text_obj.set(Some((count, letter == 'a')));
+            self.waits.set(None);
+            self.change_count.set(None);
+            return true;
+        }
         let command = waits.is_none() && (mode == Mode::Visual || (mode == Mode::Normal && is_count(&text)));
         let repeats = command && mode == Mode::Normal && letter == '.';
         if let Some(keys) = self.lost_change().filter(|_| repeats) {
@@ -221,6 +258,11 @@ impl State {
 
         let enter = matches!(key.keyval(), gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter);
         let doing = match (mode, letter) {
+            (Mode::Normal | Mode::Typing, 'w' | 'W')
+                if waits == Some('c') && is_change_word_prefix(&text) =>
+            {
+                Change::ChangeWord
+            }
             (Mode::Typing, _) => match self.repeat.get() {
                 Change::ChangeWord => Change::Other,
                 other => other,
@@ -230,7 +272,6 @@ impl State {
             (Mode::Normal, 'J') if command => Change::Join,
             _ if repeats => self.repeat.get(),
             (Mode::Normal, 'p') if matches!(waits, Some('d' | 'c')) => Change::Paragraph,
-            (Mode::Normal, 'w' | 'W') if waits == Some('c') => Change::ChangeWord,
             (_, 'p' | 'P') if command => Change::Unrepeated,
             (_, '=') if command => Change::Indent,
             _ if waits == Some('=') => Change::Indent,
@@ -258,7 +299,14 @@ impl State {
         if hangs {
             view.set_editable(false);
         }
+        if doing == Change::ChangeWord {
+            if let (Some(pre), true) = (self.change_count.get(), is_positive_count(&text)) {
+                let post = text.parse::<usize>().unwrap_or(1);
+                self.change_words.set(Some((pre.saturating_mul(post), letter == 'W')));
+            }
+        }
         let used = self.im.filter_keypress(event);
+        self.change_words.set(None);
         if hangs {
             view.set_editable(true);
         }
@@ -269,11 +317,17 @@ impl State {
         if opens || (mode == Mode::Normal && doing == Change::Join && !hangs) {
             self.repeat.set(doing);
         }
-        self.waits.set(match letter {
+        let next_waits = match letter {
             'r' if command => Some('r'),
             'd' | 'c' | 'y' | '=' if command && mode == Mode::Normal => Some(letter),
             _ => waits.filter(|&waits| waits != 'r' && !self.command_text().is_empty()),
-        });
+        };
+        self.waits.set(next_waits);
+        if letter == 'c' && command && mode == Mode::Normal {
+            self.change_count.set(leading_count(&text));
+        } else if next_waits != Some('c') {
+            self.change_count.set(None);
+        }
         self.follow_selection(text.is_empty());
         if selecting || (mode == Mode::Normal && self.selecting.get()) {
             if let Some(selection) = self.selections.borrow_mut().last_mut() {
@@ -469,14 +523,19 @@ impl State {
             end.backward_char();
         }
         let mut trimmed = false;
-        if doing == Change::ChangeWord && !start.ends_line() && !start.char().is_whitespace() {
-            while end > start {
-                let mut prev = end;
-                if !prev.backward_char() || !matches!(prev.char(), ' ' | '\t') {
-                    break;
-                }
-                end = prev;
+        if doing == Change::ChangeWord {
+            if let Some((count, big)) = self.change_words.get() {
+                end = word_motion_end(start, count, big);
                 trimmed = true;
+            } else if !start.ends_line() && !start.char().is_whitespace() {
+                while end > start {
+                    let mut prev = end;
+                    if !prev.backward_char() || !matches!(prev.char(), ' ' | '\t') {
+                        break;
+                    }
+                    end = prev;
+                    trimmed = true;
+                }
             }
         }
         self.deleted.replace(Some((start.offset(), start.slice(&end).into())));
@@ -523,6 +582,183 @@ fn is_count(text: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether `text` is a positive Vim count (starts with `1`–`9`, all ASCII digits).
+fn is_positive_count(text: &str) -> bool {
+    text.as_bytes().first().is_some_and(|b| matches!(b, b'1'..=b'9'))
+        && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `text`, while waiting on `c`, expects a `w`/`W` word motion (`c`,
+/// `2c`, `"ac`, `c2`, `2c3`, or GtkSourceView's motion-count-only `2`) rather
+/// than a text-object or character-search prefix (`ca`, `ci`, `2ca`, `f`, `2t`).
+fn is_change_word_prefix(text: &str) -> bool {
+    if is_positive_count(text) {
+        return true;
+    }
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == 'c' {
+            let rest = chars.as_str();
+            return rest.is_empty() || is_positive_count(rest);
+        }
+        if !ch.is_ascii_digit() && (ch != '"' || chars.next().is_none()) {
+            return false;
+        }
+    }
+    false
+}
+
+/// The numeric count in a command prefix of registers and digits (`2`, `"a2`, `2"a`).
+fn leading_count(text: &str) -> Option<usize> {
+    let mut chars = text.chars();
+    let mut count = 0usize;
+    let mut seen = false;
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            chars.next()?;
+        } else if let Some(digit) = ch.to_digit(10) {
+            if digit > 0 || seen {
+                count = count.saturating_mul(10).saturating_add(digit as usize);
+                seen = true;
+            }
+        } else {
+            return None;
+        }
+    }
+    seen.then_some(count)
+}
+
+fn word_class(ch: char, big: bool) -> u8 {
+    if ch.is_whitespace() {
+        0
+    } else if big || ch.is_alphanumeric() || ch == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// End of `count` `cw`/`cW` words from `start`, matching Vim's rule: acts like
+/// `ce`/`cE` when starting on a non-blank, and consumes whitespace + words when
+/// starting on whitespace. Never splits `\r\n`.
+fn word_motion_end(start: TextIter, count: usize, big: bool) -> TextIter {
+    let mut end = start;
+    if count == 0 || end.is_end() {
+        return end;
+    }
+    let skip_hws = |it: &mut TextIter| {
+        while !it.ends_line() && matches!(it.char(), ' ' | '\t') {
+            it.forward_char();
+        }
+    };
+    let consume_word = |it: &mut TextIter| {
+        let cls = word_class(it.char(), big);
+        while !it.ends_line() && word_class(it.char(), big) == cls {
+            it.forward_char();
+        }
+    };
+    if !start.ends_line() && !start.char().is_whitespace() {
+        for i in 0..count {
+            if i > 0 {
+                let before = end;
+                loop {
+                    skip_hws(&mut end);
+                    if !end.ends_line() {
+                        break;
+                    }
+                    if !end.forward_line() || end.is_end() {
+                        return before;
+                    }
+                }
+            }
+            consume_word(&mut end);
+        }
+    } else {
+        for i in 0..count {
+            if end.is_end() {
+                break;
+            }
+            if end.ends_line() {
+                if !end.forward_line() {
+                    break;
+                }
+                skip_hws(&mut end);
+            } else if matches!(end.char(), ' ' | '\t') {
+                skip_hws(&mut end);
+                if end.ends_line() && i + 1 < count && end.forward_line() {
+                    skip_hws(&mut end);
+                }
+            } else {
+                consume_word(&mut end);
+                skip_hws(&mut end);
+                if end.ends_line() && i + 1 < count && end.forward_line() {
+                    skip_hws(&mut end);
+                }
+            }
+        }
+    }
+    end
+}
+
+/// Range for `count` `aw`/`aW` (`around = true`) or `iw`/`iW` (`around = false`)
+/// at `at`, matching Vim's text-object rules without splitting `\r\n`.
+fn word_text_object_range(at: TextIter, count: usize, around: bool, big: bool) -> Option<(TextIter, TextIter)> {
+    if count == 0 || at.ends_line() {
+        return None;
+    }
+    let mut start = at;
+    let cls = word_class(start.char(), big);
+    while !start.starts_line() {
+        let mut prev = start;
+        if !prev.backward_char() || word_class(prev.char(), big) != cls {
+            break;
+        }
+        start = prev;
+    }
+    let mut end = start;
+    let skip_hws = |it: &mut TextIter| {
+        while !it.ends_line() && matches!(it.char(), ' ' | '\t') {
+            it.forward_char();
+        }
+    };
+    let consume_run = |it: &mut TextIter| {
+        let run_cls = word_class(it.char(), big);
+        while !it.ends_line() && word_class(it.char(), big) == run_cls {
+            it.forward_char();
+        }
+    };
+    if !around {
+        for _ in 0..count {
+            if end.ends_line() {
+                break;
+            }
+            consume_run(&mut end);
+        }
+        return (end > start).then_some((start, end));
+    }
+    if cls == 0 {
+        for _ in 0..count {
+            if end.ends_line() {
+                return None;
+            }
+            skip_hws(&mut end);
+            if end.ends_line() {
+                return None;
+            }
+            consume_run(&mut end);
+        }
+    } else {
+        for _ in 0..count {
+            if end.ends_line() {
+                return None;
+            }
+            consume_run(&mut end);
+            skip_hws(&mut end);
+        }
+    }
+    (end > start).then_some((start, end))
 }
 
 /// `:j` or `:join`, with any range: Vim joins the selection all the same.
@@ -586,6 +822,33 @@ mod tests {
         for waiting in ["\"", "f", "2f", "g", "d", "m", "'", "^W"] {
             assert!(!is_count(waiting), "{waiting}");
         }
+    }
+
+    #[test]
+    fn change_word_prefix_excludes_text_objects_and_char_searches() {
+        for prefix in ["c", "2c", "12c", "\"ac", "\"cc", "\"a2c", "2\"ac", "c2", "c10", "2c3", "\"a2c3", "2", "10"] {
+            assert!(is_change_word_prefix(prefix), "{prefix}");
+        }
+        for other in [
+            "", "0", "c0", "ca", "ci", "2ca", "2ci", "\"aca", "\"aci", "c2a", "c2i", "2c2a",
+            "d", "da", "di", "2d", "f", "t", "2f", "2t", "cf", "ct", "g", "cg", "\"", "\"a", "\"c", "\"ac\"",
+        ] {
+            assert!(!is_change_word_prefix(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn leading_count_extracts_operator_count_and_skips_registers() {
+        assert_eq!(leading_count(""), None);
+        assert_eq!(leading_count("\"a"), None);
+        assert_eq!(leading_count("\"2"), None);
+        assert_eq!(leading_count("0"), None);
+        assert_eq!(leading_count("2"), Some(2));
+        assert_eq!(leading_count("12"), Some(12));
+        assert_eq!(leading_count("\"a2"), Some(2));
+        assert_eq!(leading_count("2\"a"), Some(2));
+        assert_eq!(leading_count("\"23"), Some(3));
+        assert_eq!(leading_count("2a"), None);
     }
 
     #[test]
@@ -1123,6 +1386,78 @@ mod vim_mode_tests {
         leaves(&harness, "First line of text.\n", "0cwabc<Esc>", "abc line of text.\n");
         leaves(&harness, "a b c\n", "0cwx<Esc>", "x b c\n");
         leaves(&harness, "   First line\n", "0cwx<Esc>", "xFirst line\n");
+    }
+
+    /// R23D-07: `cw`/`cW`/`c2w`/`2c2w` keep trailing space on non-blanks while
+    /// `caw`/`caW`/`ciw`/`ciW`/`c2aw`/`c2iw` match Vim 9.1 text-object ranges.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn vim_change_word_and_text_objects_match_vim() {
+        crate::app_ui::on_shared_gtk_thread(change_word_and_text_objects_match_vim);
+    }
+
+    fn change_word_and_text_objects_match_vim() {
+        let harness = Harness::new();
+        let line = "First second third fourth.\n";
+        let five = "First second third fourth fifth.\n";
+        for (text, keys, expected) in [
+            // Controls and R23D-07 Part A (`caw`/`caW` must not drop trailing space deletion).
+            (line, "0cwX<Esc>", "X second third fourth.\n"),
+            (line, "0cWX<Esc>", "X second third fourth.\n"),
+            (line, "0ciwX<Esc>", "X second third fourth.\n"),
+            (line, "0ciWX<Esc>", "X second third fourth.\n"),
+            (line, "02cwX<Esc>", "X third fourth.\n"),
+            (line, "0daw", "second third fourth.\n"),
+            (line, "0cawX<Esc>", "Xsecond third fourth.\n"),
+            (line, "0caWX<Esc>", "Xsecond third fourth.\n"),
+            (line, "02cawX<Esc>", "Xthird fourth.\n"),
+            (line, "02caWX<Esc>", "Xthird fourth.\n"),
+            (line, "0\"acwX<Esc>", "X second third fourth.\n"),
+            (line, "0\"acawX<Esc>", "Xsecond third fourth.\n"),
+            // R23D-07 Part B (`c2w`/`c2W`, `2c2w`/`2c2W`, `c2aw`/`c2iw`).
+            (line, "0c2wX<Esc>", "X third fourth.\n"),
+            (line, "0c2WX<Esc>", "X third fourth.\n"),
+            (line, "0\"ac2wX<Esc>", "X third fourth.\n"),
+            (line, "02c2wX<Esc>", "X.\n"),
+            (five, "02c2wX<Esc>", "X fifth.\n"),
+            (five, "02c2WX<Esc>", "X fifth.\n"),
+            (line, "0c2awX<Esc>", "Xthird fourth.\n"),
+            (line, "0c2aWX<Esc>", "Xthird fourth.\n"),
+            (line, "0c2iwX<Esc>", "Xsecond third fourth.\n"),
+            (line, "0c2iWX<Esc>", "Xsecond third fourth.\n"),
+            (line, "0llc2awX<Esc>", "Xthird fourth.\n"),
+            (line, "0llc2iwX<Esc>", "Xsecond third fourth.\n"),
+            (five, "02c2awX<Esc>", "Xfifth.\n"),
+            (five, "02c2iwX<Esc>", "Xthird fourth fifth.\n"),
+            ("First second\n", "02c2awX<Esc>", "First second\n"),
+            // WORD vs word punctuation and leading whitespace edge cases.
+            ("foo-bar baz qux.\n", "0cWX<Esc>", "X baz qux.\n"),
+            ("foo-bar baz qux.\n", "0caWX<Esc>", "Xbaz qux.\n"),
+            ("foo-bar baz qux.\n", "0c2WX<Esc>", "X qux.\n"),
+            ("foo-bar baz qux.\n", "0c2awX<Esc>", "Xbar baz qux.\n"),
+            ("foo-bar baz qux.\n", "0c2aWX<Esc>", "Xqux.\n"),
+            ("foo-bar baz qux.\n", "0c2iwX<Esc>", "Xbar baz qux.\n"),
+            ("foo-bar baz qux.\n", "0c2iWX<Esc>", "Xbaz qux.\n"),
+            ("foo-bar baz qux quux.\n", "02c2WX<Esc>", "X\n"),
+            ("   First second\n", "0cwX<Esc>", "XFirst second\n"),
+            ("   First second\n", "0c2wX<Esc>", "Xsecond\n"),
+            ("   First second third fourth.\n", "02c2wX<Esc>", "Xfourth.\n"),
+            ("   First second third\n", "0c2awX<Esc>", "X third\n"),
+            ("   First second third\n", "0c2iwX<Esc>", "X second third\n"),
+            // Multi-line `2c2w` and char-search `ctw`/`cfw`/`c2tw`/`c2fw`.
+            ("one two\nthree four five\n", "02c2wX<Esc>", "X five\n"),
+            ("one two\n\nthree four\n", "02c2wX<Esc>", "X\n"),
+            ("First  word\n", "0ctwX<Esc>", "Xword\n"),
+            ("First  word\n", "0cfwX<Esc>", "Xord\n"),
+            ("First  word  word\n", "0c2twX<Esc>", "Xword\n"),
+            ("First  word  word\n", "0c2fwX<Esc>", "Xord\n"),
+            // Repeat `.` preserves `ChangeWord` for `cw`/`c2w` and does not trim `caw`.
+            (five, "0cwX<Esc>w.", "X X third fourth fifth.\n"),
+            (five, "0c2wX<Esc>w.", "X X fifth.\n"),
+            (line, "0cawX<Esc>.", "Xthird fourth.\n"),
+        ] {
+            leaves(&harness, text, keys, expected);
+        }
     }
 
     /// R22D-09: `=` over whole lines keeps blank lines at the end of the range.
