@@ -924,6 +924,8 @@ impl Default for Page {
 struct Drawn {
     /// The special, a hash of all else that it depends on, and what the interpreter numbers its resources by.
     key: (String, u64, usize, Vec<(String, f64, f64)>),
+    /// Files probed via `load` while drawing, keyed by path and content hash.
+    reads: BTreeMap<String, Option<u64>>,
     at: (f64, f64),
     output: String,
     result: Result<(), String>,
@@ -933,7 +935,7 @@ struct Drawn {
 }
 static DRAWN: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new(Vec::new());
 /// What takes less is simply drawn again.
-const SLOW: std::time::Duration = std::time::Duration::from_millis(20);
+const SLOW: std::time::Duration = std::time::Duration::from_millis(1);
 fn hash(values: impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::hash::DefaultHasher::new();
@@ -1436,8 +1438,8 @@ impl Interpreter {
                 if self.commands == self.drawing.0 + 1 {
                     self.random = self.drawing.1;
                 }
-                let result = self.remembered(s, hash((state, self.random)), x, y, |i| {
-                    i.execute_loaded(code.as_bytes(), &mut load)?;
+                let result = self.remembered(s, hash((state, self.random)), x, y, &mut load, |i, load| {
+                    i.execute_loaded(code.as_bytes(), &mut |p| load(p))?;
                     i.report_missing_fonts()
                 });
                 self.drawing = (self.commands, self.random);
@@ -1524,13 +1526,32 @@ impl Interpreter {
         if !self.only_figures {
             return self.draw_eps(&bytes, args, x, y, load);
         }
-        self.remembered(s, hash(&bytes), x, y, |i| i.draw_eps(&bytes, args, x, y, load))
+        self.remembered(s, hash(&bytes), x, y, load, |i, load| {
+            i.draw_eps(&bytes, args, x, y, &mut |p| load(p))
+        })
     }
     /// Draw, or take what the same drawing came to the last time.
-    fn remembered(&mut self, s: &str, hash: u64, x: f64, y: f64, draw: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
-        let key = (s.to_string(), hash, self.shadings.len(), self.alphas.clone());
+    fn remembered(
+        &mut self,
+        s: &str,
+        content_hash: u64,
+        x: f64,
+        y: f64,
+        load: &mut impl FnMut(&str) -> Option<Vec<u8>>,
+        draw: impl FnOnce(&mut Self, &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let key = (s.to_string(), content_hash, self.shadings.len(), self.alphas.clone());
         let drawn = || DRAWN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(known) = drawn().iter().find(|known| known.key == key) {
+        let mut probed = BTreeMap::<String, Option<u64>>::new();
+        if let Some(known) = drawn().iter().find(|known| {
+            known.key == key
+                && known.reads.iter().all(|(path, expected)| {
+                    let actual = *probed
+                        .entry(path.clone())
+                        .or_insert_with(|| load(path).map(|bytes| hash(&bytes)));
+                    actual == *expected
+                })
+        }) {
             self.output += &format!("q\n1 0 0 1 {:.6} {:.6} cm\n", x - known.at.0, y - known.at.1);
             self.output += &known.output;
             self.output += "Q\n";
@@ -1539,8 +1560,16 @@ impl Interpreter {
             self.random = known.random;
             return known.result.clone();
         }
+        let mut reads = BTreeMap::new();
+        let mut recording_load = |path: &str| {
+            let bytes = load(path);
+            reads
+                .entry(path.to_string())
+                .or_insert_with(|| bytes.as_ref().map(|b| hash(b)));
+            bytes
+        };
         let start = std::time::Instant::now();
-        let result = draw(self);
+        let result = draw(self, &mut recording_load);
         if start.elapsed() > SLOW && !self.stopped_for_form() {
             let mut drawn = drawn();
             // The memory of one special is enough for all that are kept.
@@ -1554,6 +1583,7 @@ impl Interpreter {
                 shadings: self.shadings[key.2..].to_vec(),
                 alphas: self.alphas.clone(),
                 random: self.random,
+                reads,
                 key,
             });
         }
@@ -4710,5 +4740,44 @@ mod tests {
         // STP for pst: drawings is unaffected.
         let drawn = i.special("pst: tx@Dict begin STP 0 0 100 100 rectfill end", 0., 0., |_| None).unwrap().unwrap();
         assert!(drawn.contains("99.626"), "{drawn}");
+    }
+    #[test]
+    fn slow_threshold_caches_above_one_ms_and_invalidates_on_content_change() {
+        assert_eq!(SLOW, std::time::Duration::from_millis(1));
+        let special = "PSfile=\"r24i03-cache-invalidation.eps\"";
+        let draw_calls = std::cell::Cell::new(0usize);
+        let run = |bytes: &[u8], font_bytes: Option<&[u8]>| {
+            let mut i = Interpreter::new();
+            let mut loader = |path: &str| (path == "r24-font.ttf").then(|| font_bytes.map(|b| b.to_vec())).flatten();
+            i.remembered(special, hash(bytes), 10., 20., &mut loader, |interp, load| {
+                draw_calls.set(draw_calls.get() + 1);
+                let font_len = load("r24-font.ttf").map_or(0, |b| b.len());
+                std::thread::sleep(SLOW + std::time::Duration::from_millis(2));
+                interp.output += &format!("% len={} font={font_len}\n", bytes.len());
+                Ok(())
+            })
+            .unwrap();
+            i.output
+        };
+        let v1 = b"eps-v1";
+        let out1 = run(v1, Some(b"font-v1"));
+        assert_eq!(draw_calls.get(), 1);
+        assert!(out1.contains("% len=6 font=7"), "{out1}");
+
+        // Same content hash and loaded files reuse the cached drawing without invoking draw again.
+        let out2 = run(v1, Some(b"font-v1"));
+        assert_eq!(draw_calls.get(), 1);
+        assert!(out2.contains("% len=6 font=7"), "{out2}");
+
+        // Changed content invalidates the content-hash key immediately.
+        let v2 = b"eps-v2-updated";
+        let out3 = run(v2, Some(b"font-v1"));
+        assert_eq!(draw_calls.get(), 2);
+        assert!(out3.contains("% len=14 font=7"), "{out3}");
+
+        // Changed or removed loaded resource (e.g. font) invalidates immediately too.
+        let out4 = run(v2, None);
+        assert_eq!(draw_calls.get(), 3);
+        assert!(out4.contains("% len=14 font=0"), "{out4}");
     }
 }
