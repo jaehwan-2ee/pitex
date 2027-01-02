@@ -66,6 +66,92 @@ pub fn unserved_glossaries(mut files: Vec<String>) -> Option<String> {
     ))
 }
 
+fn sanitize_aux_token(raw: &str, strip_leading_dot: bool) -> Option<String> {
+    if raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains("..")
+        || raw.contains('\0')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let cleaned = if strip_leading_dot {
+        raw.strip_prefix('.').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if cleaned.is_empty() || cleaned == "." {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+/// Parses `\@newglossary{<type>}{<log>}{<out>}{<in>}` entries from `.aux` bytes
+/// and returns deduplicated `(in_ext, out_ext)` pairs.
+pub fn glossary_pairs_from_aux(aux: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(aux);
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("\\@newglossary") else {
+            continue;
+        };
+        let Some((_, rest)) = scan_arg(rest.trim_start(), '{', '}', '\\') else {
+            continue;
+        };
+        let Some((_, rest)) = scan_arg(rest.trim_start(), '{', '}', '\\') else {
+            continue;
+        };
+        let Some((out_raw, rest)) = scan_arg(rest.trim_start(), '{', '}', '\\') else {
+            continue;
+        };
+        let Some((in_raw, _)) = scan_arg(rest.trim_start(), '{', '}', '\\') else {
+            continue;
+        };
+        let Some(in_ext) = sanitize_aux_token(in_raw, true) else {
+            continue;
+        };
+        let Some(out_ext) = sanitize_aux_token(out_raw, true) else {
+            continue;
+        };
+        let pair = (in_ext, out_ext);
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    pairs
+}
+
+/// Scans `.idx` lines for `\indexentry[<tag>]{...}` and returns deduplicated
+/// non-empty, path-safe `<tag>` names.
+pub fn splitidx_tags(idx: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(idx);
+    let mut tags: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim_start().strip_prefix("\\indexentry[") else {
+            continue;
+        };
+        let Some((tag_raw, after)) = rest.split_once(']') else {
+            continue;
+        };
+        if !after.trim_start().starts_with('{') {
+            continue;
+        }
+        let Some(tag) = sanitize_aux_token(tag_raw, false) else {
+            continue;
+        };
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
+/// Warning emitted when a document requests LuaLaTeX and the embedded preview
+/// falls back to XeLaTeX.
+pub fn lualatex_fallback_warning() -> String {
+    "This document requests LuaLaTeX; embedded preview is running XeLaTeX instead, so LuaTeX-specific code may differ from a full build".to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexStyle {
     pub keyword: String,
@@ -79,6 +165,7 @@ pub struct IndexStyle {
     pub encap: char,
     pub escape: char,
     pub page_compositor: String,
+    pub page_precedence: [u8; 5],
     pub preamble: String,
     pub postamble: String,
     pub group_skip: String,
@@ -124,6 +211,7 @@ impl Default for IndexStyle {
             encap: '|',
             escape: '\\',
             page_compositor: "-".to_string(),
+            page_precedence: *b"rnaRA",
             preamble: "\\begin{theindex}\n".to_string(),
             postamble: "\n\n\\end{theindex}\n".to_string(),
             group_skip: "\n\n  \\indexspace\n".to_string(),
@@ -382,13 +470,49 @@ pub fn parse_index_style(text: &str) -> Result<IndexStyle, String> {
             "line_max" | "indent_length" => {
                 let _ = parser.read_int_literal(key)?;
             }
-            "indent_space" | "setpage_prefix" | "setpage_suffix" | "page_precedence" => {
+            "page_precedence" => {
+                let s = parser.read_string_literal(key)?;
+                style.page_precedence = parse_page_precedence(&s)?;
+            }
+            "indent_space" | "setpage_prefix" | "setpage_suffix" => {
                 let _ = parser.read_string_literal(key)?;
             }
             _ => return Err(format!("unknown index style directive `{key}`")),
         }
     }
     Ok(style)
+}
+
+fn parse_page_precedence(raw: &str) -> Result<[u8; 5], String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 5 {
+        return Err(format!(
+            "invalid `page_precedence` value `{raw}`: expected a 5-character permutation of `rnaRA`"
+        ));
+    }
+    let mut seen = [false; 5];
+    for &b in bytes {
+        let idx = match b {
+            b'r' => 0,
+            b'n' => 1,
+            b'a' => 2,
+            b'R' => 3,
+            b'A' => 4,
+            _ => {
+                return Err(format!(
+                    "invalid `page_precedence` value `{raw}`: expected a 5-character permutation of `rnaRA`"
+                ));
+            }
+        };
+        if seen[idx] {
+            return Err(format!(
+                "invalid `page_precedence` value `{raw}`: duplicate page class `{}`",
+                b as char
+            ));
+        }
+        seen[idx] = true;
+    }
+    Ok([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]])
 }
 
 /// Returns true iff `name` is a safe relative MakeIndex style file name.
@@ -411,6 +535,14 @@ pub fn is_safe_style_name(name: &str) -> bool {
 pub struct IndexJobRequest {
     pub style: Option<String>,
     pub unsupported_reason: Option<String>,
+    pub disable_implicit_ranges: bool,
+    pub compress_blanks: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexBuildOptions {
+    pub disable_implicit_ranges: bool,
+    pub compress_blanks: bool,
 }
 
 fn tokenize_command(cmd: &str) -> Vec<String> {
@@ -488,6 +620,8 @@ fn merge_index_request(
     if req.unsupported_reason.is_some() {
         entry.unsupported_reason = req.unsupported_reason;
     }
+    entry.disable_implicit_ranges |= req.disable_implicit_ranges;
+    entry.compress_blanks |= req.compress_blanks;
 }
 
 fn parse_index_command(
@@ -532,7 +666,13 @@ fn parse_index_command(
                 // Inline option argument.
             } else if let Some(flags) = tok.strip_prefix('-') {
                 if !flags.is_empty() && flags.chars().all(|c| matches!(c, 'q' | 'c' | 'r' | 'i')) {
-                    // Safe boolean makeindex options.
+                    for flag in flags.chars() {
+                        match flag {
+                            'c' => req.compress_blanks = true,
+                            'r' => req.disable_implicit_ranges = true,
+                            _ => {}
+                        }
+                    }
                 } else if req.unsupported_reason.is_none() {
                     req.unsupported_reason =
                         Some(format!("unsupported makeindex option `{tok}`"));
@@ -586,6 +726,7 @@ fn parse_index_command(
                 IndexJobRequest {
                     style: None,
                     unsupported_reason: Some(format!("unsupported index processor `{exe}`")),
+                    ..Default::default()
                 },
             );
         }
@@ -676,6 +817,7 @@ pub fn index_requests_from_log(log: &[u8], main_job: &str) -> BTreeMap<String, I
             IndexJobRequest {
                 style: Some("gind.ist".to_string()),
                 unsupported_reason: None,
+                ..Default::default()
             },
         );
     }
@@ -714,7 +856,13 @@ enum PageAtom {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct PageKey(Vec<PageAtom>);
+struct RankedPageAtom {
+    rank: u8,
+    atom: PageAtom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PageKey(Vec<RankedPageAtom>);
 
 struct IndexNode {
     sort: String,
@@ -762,19 +910,18 @@ fn unescape_index_text(input: &str, quote: char, escape: char) -> String {
     out
 }
 
-fn normalize_sort_key(input: &str, quote: char, escape: char) -> String {
-    let unescaped = unescape_index_text(input, quote, escape);
-    let mut out = String::with_capacity(unescaped.len());
-    let mut in_space = false;
-    for c in unescaped.trim().chars() {
-        if c.is_ascii_whitespace() {
-            if !in_space {
+fn compress_ascii_blanks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_blank = false;
+    for c in input.trim_matches(|c: char| c == ' ' || c == '\t').chars() {
+        if c == ' ' || c == '\t' {
+            if !in_blank {
                 out.push(' ');
-                in_space = true;
+                in_blank = true;
             }
         } else {
             out.push(c);
-            in_space = false;
+            in_blank = false;
         }
     }
     out
@@ -820,7 +967,11 @@ fn split_unescaped(input: &str, needle: char, quote: char, escape: char) -> Vec<
     parts
 }
 
-fn parse_index_entry(line: &str, style: &IndexStyle) -> Option<(Vec<IndexLevel>, PageRef)> {
+fn parse_index_entry(
+    line: &str,
+    style: &IndexStyle,
+    opts: IndexBuildOptions,
+) -> Option<(Vec<IndexLevel>, PageRef)> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix(style.keyword.as_str())?;
     let (key, after_key) = scan_arg(rest.trim_start(), style.arg_open, style.arg_close, style.escape)?;
@@ -859,11 +1010,17 @@ fn parse_index_entry(line: &str, style: &IndexStyle) -> Option<(Vec<IndexLevel>,
                 Some((sort, actual)) => (sort, actual),
                 None => (part, part),
             };
-        let sort = normalize_sort_key(sort_raw, style.quote, style.escape);
-        let actual = unescape_index_text(actual_raw, style.quote, style.escape)
-            .trim()
-            .to_string();
-        if actual.is_empty() {
+        let sort_unescaped = unescape_index_text(sort_raw, style.quote, style.escape);
+        let actual_unescaped = unescape_index_text(actual_raw, style.quote, style.escape);
+        let (sort, actual) = if opts.compress_blanks {
+            (
+                compress_ascii_blanks(&sort_unescaped),
+                compress_ascii_blanks(&actual_unescaped),
+            )
+        } else {
+            (sort_unescaped, actual_unescaped)
+        };
+        if actual.trim().is_empty() {
             return None;
         }
         levels.push(IndexLevel { sort, actual });
@@ -971,42 +1128,66 @@ fn parse_page_atom(raw: &str) -> PageAtom {
     PageAtom::Other(raw.to_string())
 }
 
-fn page_key(raw: &str, page_compositor: &str) -> PageKey {
-    if !page_compositor.is_empty() && raw.contains(page_compositor) {
-        let parts: Vec<&str> = raw.split(page_compositor).collect();
+fn rank_page_atom(atom: PageAtom, precedence: &[u8; 5]) -> RankedPageAtom {
+    let code = match &atom {
+        PageAtom::LowerRoman(_) => Some(b'r'),
+        PageAtom::Arabic(_) => Some(b'n'),
+        PageAtom::LowerAlpha(_) => Some(b'a'),
+        PageAtom::UpperRoman(_) => Some(b'R'),
+        PageAtom::UpperAlpha(_) => Some(b'A'),
+        PageAtom::Other(_) => None,
+    };
+    let rank = code
+        .and_then(|c| precedence.iter().position(|&b| b == c))
+        .map(|i| i as u8)
+        .unwrap_or(5);
+    RankedPageAtom { rank, atom }
+}
+
+fn page_key(raw: &str, style: &IndexStyle) -> PageKey {
+    let rank = |part: &str| rank_page_atom(parse_page_atom(part), &style.page_precedence);
+    if !style.page_compositor.is_empty() && raw.contains(&style.page_compositor) {
+        let parts: Vec<&str> = raw.split(&style.page_compositor).collect();
         if parts.len() > 1 && parts.iter().all(|p| !p.is_empty()) {
-            return PageKey(parts.into_iter().map(parse_page_atom).collect());
+            return PageKey(parts.into_iter().map(rank).collect());
         }
     }
     if raw.contains('.') {
         let parts: Vec<&str> = raw.split('.').collect();
         if parts.len() > 1 && parts.iter().all(|p| !p.is_empty()) {
-            let atoms: Vec<PageAtom> = parts.into_iter().map(parse_page_atom).collect();
-            if atoms.iter().all(|atom| !matches!(atom, PageAtom::Other(_))) {
+            let atoms: Vec<RankedPageAtom> = parts.into_iter().map(rank).collect();
+            if atoms.iter().all(|a| !matches!(a.atom, PageAtom::Other(_))) {
                 return PageKey(atoms);
             }
         }
     }
-    PageKey(vec![parse_page_atom(raw)])
+    PageKey(vec![rank(raw)])
 }
 
-fn is_next_atom(prev: &PageAtom, next: &PageAtom) -> bool {
-    match (prev, next) {
+fn atom_distance(start: &PageAtom, end: &PageAtom) -> Option<u32> {
+    match (start, end) {
         (PageAtom::LowerRoman(a), PageAtom::LowerRoman(b))
         | (PageAtom::Arabic(a), PageAtom::Arabic(b))
         | (PageAtom::LowerAlpha(a), PageAtom::LowerAlpha(b))
         | (PageAtom::UpperRoman(a), PageAtom::UpperRoman(b))
-        | (PageAtom::UpperAlpha(a), PageAtom::UpperAlpha(b)) => *b == a.saturating_add(1),
-        _ => false,
+        | (PageAtom::UpperAlpha(a), PageAtom::UpperAlpha(b)) => b.checked_sub(*a),
+        _ => None,
     }
 }
 
-fn is_next_page(prev: &PageKey, next: &PageKey) -> bool {
-    if prev.0.len() != next.0.len() || prev.0.is_empty() {
-        return false;
+fn page_distance(start: &PageKey, end: &PageKey) -> Option<u32> {
+    if start.0.len() != end.0.len() || start.0.is_empty() {
+        return None;
     }
-    let last = prev.0.len() - 1;
-    prev.0[..last] == next.0[..last] && is_next_atom(&prev.0[last], &next.0[last])
+    let last = start.0.len() - 1;
+    if start.0[..last] != end.0[..last] {
+        return None;
+    }
+    atom_distance(&start.0[last].atom, &end.0[last].atom)
+}
+
+fn is_next_page(prev: &PageKey, next: &PageKey) -> bool {
+    page_distance(prev, next) == Some(1)
 }
 
 fn wrap_encap(encap: &str, text: String, style: &IndexStyle) -> String {
@@ -1020,20 +1201,27 @@ fn wrap_encap(encap: &str, text: String, style: &IndexStyle) -> String {
     }
 }
 
-fn format_pages(pages: &mut [PageRef], style: &IndexStyle) -> String {
+struct PageSpan {
+    start_key: PageKey,
+    start_raw: String,
+    end_key: PageKey,
+    end_raw: String,
+    encap: String,
+    explicit: bool,
+}
+
+fn format_pages(pages: &mut [PageRef], style: &IndexStyle, opts: IndexBuildOptions) -> String {
     pages.sort_by(|a, b| {
-        page_key(&a.raw, &style.page_compositor)
-            .cmp(&page_key(&b.raw, &style.page_compositor))
+        page_key(&a.raw, style)
+            .cmp(&page_key(&b.raw, style))
             .then_with(|| a.encap.cmp(&b.encap))
             .then_with(|| a.range.cmp(&b.range))
     });
-    let mut rendered: Vec<(PageKey, String, String)> = Vec::new();
     let mut open_ranges: Vec<(String, PageKey, String)> = Vec::new();
-    let mut closed_ranges: Vec<(PageKey, PageKey, String)> = Vec::new();
-    let mut normals: Vec<(PageKey, String, String)> = Vec::new();
+    let mut spans: Vec<PageSpan> = Vec::new();
 
     for page in pages.iter() {
-        let key = page_key(&page.raw, &style.page_compositor);
+        let key = page_key(&page.raw, style);
         match page.range {
             RangeKind::Open => {
                 open_ranges.push((page.encap.clone(), key, page.raw.clone()));
@@ -1047,91 +1235,130 @@ fn format_pages(pages: &mut [PageRef], style: &IndexStyle) -> String {
                     });
                 if let Some(pos) = pos {
                     let (encap, start_key, start_raw) = open_ranges.remove(pos);
-                    closed_ranges.push((start_key.clone(), key, encap.clone()));
-                    let span = if start_raw == page.raw {
-                        start_raw
-                    } else {
-                        format!("{start_raw}{}{}", style.delim_r, page.raw)
-                    };
-                    rendered.push((start_key, encap.clone(), wrap_encap(&encap, span, style)));
+                    spans.push(PageSpan {
+                        start_key,
+                        start_raw,
+                        end_key: key,
+                        end_raw: page.raw.clone(),
+                        encap,
+                        explicit: true,
+                    });
                 } else {
-                    normals.push((key, page.encap.clone(), page.raw.clone()));
+                    spans.push(PageSpan {
+                        start_key: key.clone(),
+                        start_raw: page.raw.clone(),
+                        end_key: key,
+                        end_raw: page.raw.clone(),
+                        encap: page.encap.clone(),
+                        explicit: false,
+                    });
                 }
             }
             RangeKind::None => {
-                normals.push((key, page.encap.clone(), page.raw.clone()));
+                spans.push(PageSpan {
+                    start_key: key.clone(),
+                    start_raw: page.raw.clone(),
+                    end_key: key,
+                    end_raw: page.raw.clone(),
+                    encap: page.encap.clone(),
+                    explicit: false,
+                });
             }
         }
     }
     for (encap, key, raw) in open_ranges {
-        normals.push((key, encap, raw));
+        spans.push(PageSpan {
+            start_key: key.clone(),
+            start_raw: raw.clone(),
+            end_key: key,
+            end_raw: raw,
+            encap,
+            explicit: false,
+        });
     }
 
-    normals.retain(|(key, encap, _)| {
-        !closed_ranges
-            .iter()
-            .any(|(start, end, r_encap)| r_encap == encap && key >= start && key <= end)
+    spans.sort_by(|a, b| {
+        a.encap
+            .cmp(&b.encap)
+            .then_with(|| a.start_key.cmp(&b.start_key))
+            .then_with(|| b.explicit.cmp(&a.explicit))
+            .then_with(|| a.end_key.cmp(&b.end_key))
+            .then_with(|| a.start_raw.cmp(&b.start_raw))
+            .then_with(|| a.end_raw.cmp(&b.end_raw))
     });
 
-    normals.sort_by(|a, b| {
-        a.1.cmp(&b.1)
-            .then_with(|| a.0.cmp(&b.0))
+    let mut merged: Vec<PageSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = merged.last_mut().filter(|last| last.encap == span.encap) {
+            let overlaps = span.start_key <= last.end_key;
+            let adjacent =
+                !opts.disable_implicit_ranges && is_next_page(&last.end_key, &span.start_key);
+            if overlaps || adjacent {
+                if span.end_key > last.end_key {
+                    last.end_key = span.end_key;
+                    last.end_raw = span.end_raw;
+                }
+                last.explicit |= span.explicit;
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+
+    let mut rendered: Vec<(PageKey, String, String)> = Vec::new();
+    for span in merged {
+        let span_len =
+            page_distance(&span.start_key, &span.end_key).and_then(|d| d.checked_add(1));
+        if span.start_raw == span.end_raw || span_len == Some(1) {
+            let text = wrap_encap(&span.encap, span.start_raw, style);
+            rendered.push((span.start_key, span.encap, text));
+        } else if span_len == Some(2) {
+            if let Some(suffix) = style.suffix_2p.as_deref() {
+                let text = wrap_encap(&span.encap, format!("{}{suffix}", span.start_raw), style);
+                rendered.push((span.start_key, span.encap, text));
+            } else if span.explicit {
+                let text = wrap_encap(
+                    &span.encap,
+                    format!("{}{}{}", span.start_raw, style.delim_r, span.end_raw),
+                    style,
+                );
+                rendered.push((span.start_key, span.encap, text));
+            } else {
+                let first = wrap_encap(&span.encap, span.start_raw, style);
+                let second = wrap_encap(&span.encap, span.end_raw, style);
+                rendered.push((span.start_key, span.encap.clone(), first));
+                rendered.push((span.end_key, span.encap, second));
+            }
+        } else if span_len == Some(3) {
+            let body = if let Some(suffix) =
+                style.suffix_3p.as_deref().or(style.suffix_mp.as_deref())
+            {
+                format!("{}{suffix}", span.start_raw)
+            } else {
+                format!("{}{}{}", span.start_raw, style.delim_r, span.end_raw)
+            };
+            let text = wrap_encap(&span.encap, body, style);
+            rendered.push((span.start_key, span.encap, text));
+        } else {
+            let body = if span_len.is_some() {
+                if let Some(suffix) = style.suffix_mp.as_deref() {
+                    format!("{}{suffix}", span.start_raw)
+                } else {
+                    format!("{}{}{}", span.start_raw, style.delim_r, span.end_raw)
+                }
+            } else {
+                format!("{}{}{}", span.start_raw, style.delim_r, span.end_raw)
+            };
+            let text = wrap_encap(&span.encap, body, style);
+            rendered.push((span.start_key, span.encap, text));
+        }
+    }
+
+    rendered.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    normals.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
-
-    let mut i = 0;
-    while i < normals.len() {
-        let mut j = i;
-        while j + 1 < normals.len()
-            && normals[j + 1].1 == normals[i].1
-            && is_next_page(&normals[j].0, &normals[j + 1].0)
-        {
-            j += 1;
-        }
-        let encap = &normals[i].1;
-        let run_len = j - i + 1;
-        if run_len == 2 {
-            if let Some(suffix) = style.suffix_2p.as_deref() {
-                let span = format!("{}{suffix}", normals[i].2);
-                rendered.push((normals[i].0.clone(), encap.clone(), wrap_encap(encap, span, style)));
-            } else {
-                for item in &normals[i..=j] {
-                    rendered.push((
-                        item.0.clone(),
-                        encap.clone(),
-                        wrap_encap(encap, item.2.clone(), style),
-                    ));
-                }
-            }
-        } else if run_len == 3 {
-            if let Some(suffix) = style.suffix_3p.as_deref().or(style.suffix_mp.as_deref()) {
-                let span = format!("{}{suffix}", normals[i].2);
-                rendered.push((normals[i].0.clone(), encap.clone(), wrap_encap(encap, span, style)));
-            } else {
-                let span = format!("{}{}{}", normals[i].2, style.delim_r, normals[j].2);
-                rendered.push((normals[i].0.clone(), encap.clone(), wrap_encap(encap, span, style)));
-            }
-        } else if run_len > 3 {
-            if let Some(suffix) = style.suffix_mp.as_deref() {
-                let span = format!("{}{suffix}", normals[i].2);
-                rendered.push((normals[i].0.clone(), encap.clone(), wrap_encap(encap, span, style)));
-            } else {
-                let span = format!("{}{}{}", normals[i].2, style.delim_r, normals[j].2);
-                rendered.push((normals[i].0.clone(), encap.clone(), wrap_encap(encap, span, style)));
-            }
-        } else {
-            let item = &normals[i];
-            rendered.push((
-                item.0.clone(),
-                encap.clone(),
-                wrap_encap(encap, item.2.clone(), style),
-            ));
-        }
-        i = j + 1;
-    }
-
-    rendered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
     rendered.dedup_by(|a, b| a.2 == b.2);
     rendered
         .into_iter()
@@ -1198,6 +1425,7 @@ fn write_nodes(
     depth: usize,
     parent_had_pages: bool,
     style: &IndexStyle,
+    opts: IndexBuildOptions,
     out: &mut String,
 ) {
     let mut prev_group: Option<SortGroup> = None;
@@ -1256,19 +1484,23 @@ fn write_nodes(
                 _ => &style.delim_2,
             };
             out.push_str(delim);
-            out.push_str(&format_pages(&mut node.pages, style));
+            out.push_str(&format_pages(&mut node.pages, style, opts));
             out.push_str(&style.delim_t);
         }
         if !node.children.is_empty() {
-            write_nodes(&mut node.children, depth + 1, has_pages, style, out);
+            write_nodes(&mut node.children, depth + 1, has_pages, style, opts, out);
         }
     }
 }
 
 /// Builds a `makeindex`-compatible `.ind` document in-process from TeX `.idx`
-/// output using the given `IndexStyle`. Returns `None` when the `.idx` contains
-/// no matching index entries.
-pub fn build_index_with_style(idx: &[u8], style: &IndexStyle) -> Option<String> {
+/// output using the given `IndexStyle` and `IndexBuildOptions`. Returns `None`
+/// when the `.idx` contains no matching index entries.
+pub fn build_index_with_options(
+    idx: &[u8],
+    style: &IndexStyle,
+    opts: IndexBuildOptions,
+) -> Option<String> {
     let text = String::from_utf8_lossy(idx);
     let mut roots: Vec<IndexNode> = Vec::new();
     let mut accepted = 0usize;
@@ -1276,7 +1508,7 @@ pub fn build_index_with_style(idx: &[u8], style: &IndexStyle) -> Option<String> 
         if line.trim().is_empty() {
             continue;
         }
-        if let Some((levels, page)) = parse_index_entry(line, style) {
+        if let Some((levels, page)) = parse_index_entry(line, style, opts) {
             insert_node(&mut roots, &levels, page);
             accepted += 1;
         }
@@ -1286,9 +1518,16 @@ pub fn build_index_with_style(idx: &[u8], style: &IndexStyle) -> Option<String> 
     }
     sort_nodes(&mut roots);
     let mut out = style.preamble.clone();
-    write_nodes(&mut roots, 0, false, style, &mut out);
+    write_nodes(&mut roots, 0, false, style, opts, &mut out);
     out.push_str(&style.postamble);
     Some(out)
+}
+
+/// Builds a `makeindex`-compatible `.ind` document in-process from TeX `.idx`
+/// output using the given `IndexStyle`. Returns `None` when the `.idx` contains
+/// no matching index entries.
+pub fn build_index_with_style(idx: &[u8], style: &IndexStyle) -> Option<String> {
+    build_index_with_options(idx, style, IndexBuildOptions::default())
 }
 
 /// Builds a `makeindex`-compatible `.ind` document in-process from TeX `.idx`
@@ -1476,6 +1715,7 @@ pub fn build_index(idx: &[u8]) -> Option<String> {
             Some(&IndexJobRequest {
                 style: Some("styles/custom-index-style-very-long.ist".to_string()),
                 unsupported_reason: None,
+                ..Default::default()
             })
         );
         assert_eq!(
@@ -1483,6 +1723,7 @@ pub fn build_index(idx: &[u8]) -> Option<String> {
             Some(&IndexJobRequest {
                 style: Some("styles/other-very-long-style-name-for-wrapping.ist".to_string()),
                 unsupported_reason: None,
+                ..Default::default()
             })
         );
 
@@ -1504,6 +1745,7 @@ pub fn build_index(idx: &[u8]) -> Option<String> {
                 Some(&IndexJobRequest {
                     style: Some("gind.ist".to_string()),
                     unsupported_reason: None,
+                    ..Default::default()
                 }),
                 "{doc_log}"
             );
@@ -1518,6 +1760,7 @@ pub fn build_index(idx: &[u8]) -> Option<String> {
             Some(&IndexJobRequest {
                 style: None,
                 unsupported_reason: None,
+                ..Default::default()
             })
         );
 
@@ -1541,4 +1784,169 @@ pub fn build_index(idx: &[u8]) -> Option<String> {
         assert_eq!(message_continuation(b"\n(/tmp/a.tex)  (b.tex\n"),"");
     }
     #[test]fn unicode_warnings_remain_json_strings(){let message="가".repeat(1400);let result=excerpt(message.as_bytes());assert!(result.len()<=4096);assert!(result.ends_with("[truncated; see driver.log]"));assert!(result.starts_with("가가"));assert_eq!(excerpt(b"invalid \xff diagnostic"),"invalid \u{FFFD} diagnostic");}
+    #[test]fn r24p02_makeindex_r_and_c_flags_parsed_and_applied(){
+        let log = b"runsystem(makeindex -rc -s my.ist main.idx)...disabled.\n\
+                    Package imakeidx Warning: Remember to run (pdf)latex again after calling\n\
+                    (imakeidx)                `makeindex -q -c names.idx'\n";
+        let reqs = index_requests_from_log(log, "main");
+        assert_eq!(
+            reqs.get("main"),
+            Some(&IndexJobRequest {
+                style: Some("my.ist".to_string()),
+                unsupported_reason: None,
+                disable_implicit_ranges: true,
+                compress_blanks: true,
+            })
+        );
+        assert_eq!(
+            reqs.get("names"),
+            Some(&IndexJobRequest {
+                style: None,
+                unsupported_reason: None,
+                disable_implicit_ranges: false,
+                compress_blanks: true,
+            })
+        );
+
+        let idx_r = b"\\indexentry{alpha}{1}\n\\indexentry{alpha}{2}\n\\indexentry{alpha}{3}\n\
+                      \\indexentry{beta|(}{1}\n\\indexentry{beta|)}{4}\n\
+                      \\indexentry{beta}{2}\n\
+                      \\indexentry{gamma}{1}\n\\indexentry{gamma|(}{2}\n\\indexentry{gamma|)}{4}\n";
+        let ind_r = build_index_with_options(
+            idx_r,
+            &IndexStyle::default(),
+            IndexBuildOptions {
+                disable_implicit_ranges: true,
+                compress_blanks: false,
+            },
+        )
+        .unwrap();
+        assert!(ind_r.contains("  \\item alpha, 1, 2, 3\n"), "{ind_r}");
+        assert!(ind_r.contains("  \\item beta, 1--4\n"), "{ind_r}");
+        assert!(ind_r.contains("  \\item gamma, 1, 2--4\n"), "{ind_r}");
+
+        let idx_c = b"\\indexentry{foo  bar}{1}\n\\indexentry{foo bar}{2}\n\
+                      \\indexentry{  lead\t\tspace  }{3}\n\\indexentry{lead space}{4}\n";
+        let ind_no_c = build_index(idx_c).unwrap();
+        assert!(ind_no_c.contains("  \\item foo  bar, 1\n  \\item foo bar, 2\n"), "{ind_no_c}");
+        let ind_c = build_index_with_options(
+            idx_c,
+            &IndexStyle::default(),
+            IndexBuildOptions {
+                disable_implicit_ranges: false,
+                compress_blanks: true,
+            },
+        )
+        .unwrap();
+        assert!(ind_c.contains("  \\item foo bar, 1, 2\n"), "{ind_c}");
+        assert!(ind_c.contains("  \\item lead space, 3, 4\n"), "{ind_c}");
+    }
+    #[test]fn r24p02_page_precedence_orders_simple_and_composite_pages(){
+        let style = parse_index_style("page_precedence \"anrRA\"\n").unwrap();
+        assert_eq!(style.page_precedence, *b"anrRA");
+        let idx = b"\\indexentry{alpha}{i}\n\\indexentry{alpha}{1}\n\\indexentry{alpha}{b}\n\
+                    \\indexentry{alpha}{I}\n\\indexentry{alpha}{B}\n\
+                    \\indexentry{comp}{1-ii}\n\\indexentry{comp}{1-1}\n\\indexentry{comp}{1-b}\n\
+                    \\indexentry{comp}{ii-1}\n\\indexentry{comp}{b-1}\n";
+        let ind = build_index_with_style(idx, &style).unwrap();
+        assert!(ind.contains("  \\item alpha, b, 1, i, I, B\n"), "{ind}");
+        assert!(ind.contains("  \\item comp, b-1, 1-b, 1-1, 1-ii, ii-1\n"), "{ind}");
+
+        assert!(parse_index_style("page_precedence \"rna\"\n").is_err());
+        assert!(parse_index_style("page_precedence \"rrnRA\"\n").is_err());
+        assert!(parse_index_style("page_precedence \"rnaRX\"\n").is_err());
+    }
+    #[test]fn r24p02_merges_adjacent_and_overlapping_ranges_and_applies_suffixes(){
+        let idx = concat!(
+            "\\indexentry{before}{1}\n\\indexentry{before|(}{2}\n\\indexentry{before|)}{4}\n",
+            "\\indexentry{after|(}{1}\n\\indexentry{after|)}{2}\n\\indexentry{after}{3}\n",
+            "\\indexentry{overlap|(}{1}\n\\indexentry{overlap|)}{3}\n\\indexentry{overlap|(}{2}\n\\indexentry{overlap|)}{4}\n",
+            "\\indexentry{diffencap}{1}\n\\indexentry{diffencap|(textbf}{2}\n\\indexentry{diffencap|)}{4}\n",
+            "\\indexentry{sameencap|textbf}{1}\n\\indexentry{sameencap|(textbf}{2}\n\\indexentry{sameencap|)}{4}\n",
+        );
+        let ind = build_index(idx.as_bytes()).unwrap();
+        assert!(ind.contains("  \\item after, 1--3\n"), "{ind}");
+        assert!(ind.contains("  \\item before, 1--4\n"), "{ind}");
+        assert!(ind.contains("  \\item diffencap, 1, \\textbf{2--4}\n"), "{ind}");
+        assert!(ind.contains("  \\item overlap, 1--4\n"), "{ind}");
+        assert!(ind.contains("  \\item sameencap, \\textbf{1--4}\n"), "{ind}");
+
+        let sfx = parse_index_style("suffix_2p \"f.\"\nsuffix_3p \"t.\"\nsuffix_mp \"m.\"\n").unwrap();
+        let idx_sfx = concat!(
+            "\\indexentry{exp2|(}{1}\n\\indexentry{exp2|)}{2}\n",
+            "\\indexentry{norm2}{1}\n\\indexentry{norm2}{2}\n",
+            "\\indexentry{exp3|(}{1}\n\\indexentry{exp3|)}{3}\n",
+            "\\indexentry{exp4|(}{1}\n\\indexentry{exp4|)}{4}\n",
+            "\\indexentry{adj3|(}{1}\n\\indexentry{adj3|)}{2}\n\\indexentry{adj3}{3}\n",
+        );
+        let ind_sfx = build_index_with_style(idx_sfx.as_bytes(), &sfx).unwrap();
+        assert!(ind_sfx.contains("  \\item adj3, 1t.\n"), "{ind_sfx}");
+        assert!(ind_sfx.contains("  \\item exp2, 1f.\n"), "{ind_sfx}");
+        assert!(ind_sfx.contains("  \\item exp3, 1t.\n"), "{ind_sfx}");
+        assert!(ind_sfx.contains("  \\item exp4, 1m.\n"), "{ind_sfx}");
+        assert!(ind_sfx.contains("  \\item norm2, 1f.\n"), "{ind_sfx}");
+
+        let ind_sfx_r = build_index_with_options(
+            idx_sfx.as_bytes(),
+            &sfx,
+            IndexBuildOptions {
+                disable_implicit_ranges: true,
+                compress_blanks: false,
+            },
+        )
+        .unwrap();
+        assert!(ind_sfx_r.contains("  \\item exp2, 1f.\n"), "{ind_sfx_r}");
+        assert!(ind_sfx_r.contains("  \\item norm2, 1, 2\n"), "{ind_sfx_r}");
+        assert!(ind_sfx_r.contains("  \\item adj3, 1f., 3\n"), "{ind_sfx_r}");
+    }
+    #[test]fn r24p03_and_r24p04_helpers_parse_glossaries_splitidx_and_lualatex_warning(){
+        let aux = concat!(
+            "\\relax\n",
+            "\\@newglossary{main}{glg}{gls}{glo}\n",
+            "\\@newglossary{symbols}{slg}{.syi}{.syg}\n",
+            "\\@newglossary{dup}{slg}{syi}{syg}\n",
+            "\\@newglossary{bad1}{x}{../evil}{syg}\n",
+            "\\@newglossary{bad2}{x}{syi}{a/b}\n",
+            "\\@newglossary{bad3}{x}{syi}{a\\b}\n",
+            "\\@newglossary{bad4}{x}{syi}{a b}\n",
+            "\\@newglossary{bad5}{x}{}{syg}\n",
+            "\\@newglossary{bad6}{x}{syi}{.}\n",
+        );
+        assert_eq!(
+            glossary_pairs_from_aux(aux.as_bytes()),
+            vec![
+                ("glo".to_string(), "gls".to_string()),
+                ("syg".to_string(), "syi".to_string()),
+            ]
+        );
+        assert_eq!(
+            glossary_pairs_from_aux(b"\\@newglossary{nul}{x}{syi}{sy\0g}\n"),
+            Vec::<(String, String)>::new()
+        );
+
+        let idx = concat!(
+            "\\indexentry{plain}{1}\n",
+            "\\indexentry[idx]{Alpha}{1}\n",
+            "\\indexentry[persons]{Euler}{2}\n",
+            "\\indexentry[idx]{Beta}{3}\n",
+            "\\indexentry[]{Empty}{4}\n",
+            "\\indexentry[../bad]{Evil}{5}\n",
+            "\\indexentry[a/b]{Slash}{6}\n",
+            "\\indexentry[a\\b]{Backslash}{7}\n",
+            "\\indexentry[a b]{Space}{8}\n",
+        );
+        assert_eq!(
+            splitidx_tags(idx.as_bytes()),
+            vec!["idx".to_string(), "persons".to_string()]
+        );
+        assert_eq!(
+            splitidx_tags(b"\\indexentry[a\0b]{Nul}{1}\n"),
+            Vec::<String>::new()
+        );
+
+        assert_eq!(
+            lualatex_fallback_warning(),
+            "This document requests LuaLaTeX; embedded preview is running XeLaTeX instead, so LuaTeX-specific code may differ from a full build"
+        );
+    }
 }

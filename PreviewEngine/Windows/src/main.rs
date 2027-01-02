@@ -137,7 +137,13 @@ fn remove_written_inputs(directory: &Path) -> io::Result<()> {
         let path = entry.path();
         if entry.file_type()?.is_dir() {
             remove_written_inputs(&path)?;
-        } else if path.extension().is_some_and(|e| ["tex", "bib", "bst"].iter().any(|written| e.eq_ignore_ascii_case(written))) {
+        } else if path.extension().is_some_and(|e| {
+            ["tex", "bib", "bst"]
+                .iter()
+                .any(|written| e.eq_ignore_ascii_case(written))
+        }) || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.eq_ignore_ascii_case("biber.conf") || n.eq_ignore_ascii_case(".biber.conf")
+        }) {
             remove_file_if_present(&path)?;
         }
     }
@@ -159,15 +165,16 @@ fn written_inputs(directory: &Path, below: &str, found: &mut BTreeMap<String, Ve
 
 /// Removes TeX-written index/glossary inputs and index logs left in `build` by
 /// an earlier generation, while keeping generated `.ind` files for warm starts.
-fn remove_written_idx_logs(directory: &Path) -> io::Result<()> {
+fn remove_written_idx_logs(directory: &Path, extra_exts: &[&str]) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
-            remove_written_idx_logs(&path)?;
+            remove_written_idx_logs(&path, extra_exts)?;
         } else if path.extension().is_some_and(|e| {
             ["idx", "ilg", "glo", "acn", "nlo"]
                 .iter()
+                .chain(extra_exts.iter())
                 .any(|ext| e.eq_ignore_ascii_case(ext))
         }) {
             remove_file_if_present(&path)?;
@@ -532,11 +539,98 @@ fn format_indexstyle(main: &Path, existing: &str, separator: &str) -> String {
     parts.join(separator)
 }
 
-/// Detects non-whitespace `.glo`/`.acn`/`.nlo` files whose corresponding
-/// `.gls`/`.acr`/`.nls` output is missing and requested in the pass log.
+fn is_safe_ext_or_tag(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains(['/', '\\', '\0'])
+        && !value.contains("..")
+        && value.bytes().all(|b| b >= 0x20 && b != 0x7f)
+}
+
+/// Parses `\@newglossary{<type>}{<log>}{<out>}{<in>}` lines from `.aux` bytes
+/// into `(in_ext_lower -> out_ext)` pairs.
+fn parse_newglossary_aux(aux: &[u8], pairs: &mut BTreeMap<String, String>) {
+    for line in aux.split(|&b| b == b'\n') {
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let Some(mut rest) = text.trim().strip_prefix("\\@newglossary") else {
+            continue;
+        };
+        let mut args = [""; 4];
+        let mut ok = true;
+        for slot in &mut args {
+            let Some(after_open) = rest.strip_prefix('{') else {
+                ok = false;
+                break;
+            };
+            let Some((arg, after_close)) = after_open.split_once('}') else {
+                ok = false;
+                break;
+            };
+            *slot = arg.trim();
+            rest = after_close;
+        }
+        if !ok {
+            continue;
+        }
+        let out_ext = args[2];
+        let in_ext = args[3];
+        if is_safe_ext_or_tag(in_ext) && is_safe_ext_or_tag(out_ext) {
+            pairs.insert(in_ext.to_ascii_lowercase(), out_ext.to_owned());
+        }
+    }
+}
+
+/// Returns `(in_ext_lower -> out_ext)` pairs combining defaults (`glo->gls`,
+/// `acn->acr`, `nlo->nls`) with every `\@newglossary` declared in `.aux` files
+/// under `build`.
+fn glossary_extension_pairs(build: &Path) -> BTreeMap<String, String> {
+    let mut pairs = BTreeMap::from([
+        ("glo".to_owned(), "gls".to_owned()),
+        ("acn".to_owned(), "acr".to_owned()),
+        ("nlo".to_owned(), "nls".to_owned()),
+    ]);
+    let mut aux_files = Vec::new();
+    written_files_with_ext(build, Path::new(""), &["aux"], &mut aux_files);
+    aux_files.sort();
+    for rel in aux_files {
+        if let Ok(bytes) = fs::read(build.join(&rel)) {
+            parse_newglossary_aux(&bytes, &mut pairs);
+        }
+    }
+    pairs
+}
+
+/// Extracts unique `splitidx` tags from `\indexentry[<tag>]{...}` lines.
+fn splitidx_tags(idx: &[u8]) -> Vec<String> {
+    let mut tags = Vec::new();
+    for line in idx.split(|&b| b == b'\n') {
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let Some(rest) = text.trim_start().strip_prefix("\\indexentry[") else {
+            continue;
+        };
+        let Some((tag, after)) = rest.split_once(']') else {
+            continue;
+        };
+        let tag = tag.trim();
+        if after.starts_with('{') && is_safe_ext_or_tag(tag) && !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_owned());
+        }
+    }
+    tags.sort();
+    tags
+}
+
+/// Detects non-whitespace glossary/nomenclature inputs (`.glo`/`.acn`/`.nlo`
+/// plus any custom `\@newglossary` extensions declared in `.aux`) whose
+/// corresponding output file is missing and requested in the pass log.
 fn unserved_glossaries(build: &Path, main_dir: &Path, log: &str) -> Option<String> {
+    let pairs = glossary_extension_pairs(build);
+    let exts: Vec<&str> = pairs.keys().map(String::as_str).collect();
     let mut inputs = Vec::new();
-    written_files_with_ext(build, Path::new(""), &["glo", "acn", "nlo"], &mut inputs);
+    written_files_with_ext(build, Path::new(""), &exts, &mut inputs);
     if inputs.is_empty() {
         return None;
     }
@@ -547,13 +641,7 @@ fn unserved_glossaries(build: &Path, main_dir: &Path, log: &str) -> Option<Strin
         let Some(ext) = rel.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        let out_ext = if ext.eq_ignore_ascii_case("glo") {
-            "gls"
-        } else if ext.eq_ignore_ascii_case("acn") {
-            "acr"
-        } else if ext.eq_ignore_ascii_case("nlo") {
-            "nls"
-        } else {
+        let Some(out_ext) = pairs.get(&ext.to_ascii_lowercase()) else {
             continue;
         };
         let has_entries = fs::read(build.join(&rel))
@@ -581,6 +669,81 @@ fn unserved_glossaries(build: &Path, main_dir: &Path, log: &str) -> Option<Strin
     let list = missing.join(", ");
     Some(format!(
         "The preview does not build glossaries or nomenclature ({list}); these sections stay empty until a full build has written these files"
+    ))
+}
+
+/// Detects secondary `.aux` files in `build` (excluding `<main_stem>.aux`)
+/// containing `\bibdata{` whose `<job>.bbl` TeX asked for in vain or wrote as a
+/// stub without `\bibitem` (`multibib`, `bibunits`, `chapterbib`, `bibtopic`).
+/// An author-supplied `<job>.bbl` in `main_dir` suppresses the warning, and an
+/// `\include`d chapter `.aux` whose `.bbl` TeX did not request belongs to the
+/// main bibliography.
+fn unserved_bibliographies(
+    build: &Path,
+    main_dir: &Path,
+    main_stem: &str,
+    log: &str,
+) -> Option<String> {
+    let mut aux_files = Vec::new();
+    written_files_with_ext(build, Path::new(""), &["aux"], &mut aux_files);
+    if aux_files.is_empty() {
+        return None;
+    }
+    aux_files.sort();
+    let main_aux = format!("{main_stem}.aux");
+    let unwrapped = unwrap_log_for_search(log);
+    let mut missing = Vec::new();
+    for rel in aux_files {
+        let rel_norm = rel.to_string_lossy().replace('\\', "/");
+        let is_main = if cfg!(windows) {
+            rel_norm.eq_ignore_ascii_case(&main_aux)
+        } else {
+            rel_norm == main_aux
+        };
+        if is_main {
+            continue;
+        }
+        let Ok(aux_bytes) = fs::read(build.join(&rel)) else {
+            continue;
+        };
+        if !aux_bytes
+            .split(|&b| b == b'\n')
+            .any(|line| line.starts_with(b"\\bibdata{"))
+        {
+            continue;
+        }
+        let rel_bbl = rel.with_extension("bbl");
+        // An author-supplied `.bbl` beside the document serves this bibliography.
+        if main_dir.join(&rel_bbl).is_file() {
+            continue;
+        }
+        let bbl_name = rel_bbl.to_string_lossy().replace('\\', "/");
+        let build_bbl = build.join(&rel_bbl);
+        let unserved = if build_bbl.is_file() {
+            let has_refs = fs::read(&build_bbl)
+                .is_ok_and(|bytes| bytes.windows(8).any(|w| w == b"\\bibitem"));
+            !has_refs
+                && (unwrapped.contains(&format!("({bbl_name}"))
+                    || unwrapped.contains(&format!("(./{bbl_name}"))
+                    || unwrapped.contains(&format!("/{bbl_name}"))
+                    || unwrapped.contains(&format!("No file {bbl_name}."))
+                    || unwrapped.contains(&format!("No file ./{bbl_name}."))
+                    || log_opened_output(log, rel_bbl.as_os_str()))
+        } else {
+            unwrapped.contains(&format!("No file {bbl_name}."))
+                || unwrapped.contains(&format!("No file ./{bbl_name}."))
+        };
+        if unserved && !missing.contains(&bbl_name) {
+            missing.push(bbl_name);
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    missing.sort();
+    let files = missing.join(", ");
+    Some(format!(
+        "The preview builds only the main bibliography; citations and lists from {files} stay empty until a full build has written these files"
     ))
 }
 
@@ -645,19 +808,21 @@ fn parse_bcf_datasources(bcf: &str) -> Vec<String> {
     sources
 }
 
-/// Whether `log` records TeX opening `name` for output (`\openoutN = \`name'.`).
+/// Whether `log` records TeX opening `name` for output (`\openoutN = \`name'.`
+/// in pdfTeX/XeTeX or `\openoutN = name` in LuaTeX).
 fn log_opened_output(log: &str, name: &OsStr) -> bool {
     let name = name.to_string_lossy();
     log.lines().any(|line| {
         let Some(rest) = line.strip_prefix("\\openout") else {
             return false;
         };
-        let Some((_, target)) = rest.split_once(" = `") else {
+        let Some((_, raw_target)) = rest.split_once(" = ") else {
             return false;
         };
-        let Some(target) = target.strip_suffix("'.") else {
-            return false;
-        };
+        let target = raw_target
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix("'."))
+            .unwrap_or(raw_target.trim_end());
         let target = target.trim_matches('"');
         let target = target
             .strip_prefix("./")
@@ -727,7 +892,7 @@ fn config() -> Result<Config, String> {
         engine,
         program: std::env::var("PITEX_PREVIEW_PROGRAM")
             .ok()
-            .filter(|p| p == "pdflatex" || p == "xelatex"),
+            .filter(|p| matches!(p.as_str(), "pdflatex" | "xelatex" | "lualatex")),
     })
 }
 
@@ -828,7 +993,7 @@ struct IndexCacheKey {
     idx_bytes: Vec<u8>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct BibSignature {
     tool: &'static str,
     control: Vec<u8>,
@@ -1265,8 +1430,11 @@ impl Session {
             }
             // TeX writes the inputs and databases it still needs again; one the
             // paper no longer writes must not be read or hide the project's.
+            let glossary_pairs = glossary_extension_pairs(&self.build);
+            let extra_glossary_exts: Vec<&str> =
+                glossary_pairs.keys().map(String::as_str).collect();
             remove_written_inputs(&self.build)?;
-            remove_written_idx_logs(&self.build)?;
+            remove_written_idx_logs(&self.build, &extra_glossary_exts)?;
             // Preserve `build/*.ind` across warm starts, except any now shadowed
             // by an author-supplied `.ind` beside the document.
             let mut build_inds = Vec::new();
@@ -1334,14 +1502,15 @@ impl Session {
         if let Some(engine) = &self.cfg.engine {
             return engine.clone();
         }
-        let pdflatex = match &self.cfg.program {
-            Some(program) => program == "pdflatex",
-            None => {
-                let source = fs::read(self.work.join(&self.cfg.main)).unwrap_or_default();
-                magic_program(&String::from_utf8_lossy(&source)).as_deref() == Some("pdflatex")
-            }
-        };
-        if pdflatex { "pdflatex" } else { "xelatex" }.into()
+        if let Some(program) = &self.cfg.program {
+            return program.into();
+        }
+        let source = fs::read(self.work.join(&self.cfg.main)).unwrap_or_default();
+        match magic_program(&String::from_utf8_lossy(&source)).as_deref() {
+            Some("pdflatex") => "pdflatex".into(),
+            Some("lualatex") => "lualatex".into(),
+            _ => "xelatex".into(),
+        }
     }
 
     /// `name` searches the source snapshot first, then the distribution
@@ -1458,6 +1627,15 @@ impl Session {
     /// Captures all inputs that determine the output of `bibtex` or `biber` so
     /// warm body-only edits can skip redundant bibliography runs and pass 2.
     fn bibliography_signature(&self, tool: &'static str) -> BibSignature {
+        let biber_conf = std::env::var_os("BIBER_CONF");
+        self.bibliography_signature_with_biber_conf(tool, biber_conf.as_deref())
+    }
+
+    fn bibliography_signature_with_biber_conf(
+        &self,
+        tool: &'static str,
+        biber_conf: Option<&OsStr>,
+    ) -> BibSignature {
         let (control, referenced_names) = if tool == "biber" {
             let bcf = fs::read(self.artifact("bcf")).unwrap_or_default();
             let names = parse_bcf_datasources(&String::from_utf8_lossy(&bcf));
@@ -1493,6 +1671,47 @@ impl Session {
         for rel in build_bibs {
             let bytes = fs::read(self.build.join(&rel)).unwrap_or_default();
             local_files.insert(PathBuf::from("build").join(rel), bytes);
+        }
+        if tool == "biber" {
+            let main_dir = self.main_dir();
+            for name in ["biber.conf", ".biber.conf"] {
+                let work_conf = self.work.join(name);
+                if work_conf.is_file() {
+                    let bytes = fs::read(&work_conf).unwrap_or_default();
+                    local_files.insert(PathBuf::from("biber-conf/work").join(name), bytes);
+                }
+                if main_dir != self.work {
+                    let main_conf = main_dir.join(name);
+                    if main_conf.is_file() {
+                        let bytes = fs::read(&main_conf).unwrap_or_default();
+                        local_files.insert(PathBuf::from("biber-conf/main").join(name), bytes);
+                    }
+                }
+                let build_conf = self.build.join(name);
+                if build_conf.is_file() {
+                    let bytes = fs::read(&build_conf).unwrap_or_default();
+                    local_files.insert(PathBuf::from("biber-conf/build").join(name), bytes);
+                }
+            }
+            if let Some(raw) = biber_conf.filter(|v| !v.is_empty()) {
+                let conf_path = PathBuf::from(raw);
+                let resolved = if conf_path.is_absolute() {
+                    conf_path.clone()
+                } else {
+                    self.work.join(&conf_path)
+                };
+                if resolved.is_file() {
+                    let bytes = fs::read(&resolved).unwrap_or_default();
+                    local_files.insert(PathBuf::from("biber-conf/env"), bytes);
+                }
+                if !conf_path.is_absolute() && main_dir != self.work {
+                    let resolved_main = main_dir.join(&conf_path);
+                    if resolved_main.is_file() {
+                        let bytes = fs::read(&resolved_main).unwrap_or_default();
+                        local_files.insert(PathBuf::from("biber-conf/env-main"), bytes);
+                    }
+                }
+            }
         }
 
         let mut external_files = BTreeMap::new();
@@ -1762,9 +1981,41 @@ impl Session {
         let existing_indexstyle = std::env::var("INDEXSTYLE").unwrap_or_default();
         let indexstyle = format_indexstyle(&self.cfg.main, &existing_indexstyle, separator);
 
+        let mut unserved_splitidx = Vec::new();
         for (rel_idx, idx_bytes) in active_idx {
             let rel_ind = rel_idx.with_extension("ind");
             let build_ind = self.build.join(&rel_ind);
+            let tags = splitidx_tags(&idx_bytes);
+            if !tags.is_empty() {
+                if build_ind.is_file() {
+                    remove_file_if_present(&build_ind)?;
+                    self.index_cache.remove(&rel_idx);
+                    changed = true;
+                }
+                let stem = rel_idx
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let parent = rel_idx.parent().filter(|p| !p.as_os_str().is_empty());
+                for tag in tags {
+                    let file_name = format!("{stem}-{tag}.ind");
+                    let rel_tag_ind = match parent {
+                        Some(p) => p.join(&file_name),
+                        None => PathBuf::from(&file_name),
+                    };
+                    if self.main_dir().join(&rel_tag_ind).is_file()
+                        || self.work.join(&rel_tag_ind).is_file()
+                        || self.build.join(&rel_tag_ind).is_file()
+                    {
+                        continue;
+                    }
+                    let display_name = rel_tag_ind.to_string_lossy().replace('\\', "/");
+                    if !unserved_splitidx.contains(&display_name) {
+                        unserved_splitidx.push(display_name);
+                    }
+                }
+                continue;
+            }
             // Author-provided `.ind` beside the document always wins.
             if self.main_dir().join(&rel_ind).is_file() {
                 remove_file_if_present(&build_ind)?;
@@ -1877,6 +2128,14 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if !unserved_splitidx.is_empty() {
+            unserved_splitidx.sort();
+            unserved_splitidx.dedup();
+            let files = unserved_splitidx.join(", ");
+            self.push_warning(format!(
+                "The preview could not build indices for {files}; they stay empty until a full build has written these files"
+            ));
         }
         Ok(changed)
     }
@@ -2297,6 +2556,17 @@ impl Session {
         fs::rename(&temp, &dir)?;
         self.publications.insert(self.seq, dir.clone());
         if let Some(warning) = unserved_glossaries(&self.build, &self.main_dir(), &log) {
+            self.push_warning(warning);
+        }
+        let main_stem = self
+            .cfg
+            .main
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        if let Some(warning) =
+            unserved_bibliographies(&self.build, &self.main_dir(), &main_stem, &log)
+        {
             self.push_warning(warning);
         }
         let errors: Vec<_> = log.lines().filter(|l| l.starts_with('!')).collect();
@@ -3498,6 +3768,329 @@ mod tests {
         assert_eq!(
             warning,
             "The preview does not build glossaries or nomenclature (main.acr); these sections stay empty until a full build has written these files"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R24P-03a: dynamic `\@newglossary` parsing (`glossaries` and `glossaries-extra`)
+    /// discovers custom `(in_ext, out_ext)` pairs, warns when missing, stays silent
+    /// when author-supplied, and cleans custom inputs on warm start.
+    #[test]
+    fn unserved_glossaries_discovers_custom_newglossary_extensions_dynamically() {
+        let (base, root, mut session) = test_session("r24p03-dyn-glossaries");
+        session.snapshot().unwrap();
+
+        let aux = concat!(
+            "\\relax \n",
+            "\\providecommand\\@newglossary[4]{}\n",
+            "\\@newglossary{main}{glg}{gls}{glo}\n",
+            "\\@newglossary{symbols}{slg}{syi}{syg}\n",
+            "\\@newglossary{abbreviations}{glg-abr}{gls-abr}{glo-abr}\n",
+            "\\@newglossary{bad}{log}{../evil}{../in}\n",
+        );
+        std::fs::write(session.build.join("main.aux"), aux).unwrap();
+        std::fs::write(
+            session.build.join("main.syg"),
+            "\\glossaryentry{$\\pi$?\\glossentry{pi}}{1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            session.build.join("main.glo-abr"),
+            "\\glossaryentry{API?\\glossentry{api}}{1}\n",
+        )
+        .unwrap();
+        let log = "No file main.syi.\nNo file main.gls-abr.\n";
+
+        let warning = super::unserved_glossaries(&session.build, &session.main_dir(), log)
+            .expect("custom glossary warning");
+        assert_eq!(
+            warning,
+            "The preview does not build glossaries or nomenclature (main.gls-abr, main.syi); these sections stay empty until a full build has written these files"
+        );
+
+        // Author-supplied `main.syi` suppresses `main.syi`, leaving only `main.gls-abr`.
+        std::fs::write(root.join("main.syi"), "% prebuilt symbols\n").unwrap();
+        session.warm = Some(session.engine());
+        session.snapshot().unwrap();
+        // Warm start also cleans previously discovered custom glossary inputs (`.syg`, `.glo-abr`).
+        assert!(!session.build.join("main.syg").exists());
+        assert!(!session.build.join("main.glo-abr").exists());
+
+        std::fs::write(
+            session.build.join("main.syg"),
+            "\\glossaryentry{$\\pi$?\\glossentry{pi}}{1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            session.build.join("main.glo-abr"),
+            "\\glossaryentry{API?\\glossentry{api}}{1}\n",
+        )
+        .unwrap();
+        let warning = super::unserved_glossaries(&session.build, &session.main_dir(), log)
+            .expect("remaining abbreviations warning");
+        assert_eq!(
+            warning,
+            "The preview does not build glossaries or nomenclature (main.gls-abr); these sections stay empty until a full build has written these files"
+        );
+
+        // Author-supplied `main.gls-abr` suppresses all warnings.
+        std::fs::write(session.main_dir().join("main.gls-abr"), "% prebuilt abbr\n").unwrap();
+        assert_eq!(
+            super::unserved_glossaries(&session.build, &session.main_dir(), log),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R24P-03b: `splitidx` tagged `\indexentry[<tag>]{...}` lines emit the
+    /// unserved-indices warning when `<job>-<tag>.ind` is missing, skip `makeindex`,
+    /// and never warn when author-supplied.
+    #[test]
+    fn build_indices_detects_splitidx_and_respects_author_supplied_ind() {
+        let (base, root, mut session) = test_session("r24p03-splitidx");
+        session.snapshot().unwrap();
+
+        let idx = b"\\indexentry[per]{Euler}{1}\n\\indexentry[idx]{Alpha}{1}\n\\indexentry[../bad]{Skip}{1}\n";
+        assert_eq!(super::splitidx_tags(idx), vec!["idx", "per"]);
+
+        std::fs::write(session.build.join("main.idx"), idx).unwrap();
+        assert!(!session.build_indices("No file main-idx.ind.\nNo file main-per.ind.\n").unwrap());
+        assert!(!session.build.join("main.ind").exists(), "splitidx must not invoke makeindex");
+        assert_eq!(
+            session.warnings,
+            vec![
+                "The preview could not build indices for main-idx.ind, main-per.ind; they stay empty until a full build has written these files"
+            ]
+        );
+
+        // Author supplies `main-idx.ind` -> only `main-per.ind` remains unserved.
+        std::fs::write(root.join("main-idx.ind"), "\\begin{theindex}\\item Alpha, 1\\end{theindex}\n").unwrap();
+        session.warm = Some(session.engine());
+        session.snapshot().unwrap();
+        std::fs::write(session.build.join("main.idx"), idx).unwrap();
+        assert!(!session.build_indices("").unwrap());
+        assert_eq!(
+            session.warnings,
+            vec![
+                "The preview could not build indices for main-per.ind; they stay empty until a full build has written these files"
+            ]
+        );
+
+        // Author supplies `main-per.ind` too -> zero warnings.
+        std::fs::write(root.join("main-per.ind"), "\\begin{theindex}\\item Euler, 1\\end{theindex}\n").unwrap();
+        session.warm = Some(session.engine());
+        session.snapshot().unwrap();
+        std::fs::write(session.build.join("main.idx"), idx).unwrap();
+        assert!(!session.build_indices("").unwrap());
+        assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R24P-04: `lualatex` is allowlisted in both `PITEX_PREVIEW_PROGRAM` and
+    /// magic comment selection, and LuaTeX's `\openout` log syntax is recognized.
+    #[test]
+    fn engine_allowlists_lualatex_and_parses_luatex_openout() {
+        let (base, root, mut session) = test_session("r24p04-lualatex");
+        assert_eq!(
+            super::magic_program("% !TEX program = lualatex\n\\documentclass{article}\n").as_deref(),
+            Some("lualatex")
+        );
+        assert_eq!(
+            super::magic_program("\u{feff}% !TEX TS-program = LuaLaTeX\r\n").as_deref(),
+            Some("lualatex")
+        );
+
+        std::fs::write(root.join("main.tex"), "% !TEX program = lualatex\n").unwrap();
+        session.snapshot().unwrap();
+        assert_eq!(session.engine(), "lualatex");
+
+        // Explicit app program overrides magic comment.
+        session.cfg.program = Some("lualatex".into());
+        std::fs::write(root.join("main.tex"), "% !TEX program = pdflatex\n").unwrap();
+        session.snapshot().unwrap();
+        assert_eq!(session.engine(), "lualatex");
+
+        session.cfg.program = None;
+        std::fs::write(root.join("main.tex"), "% !TEX program = unknownengine\n").unwrap();
+        session.snapshot().unwrap();
+        assert_eq!(session.engine(), "xelatex");
+
+        assert!(super::log_opened_output(
+            "\\openout1 = main.bbl\n",
+            std::ffi::OsStr::new("main.bbl")
+        ));
+        assert!(super::log_opened_output(
+            "\\openout15 = `main.bbl'.\n",
+            std::ffi::OsStr::new("main.bbl")
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R24P-05: `biber.conf`, `.biber.conf` (in `work`, `main_dir`, and `build`),
+    /// and `BIBER_CONF` are included in `BibSignature` for `biber` so creating,
+    /// editing (including overlay edits), or deleting them invalidates `skip_bib`.
+    #[test]
+    fn bib_signature_tracks_biber_conf_dot_biber_conf_and_env_var() {
+        let (base, root, mut session) = test_session("r24p05-biber-conf");
+        std::fs::write(root.join("refs.bib"), "@book{a, title={Orig}}\n").unwrap();
+        session.snapshot().unwrap();
+        let write_bcf = |s: &super::Session| {
+            std::fs::write(
+                s.artifact("bcf"),
+                "<bcf:datasource>refs.bib</bcf:datasource>\n",
+            )
+            .unwrap();
+        };
+        write_bcf(&session);
+
+        let sig_none = session.bibliography_signature_with_biber_conf("biber", None);
+
+        // Overlay edit creates `biber.conf` in `work` -> signature changes.
+        assert!(session.request(serde_json::json!({
+            "op": "update",
+            "generation": 1,
+            "files": [{"path": root.join("biber.conf"), "text": "<config>v1</config>"}],
+            "closed": []
+        })));
+        session.snapshot().unwrap();
+        write_bcf(&session);
+        assert_eq!(
+            std::fs::read_to_string(session.work.join("biber.conf")).unwrap(),
+            "<config>v1</config>"
+        );
+        let sig_v1 = session.bibliography_signature_with_biber_conf("biber", None);
+        assert_ne!(sig_none, sig_v1);
+
+        // Editing overlay changes `biber.conf` -> signature changes again.
+        assert!(session.request(serde_json::json!({
+            "op": "update",
+            "generation": 2,
+            "files": [{"path": root.join("biber.conf"), "text": "<config>v2</config>"}],
+            "closed": []
+        })));
+        session.snapshot().unwrap();
+        write_bcf(&session);
+        let sig_v2 = session.bibliography_signature_with_biber_conf("biber", None);
+        assert_ne!(sig_v1, sig_v2);
+
+        // Closing unsaved `biber.conf` deletes it -> signature reverts to `sig_none`.
+        assert!(session.request(serde_json::json!({
+            "op": "update",
+            "generation": 3,
+            "files": [],
+            "closed": [root.join("biber.conf")]
+        })));
+        session.snapshot().unwrap();
+        write_bcf(&session);
+        assert_eq!(
+            session.bibliography_signature_with_biber_conf("biber", None),
+            sig_none
+        );
+
+        // `.biber.conf` in `work` and `biber.conf` in `build` both change signature.
+        std::fs::write(session.work.join(".biber.conf"), "dot-v1").unwrap();
+        let sig_dot = session.bibliography_signature_with_biber_conf("biber", None);
+        assert_ne!(sig_none, sig_dot);
+        std::fs::write(session.build.join("biber.conf"), "build-v1").unwrap();
+        let sig_build = session.bibliography_signature_with_biber_conf("biber", None);
+        assert_ne!(sig_dot, sig_build);
+
+        // `BIBER_CONF` (relative to `work` and absolute) also changes signature.
+        std::fs::write(session.work.join("custom.conf"), "env-rel-v1").unwrap();
+        let sig_env_rel = session.bibliography_signature_with_biber_conf(
+            "biber",
+            Some(std::ffi::OsStr::new("custom.conf")),
+        );
+        assert_ne!(sig_build, sig_env_rel);
+        let abs_conf = base.join("external-biber.conf");
+        std::fs::write(&abs_conf, "env-abs-v1").unwrap();
+        let sig_env_abs_1 =
+            session.bibliography_signature_with_biber_conf("biber", Some(abs_conf.as_os_str()));
+        std::fs::write(&abs_conf, "env-abs-v2").unwrap();
+        let sig_env_abs_2 =
+            session.bibliography_signature_with_biber_conf("biber", Some(abs_conf.as_os_str()));
+        assert_ne!(sig_env_abs_1, sig_env_abs_2);
+
+        // BibTeX signatures ignore `biber.conf`.
+        let sig_bibtex_a = session.bibliography_signature_with_biber_conf("bibtex", None);
+        std::fs::write(session.work.join(".biber.conf"), "dot-v2").unwrap();
+        let sig_bibtex_b = session.bibliography_signature_with_biber_conf("bibtex", None);
+        assert_eq!(sig_bibtex_a, sig_bibtex_b);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R24P-06: secondary `.aux` files with `\bibdata{` warn when `<job>.bbl` is
+    /// missing or a stub without `\bibitem`, ignore main `.aux` and `\include`d
+    /// chapters belonging to the main bibliography, and respect author `.bbl`.
+    #[test]
+    fn unserved_bibliographies_detects_secondary_aux_and_respects_author_bbl() {
+        let (base, _root, session) = test_session("r24p06-sec-bib");
+        std::fs::create_dir_all(session.build.join("chapters")).unwrap();
+        std::fs::create_dir_all(session.main_dir()).unwrap();
+
+        // Main `.aux` is always excluded.
+        std::fs::write(session.build.join("main.aux"), "\\bibdata{refs}\n").unwrap();
+        // Included chapter belonging to the main bibliography (no `No file chapters/refs_ch.bbl.`).
+        std::fs::write(
+            session.build.join("chapters/refs_ch.aux"),
+            "\\bibdata{refs}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::unserved_bibliographies(
+                &session.build,
+                &session.main_dir(),
+                "main",
+                "No file main.bbl.\n"
+            ),
+            None
+        );
+
+        // Secondary bibliographies (`multibib`, `bibunits`, `bibtopic` stub without `\bibitem`).
+        std::fs::write(session.build.join("sec.aux"), "\\bibdata{refs}\n").unwrap();
+        std::fs::write(session.build.join("bu1.aux"), "\\bibdata{refs}\n").unwrap();
+        std::fs::write(session.build.join("main1.aux"), "\\bibdata{refs}\n").unwrap();
+        std::fs::write(
+            session.build.join("main1.bbl"),
+            "%%% bibtopic stub without bibitem\n",
+        )
+        .unwrap();
+        let log = "No file sec.bbl.\nNo file ./bu1.bbl.\n(./main1.bbl)\n";
+        let warning = super::unserved_bibliographies(&session.build, &session.main_dir(), "main", log)
+            .expect("secondary bibliography warning");
+        assert_eq!(
+            warning,
+            "The preview builds only the main bibliography; citations and lists from bu1.bbl, main1.bbl, sec.bbl stay empty until a full build has written these files"
+        );
+
+        // Author-supplied `sec.bbl` in `main_dir` and real `main1.bbl` with `\bibitem` suppress warnings.
+        std::fs::write(session.main_dir().join("sec.bbl"), "% supplied\n").unwrap();
+        std::fs::write(
+            session.build.join("main1.bbl"),
+            "\\begin{thebibliography}{1}\n\\bibitem{a} A.\n\\end{thebibliography}\n",
+        )
+        .unwrap();
+        let warning = super::unserved_bibliographies(&session.build, &session.main_dir(), "main", log)
+            .expect("remaining bu1 warning");
+        assert_eq!(
+            warning,
+            "The preview builds only the main bibliography; citations and lists from bu1.bbl stay empty until a full build has written these files"
+        );
+
+        // Removing `bibunits` (log no longer requests `bu1.bbl`) clears the warning.
+        assert_eq!(
+            super::unserved_bibliographies(
+                &session.build,
+                &session.main_dir(),
+                "main",
+                "Output written on main.pdf (1 page).\n"
+            ),
+            None
         );
 
         let _ = std::fs::remove_dir_all(&base);
