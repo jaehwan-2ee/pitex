@@ -999,13 +999,25 @@ public enum GitSupport {
     /// `[ -L ]` + `readlink` before `git hash-object` so broken symlinks,
     /// directory symlinks, and FIFOs never fail or block. The mode is the owner's
     /// execute bit, the one git records; `[ -x ]` would ask about the login instead.
-    public static func remoteSnapshotArgs(_ files: [String]) -> [String] {
+    /// When `includeDirectoryContents` is true (Discard row snapshots), directory
+    /// entries also fingerprint their nested files, symlinks, and subdirectories
+    /// without following symlinks so post-prompt writes inside a directory are detected.
+    public static func remoteSnapshotArgs(_ files: [String], includeDirectoryContents: Bool = false) -> [String] {
+        let dirBranch: String
+        if includeDirectoryContents {
+            dirBranch =
+                #"elif [ -d "$q" ]; then h=$(unset GIT_DIR GIT_WORK_TREE; git -C "$q" rev-parse -q --verify HEAD 2>/dev/null); "#
+                + #"d=$(find "$q" -exec sh -c 'for e in "$@"; do if [ -L "$e" ]; then t=$(readlink "$e" 2>/dev/null && printf x) || exit 7; printf "L:%s:%s\n" "$e" "${t%x}"; elif [ -f "$e" ]; then eh=$(git hash-object --no-filters -- "$e") || exit 7; case $(ls -ld -- "$e") in ???[xs]*) m=755 ;; *) m=644 ;; esac; printf "F:%s:%s:%s\n" "$e" "$m" "$eh"; elif [ -d "$e" ]; then printf "D:%s\n" "$e"; else printf "S:%s\n" "$e"; fi; done' sh {} + | LC_ALL=C sort | git hash-object --stdin) || exit 7; "#
+                + #"printf 'D:%s:%s\0' "$h" "$d"; "#
+        } else {
+            // git exports GIT_DIR to an alias in a linked worktree, which would name this repository.
+            dirBranch = #"elif [ -d "$q" ]; then printf 'D:%s\0' "$(unset GIT_DIR GIT_WORK_TREE; git -C "$q" rev-parse -q --verify HEAD 2>/dev/null)"; "#
+        }
         let alias =
             #"alias.pitex-snapshot=!f() { shift; for p in "$@"; do q=$p; case $p in -*) q="./$p" ;; esac; "#
             + #"if [ -L "$q" ]; then t=$(readlink "$q" 2>/dev/null && printf x) || exit 4; printf 'L:%s\0' "${t%x}"; "#
             + #"elif [ -f "$q" ]; then h=$(git hash-object --no-filters -- "$p") || exit 5; case $(ls -ld -- "$q") in ???[xs]*) m=755 ;; *) m=644 ;; esac; printf 'F:%s:%s\0' "$m" "$h"; "#
-            // git exports GIT_DIR to an alias in a linked worktree, which would name this repository.
-            + #"elif [ -d "$q" ]; then printf 'D:%s\0' "$(unset GIT_DIR GIT_WORK_TREE; git -C "$q" rev-parse -q --verify HEAD 2>/dev/null)"; "#
+            + dirBranch
             + #"elif [ -e "$q" ]; then printf 'S\0'; "#
             + #"else exit 6; fi; done; }; f"#
         // `--` first: git treats an alias's first argument `--help` as a help request.
@@ -1033,7 +1045,7 @@ public enum GitSupport {
                 guard !Task.isCancelled else { return .failed("Git request cancelled") }
                 let end = min(offset + 200, files.count)
                 let chunk = Array(files[offset ..< end])
-                let hashed = await run(remoteSnapshotArgs(chunk))
+                let hashed = await run(remoteSnapshotArgs(chunk, includeDirectoryContents: true))
                 guard hashed.code == 0 else {
                     let detail = hashed.errorText
                     return .failed(detail.isEmpty ? "Remote snapshot failed with status \(hashed.code)" : detail)
@@ -1064,7 +1076,10 @@ public enum GitSupport {
                 regularFiles.append(file)
                 if info.st_mode & S_IXUSR != 0 { nonRegularEntries.append("X:\(file)") }
             case S_IFDIR:
-                nonRegularEntries.append("D:\(file)")
+                guard let dirHash = localDirectoryFingerprint(atPath: fullPath) else {
+                    return .failed("\(file): \(String(cString: strerror(errno)))")
+                }
+                nonRegularEntries.append("D:\(file)\0\(dirHash)")
             default:
                 nonRegularEntries.append("S:\(file)\0\(info.st_mode & S_IFMT):\(info.st_dev):\(info.st_ino)")
             }
@@ -1083,6 +1098,100 @@ public enum GitSupport {
             offset = end
         }
         return .ok(snapshot)
+    }
+    private static func localDirectoryFingerprint(atPath rootDir: String) -> String? {
+        var h1: UInt64 = 14_695_981_039_346_656_037
+        var h2: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func mix(_ bytes: UnsafeRawBufferPointer) {
+            for b in bytes {
+                h1 ^= UInt64(b)
+                h1 &*= 1_099_511_628_211
+                h2 = (h2 &* 0x517C_C1B7_2722_0A95) ^ UInt64(b) &+ 0x9E37_79B9_7F4A_7C15
+            }
+        }
+        func mixString(_ s: String) {
+            s.utf8.withContiguousStorageIfAvailable { buf in
+                mix(UnsafeRawBufferPointer(buf))
+            } ?? Array(s.utf8).withUnsafeBytes { mix($0) }
+        }
+        var stack: [(absPath: String, relPath: String)] = [(rootDir, "")]
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        while let current = stack.popLast() {
+            mixString("D:\(current.relPath)\0")
+            let dirFd = open(current.absPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard dirFd >= 0 else { return nil }
+            guard let dir = fdopendir(dirFd) else {
+                let err = errno
+                _ = close(dirFd)
+                errno = err
+                return nil
+            }
+            var names: [String] = []
+            errno = 0
+            while let entry = readdir(dir) {
+                let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+                }
+                if name != ".", name != ".." {
+                    names.append(name)
+                }
+            }
+            let readErr = errno
+            closedir(dir)
+            if readErr != 0 {
+                errno = readErr
+                return nil
+            }
+            names.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+            var subdirs: [(absPath: String, relPath: String)] = []
+            let dirPrefix = current.absPath.hasSuffix("/") ? current.absPath : current.absPath + "/"
+            for name in names {
+                let childAbs = dirPrefix + name
+                let childRel = current.relPath.isEmpty ? name : current.relPath + "/" + name
+                var info = stat()
+                guard lstat(childAbs, &info) == 0 else { return nil }
+                switch info.st_mode & S_IFMT {
+                case S_IFDIR:
+                    subdirs.append((childAbs, childRel))
+                case S_IFLNK:
+                    guard let target = readlinkBytes(atPath: childAbs) else { return nil }
+                    mixString("L:\(childRel)\0")
+                    target.withUnsafeBytes { mix($0) }
+                    mixString("\0")
+                case S_IFREG:
+                    let fd = open(childAbs, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                    guard fd >= 0 else { return nil }
+                    defer { _ = close(fd) }
+                    var openInfo = stat()
+                    guard fstat(fd, &openInfo) == 0 else { return nil }
+                    if (openInfo.st_mode & S_IFMT) != S_IFREG {
+                        mixString("S:\(childRel):changed\0")
+                        continue
+                    }
+                    mixString("F:\(childRel):\(openInfo.st_mode & S_IXUSR != 0 ? 755 : 644):\(openInfo.st_size):")
+                    while true {
+                        let count = chunk.withUnsafeMutableBytes { buf in
+                            read(fd, buf.baseAddress, buf.count)
+                        }
+                        if count < 0 {
+                            if errno == EINTR { continue }
+                            return nil
+                        }
+                        if count == 0 { break }
+                        chunk.withUnsafeBytes { buf in
+                            mix(UnsafeRawBufferPointer(rebasing: buf[0 ..< count]))
+                        }
+                    }
+                    mixString("\0")
+                default:
+                    mixString("S:\(childRel):\(info.st_mode & S_IFMT):\(info.st_dev):\(info.st_ino)\0")
+                }
+            }
+            for sub in subdirs.reversed() {
+                stack.append(sub)
+            }
+        }
+        return String(format: "%016llx%016llx", h1, h2)
     }
     private static func readlinkBytes(atPath path: String) -> [UInt8]? {
         var capacity = 1024
@@ -1290,9 +1399,93 @@ public enum GitSupport {
         return nil
     }
 
+    public static func nonEmptyDirectoryRefusalMessage(_ path: String) -> String {
+        "Cannot discard '\(path)': it is a non-empty folder (or nested Git repository) in place of a tracked file. Move it away first; nothing was changed."
+    }
+
+    /// Checks repository-relative paths on a remote host via a one-shot git alias
+    /// without following symlinks, printing each non-empty real directory NUL-terminated.
+    public static func nonEmptyDirectoryCheckArgs(_ paths: [String]) -> [String] {
+        let alias =
+            #"alias.pitex-nonempty-dir=!f() { shift; for p in "$@"; do q=$p; case $p in -*) q="./$p" ;; esac; "#
+            + #"if [ -d "$q" ] && [ ! -L "$q" ] && [ -n "$(ls -A -- "$q" 2>&1)" ]; then printf '%s\0' "$p"; fi; done; }; f"#
+        return ["-c", alias, "pitex-nonempty-dir", "--"] + paths
+    }
+
+    /// Refuses Discard when a non-submodule tracked path is currently replaced on disk
+    /// by a non-empty real directory (such as a nested Git repository), mirroring
+    /// `GitConflictGuard`'s non-empty folder refusal (R26D-02).
+    public static func nonEmptyDirectoryRefusal(
+        _ change: GitChange,
+        indexOutput: String,
+        in root: URL,
+        isRemote: Bool,
+        run: (_ arguments: [String]) async -> GitCommandResult
+    ) async -> String? {
+        let candidates = [change.originalPath, change.path]
+            .compactMap { $0 }
+            .filter { !$0.hasSuffix("/") && !listsSubmodule(indexOutput, path: $0) }
+        guard !candidates.isEmpty else { return nil }
+        if isRemote {
+            let result = await run(nonEmptyDirectoryCheckArgs(candidates))
+            guard result.code == 0 else {
+                let detail = result.errorText
+                return detail.isEmpty ? "Remote folder check failed with status \(result.code)" : detail
+            }
+            if let first = result.stdout.utf8.split(separator: 0, omittingEmptySubsequences: true).first {
+                let offending = String(decoding: first, as: UTF8.self)
+                return nonEmptyDirectoryRefusalMessage(offending)
+            }
+            return nil
+        }
+        let rootPath = root.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        for name in candidates {
+            let fullPath = prefix + name
+            var info = stat()
+            if lstat(fullPath, &info) == 0 {
+                guard (info.st_mode & S_IFMT) == S_IFDIR else { continue }
+                let fd = open(fullPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else {
+                    let err = errno
+                    if err == ENOENT || err == ENOTDIR || err == ELOOP { continue }
+                    return "Cannot discard '\(name)': could not inspect folder '\(name)' (\(String(cString: strerror(err)))); nothing was changed."
+                }
+                guard let dir = fdopendir(fd) else {
+                    let err = errno
+                    _ = close(fd)
+                    return "Cannot discard '\(name)': could not inspect folder '\(name)' (\(String(cString: strerror(err)))); nothing was changed."
+                }
+                defer { closedir(dir) }
+                var nonEmpty = false
+                errno = 0
+                while let entry = readdir(dir) {
+                    let isDot = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                        ptr.withMemoryRebound(to: CChar.self, capacity: 1) { cstr in
+                            strcmp(cstr, ".") == 0 || strcmp(cstr, "..") == 0
+                        }
+                    }
+                    if !isDot {
+                        nonEmpty = true
+                        break
+                    }
+                }
+                if nonEmpty || errno != 0 {
+                    return nonEmptyDirectoryRefusalMessage(name)
+                }
+            } else {
+                let err = errno
+                if err == ENOENT { continue }
+                return "Cannot discard '\(name)': could not inspect '\(name)' (\(String(cString: strerror(err)))); nothing was changed."
+            }
+        }
+        return nil
+    }
+
     /// Full preflight guard before Discard runs: checks row validity, non-directory
     /// ancestors (R22D-07), submodule work (R22D-02), unstaged worktree edits,
-    /// and nested repositories under untracked folder rows.
+    /// non-empty folders replacing non-submodule files (R26D-02), and nested
+    /// repositories under untracked folder rows.
     public static func discardPreflight(
         _ change: GitChange,
         in root: URL,
@@ -1308,10 +1501,12 @@ public enum GitSupport {
             return refusal
         }
         var skipsUnstagedEditCheck = false
-        if change.staged, change.kind != .deleted {
+        var indexOutput = ""
+        if change.kind != .untracked {
             let index = await run(snapshotIndexArgs(change))
             guard index.code == 0 else { return index.errorText }
-            if listsSubmodule(index.stdout, path: change.path) {
+            indexOutput = index.stdout
+            if change.staged, change.kind != .deleted, listsSubmodule(indexOutput, path: change.path) {
                 if resetsRecordedCommit(change, probe: probe.stdout) {
                     skipsUnstagedEditCheck = true
                 } else {
@@ -1326,6 +1521,12 @@ public enum GitSupport {
             }
         }
         if !skipsUnstagedEditCheck, let refusal = rowRefusal(change, probe: probe.stdout, rewritesWorktree: true) {
+            return refusal
+        }
+        if change.kind != .untracked,
+           let refusal = await nonEmptyDirectoryRefusal(
+               change, indexOutput: indexOutput, in: root, isRemote: isRemote, run: run
+           ) {
             return refusal
         }
         if change.kind == .untracked, change.path.hasSuffix("/") {

@@ -818,7 +818,7 @@ public enum SubmissionBundle {
     private static let documentMarkRegex = try? NSRegularExpression(
         pattern: #"\\(?:(begin|end)[ \t]*\{([^{}\r\n]*)\}([ \t]*(?=[\r\n]|\z))?"#
             // Names of conditionals that do not open a conditional here (R19M-04, port of Rust #328).
-            + #"|(?:newif|string|noexpand)\s*\\[A-Za-z@]+"#
+            + #"|(?:newif|string|meaning|noexpand)\s*\\[A-Za-z@]+"#
             + #"|let\s*(?:\\csname[^{}\r\n]*?\\endcsname|\\[A-Za-z@]+)(?:\s*=?\s*(?:\\csname[^{}\r\n]*?\\endcsname|\\[A-Za-z@]+))?"#
             + #"|if(?:un)?def(?:empty|void|macro|param|prefix|protected|ltxprotect|string|strequal|equal|counter|length|dimen)?\s*\\[A-Za-z@]+"#
             // `\ifdefined` and `\ifx` open one conditional while only naming their operand(s).
@@ -924,11 +924,7 @@ public enum SubmissionBundle {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    private static let primitiveConditionals: Set<String> = [
-        "if", "ifcat", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode", "ifinner",
-        "ifvoid", "ifhbox", "ifvbox", "ifx", "ifeof", "iftrue", "iffalse", "ifcase",
-        "ifdefined", "ifcsname", "iffontchar", "ifincsname",
-    ]
+    static var primitiveConditionals: Set<String> { LanguageIndex.texConditionalPrimitives }
     private static let conditionalPrefixOperators: Set<String> = [
         "expandafter", "noexpand", "meaning", "show", "aftergroup", "afterassignment",
     ]
@@ -936,7 +932,7 @@ public enum SubmissionBundle {
         "let", "def", "gdef", "edef", "xdef", "newif", "renewcommand",
     ]
 
-    private static func hidesSurely(_ block: Range<Int>, _ bytes: [UInt8], code: [UInt8]) -> Bool {
+    static func hidesSurely(_ block: Range<Int>, _ bytes: [UInt8], code: [UInt8]) -> Bool {
         func isLetter(_ b: UInt8) -> Bool { (0x41...0x5A).contains(b) || (0x61...0x7A).contains(b) }
         func isSpace(_ b: UInt8) -> Bool { b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D }
         func wordEnd(_ start: Int) -> Int {
@@ -1008,13 +1004,41 @@ public enum SubmissionBundle {
                 return false
             }
         }
+        let defOperands: Set<String> = ["let", "ifx", "string", "meaning", "noexpand", "ifdefined"]
+        func isNamedOperand(at index: Int) -> Bool {
+            (index >= 1 && defOperands.contains(before[index - 1].word))
+                || (index >= 2 && (before[index - 2].word == "let" || before[index - 2].word == "ifx"))
+        }
         // Reject when the opener itself (`\iffalse`, or `\iftrue`/`\unless`) was redefined earlier.
         for i in 0..<openerIndex {
-            guard conditionalRedefiners.contains(before[i].word) else { continue }
+            guard conditionalRedefiners.contains(before[i].word), !isNamedOperand(at: i) else { continue }
             let target = before[i + 1].word
             if plainFalse ? target == "iffalse" : (target == "iftrue" || target == "unless") {
                 return false
             }
+        }
+        // Reject when the opener lies inside a `\def`/`\gdef`/`\edef`/`\xdef` definition header
+        // or parameter text (no unescaped `{` or `}` between the definition command and the opener).
+        let defCommands: Set<String> = ["def", "gdef", "edef", "xdef"]
+        for i in stride(from: openerIndex - 1, through: 0, by: -1) {
+            guard defCommands.contains(before[i].word), !isNamedOperand(at: i) else { continue }
+            var p = before[i].end
+            let limit = before[openerIndex].start
+            var sawBrace = false
+            while p < limit {
+                if code[p] == 0x25 { // '%'
+                    p = TeXSourceScan.contentEnd(code, from: p)
+                } else if code[p] == 0x5C { // '\'
+                    p = min(p + 2, limit)
+                } else if code[p] == 0x7B || code[p] == 0x7D { // '{' or '}'
+                    sawBrace = true
+                    break
+                } else {
+                    p += 1
+                }
+            }
+            if !sawBrace { return false }
+            break
         }
 
         var open = 0
