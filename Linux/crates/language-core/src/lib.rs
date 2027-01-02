@@ -2036,7 +2036,10 @@ mod language_parser {
                 let reference_command = range_command || CompletionContextDetector::REFERENCE_COMMANDS.contains(&command);
                 let citation_command = !reference_command && CompletionContextDetector::CITATION_COMMANDS.contains(&command);
                 if !reference_command && !citation_command {
-                    if inactive.is_none() && command == "unless" && !is_operand(bytes, command_start) {
+                    if inactive.is_none()
+                        && command == "unless"
+                        && (!is_operand(bytes, command_start) || after_endcsname(bytes, command_start))
+                    {
                         negated_test = Some(skip_comments(index, bytes));
                     } else if inactive.is_none() && opens_conditional(bytes, command_start, command) {
                         let negated = negated_test.take() == Some(command_start);
@@ -3043,6 +3046,15 @@ mod language_parser {
         Some((truth, cursor))
     }
 
+    /// Whether `bytes[..start]` ends with `\endcsname` followed only by ASCII whitespace.
+    fn after_endcsname(bytes: &[u8], start: usize) -> bool {
+        let mut end = start;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        bytes[..end].ends_with(b"\\endcsname")
+    }
+
     /// Whether the control word at `start` is only named there, not run:
     /// `\newif\ifdraft`, `\let\ifdraft\iffalse`, `\ifx\ifdraft\iftrue`.
     fn is_operand(bytes: &[u8], start: usize) -> bool {
@@ -3352,5 +3364,23 @@ mod conditional_and_verbatim_tests {
         let parsed = parse(ifnum);
         assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["LiveNum", "LiveNum2"]);
         assert_eq!(parsed.inactive_branches.len(), 2);
+
+        // R23D-03 F1: `\unless` directly after `\endcsname` still negates the following conditional.
+        for (src, expected_inactive) in [
+            ("\\csname small\\endcsname\n\\unless\\ifnum2<1 \\input{f1}\\fi\n", &[][..]),
+            ("\\csname small\\endcsname\n\\unless\\ifnum1=1 \\input{f2}\\else\\input{f1}\\fi\n", &["\\input{f2}"][..]),
+            ("\\csname small\\endcsname\n\\unless\\if11\\input{f2}\\else\\input{f1}\\fi\n", &["\\input{f2}"][..]),
+            ("\\csname small\\endcsname\n\\unless\\iffalse \\input{f1}\\fi\n", &[][..]),
+            ("\\expandafter\\newif\\csname ifmyflag\\endcsname\n\\unless\\iffalse \\input{f1}\\fi\n", &[][..]),
+            ("\\relax\n\\unless\\iffalse \\input{f1}\\fi\n", &[][..]),
+        ] {
+            let parsed = parse(src);
+            let inactive: Vec<&str> = parsed
+                .inactive_branches
+                .iter()
+                .map(|r| &src[r.utf8_offset as usize..r.end_utf8_offset() as usize])
+                .collect();
+            assert_eq!(inactive, expected_inactive, "{src}");
+        }
     }
 }
