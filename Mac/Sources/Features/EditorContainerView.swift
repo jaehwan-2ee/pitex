@@ -696,6 +696,9 @@ struct EditorContainerView: NSViewRepresentable {
             }
             if !flags.contains(.command) {
                 if let textView, visibleEditorPoint(for: event, in: textView) != nil {
+                    if textView.hasMarkedText() {
+                        multiCursor?.commitMarkedTextIfNeeded()
+                    }
                     multiCursor?.clear()
                 }
                 return false
@@ -2065,17 +2068,51 @@ final class MultiCursorController {
         clearIfDiverged()
         guard let textView, var current = carets, current.isMulti else { return false }
         let length = (textView.string as NSString).length
-        guard current.ranges.allSatisfy({ NSMaxRange($0) <= length }) else {
+        let hasMarked = textView.hasMarkedText()
+        if hasMarked {
+            guard let resolved = current.resolvingMarkedPrimary(textView.markedRange(), inLength: length) else {
+                clear()
+                return false
+            }
+            current = resolved
+        }
+        guard current.ranges.allSatisfy({ $0.location >= 0 && NSMaxRange($0) <= length }) else {
             clear()
             return false
         }
-        if textView.hasMarkedText() {
-            current = current.replacingPrimary(with: textView.markedRange())
+        if hasMarked {
             textView.unmarkText()
         }
         let (edits, next) = current.inserting(text)
         applyEdits(edits, next: next, in: textView)
         return true
+    }
+
+    /// Commits active IME marked text across every caret before ending
+    /// multi-cursor (such as a click outside the composition) so secondary
+    /// carets receive the final syllable without double-inserting at primary.
+    func commitMarkedTextIfNeeded() {
+        clearIfDiverged()
+        guard let textView, textView.isEditable, let current = carets, current.isMulti, textView.hasMarkedText() else { return }
+        let text = textView.string as NSString
+        let marked = textView.markedRange()
+        guard marked.location != NSNotFound,
+              marked.location >= 0,
+              marked.length >= 0,
+              marked.location <= text.length,
+              marked.length <= text.length - marked.location else {
+            return
+        }
+        if marked.length == 0 {
+            textView.unmarkText()
+            clear()
+            textView.inputContext?.discardMarkedText()
+            return
+        }
+        let committed = text.substring(with: marked)
+        guard insertCommitted(committed) else { return }
+        clear()
+        textView.inputContext?.discardMarkedText()
     }
 
     /// Return, Tab and the deletes at every caret.

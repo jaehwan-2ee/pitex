@@ -324,6 +324,7 @@ pub struct xdv2pdf {
     pub images: *mut cached_image,
     pub epoch: ::core::ffi::c_int,
     pub subsets: *mut font_subset::Cache,
+    pub image_use_seq: u64,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -331,6 +332,9 @@ pub struct cached_image {
     pub next: *mut cached_image,
     pub file: *mut tbuf,
     pub config_key: u64,
+    pub content_hash: u64,
+    pub last_used: u64,
+    pub approx_bytes: usize,
     pub filename: *mut ::core::ffi::c_char,
     pub img: pdf_image,
     pub pdf: bool,
@@ -2896,6 +2900,45 @@ unsafe extern "C" fn old_color_pop(mut c: *mut conv_ctx) {
         },
     );
 }
+const MAX_CACHED_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+unsafe fn hash_tbuf(data: *const tbuf) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    if data.is_null() || (*data).len == 0 || (*data).data.is_null() {
+        return h;
+    }
+    let bytes = std::slice::from_raw_parts((*data).data, (*data).len);
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+unsafe fn cached_image_bytes(ci: *const cached_image) -> usize {
+    let file_bytes = if !(*ci).file.is_null() {
+        (*(*ci).file).len
+    } else {
+        0
+    };
+    let img_bytes = (*ci)
+        .img
+        .data
+        .len
+        .saturating_add((*ci).img.smask.len)
+        .saturating_add((*ci).img.icc.len);
+    file_bytes.saturating_add(img_bytes).max(1)
+}
+
+unsafe fn free_cached_image(ci: *mut cached_image) {
+    pr_close((*ci).doc);
+    tbuf_drop((*ci).file);
+    free((*ci).filename.cast());
+    free((*ci).warning.cast());
+    image_free(&raw mut (*ci).img);
+    free(ci as *mut ::core::ffi::c_void);
+}
+
 unsafe extern "C" fn get_image(
     mut c: *mut conv_ctx,
     mut file: *const ::core::ffi::c_char,
@@ -2913,10 +2956,53 @@ unsafe extern "C" fn get_image(
         );
         return ::core::ptr::null_mut::<cached_image>();
     }
+    let config_key = (*(*c).document).backend.image_key();
     let mut ci: *mut cached_image = (*(*c).w).images;
     while !ci.is_null() {
-        if (*ci).file == data && (*ci).config_key == (*(*c).document).backend.image_key() {
+        if (*ci).file == data && (*ci).config_key == config_key {
             tbuf_drop(data);
+            (*(*c).w).image_use_seq = (*(*c).w).image_use_seq.wrapping_add(1);
+            (*ci).last_used = (*(*c).w).image_use_seq;
+            if !(*ci).warning.is_null() {
+                warn_once(
+                    c,
+                    file,
+                    b"%s\0" as *const u8 as *const ::core::ffi::c_char,
+                    (*ci).warning,
+                );
+            }
+            if (*ci).pdf&&!(*ci).doc.is_null()&&!pdf_inclusion::version(c,(*ci).doc,file){return std::ptr::null_mut();}
+            return ci;
+        }
+        ci = (*ci).next as *mut cached_image;
+    }
+    let hash = hash_tbuf(data);
+    let mut ci: *mut cached_image = (*(*c).w).images;
+    while !ci.is_null() {
+        if (*ci).config_key == config_key
+            && !(*ci).file.is_null()
+            && (*ci).content_hash == hash
+            && (*(*ci).file).len == (*data).len
+            && ((!(*ci).pdf && (*ci).warning.is_null())
+                || (!(*ci).filename.is_null() && strcmp((*ci).filename, file) == 0))
+            && ((*data).len == 0
+                || (!(*(*ci).file).data.is_null()
+                    && !(*data).data.is_null()
+                    && memcmp(
+                        (*(*ci).file).data as *const ::core::ffi::c_void,
+                        (*data).data as *const ::core::ffi::c_void,
+                        (*data).len,
+                    ) == 0))
+        {
+            // `pr_doc` borrows `(*(*ci).file).data`; keep the original buffer when open.
+            if (*ci).doc.is_null() {
+                tbuf_drop((*ci).file);
+                (*ci).file = data;
+            } else {
+                tbuf_drop(data);
+            }
+            (*(*c).w).image_use_seq = (*(*c).w).image_use_seq.wrapping_add(1);
+            (*ci).last_used = (*(*c).w).image_use_seq;
             if !(*ci).warning.is_null() {
                 warn_once(
                     c,
@@ -2939,7 +3025,10 @@ unsafe extern "C" fn get_image(
     }
     (*ci_0).file = data;
     (*ci_0).filename = strdup(file);
-    (*ci_0).config_key = (*(*c).document).backend.image_key();
+    (*ci_0).config_key = config_key;
+    (*ci_0).content_hash = hash;
+    (*(*c).w).image_use_seq = (*(*c).w).image_use_seq.wrapping_add(1);
+    (*ci_0).last_used = (*(*c).w).image_use_seq;
     let mut img_warn: pbuf = pbuf {
         data: ::core::ptr::null_mut::<::core::ffi::c_uchar>(),
         len: 0,
@@ -3002,6 +3091,7 @@ unsafe extern "C" fn get_image(
         }
     }
     pbuf_free(&raw mut img_warn);
+    (*ci_0).approx_bytes = cached_image_bytes(ci_0);
     (*ci_0).next = (*(*c).w).images as *mut cached_image;
     (*(*c).w).images = ci_0;
     if (*ci_0).pdf&&!(*ci_0).doc.is_null()&&!pdf_inclusion::version(c,(*ci_0).doc,file){return std::ptr::null_mut();}
@@ -6144,12 +6234,7 @@ pub unsafe extern "C" fn xdv2pdf_free(mut w: *mut xdv2pdf) {
     let mut ci: *mut cached_image = (*w).images;
     while !ci.is_null() {
         let mut n: *mut cached_image = (*ci).next as *mut cached_image;
-        tbuf_drop((*ci).file);
-        free((*ci).filename.cast());
-        free((*ci).warning.cast());
-        image_free(&raw mut (*ci).img);
-        pr_close((*ci).doc);
-        free(ci as *mut ::core::ffi::c_void);
+        free_cached_image(ci);
         ci = n;
     }
     font_cache_free((*w).fonts);
@@ -6157,20 +6242,33 @@ pub unsafe extern "C" fn xdv2pdf_free(mut w: *mut xdv2pdf) {
     free(w as *mut ::core::ffi::c_void);
 }
 unsafe extern "C" fn prune_images(mut w: *mut xdv2pdf) {
-    let mut pp: *mut *mut cached_image = &raw mut (*w).images;
-    while !(*pp).is_null() {
-        let mut ci: *mut cached_image = *pp;
-        if (*(*ci).file).refs <= 1 as ::core::ffi::c_int {
-            *pp = (*ci).next as *mut cached_image;
-            tbuf_drop((*ci).file);
-            free((*ci).filename.cast());
-            free((*ci).warning.cast());
-            image_free(&raw mut (*ci).img);
-            pr_close((*ci).doc);
-            free(ci as *mut ::core::ffi::c_void);
-        } else {
-            pp = &raw mut (*ci).next as *mut *mut cached_image;
+    let mut total_bytes: usize = 0;
+    let mut ci: *mut cached_image = (*w).images;
+    while !ci.is_null() {
+        total_bytes = total_bytes.saturating_add((*ci).approx_bytes);
+        ci = (*ci).next as *mut cached_image;
+    }
+    while total_bytes > MAX_CACHED_IMAGE_BYTES {
+        let mut victim_pp: *mut *mut cached_image = ::core::ptr::null_mut();
+        let mut oldest_used: u64 = u64::MAX;
+        let mut pp: *mut *mut cached_image = &raw mut (*w).images;
+        while !(*pp).is_null() {
+            let cur: *mut cached_image = *pp;
+            if (*cur).file.is_null() || (*(*cur).file).refs <= 1 as ::core::ffi::c_int {
+                if victim_pp.is_null() || (*cur).last_used < oldest_used {
+                    oldest_used = (*cur).last_used;
+                    victim_pp = pp;
+                }
+            }
+            pp = &raw mut (*cur).next as *mut *mut cached_image;
         }
+        if victim_pp.is_null() {
+            break;
+        }
+        let victim: *mut cached_image = *victim_pp;
+        *victim_pp = (*victim).next as *mut cached_image;
+        total_bytes = total_bytes.saturating_sub((*victim).approx_bytes);
+        free_cached_image(victim);
     }
 }
 unsafe extern "C" fn reset_page_state(mut c: *mut conv_ctx) {
@@ -6947,5 +7045,46 @@ mod r14_tests {
         let abs = build(prefix, false);
         assert_eq!(pdf_document::pdf_header_slice(&abs), Some((0, abs.len())));
         assert_eq!(pdf_document::named_color(b"RoyalBlue"), Some([1.0, 0.5, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn prune_images_retains_inactive_entries_within_budget_and_evicts_lru() {
+        extern "C" {
+            fn tbuf_from_copy(data: *const ::core::ffi::c_void, len: size_t) -> *mut tbuf;
+        }
+        unsafe {
+            let w = xdv2pdf_new(xdv_resolver { env: ::core::ptr::null_mut(), load: None });
+            let mut push_entry = |bytes: &[u8], refs: i32, last_used: u64, approx_bytes: usize| -> *mut cached_image {
+                let ci = calloc(1, ::core::mem::size_of::<cached_image>()) as *mut cached_image;
+                let tb = tbuf_from_copy(bytes.as_ptr().cast(), bytes.len());
+                (*tb).refs = refs;
+                (*ci).file = tb;
+                (*ci).content_hash = hash_tbuf(tb);
+                (*ci).last_used = last_used;
+                (*ci).approx_bytes = approx_bytes;
+                (*ci).next = (*w).images;
+                (*w).images = ci;
+                ci
+            };
+            let old_inactive = push_entry(b"old", 1, 1, 70 * 1024 * 1024);
+            let active = push_entry(b"act", 2, 2, 70 * 1024 * 1024);
+            let new_inactive = push_entry(b"new", 1, 3, 50 * 1024 * 1024);
+
+            prune_images(w);
+
+            let mut remaining = Vec::new();
+            let mut cur = (*w).images;
+            while !cur.is_null() {
+                remaining.push(cur);
+                cur = (*cur).next;
+            }
+            assert!(!remaining.contains(&old_inactive));
+            assert!(remaining.contains(&active));
+            assert!(remaining.contains(&new_inactive));
+
+            // Reset refcount before xdv2pdf_free so active's tbuf frees cleanly.
+            (*(*active).file).refs = 1;
+            xdv2pdf_free(w);
+        }
     }
 }

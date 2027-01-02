@@ -473,7 +473,7 @@ impl RowGuard {
     }
 
     /// `submodule_work_args` for a Discard of the row. `git rm` keeps the
-    /// history of a repository inside the folder, a checkout does not.
+    /// history of the top-level submodule repository, a checkout does not.
     pub fn submodule_work_args(&self) -> Vec<String> {
         submodule_work_args(&self.row.path, self.row.kind != GitChangeKind::TypeChanged)
     }
@@ -653,17 +653,42 @@ pub fn lists_submodule(raw: &[u8], path: &str) -> bool {
 }
 
 /// Exits with 0 when deleting the submodule folder at `path` loses nothing: it
-/// is missing or empty, or its repository has no change and no untracked file,
-/// whatever `status.showUntrackedFiles` hides in the row itself. Without
-/// `keeps_history` the repository must also lie outside the folder. A git alias
-/// so that it runs on a device in one command.
+/// is missing or empty, or its repository and every nested repository inside it
+/// has no change, no untracked file, and no ignored entry, whatever
+/// `status.showUntrackedFiles` or `submodule.<name>.ignore` hides. Every
+/// nested `.git` entry below `path` must be a regular gitfile whose resolved
+/// gitdir lies outside `path`; at the top level, a `.git` directory is allowed
+/// only when `keeps_history` is true, and a top-level gitfile must likewise
+/// resolve outside `path`. A git alias so that it runs on a device in one
+/// command.
 pub fn submodule_work_args(path: &str, keeps_history: bool) -> Vec<String> {
     let alias = concat!(
-        "alias.pitex-submodule-work=!f() { shift; unset $(git rev-parse --local-env-vars); ",
-        "if [ -L \"$2\" ] || [ ! -d \"$2\" ]; then exit 0; ",
-        "elif [ \"$1\" \"$2/.git\" ]; then ",
-        "s=$(git -c status.showUntrackedFiles=all --no-optional-locks -C \"$2\" status --porcelain --untracked-files=all --ignore-submodules=none); ",
-        "else s=$(ls -A -- \"$2\"); fi && [ -z \"$s\" ]; }; f"
+        "alias.pitex-submodule-work=!w() { ",
+        "[ -r \"$1\" ] && [ -x \"$1\" ] || return 1; ",
+        "if [ -e \"$1/.git\" ] || [ -L \"$1/.git\" ]; then ",
+        "[ ! -L \"$1/.git\" ] || return 1; ",
+        "if [ -f \"$1/.git\" ]; then ",
+        "gd=$(git --no-optional-locks -C \"$1\" rev-parse --absolute-git-dir) || return 1; ",
+        "[ -n \"$gd\" ] || return 1; ",
+        "case \"$gd\" in \"$top\"|\"$top\"/*) return 1;; esac; ",
+        "elif [ \"$2\" = 1 ] && [ \"$k\" = -e ] && [ -d \"$1/.git\" ]; then ",
+        ":; ",
+        "else return 1; fi; ",
+        "s=$(git -c status.showUntrackedFiles=all --no-optional-locks -C \"$1\" status --porcelain --untracked-files=all --ignore-submodules=none --ignored=matching) || return 1; ",
+        "[ -z \"$s\" ] || return 1; ",
+        "fi; ",
+        "for e in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do ",
+        "case \"$e\" in */.git) continue;; esac; ",
+        "if [ ! -L \"$e\" ] && [ -d \"$e\" ]; then w \"$e\" 0 || return 1; fi; ",
+        "done; return 0; }; ",
+        "f() { shift; unset $(git rev-parse --local-env-vars); ",
+        "if [ -L \"$2\" ] || [ ! -d \"$2\" ]; then exit 0; fi; ",
+        "if [ ! -e \"$2/.git\" ] && [ ! -L \"$2/.git\" ]; then ",
+        "s=$(ls -A -- \"$2\") && [ -z \"$s\" ]; exit $?; fi; ",
+        "[ ! -L \"$2/.git\" ] || exit 1; ",
+        "top=$(git --no-optional-locks -C \"$2\" rev-parse --show-toplevel) || exit 1; ",
+        "[ -n \"$top\" ] || exit 1; ",
+        "k=$1; w \"$2\" 1; }; f"
     );
     let repository = if keeps_history { "-e" } else { "-f" };
     ["-c", alias, "pitex-submodule-work", "--", repository, path].map(String::from).to_vec()
@@ -4600,5 +4625,475 @@ mod tests {
             .unwrap();
         assert!(restore.status.success(), "{}", String::from_utf8_lossy(&restore.stderr));
         assert!(check(false), "restored clean nested submodule must be allowed again");
+    }
+
+    #[test]
+    fn r23d01_nested_ignore_modes_and_clean_three_level_submodule() {
+        let deep = TempRepo::new("r23d01-deep");
+        deep.write("d.tex", "deep\n");
+        deep.git(&[], &["add", "d.tex"]);
+        deep.git(&[], &["commit", "-qm", "deep"]);
+
+        let mid = TempRepo::new("r23d01-mid");
+        mid.write("m.tex", "mid\n");
+        mid.git(&[], &["add", "m.tex"]);
+        mid.git(&[], &["commit", "-qm", "mid"]);
+        let deep_url = deep.0.to_str().unwrap().replace('\\', "/");
+        mid.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &deep_url, "deep"]);
+        mid.git(&[], &["config", "-f", ".gitmodules", "submodule.deep.ignore", "all"]);
+        mid.git(&[], &["add", ".gitmodules", "deep"]);
+        mid.git(&[], &["commit", "-qm", "add deep"]);
+
+        let lib = TempRepo::new("r23d01-lib");
+        lib.write("l.tex", "lib\n");
+        lib.git(&[], &["add", "l.tex"]);
+        lib.git(&[], &["commit", "-qm", "lib"]);
+        let mid_url = mid.0.to_str().unwrap().replace('\\', "/");
+        lib.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &mid_url, "mid"]);
+        lib.git(&[], &["commit", "-qam", "add mid"]);
+
+        let paper = TempRepo::new("r23d01-paper");
+        paper.write("main.tex", "main\n");
+        paper.git(&[], &["add", "main.tex"]);
+        paper.git(&[], &["commit", "-qm", "init"]);
+        let lib_url = lib.0.to_str().unwrap().replace('\\', "/");
+        paper.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &lib_url, "lib"]);
+        paper.git(&[], &["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"]);
+
+        let check = |keeps_history: bool| -> bool {
+            std::process::Command::new("git")
+                .args(submodule_work_args("lib", keeps_history))
+                .current_dir(&paper.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        // Clean 3-level gitfile submodule must be allowed.
+        assert!(check(false), "clean 3-level gitfile submodule must be allowed");
+        assert!(check(true), "clean 3-level gitfile submodule (keeps_history) must be allowed");
+
+        let mid_dir = paper.0.join("lib").join("mid");
+        let deep_dir = mid_dir.join("deep");
+        for ignore_mode in ["all", "dirty", "untracked"] {
+            let cfg = std::process::Command::new("git")
+                .args(["-C", mid_dir.to_str().unwrap(), "config", "submodule.deep.ignore", ignore_mode])
+                .output()
+                .unwrap();
+            assert!(cfg.status.success(), "{}", String::from_utf8_lossy(&cfg.stderr));
+
+            // Untracked draft inside deep submodule must be refused under every ignore mode.
+            let draft = deep_dir.join("UNSAVED_DRAFT.tex");
+            std::fs::write(&draft, "precious\n").unwrap();
+            assert!(!check(false), "untracked draft must be refused with ignore={ignore_mode}");
+            assert!(!check(true), "untracked draft (keeps_history) must be refused with ignore={ignore_mode}");
+            std::fs::remove_file(&draft).unwrap();
+
+            // Tracked modification inside deep submodule must be refused under every ignore mode.
+            std::fs::write(deep_dir.join("d.tex"), "modified\n").unwrap();
+            assert!(!check(false), "tracked edit must be refused with ignore={ignore_mode}");
+            assert!(!check(true), "tracked edit (keeps_history) must be refused with ignore={ignore_mode}");
+            let restore = std::process::Command::new("git")
+                .args(["-C", deep_dir.to_str().unwrap(), "checkout", "--", "d.tex"])
+                .output()
+                .unwrap();
+            assert!(restore.status.success(), "{}", String::from_utf8_lossy(&restore.stderr));
+
+            // Clean again after restoring.
+            assert!(check(false), "clean 3-level submodule must be allowed with ignore={ignore_mode}");
+        }
+    }
+
+    #[test]
+    fn r23d01_nested_embedded_git_dir_and_corrupt_gitfile() {
+        let nested_src = TempRepo::new("r23d01-emb-nested");
+        nested_src.write("n.tex", "base\n");
+        nested_src.git(&[], &["add", "n.tex"]);
+        nested_src.git(&[], &["commit", "-qm", "init nested"]);
+
+        let sub_src = TempRepo::new("r23d01-emb-sub");
+        sub_src.write("s.tex", "sub\n");
+        sub_src.git(&[], &["add", "s.tex"]);
+        sub_src.git(&[], &["commit", "-qm", "init sub"]);
+
+        let outer = TempRepo::new("r23d01-emb-outer");
+        outer.write("lib", "committed file\n");
+        outer.git(&[], &["add", "lib"]);
+        outer.git(&[], &["commit", "-qm", "commit lib file"]);
+        outer.git(&[], &["rm", "-qf", "lib"]);
+        let sub_url = sub_src.0.to_str().unwrap().replace('\\', "/");
+        outer.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub_url, "lib"]);
+
+        let lib_dir = outer.0.join("lib");
+        let nested_url = nested_src.0.to_str().unwrap().replace('\\', "/");
+        let run_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "protocol.file.allow=always", "-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        run_in(&lib_dir, &["submodule", "add", "-q", &nested_url, "nested"]);
+        run_in(&lib_dir, &["commit", "-qm", "add nested"]);
+
+        // Convert lib/nested/.git from a gitfile into an embedded .git directory with a local commit.
+        let nested_dir = lib_dir.join("nested");
+        let nested_dotgit = nested_dir.join(".git");
+        let gitdir_line = std::fs::read_to_string(&nested_dotgit).unwrap();
+        let real_gd = nested_dir.join(gitdir_line.trim().strip_prefix("gitdir: ").unwrap()).canonicalize().unwrap();
+        std::fs::remove_file(&nested_dotgit).unwrap();
+        std::fs::rename(&real_gd, &nested_dotgit).unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["config", "--file", nested_dotgit.join("config").to_str().unwrap(), "--unset", "core.worktree"])
+            .output()
+            .unwrap();
+        std::fs::write(nested_dir.join("precious.tex"), "local commit\n").unwrap();
+        run_in(&nested_dir, &["add", "precious.tex"]);
+        run_in(&nested_dir, &["commit", "-qm", "unpushed local commit"]);
+        run_in(&lib_dir, &["add", "nested"]);
+        run_in(&lib_dir, &["commit", "-qm", "bump nested"]);
+
+        let check = |keeps_history: bool| -> bool {
+            std::process::Command::new("git")
+                .args(submodule_work_args("lib", keeps_history))
+                .current_dir(&outer.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        // Nested embedded .git directory must be refused in both modes (R24D-01).
+        assert!(!check(false), "nested embedded .git dir must be refused when keeps_history=false");
+        assert!(!check(true), "nested embedded .git dir must be refused even when keeps_history=true");
+
+        // Absorbing the nested submodule's .git back outside lib/ restores clean discardability.
+        run_in(&lib_dir, &["submodule", "absorbgitdirs"]);
+        assert!(check(false), "clean absorbed nested submodule must be allowed (keeps_history=false)");
+        assert!(check(true), "clean absorbed nested submodule must be allowed (keeps_history=true)");
+
+        // Corrupt/broken nested .git gitfile must fail closed.
+        let broken = lib_dir.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(".git"), "gitdir: /nonexistent/pitex-r23d01\n").unwrap();
+        assert!(!check(false), "broken nested gitfile must fail closed (keeps_history=false)");
+        assert!(!check(true), "broken nested gitfile must fail closed (keeps_history=true)");
+    }
+
+    #[test]
+    fn r23d01_special_paths_edge_cases_and_symlinks() {
+        let leaf = TempRepo::new("r23d01-sp-leaf");
+        leaf.write("leaf.tex", "leaf\n");
+        leaf.git(&[], &["add", "leaf.tex"]);
+        leaf.git(&[], &["commit", "-qm", "leaf"]);
+
+        let mid = TempRepo::new("r23d01-sp-mid");
+        mid.write("mid.tex", "mid\n");
+        mid.git(&[], &["add", "mid.tex"]);
+        mid.git(&[], &["commit", "-qm", "mid"]);
+        let leaf_url = leaf.0.to_str().unwrap().replace('\\', "/");
+        let inner_path = "inner 'dir' 한글";
+        mid.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &leaf_url, inner_path]);
+        mid.git(&[], &["config", "-f", ".gitmodules", &format!("submodule.{inner_path}.ignore"), "all"]);
+        mid.git(&[], &["add", ".gitmodules", inner_path]);
+        mid.git(&[], &["commit", "-qm", "add inner"]);
+
+        // External dirty repo that must NOT be followed via a committed symlink inside the submodule.
+        let outside_dirty = TempRepo::new("r23d01-sp-outside");
+        outside_dirty.write("outside.tex", "base\n");
+        outside_dirty.git(&[], &["add", "outside.tex"]);
+        outside_dirty.git(&[], &["commit", "-qm", "outside"]);
+        outside_dirty.write("UNTRACKED.tex", "dirty\n");
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dirty.0, mid.0.join("ext-link")).unwrap();
+            mid.git(&[], &["add", "ext-link"]);
+            mid.git(&[], &["commit", "-qm", "add symlink to outside repo"]);
+        }
+
+        let outer = TempRepo::new("r23d01-sp-outer");
+        outer.write("main.tex", "main\n");
+        outer.git(&[], &["add", "main.tex"]);
+        outer.git(&[], &["commit", "-qm", "init"]);
+        let mid_url = mid.0.to_str().unwrap().replace('\\', "/");
+        let sub_path = "sub dir 'q' 한글";
+        outer.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", "--", &mid_url, sub_path]);
+        outer.git(&[], &["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"]);
+
+        let check = |path: &str, keeps_history: bool| -> bool {
+            std::process::Command::new("git")
+                .args(submodule_work_args(path, keeps_history))
+                .current_dir(&outer.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        // Clean submodule with spaces, single quotes, Unicode, and a symlinked external dirty repo.
+        assert!(check(sub_path, false), "clean special-path submodule with external symlink must be allowed");
+        assert!(check(sub_path, true), "clean special-path submodule (keeps_history) must be allowed");
+
+        // Dirty file in nested special-path submodule must be refused.
+        let draft = outer.0.join(sub_path).join(inner_path).join("draft.tex");
+        std::fs::write(&draft, "draft\n").unwrap();
+        assert!(!check(sub_path, false), "dirty nested special-path submodule must be refused");
+        assert!(!check(sub_path, true), "dirty nested special-path submodule (keeps_history) must be refused");
+        std::fs::remove_file(&draft).unwrap();
+        assert!(check(sub_path, false), "cleaned special-path submodule must be allowed again");
+
+        // Missing path, regular file, empty non-repo dir -> exit 0; non-empty non-repo dir -> exit 1.
+        assert!(check("does-not-exist", false));
+        assert!(check("main.tex", false));
+        std::fs::create_dir_all(outer.0.join("-dash-empty")).unwrap();
+        assert!(check("-dash-empty", false));
+        std::fs::create_dir_all(outer.0.join("-dash-nonempty")).unwrap();
+        outer.write("-dash-nonempty/file.tex", "x\n");
+        assert!(!check("-dash-nonempty", false));
+
+        #[cfg(unix)]
+        {
+            // Nested directory with double quotes and hidden dot-prefix containing an embedded .git dir.
+            let quoted_nested = outer.0.join(sub_path).join(".hidden \"dq\" dir");
+            std::fs::create_dir_all(&quoted_nested).unwrap();
+            let init = std::process::Command::new("git")
+                .args(["init", "-q", "-b", "main"])
+                .current_dir(&quoted_nested)
+                .output()
+                .unwrap();
+            assert!(init.status.success());
+            assert!(!check(sub_path, false), "hidden double-quoted nested embedded .git must be refused");
+            std::fs::remove_dir_all(&quoted_nested).unwrap();
+            assert!(check(sub_path, false), "clean submodule after removing hidden nested repo must be allowed");
+
+            // Symlink at top-level $2 -> exit 0.
+            std::os::unix::fs::symlink(&outside_dirty.0, outer.0.join("top-sym")).unwrap();
+            assert!(check("top-sym", false));
+
+            // Symlink .git inside a nested directory must be refused for both keeps_history modes.
+            let sym_dotgit_dir = outer.0.join(sub_path).join("sym-git");
+            std::fs::create_dir_all(&sym_dotgit_dir).unwrap();
+            std::os::unix::fs::symlink(outside_dirty.0.join(".git"), sym_dotgit_dir.join(".git")).unwrap();
+            assert!(!check(sub_path, false), "symlinked nested .git must be refused (keeps_history=false)");
+            assert!(!check(sub_path, true), "symlinked nested .git must be refused (keeps_history=true)");
+            std::fs::remove_dir_all(&sym_dotgit_dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn r24d01_staged_added_submodule_refuses_ignored_nested_repo_and_ignored_files() {
+        let sub_origin = TempRepo::new("r24d01-sub");
+        sub_origin.write(".gitignore", "notes_repo/\n.env\nlocal/*.secret\n");
+        sub_origin.write("sub.tex", "seed\n");
+        sub_origin.git(&[], &["add", "."]);
+        sub_origin.git(&[], &["commit", "-qm", "sub init"]);
+
+        let main_repo = TempRepo::new("r24d01-main");
+        main_repo.write("README.md", "main\n");
+        main_repo.git(&[], &["add", "."]);
+        main_repo.git(&[], &["commit", "-qm", "main init"]);
+
+        let sub_url = sub_origin.0.to_str().unwrap().replace('\\', "/");
+        main_repo.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub_url, "lib"]);
+
+        let status_bytes = std::process::Command::new("git")
+            .args(["status", "--porcelain=v1", "-z"])
+            .current_dir(&main_repo.0)
+            .output()
+            .unwrap()
+            .stdout;
+        let status = parse_status(&status_bytes, main_repo.0.to_str().unwrap());
+        let lib_row = status.staged.iter().find(|c| c.path == "lib").expect("staged Added submodule row");
+        assert_eq!(lib_row.kind, GitChangeKind::Added);
+        let guard = row_guard(lib_row, &status);
+
+        let guard_allows = || -> bool {
+            std::process::Command::new("git")
+                .args(guard.submodule_work_args())
+                .current_dir(&main_repo.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        // Clean registered submodule with .gitignore present (no ignored files yet): allowed.
+        assert!(guard_allows(), "clean staged Added submodule with .gitignore must be allowed");
+
+        // Ignored file (.env) alone must be refused.
+        let env_file = main_repo.0.join("lib/.env");
+        std::fs::write(&env_file, "SECRET_TOKEN=keepme\n").unwrap();
+        assert!(!guard_allows(), "ignored .env inside staged Added submodule must be refused");
+        std::fs::remove_file(&env_file).unwrap();
+        assert!(guard_allows(), "clean submodule after removing .env must be allowed again");
+
+        // Ignored file inside an untracked subdirectory must also be refused.
+        let local_dir = main_repo.0.join("lib/local");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::write(local_dir.join("keys.secret"), "top-secret\n").unwrap();
+        assert!(!guard_allows(), "ignored file inside untracked subdir must be refused");
+        std::fs::remove_dir_all(&local_dir).unwrap();
+        assert!(guard_allows(), "clean submodule after removing local/ must be allowed again");
+
+        // Ignored nested git repository with unpushed commits must be refused.
+        let notes_repo = main_repo.0.join("lib/notes_repo");
+        std::fs::create_dir_all(&notes_repo).unwrap();
+        let run_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        run_in(&notes_repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(notes_repo.join("notes.tex"), "UNPUSHED RESEARCH NOTES\n").unwrap();
+        run_in(&notes_repo, &["add", "."]);
+        run_in(&notes_repo, &["commit", "-qm", "unpushed"]);
+        assert!(!guard_allows(), "ignored nested git repo with unpushed commits must be refused");
+        assert!(notes_repo.join("notes.tex").exists());
+    }
+
+    #[test]
+    fn r24d01_non_ignored_nested_git_dir_and_in_tree_gitfiles_and_top_level_git_dir() {
+        let nested_origin = TempRepo::new("r24d01-nested-src");
+        nested_origin.write("n.tex", "nested\n");
+        nested_origin.git(&[], &["add", "."]);
+        nested_origin.git(&[], &["commit", "-qm", "nested init"]);
+
+        let sub_origin = TempRepo::new("r24d01-sub-src");
+        sub_origin.write(".gitignore", "*.tmp\n");
+        sub_origin.write("s.tex", "sub\n");
+        sub_origin.git(&[], &["add", "."]);
+        sub_origin.git(&[], &["commit", "-qm", "sub init"]);
+        let nested_url = nested_origin.0.to_str().unwrap().replace('\\', "/");
+        sub_origin.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &nested_url, "absorbed"]);
+        sub_origin.git(&[], &["commit", "-qam", "add absorbed nested submodule"]);
+
+        let main_repo = TempRepo::new("r24d01-main-tree");
+        main_repo.write("main.tex", "main\n");
+        main_repo.git(&[], &["add", "."]);
+        main_repo.git(&[], &["commit", "-qm", "main init"]);
+
+        let sub_url = sub_origin.0.to_str().unwrap().replace('\\', "/");
+        main_repo.git(&[], &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub_url, "lib"]);
+        main_repo.git(&[], &["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"]);
+
+        let run_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        let check = |keeps_history: bool| -> bool {
+            std::process::Command::new("git")
+                .args(submodule_work_args("lib", keeps_history))
+                .current_dir(&main_repo.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+
+        // 1. Clean registered submodule with .gitignore + clean absorbed nested submodule: allowed.
+        assert!(check(false), "clean registered submodule with absorbed nested submodule must be allowed (keeps_history=false)");
+        assert!(check(true), "clean registered submodule with absorbed nested submodule must be allowed (keeps_history=true)");
+
+        // 2. Non-ignored nested git repo whose .git is a directory (committed unregistered gitlink):
+        //    both lib and lib/unreg are clean and non-ignored, yet must be refused even with keeps_history=true.
+        let lib_dir = main_repo.0.join("lib");
+        let unreg = lib_dir.join("unreg");
+        std::fs::create_dir_all(&unreg).unwrap();
+        run_in(&unreg, &["init", "-q", "-b", "main"]);
+        std::fs::write(unreg.join("keep.tex"), "unpushed\n").unwrap();
+        run_in(&unreg, &["add", "."]);
+        run_in(&unreg, &["commit", "-qm", "local"]);
+        run_in(&lib_dir, &["add", "unreg"]);
+        run_in(&lib_dir, &["commit", "-qm", "track unregistered gitlink"]);
+        assert!(!check(false), "non-ignored nested .git dir must be refused (keeps_history=false)");
+        assert!(!check(true), "non-ignored nested .git dir must be refused even when keeps_history=true");
+
+        // 3. Nested gitfile pointing INSIDE the submodule root must be refused in both modes,
+        //    even when both `lib` and `lib/unreg` have completely clean `git status --ignored=matching`.
+        let inside_gd = lib_dir.join(".nested-gd");
+        std::fs::rename(unreg.join(".git"), &inside_gd).unwrap();
+        std::fs::write(unreg.join(".git"), "gitdir: ../.nested-gd\n").unwrap();
+        run_in(&lib_dir, &["add", ".nested-gd"]);
+        run_in(&lib_dir, &["commit", "-qm", "track nested gitdir inside lib"]);
+        for dir in [&lib_dir, &unreg] {
+            let st = std::process::Command::new("git")
+                .args(["-c", "status.showUntrackedFiles=all", "-C", dir.to_str().unwrap(), "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "--ignored=matching"])
+                .output()
+                .unwrap();
+            assert!(st.status.success());
+            assert!(st.stdout.is_empty(), "expected clean status in {}: {:?}", dir.display(), String::from_utf8_lossy(&st.stdout));
+        }
+        assert!(!check(false), "nested gitfile pointing inside lib/ must be refused (keeps_history=false)");
+        assert!(!check(true), "nested gitfile pointing inside lib/ must be refused (keeps_history=true)");
+
+        // Move the gitdir to a sibling prefix-collision folder `lib_gitdir` outside `lib/` and verify
+        // prefix collision does NOT false-match `"$top"/*`.
+        let sibling_gd = main_repo.0.join("lib_gitdir");
+        std::fs::rename(&inside_gd, &sibling_gd).unwrap();
+        run_in(&lib_dir, &["rm", "-qr", ".nested-gd"]);
+        run_in(&lib_dir, &["commit", "-qm", "remove tracked nested gitdir"]);
+        std::fs::write(unreg.join(".git"), "gitdir: ../../lib_gitdir\n").unwrap();
+        assert!(check(false), "nested gitfile pointing to sibling prefix-collision path lib_gitdir must be allowed");
+        assert!(check(true), "nested gitfile pointing to sibling prefix-collision path lib_gitdir must be allowed (keeps_history=true)");
+
+        // Clean up unreg before testing top-level .git variants.
+        run_in(&lib_dir, &["rm", "-qf", "unreg"]);
+        run_in(&lib_dir, &["commit", "-qm", "remove unreg"]);
+        let _ = std::fs::remove_dir_all(&sibling_gd);
+        assert!(check(false) && check(true));
+
+        // 4. Top-level .git as a directory: refused for keeps_history=false, allowed for keeps_history=true
+        //    (when clean and with no nested .git dirs or in-tree gitfiles).
+        run_in(&lib_dir, &["rm", "-qf", "absorbed"]);
+        run_in(&lib_dir, &["commit", "-qm", "remove absorbed"]);
+        let top_dotgit = lib_dir.join(".git");
+        let top_gd_line = std::fs::read_to_string(&top_dotgit).unwrap();
+        let real_top_gd = lib_dir
+            .join(top_gd_line.trim().strip_prefix("gitdir: ").unwrap())
+            .canonicalize()
+            .unwrap();
+        std::fs::remove_file(&top_dotgit).unwrap();
+        std::fs::rename(&real_top_gd, &top_dotgit).unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["config", "--file", top_dotgit.join("config").to_str().unwrap(), "--unset", "core.worktree"])
+            .output()
+            .unwrap();
+        assert!(!check(false), "top-level .git directory must be refused when keeps_history=false");
+        assert!(check(true), "clean top-level .git directory must be allowed when keeps_history=true");
+
+        // 5. Top-level gitfile pointing INSIDE the submodule root must be refused in both modes,
+        //    while pointing to a sibling prefix-collision path outside `lib/` is allowed.
+        let top_inside_gd = lib_dir.join(".real-top-gd");
+        std::fs::rename(&top_dotgit, &top_inside_gd).unwrap();
+        std::fs::write(&top_dotgit, "gitdir: .real-top-gd\n").unwrap();
+        assert!(!check(false), "top-level gitfile pointing inside lib/ must be refused (keeps_history=false)");
+        assert!(!check(true), "top-level gitfile pointing inside lib/ must be refused (keeps_history=true)");
+
+        let top_sibling_gd = main_repo.0.join("lib_top_gd");
+        std::fs::rename(&top_inside_gd, &top_sibling_gd).unwrap();
+        std::fs::write(&top_dotgit, "gitdir: ../lib_top_gd\n").unwrap();
+        assert!(check(false), "top-level gitfile pointing to sibling lib_top_gd must be allowed (keeps_history=false)");
+        assert!(check(true), "top-level gitfile pointing to sibling lib_top_gd must be allowed (keeps_history=true)");
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&top_dotgit).unwrap();
+            std::os::unix::fs::symlink(&top_sibling_gd, &top_dotgit).unwrap();
+            assert!(!check(false), "top-level symlink .git must be refused (keeps_history=false)");
+            assert!(!check(true), "top-level symlink .git must be refused (keeps_history=true)");
+        }
     }
 }
