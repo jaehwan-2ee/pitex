@@ -108,7 +108,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Windows/src/main.rs",
-   "sha256": "5259ddcef0506e2bee61b1929c612e387e59fb1d79f056ffc70a10b699cb376d"
+   "sha256": "ea36a9061ec339090326bb725c65e1aa33907ff45f0f521cdede588a7e70b896"
   },
   {
    "license_in_file": "none-in-file",
@@ -2000,7 +2000,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/preview_diagnostics.rs",
-   "sha256": "827ac0e38f3c4fc7f596c79ce6c88dfbd573a469e2d99f7bee9eb43fb1708fe4"
+   "sha256": "15b2e8e80c89fe5c439c4ae0099efa526205b27adb5a2ece9b6a7c43020e4efc"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",

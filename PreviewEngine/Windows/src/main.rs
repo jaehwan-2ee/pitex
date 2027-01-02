@@ -498,25 +498,18 @@ fn index_requests_from_log(log: &str, main_stem: &str) -> IndexRequests {
     for cmd in extract_log_index_commands(log) {
         parse_index_command(&cmd, &mut requests);
     }
-    let uses_ltxdoc = log.contains("Document Class: ltxdoc")
-        || log.contains("Package: doc ")
-        || unwrap_log_for_search(log).contains("doc.sty");
+    let uses_ltxdoc =
+        log.contains("Document Class: ltxdoc") || log.contains("Document Class: l3doc");
     if uses_ltxdoc {
         if let Some(main_key) = normalize_idx_key(main_stem) {
-            match requests.by_idx.get_mut(&main_key) {
-                Some(IndexRequest::MakeIndex { style, .. }) if style.is_none() => {
-                    *style = Some("gind.ist".to_owned());
-                }
-                None => {
-                    requests.by_idx.insert(
-                        main_key,
-                        IndexRequest::MakeIndex {
-                            style: Some("gind.ist".to_owned()),
-                            flags: Vec::new(),
-                        },
-                    );
-                }
-                _ => {}
+            if !requests.by_idx.contains_key(&main_key) {
+                requests.by_idx.insert(
+                    main_key,
+                    IndexRequest::MakeIndex {
+                        style: Some("gind.ist".to_owned()),
+                        flags: Vec::new(),
+                    },
+                );
             }
         }
     }
@@ -3387,11 +3380,10 @@ mod tests {
             })
         );
 
-        // ltxdoc / doc.sty defaults main job style to gind.ist when no explicit -s
+        // ltxdoc / l3doc defaults main job style to gind.ist when no explicit makeindex request exists
         for log in [
             "Document Class: ltxdoc 2022/06/22 v2.1g\n",
-            "Package: doc 2023/06/17 v3.0l\n",
-            "(/usr/share/texlive/texmf-dist/tex/latex/base/doc.sty)\n",
+            "Document Class: l3doc 2024/01/01 L3 documentation class\n",
         ] {
             let reqs = super::index_requests_from_log(log, "mypkg");
             assert_eq!(
@@ -3401,6 +3393,33 @@ mod tests {
                     flags: vec![],
                 }),
                 "{log}"
+            );
+        }
+
+        // Explicit makeindex request without -s must not be overridden with gind.ist
+        let explicit_log =
+            "Document Class: ltxdoc 2022/06/22 v2.1g\nrunsystem(makeindex mypkg.idx)...executed.\n";
+        let reqs = super::index_requests_from_log(explicit_log, "mypkg");
+        assert_eq!(
+            reqs.by_idx.get("mypkg.idx"),
+            Some(&IndexRequest::MakeIndex {
+                style: None,
+                flags: vec![],
+            })
+        );
+
+        // Ordinary documents mentioning doc.sty / *doc.sty / Package: doc must not trigger gind.ist
+        for log in [
+            "Document Class: article\n(./thesisdoc.sty\nPackage: thesisdoc 2024/01/01)\n",
+            "Document Class: article\n(/usr/share/texlive/texmf-dist/tex/latex/hypdoc/hypdoc.sty\nPackage: doc 2023/06/17 v3.0l)\n",
+            "Document Class: article\n(./sub/doc.sty)\n",
+            "Document Class: article\nsee (doc.sty for details\n",
+            "Package: doc 2023/06/17 v3.0l\n(/usr/share/texlive/texmf-dist/tex/latex/base/doc.sty)\n",
+        ] {
+            let reqs = super::index_requests_from_log(log, "main");
+            assert!(
+                !reqs.by_idx.contains_key("main.idx"),
+                "unexpected gind.ist for log: {log}"
             );
         }
 

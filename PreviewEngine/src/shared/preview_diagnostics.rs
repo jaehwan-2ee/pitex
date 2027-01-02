@@ -668,11 +668,8 @@ pub fn index_requests_from_log(log: &[u8], main_job: &str) -> BTreeMap<String, I
         i += 1;
     }
 
-    let uses_ltxdoc = text.contains("Document Class: ltxdoc")
-        || text.contains("Package: doc ")
-        || text.contains("/doc.sty")
-        || text.contains("\\doc.sty")
-        || text.contains("(doc.sty");
+    let uses_ltxdoc =
+        text.contains("Document Class: ltxdoc") || text.contains("Document Class: l3doc");
     if uses_ltxdoc && !main_job.is_empty() && !requests.contains_key(main_job) {
         requests.insert(
             main_job.to_string(),
@@ -1497,15 +1494,46 @@ pub fn build_index(idx: &[u8]) -> Option<String> {
         let bad_reqs = index_requests_from_log(bad_flag_log, "main");
         assert!(bad_reqs["main"].unsupported_reason.is_some());
 
-        let ltxdoc_log = b"Document Class: ltxdoc 2024/01/01 Standard LaTeX doc class\n";
-        let ltxdoc_reqs = index_requests_from_log(ltxdoc_log, "pkg");
+        for doc_log in [
+            "Document Class: ltxdoc 2024/01/01 Standard LaTeX doc class\n",
+            "Document Class: l3doc 2024/01/01 L3 documentation class\n",
+        ] {
+            let ltxdoc_reqs = index_requests_from_log(doc_log.as_bytes(), "pkg");
+            assert_eq!(
+                ltxdoc_reqs.get("pkg"),
+                Some(&IndexJobRequest {
+                    style: Some("gind.ist".to_string()),
+                    unsupported_reason: None,
+                }),
+                "{doc_log}"
+            );
+        }
+
+        // Explicit makeindex request without -s must not be overridden with gind.ist
+        let explicit_log =
+            b"Document Class: ltxdoc 2024/01/01\nrunsystem(makeindex pkg.idx)...executed.\n";
+        let explicit_reqs = index_requests_from_log(explicit_log, "pkg");
         assert_eq!(
-            ltxdoc_reqs.get("pkg"),
+            explicit_reqs.get("pkg"),
             Some(&IndexJobRequest {
-                style: Some("gind.ist".to_string()),
+                style: None,
                 unsupported_reason: None,
             })
         );
+
+        // Ordinary documents mentioning doc.sty / *doc.sty / Package: doc must not trigger gind.ist
+        for benign_log in [
+            "Document Class: article\n(./thesisdoc.sty\nPackage: thesisdoc 2024/01/01)\n",
+            "Document Class: article\n(/usr/share/texlive/texmf-dist/tex/latex/hypdoc/hypdoc.sty\nPackage: doc 2023/06/17 v3.0l)\n",
+            "Document Class: article\n(./sub/doc.sty)\n",
+            "Document Class: article\nsee (doc.sty for details\n",
+        ] {
+            let benign_reqs = index_requests_from_log(benign_log.as_bytes(), "main");
+            assert!(
+                !benign_reqs.contains_key("main"),
+                "unexpected gind.ist for log: {benign_log}"
+            );
+        }
     }
     #[test]fn a_wrapped_package_error_keeps_its_whole_reason(){
         assert_eq!(message_continuation(b"\n(fontspec)                      LuaTeX.\n(fontspec)                      \n(fontspec)                      You must change\n")," LuaTeX.");
