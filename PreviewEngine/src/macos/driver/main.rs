@@ -439,6 +439,12 @@ pub const FILE_NONE: accesslevel = 0;
 pub type mark_t = ::core::ffi::c_int;
 #[derive(Copy, Clone)]
 #[repr(C)]
+pub struct FileEntrySavedTail {
+    pub was_read: bool,
+    pub _align: [*mut tbuf; 0],
+}
+#[derive(Copy, Clone)]
+#[repr(C)]
 pub struct fileentry_s {
     pub path: *const ::core::ffi::c_char,
     pub fs_stat: stat,
@@ -448,6 +454,7 @@ pub struct fileentry_s {
     pub promised: bool,
     pub edit_data_from_convergence: bool,
     pub saved: C2RustUnnamed,
+    pub saved_tail: FileEntrySavedTail,
     pub seen: ::core::ffi::c_int,
     pub debug_rollback_invalidation: ::core::ffi::c_int,
 }
@@ -5064,5 +5071,49 @@ pub fn main() {
             (args_ptrs.len() - 1) as ::core::ffi::c_int,
             args_ptrs.as_mut_ptr() as *mut *mut ::core::ffi::c_char,
         ) as i32)
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn fileentry_layout_matches_across_driver_modules() {
+        assert_eq!(
+            ::core::mem::size_of::<fileentry_s>(),
+            ::core::mem::size_of::<crate::driver_engine_tex::fileentry_s>()
+        );
+        assert_eq!(
+            ::core::mem::size_of::<fileentry_s>(),
+            ::core::mem::size_of::<crate::driver_fs::fileentry_s>()
+        );
+        assert_eq!(
+            ::core::mem::size_of::<fileentry_s>(),
+            ::core::mem::size_of::<crate::driver_state::fileentry_s>()
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, saved),
+            ::core::mem::offset_of!(crate::driver_engine_tex::fileentry_s, saved)
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, seen),
+            ::core::mem::offset_of!(crate::driver_engine_tex::fileentry_s, seen)
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, seen),
+            ::core::mem::offset_of!(crate::driver_fs::fileentry_s, seen)
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, seen),
+            ::core::mem::offset_of!(crate::driver_state::fileentry_s, seen)
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, debug_rollback_invalidation),
+            ::core::mem::offset_of!(
+                crate::driver_engine_tex::fileentry_s,
+                debug_rollback_invalidation
+            )
+        );
     }
 }
