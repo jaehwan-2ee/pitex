@@ -903,58 +903,141 @@ public enum SubmissionBundle {
         return code.substring(from: NSMaxRange(end.range)).contains { !$0.isWhitespace && $0 != "%" }
     }
 
-    /// `text` with nothing between an `\iffalse` and its `\fi` or `\else`. Both words
-    /// stay: TeX then reads the same tokens, so no space and no paragraph changes.
-    /// A block whose end is in doubt stays as written: another conditional in it, braces
-    /// that do not pair (`\iffalse{\fi`), or an end that lies in printed text.
+    /// `text` with nothing between an `\iffalse` or `\unless\iftrue` and its `\fi` or `\else`.
+    /// Both words stay: TeX then reads the same tokens, so no space and no paragraph changes.
+    /// A block whose end is in doubt stays as written: an unknown conditional in it, braces
+    /// that do not pair (`\iffalse{\fi`), a redefined opener, or an end that lies in printed text.
     private static func emptyingFalseBlocks(
         in text: String, verbatimEnvironments: Set<String>, changes: inout TextChanges
     ) -> String {
-        guard text.contains("\\iffalse"),
-              let hidden = try? LanguageFileSnapshot(sourceID: "submission", revision: 0, source: text, includeTokens: false).inactiveBranches
+        guard let hidden = try? LanguageFileSnapshot(sourceID: "submission", revision: 0, source: text, includeTokens: false).inactiveBranches,
+              !hidden.isEmpty
         else { return text }
-        var bytes = Array(text.utf8)
+        let original = Array(text.utf8)
+        var bytes = original
         // The same offsets, without the printed text.
         let code = Array(blankingLiteralsAndVerbatim(text, verbatimEnvironments: verbatimEnvironments).utf8)
-        for block in hidden.reversed() where hidesSurely(block, bytes, code: code) {
+        for block in hidden.reversed() where hidesSurely(block, original, code: code) {
             bytes.removeSubrange(block)
             changes.emptiedBlocks += 1
         }
         return String(decoding: bytes, as: UTF8.self)
     }
 
+    private static let primitiveConditionals: Set<String> = [
+        "if", "ifcat", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode", "ifinner",
+        "ifvoid", "ifhbox", "ifvbox", "ifx", "ifeof", "iftrue", "iffalse", "ifcase",
+        "ifdefined", "ifcsname", "iffontchar", "ifincsname",
+    ]
+    private static let conditionalPrefixOperators: Set<String> = [
+        "expandafter", "noexpand", "meaning", "show", "aftergroup", "afterassignment",
+    ]
+    private static let conditionalRedefiners: Set<String> = [
+        "let", "def", "gdef", "edef", "xdef", "newif", "renewcommand",
+    ]
+
     private static func hidesSurely(_ block: Range<Int>, _ bytes: [UInt8], code: [UInt8]) -> Bool {
         func isLetter(_ b: UInt8) -> Bool { (0x41...0x5A).contains(b) || (0x61...0x7A).contains(b) }
+        func isSpace(_ b: UInt8) -> Bool { b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D }
         func wordEnd(_ start: Int) -> Int {
             var end = start
             while end < bytes.count, isLetter(bytes[end]) { end += 1 }
             return end
         }
         /// `@`, `_` and `:` are letters of a name in package code: `\fi@done`.
-        func goesOn(_ end: Int) -> Bool { end < bytes.count && [0x40, 0x3A, 0x5F].contains(bytes[end]) }
-        let start = block.lowerBound - "\\iffalse".utf8.count
-        guard start >= 0, code[start..<block.lowerBound].elementsEqual("\\iffalse".utf8), code[block.upperBound] == 0x5C,
-              !goesOn(block.lowerBound), !goesOn(wordEnd(block.upperBound + 1)) else { return false }
-        // `\expandafter\iffalse` acts on the token after it.
-        var before = start
-        while before > 0, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[before - 1]) { before -= 1 }
-        var name = before
-        while name > 0, isLetter(bytes[name - 1]) { name -= 1 }
-        if name > 0, bytes[name - 1] == 0x5C,
-           ["expandafter", "noexpand", "meaning", "show", "aftergroup", "afterassignment"].contains(String(decoding: bytes[name..<before], as: UTF8.self)) {
+        func goesOn(_ end: Int) -> Bool { end < bytes.count && (bytes[end] == 0x40 || bytes[end] == 0x3A || bytes[end] == 0x5F) }
+        func onlySpaceAndComments(from start: Int, to end: Int) -> Bool {
+            var i = start
+            while i < end {
+                if bytes[i] == 0x25 { // '%'
+                    i = TeXSourceScan.contentEnd(bytes, from: i)
+                } else if isSpace(bytes[i]) {
+                    i += 1
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        guard block.lowerBound <= block.upperBound,
+              block.upperBound < code.count,
+              code[block.upperBound] == 0x5C,
+              !goesOn(block.lowerBound),
+              !goesOn(wordEnd(block.upperBound + 1))
+        else { return false }
+
+        // Collect control words in `code[..<block.lowerBound]` outside `%` comments.
+        var before: [(start: Int, end: Int, word: String)] = []
+        var scan = 0
+        while scan < block.lowerBound {
+            if code[scan] == 0x25 { // '%'
+                scan = TeXSourceScan.contentEnd(code, from: scan)
+            } else if code[scan] == 0x5C { // '\'
+                let wStart = scan + 1
+                if wStart < block.lowerBound, isLetter(code[wStart]) || code[wStart] == 0x40 {
+                    var wEnd = wStart
+                    while wEnd < block.lowerBound, isLetter(code[wEnd]) || code[wEnd] == 0x40 { wEnd += 1 }
+                    before.append((scan, wEnd, String(decoding: code[wStart..<wEnd], as: UTF8.self)))
+                    scan = wEnd
+                } else {
+                    scan = min(scan + 2, block.lowerBound)
+                }
+            } else {
+                scan += 1
+            }
+        }
+
+        guard let last = before.last, last.end == block.lowerBound else { return false }
+        let plainFalse = last.word == "iffalse"
+        let openerIndex: Int
+        if plainFalse {
+            openerIndex = before.count - 1
+        } else if last.word == "iftrue", before.count >= 2 {
+            let prev = before[before.count - 2]
+            guard prev.word == "unless", onlySpaceAndComments(from: prev.end, to: last.start) else { return false }
+            openerIndex = before.count - 2
+        } else {
             return false
         }
+
+        // Prefix operators like `\expandafter\iffalse` or `\expandafter\unless\iftrue` act on the token after them.
+        if openerIndex > 0 {
+            let prev = before[openerIndex - 1]
+            if onlySpaceAndComments(from: prev.end, to: before[openerIndex].start),
+               conditionalPrefixOperators.contains(prev.word) || prev.word == "unless" {
+                return false
+            }
+        }
+        // Reject when the opener itself (`\iffalse`, or `\iftrue`/`\unless`) was redefined earlier.
+        for i in 0..<openerIndex {
+            guard conditionalRedefiners.contains(before[i].word) else { continue }
+            let target = before[i + 1].word
+            if plainFalse ? target == "iffalse" : (target == "iftrue" || target == "unless") {
+                return false
+            }
+        }
+
+        var open = 0
         var braces = 0
         var blank = true
         var at = block.lowerBound
         while at < block.upperBound {
-            blank = blank && [0x20, 0x09, 0x0A, 0x0D].contains(bytes[at])
+            blank = blank && isSpace(bytes[at])
             switch bytes[at] {
             case 0x25: at = TeXSourceScan.contentEnd(bytes, from: at) // '%'
             case 0x5C: // '\'
                 let end = wordEnd(at + 1)
                 let word = String(decoding: bytes[at + 1..<end], as: UTF8.self)
-                if word.hasPrefix("if") && word != "iff" || word == "or" || word == "csname" { return false }
+                if word == "fi" {
+                    if goesOn(end) || open == 0 { return false }
+                    open -= 1
+                } else if word == "else" || word == "or" {
+                    if goesOn(end) || open == 0 { return false }
+                } else if primitiveConditionals.contains(word), !goesOn(end) {
+                    open += 1
+                } else if word.hasPrefix("if"), (word != "iff" && word != "ifthenelse") || goesOn(end) {
+                    return false
+                }
                 at = max(end, at + 2)
             case 0x7B: braces += 1; at += 1
             case 0x7D: // '}'
@@ -964,7 +1047,7 @@ public enum SubmissionBundle {
             default: at += 1
             }
         }
-        return braces == 0 && !blank
+        return open == 0 && braces == 0 && !blank
     }
 
     /// tcolorbox's own listing environments: they typeset their body too.

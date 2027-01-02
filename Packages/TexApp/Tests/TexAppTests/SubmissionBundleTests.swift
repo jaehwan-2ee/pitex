@@ -2482,8 +2482,9 @@ final class SubmissionBundleTests: XCTestCase {
             ("\\footnote{a\\iffalse {\\bf old} $x \\iff y$ \\{ \\fi}\n", "\\footnote{a\\iffalse\\fi}\n"),
             ("\\iffalse one \\fi \\iffalse two \\fi\n", "\\iffalse\\fi \\iffalse\\fi\n"),
             ("\\verb|\\iffalse| shown \\verb|\\fi| \\iffalse old \\fi\n", "\\verb|\\iffalse| shown \\verb|\\fi| \\iffalse\\fi\n"),
-            ("\\iffalse \\ifnum1=1 a \\else b \\fi c \\fi\n", nil),
-            ("\\iffalse \\csname fi\\endcsname c \\fi\n", nil),
+            ("\\iffalse \\ifnum1=1 a \\else b \\fi c \\fi\n", "\\iffalse\\fi\n"),
+            ("\\iffalse \\csname fi\\endcsname c \\fi\n", "\\iffalse\\fi\n"),
+            ("\\iffalse \\ifcustom a \\fi c \\fi\n", nil),
             ("{\\iffalse{\\fi a}\n", nil),
             ("\\expandafter\\iffalse a\\fi b\n", nil),
             ("\\iffalse\n\\begin{verbatim}\n\\fi\n\\end{verbatim}\n\\fi\n", nil),
@@ -2727,6 +2728,51 @@ final class SubmissionBundleTests: XCTestCase {
             )
             XCTAssertEqual(out?.replacingOccurrences(of: "\\XX", with: "\\input").replacingOccurrences(of: "\\YY", with: "\\include"),
                            "\\input{part}\n\\begin{document}\n" + (staged ?? line) + "\\end{document}\n", line)
+        }
+    }
+
+    /// R24D-02: `\iffalse \csname...\endcsname \ifmmode ... \fi` and `\unless\iftrue` strip cleanly,
+    /// while `\unless\iffalse`, prefixed openers, and redefined openers stay safe.
+    func testR24D02CsnameAndUnlessIftrueStripping() throws {
+        // Vector B: `\iffalse` containing `\csname...\endcsname \ifmmode ... \fi` strips everything until the outer `\fi`.
+        let vecB = "\\documentclass{article}\n\\begin{document}\nLIVEOUTSIDE\n\\iffalse \\csname small\\endcsname \\ifmmode x\\fi\nSECRET_AFTER_CSNAME_IF\n\\input{secret}\\fi\n\\end{document}\n"
+        let resB = try bundle([("main.tex", vecB), ("secret.tex", "CONFIDENTIAL\n")])
+        XCTAssertFalse(resB.texts["main.tex"]?.contains("SECRET_AFTER_CSNAME_IF") ?? true)
+        XCTAssertFalse(resB.texts["main.tex"]?.contains("\\input{secret}") ?? true)
+        XCTAssertTrue(resB.texts["main.tex"]?.contains("LIVEOUTSIDE") ?? false)
+        XCTAssertEqual(resB.changes.emptiedBlocks, 1)
+
+        // Vector C: `\unless\iftrue` (with or without comments) strips dead branch while keeping `\else` live.
+        let vecC = "\\documentclass{article}\n\\begin{document}\n\\unless\\iftrue\nSECRET_UNLESS_DRAFT\n\\input{secret}\n\\else\n\\input{live}\n\\fi\n\\end{document}\n"
+        let resC = try bundle([("main.tex", vecC), ("secret.tex", "CONFIDENTIAL\n"), ("live.tex", "LIVE\n")])
+        XCTAssertFalse(resC.texts["main.tex"]?.contains("SECRET_UNLESS_DRAFT") ?? true)
+        XCTAssertFalse(resC.texts["main.tex"]?.contains("\\input{secret}") ?? true)
+        XCTAssertTrue(resC.texts["main.tex"]?.contains("\\input{live}") ?? false)
+        XCTAssertEqual(resC.changes.emptiedBlocks, 1)
+
+        let vecCComment = "\\unless % flip\n  \\iftrue\nSECRET_COMMENTED\n\\fi\n"
+        let resCComment = try bundle([("main.tex", vecCComment)])
+        XCTAssertFalse(resCComment.texts["main.tex"]?.contains("SECRET_COMMENTED") ?? true)
+        XCTAssertEqual(resCComment.changes.emptiedBlocks, 1)
+
+        // `\unless\iffalse` keeps its active branch intact.
+        let vecCFalse = "\\unless\\iffalse\nLIVE_UNLESS_FALSE\n\\else\nELSE_BODY\n\\fi\n"
+        let resCFalse = try bundle([("main.tex", vecCFalse)])
+        XCTAssertTrue(resCFalse.texts["main.tex"]?.contains("LIVE_UNLESS_FALSE") ?? false)
+        XCTAssertEqual(resCFalse.changes.emptiedBlocks, 0)
+
+        // Safety guards: prefixed or redefined `\iftrue`/`\unless`/`\iffalse` stay untouched.
+        for guarded in [
+            "\\expandafter\\unless\\iftrue SECRET \\fi\n",
+            "\\unless\\unless\\iftrue SECRET \\fi\n",
+            "\\def\\iftrue{}\\unless\\iftrue SECRET \\fi\n",
+            "\\let\\unless\\relax\\unless\\iftrue SECRET \\fi\n",
+            "\\renewcommand{\\iftrue}{}\\unless\\iftrue SECRET \\fi\n",
+            "\\def\\iffalse{}\\iffalse SECRET \\fi\n",
+        ] {
+            let res = try bundle([("main.tex", guarded)])
+            XCTAssertTrue(res.texts["main.tex"]?.contains("SECRET") ?? false, guarded)
+            XCTAssertEqual(res.changes.emptiedBlocks, 0, guarded)
         }
     }
 }
