@@ -74,6 +74,19 @@ struct TeXNameScan {
     ]
     fileprivate static let endsWord: [Bool] = (0..<256).map { $0 <= 32 || "{}[](),;=\"'`%$&~^<>|:!?*#\\".utf8.contains(UInt8($0)) }
 
+    /// Byte length of a TeX underscore escape (`\_` or `\string` + spaces/tabs + `_`) at `index`,
+    /// or `0` when `bytes[index]` does not start one.
+    static func underscoreEscapeLength(_ bytes: UnsafeBufferPointer<UInt8>, at index: Int) -> Int {
+        guard index + 1 < bytes.count, bytes[index] == 92 else { return 0 } // \
+        if bytes[index + 1] == 95 { return 2 } // \_
+        guard index + 7 < bytes.count,
+              bytes[index + 1] == 115, bytes[index + 2] == 116, bytes[index + 3] == 114,
+              bytes[index + 4] == 105, bytes[index + 5] == 110, bytes[index + 6] == 103 else { return 0 } // string
+        var cursor = index + 7
+        while cursor < bytes.count, bytes[cursor] == 32 || bytes[cursor] == 9 { cursor += 1 }
+        return cursor < bytes.count && bytes[cursor] == 95 ? (cursor + 1) - index : 0
+    }
+
     private(set) var names: [Name] = []
     /// The macros the source defines whose text gives a parameter to a command, with that command,
     /// and whether the parameter is only a part of the name: `img/#1`.
@@ -119,16 +132,27 @@ struct TeXNameScan {
             defining = group.defining ?? (group.isOption ? nil : group.first)
             macro = group.macro
         }
-        func note(_ range: Range<Int>, surplus: Int) {
+        func note(_ range: Range<Int>, surplus: Int, hasUnderscoreEscape: Bool = false) {
             let precedesMacro = range.upperBound < bytes.count && (bytes[range.upperBound] == 92 || bytes[range.upperBound] == 35)
-            guard wanted.matches(bytes, range, precedesMacro: precedesMacro) else { return }
+            let decodedText: String
+            if hasUnderscoreEscape {
+                let raw = text(range)
+                guard let (decoded, _) = TeXReferenceUpdater.decodeTeXUnderscores(raw) else { return }
+                var copy = decoded
+                let matched = copy.withUTF8 { wanted.matches($0, 0..<$0.count, precedesMacro: precedesMacro) }
+                guard matched else { return }
+                decodedText = decoded
+            } else {
+                guard wanted.matches(bytes, range, precedesMacro: precedesMacro) else { return }
+                decodedText = text(range)
+            }
             var before = range.lowerBound - 1, after = range.upperBound
             while before > 0, bytes[before] <= 32 { before -= 1 }
             while after < bytes.count, bytes[after] <= 32 { after += 1 }
             let follows = macroEnd == range.lowerBound
             let isWhole = (follows || (before >= 0 && "{[,=\"".utf8.contains(bytes[before]))) && (after == bytes.count || "}],\"".utf8.contains(bytes[after]))
             names.append(Name(
-                text: text(range), utf16Offset: range.lowerBound - surplus, line: line, command: (groups.last?.command?.name).map(text),
+                text: decodedText, utf16Offset: range.lowerBound - surplus, line: line, command: (groups.last?.command?.name).map(text),
                 followsMacro: follows, precedesMacro: precedesMacro, isWhole: isWhole,
                 precedingCommand: follows ? (command?.name).map(text) : nil, isInGroup: !groups.isEmpty,
                 definedMacro: macro.map(text)
@@ -137,28 +161,47 @@ struct TeXNameScan {
         /// The rest of an argument as one name, for a name with a space in it.
         func noteRest(from first: Int) {
             guard wanted.hasOddNames else { return }
-            var start = first, end = first
-            while end < bytes.count, bytes[end] != 123, bytes[end] != 125, bytes[end] != 92, bytes[end] != 37 { end += 1 }
+            var start = first, end = first, hasEscape = false
+            while end < bytes.count, bytes[end] != 123, bytes[end] != 125, bytes[end] != 37 {
+                if bytes[end] == 92 {
+                    let len = Self.underscoreEscapeLength(bytes, at: end)
+                    guard len > 0 else { break }
+                    hasEscape = true
+                    end += len
+                    continue
+                }
+                end += 1
+            }
             guard end < bytes.count, bytes[end] == 125 else { return }
             while start < end, bytes[start] <= 32 || bytes[start] == 34 { start += 1 }
             while end > start, bytes[end - 1] <= 32 || bytes[end - 1] == 34 { end -= 1 }
-            if bytes[start..<end].contains(where: { endsWord[Int($0)] }) { note(start..<end, surplus: surplus) }
+            if bytes[start..<end].contains(where: { endsWord[Int($0)] }) { note(start..<end, surplus: surplus, hasUnderscoreEscape: hasEscape) }
         }
 
         while index < bytes.count {
             let byte = bytes[index]
-            guard endsWord[Int(byte)] else {
+            let startEscape = byte == 92 ? Self.underscoreEscapeLength(bytes, at: index) : 0
+            guard endsWord[Int(byte)] && startEscape == 0 else {
                 let start = index, before = surplus
-                var end = index, isASCII = true
-                while end < bytes.count, !endsWord[Int(bytes[end])] {
-                    if bytes[end] >= 128 { isASCII = false }
-                    end += 1
+                var end = index + startEscape, isASCII = true, hasEscape = startEscape > 0
+                while end < bytes.count {
+                    if !endsWord[Int(bytes[end])] {
+                        if bytes[end] >= 128 { isASCII = false }
+                        end += 1
+                    } else if bytes[end] == 92 {
+                        let len = Self.underscoreEscapeLength(bytes, at: end)
+                        guard len > 0 else { break }
+                        hasEscape = true
+                        end += len
+                    } else {
+                        break
+                    }
                 }
                 if !isASCII { for byte in bytes[start..<end] where byte >= 128 { surplus += byte < 192 ? 1 : byte >= 240 ? -1 : 0 } }
                 index = end
                 // The full stop of a sentence.
                 while end > start, bytes[end - 1] == 46 { end -= 1 }
-                if end > start { note(start..<end, surplus: before) }
+                if end > start { note(start..<end, surplus: before, hasUnderscoreEscape: hasEscape) }
                 command = nil
                 continue
             }
