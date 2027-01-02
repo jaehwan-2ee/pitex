@@ -39,8 +39,63 @@ enum Change {
     Paragraph,
     /// `cw` / `cW` (acts like `ce` / `cE` on a non-blank, keeping trailing space).
     ChangeWord,
+    /// Counted text-object change (`c2aw`, `c2iw`, `c2i(`, `c2ip`, `2ciw`, etc.).
+    TextObject,
     /// Space goes on past the end of a line.
     Space,
+}
+
+/// Lifecycle of an active input-method composition initiated during single-char
+/// replace (`r`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ReplaceIm {
+    /// Probing the first key after `r` with the view's IM context to see
+    /// whether it starts a preedit or commits an immediate character.
+    Probing,
+    /// IM preedit is active; the character under the cursor has not been
+    /// replaced yet and will be replaced on the first commit.
+    Composing,
+    /// The first IM commit replaced the target character; any further commits
+    /// in the same composition insert without overwriting another character.
+    Committed,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct TextObjSpec {
+    count: usize,
+    around: bool,
+    obj: char,
+}
+
+struct PendingTextObj {
+    count: usize,
+    around: bool,
+    named_reg: bool,
+    enter_insert: gdk::Event,
+}
+
+struct ActiveTextObj {
+    spec: TextObjSpec,
+    start: TextMark,
+    end: TextMark,
+}
+
+#[derive(Clone)]
+struct RepeatTextObj {
+    spec: TextObjSpec,
+    inserted: String,
+}
+
+#[derive(Clone)]
+struct YankReg {
+    text: String,
+    linewise: bool,
+}
+
+struct TextObjRange {
+    start: i32,
+    end: i32,
+    linewise: bool,
 }
 
 /// A selection of visual mode that Vim still holds: the last one, or the one
@@ -70,12 +125,24 @@ struct State {
     waits: Cell<Option<char>>,
     /// Count typed before a pending `c` operator (`2c` -> `Some(2)`).
     change_count: Cell<Option<usize>>,
-    /// Effective `(count, big)` word motion for `<count1>c<count2>w`/`W`,
-    /// where GtkSourceView concatenates the two counts instead of multiplying.
+    /// Whether the pending `c` operator targeted an explicit register (`"ac`).
+    change_named_reg: Cell<bool>,
+    /// Effective `(count, big)` word motion for the currently executing
+    /// `<count1>c<count2>w`/`W` or its `.` repeat.
     change_words: Cell<Option<(usize, bool)>>,
-    /// Pending `(count, around)` text object for `c<count>a`/`i`, which
-    /// GtkSourceView rejects while stuck in insert mode.
-    pending_text_obj: Cell<Option<(usize, bool)>>,
+    /// Saved `(count, big)` word motion for `.` repeat after `<count1>c<count2>w`/`W`.
+    repeat_change_words: Cell<Option<(usize, bool)>>,
+    /// Pending counted text object (`c<count>a`/`i` or `<count>ca`/`i`).
+    pending_text_obj: RefCell<Option<PendingTextObj>>,
+    /// Currently open Insert session started by a counted text-object change.
+    active_text_obj: RefCell<Option<ActiveTextObj>>,
+    /// Last completed counted text-object change for `.` repeat.
+    repeat_text_obj: RefCell<Option<RepeatTextObj>>,
+    /// Override for the unnamed register when we trimmed or performed the delete
+    /// ourselves (so `p`/`P` pastes the exact deleted slice).
+    unnamed_reg: RefCell<Option<YankReg>>,
+    /// Active IM composition state for single-char replace (`r`).
+    replace_im: Cell<Option<ReplaceIm>>,
     /// The document's line break before this key, or when it last had one.
     line_break: Cell<&'static str>,
     /// What this key took out last, for the commands that put it back changed.
@@ -112,6 +179,14 @@ pub(crate) fn attach(view: &sourceview5::View, im: &sourceview5::VimIMContext) -
 
 impl Drop for State {
     fn drop(&mut self) {
+        if let Some(active) = self.active_text_obj.borrow_mut().take() {
+            if !active.start.is_deleted() {
+                self.buffer.delete_mark(&active.start);
+            }
+            if !active.end.is_deleted() {
+                self.buffer.delete_mark(&active.end);
+            }
+        }
         for handler in self.handlers.take().into_iter().flatten() {
             self.buffer.disconnect(handler);
         }
@@ -142,8 +217,14 @@ impl State {
             repeat: Cell::new(Change::Other),
             waits: Cell::new(None),
             change_count: Cell::new(None),
+            change_named_reg: Cell::new(false),
             change_words: Cell::new(None),
-            pending_text_obj: Cell::new(None),
+            repeat_change_words: Cell::new(None),
+            pending_text_obj: RefCell::new(None),
+            active_text_obj: RefCell::new(None),
+            repeat_text_obj: RefCell::new(None),
+            unnamed_reg: RefCell::new(None),
+            replace_im: Cell::new(None),
             line_break: Cell::new("\n"),
             deleted: RefCell::new(None),
             selections: RefCell::new(Vec::new()),
@@ -210,40 +291,70 @@ impl State {
         };
         // While the view's own input method is composing a syllable, give it
         // the key first so it commits or cancels before Vim enters Normal mode.
-        if self.has_preedit.get() && view.im_context_filter_keypress(event) {
-            return true;
-        }
-        let (letter, buffer) = (letter(event), &self.buffer);
-        if let Some((count, around)) = self.pending_text_obj.take() {
-            if matches!(letter, 'w' | 'W') {
-                let at = buffer.iter_at_mark(&buffer.get_insert());
-                if let Some((mut start, mut end)) = word_text_object_range(at, count, around, letter == 'W') {
-                    buffer.delete(&mut start, &mut end);
-                    buffer.place_cursor(&start);
-                } else {
-                    self.im.reset();
-                }
+        if self.has_preedit.get() {
+            let used = view.im_context_filter_keypress(event);
+            if !self.has_preedit.get() && self.finish_replace_im() && key.keyval() == gdk::Key::Escape {
                 return true;
             }
-            if key.keyval() == gdk::Key::Escape {
-                return self.im.filter_keypress(event);
+            if used {
+                return true;
             }
-            self.im.reset();
+        } else {
+            self.finish_replace_im();
+        }
+        let (letter, buffer) = (letter(event), &self.buffer);
+        if buffer.line_count() > 1 {
+            self.line_break.set(document_line_break(buffer));
+        }
+        if let Some(pending) = self.pending_text_obj.borrow_mut().take() {
+            if key.keyval() == gdk::Key::Escape {
+                self.im.reset();
+                return true;
+            }
+            self.start_text_obj_change(pending, letter);
             return true;
         }
         let (mode, waits) = (self.mode(), self.waits.get());
         let (line, text) = (self.im.get_property_command_bar_text(), self.command_text());
-        if waits == Some('c') && is_positive_count(&text) && matches!(letter, 'a' | 'i') {
-            let post = text.parse::<usize>().unwrap_or(1);
-            let count = self.change_count.get().unwrap_or(1).saturating_mul(post);
-            let _ = self.im.filter_keypress(event);
-            self.pending_text_obj.set(Some((count, letter == 'a')));
-            self.waits.set(None);
-            self.change_count.set(None);
+        if waits == Some('r') && mode == Mode::Normal && self.probe_replace_im(&view, key, event) {
             return true;
+        }
+        if waits == Some('c') && is_change_word_prefix(&text) && matches!(letter, 'a' | 'i') {
+            let post = is_positive_count(&text).then(|| text.parse::<usize>().unwrap_or(1));
+            let pre = self.change_count.get();
+            if post.is_some() || pre.is_some_and(|n| n >= 2) {
+                let count = pre.unwrap_or(1).saturating_mul(post.unwrap_or(1));
+                self.pending_text_obj.replace(Some(PendingTextObj {
+                    count,
+                    around: letter == 'a',
+                    named_reg: self.change_named_reg.get(),
+                    enter_insert: event.clone(),
+                }));
+                self.waits.set(None);
+                self.change_count.set(None);
+                self.change_named_reg.set(false);
+                return true;
+            }
         }
         let command = waits.is_none() && (mode == Mode::Visual || (mode == Mode::Normal && is_count(&text)));
         let repeats = command && mode == Mode::Normal && letter == '.';
+        if repeats
+            && self.repeat.get() == Change::TextObject
+            && self.repeat_text_obj.borrow().is_some()
+            && self.lost_change().is_none()
+        {
+            self.repeat_text_obj_change(&view, leading_count(&text));
+            return true;
+        }
+        if command
+            && mode == Mode::Normal
+            && matches!(letter, 'p' | 'P')
+            && !text.contains('"')
+            && self.unnamed_reg.borrow().is_some()
+        {
+            self.paste_unnamed_reg(letter == 'p', leading_count(&text).unwrap_or(1));
+            return true;
+        }
         if let Some(keys) = self.lost_change().filter(|_| repeats) {
             if keys.is_empty() || !text.is_empty() {
                 self.im.reset();
@@ -263,10 +374,13 @@ impl State {
             {
                 Change::ChangeWord
             }
-            (Mode::Typing, _) => match self.repeat.get() {
-                Change::ChangeWord => Change::Other,
-                other => other,
-            },
+            (Mode::Typing, _) => {
+                if self.active_text_obj.borrow().is_some() || self.repeat.get() == Change::ChangeWord {
+                    Change::Unrepeated
+                } else {
+                    self.repeat.get()
+                }
+            }
             (Mode::CommandLine, _) if enter && line.is_some_and(|line| is_join(&line)) => Change::Join,
             (Mode::CommandLine, _) => Change::Unrepeated,
             (Mode::Normal, 'J') if command => Change::Join,
@@ -279,9 +393,6 @@ impl State {
             (_, ' ') => Change::Space,
             _ => Change::Other,
         };
-        if buffer.line_count() > 1 {
-            self.line_break.set(document_line_break(buffer));
-        }
         let selecting = self.selecting.get() && mode == Mode::Visual;
         let mut selections = self.selections.borrow_mut();
         if let Some(selection) = selections.last_mut().filter(|last| selecting && !last.cursor.is_deleted()) {
@@ -300,9 +411,15 @@ impl State {
             view.set_editable(false);
         }
         if doing == Change::ChangeWord {
-            if let (Some(pre), true) = (self.change_count.get(), is_positive_count(&text)) {
+            if repeats {
+                self.change_words.set(self.repeat_change_words.get());
+            } else if let (Some(pre), true) = (self.change_count.get(), is_positive_count(&text)) {
                 let post = text.parse::<usize>().unwrap_or(1);
-                self.change_words.set(Some((pre.saturating_mul(post), letter == 'W')));
+                let spec = Some((pre.saturating_mul(post), letter == 'W'));
+                self.change_words.set(spec);
+                self.repeat_change_words.set(spec);
+            } else {
+                self.repeat_change_words.set(None);
             }
         }
         let used = self.im.filter_keypress(event);
@@ -313,20 +430,32 @@ impl State {
         self.doing.set(None);
         self.deleted.take();
 
+        if self.active_text_obj.borrow().is_some() && self.mode() != Mode::Typing {
+            self.finish_active_text_obj();
+        }
+
         let opens = matches!(mode, Mode::Normal | Mode::Visual) && self.mode() == Mode::Typing;
         if opens || (mode == Mode::Normal && doing == Change::Join && !hangs) {
-            self.repeat.set(doing);
+            self.set_repeat(doing);
         }
         let next_waits = match letter {
             'r' if command => Some('r'),
             'd' | 'c' | 'y' | '=' if command && mode == Mode::Normal => Some(letter),
             _ => waits.filter(|&waits| waits != 'r' && !self.command_text().is_empty()),
         };
+        if (mode == Mode::Normal && command && letter == 'Y')
+            || (mode == Mode::Visual && matches!(letter, 'y' | 'Y'))
+            || (waits == Some('y') && next_waits != Some('y'))
+        {
+            self.unnamed_reg.borrow_mut().take();
+        }
         self.waits.set(next_waits);
         if letter == 'c' && command && mode == Mode::Normal {
             self.change_count.set(leading_count(&text));
+            self.change_named_reg.set(text.contains('"'));
         } else if next_waits != Some('c') {
             self.change_count.set(None);
+            self.change_named_reg.set(false);
         }
         self.follow_selection(text.is_empty());
         if selecting || (mode == Mode::Normal && self.selecting.get()) {
@@ -336,6 +465,242 @@ impl State {
         }
         self.new_mark.take();
         used
+    }
+
+    fn set_repeat(&self, change: Change) {
+        self.repeat.set(change);
+        if change != Change::ChangeWord {
+            self.repeat_change_words.set(None);
+        }
+        if change != Change::TextObject {
+            self.repeat_text_obj.borrow_mut().take();
+        }
+    }
+
+    /// Offers a key after `r` to the view's input method to see whether it
+    /// starts a preedit composition (e.g. IBus Hangul or dead keys). Immediate
+    /// ASCII commits are suppressed so GtkSourceVim handles `rZ`/`3rZ`/`VrZ`
+    /// natively.
+    fn probe_replace_im(&self, view: &sourceview5::View, key: &gdk::KeyEvent, event: &gdk::Event) -> bool {
+        let mods = event.modifier_state();
+        if mods.intersects(
+            gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK
+                | gdk::ModifierType::META_MASK,
+        ) {
+            return false;
+        }
+        if matches!(
+            key.keyval(),
+            gdk::Key::Escape
+                | gdk::Key::Return
+                | gdk::Key::KP_Enter
+                | gdk::Key::ISO_Enter
+                | gdk::Key::Tab
+                | gdk::Key::ISO_Left_Tab
+                | gdk::Key::BackSpace
+        ) {
+            return false;
+        }
+        let at = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        if at.ends_line() {
+            return false;
+        }
+        self.replace_im.set(Some(ReplaceIm::Probing));
+        let _ = view.im_context_filter_keypress(event);
+        if self.has_preedit.get() {
+            self.replace_im.set(Some(ReplaceIm::Composing));
+            return true;
+        }
+        self.replace_im.set(None);
+        false
+    }
+
+    /// Finalizes a completed `r` IM composition once preedit has ended.
+    /// Returns true if a commit had replaced the target character.
+    fn finish_replace_im(&self) -> bool {
+        let Some(state) = self.replace_im.take() else { return false };
+        if state != ReplaceIm::Committed {
+            return false;
+        }
+        self.im.reset();
+        self.waits.set(None);
+        let mut at = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        if !at.starts_line() {
+            at.backward_char();
+            self.buffer.place_cursor(&at);
+        }
+        true
+    }
+
+    fn delete_text_obj_range(&self, range: &TextObjRange, named_reg: bool) -> TextIter {
+        let buffer = &self.buffer;
+        let mut start = buffer.iter_at_offset(range.start);
+        let mut end = buffer.iter_at_offset(range.end);
+        if !named_reg {
+            let deleted: String = start.slice(&end).into();
+            self.unnamed_reg.replace(Some(YankReg { text: deleted, linewise: range.linewise }));
+        }
+        if range.linewise && end > start && end.starts_line() {
+            // Keep one trailing line break so the changed line remains separate.
+            let mut keep = end;
+            if keep.backward_char() {
+                if keep.char() == '\n' {
+                    let mut before = keep;
+                    if before.backward_char() && before.char() == '\r' {
+                        keep = before;
+                    }
+                }
+                end = keep;
+            }
+        }
+        if start < end {
+            buffer.delete(&mut start, &mut end);
+        }
+        buffer.place_cursor(&start);
+        start
+    }
+
+    fn start_text_obj_change(&self, pending: PendingTextObj, obj: char) {
+        let buffer = &self.buffer;
+        let at = buffer.iter_at_mark(&buffer.get_insert());
+        let Some(range) = text_object_range(buffer, at, pending.count, pending.around, obj) else {
+            self.im.reset();
+            return;
+        };
+        // Reset Vim to clean Normal mode, enter Insert mode via the saved `a`/`i`
+        // event so GtkSourceVimInsert owns a single undo action, then delete the
+        // text-object range inside that user action.
+        self.im.reset();
+        let _ = self.im.filter_keypress(&pending.enter_insert);
+        let start = self.delete_text_obj_range(&range, pending.named_reg);
+        if let Some(old) = self.active_text_obj.borrow_mut().take() {
+            if !old.start.is_deleted() {
+                buffer.delete_mark(&old.start);
+            }
+            if !old.end.is_deleted() {
+                buffer.delete_mark(&old.end);
+            }
+        }
+        let start_mark = buffer.create_mark(None, &start, true);
+        let end_mark = buffer.create_mark(None, &start, false);
+        self.active_text_obj.replace(Some(ActiveTextObj {
+            spec: TextObjSpec { count: pending.count, around: pending.around, obj },
+            start: start_mark,
+            end: end_mark,
+        }));
+    }
+
+    fn finish_active_text_obj(&self) {
+        let Some(active) = self.active_text_obj.borrow_mut().take() else { return };
+        let buffer = &self.buffer;
+        let inserted = if !active.start.is_deleted() && !active.end.is_deleted() {
+            let s = buffer.iter_at_mark(&active.start);
+            let e = buffer.iter_at_mark(&active.end);
+            if e >= s { s.slice(&e).into() } else { String::new() }
+        } else {
+            String::new()
+        };
+        if !active.start.is_deleted() {
+            buffer.delete_mark(&active.start);
+        }
+        if !active.end.is_deleted() {
+            buffer.delete_mark(&active.end);
+        }
+        self.repeat_text_obj.replace(Some(RepeatTextObj { spec: active.spec, inserted }));
+        self.set_repeat(Change::TextObject);
+    }
+
+    fn repeat_text_obj_change(&self, view: &sourceview5::View, override_count: Option<usize>) {
+        let Some(repeat) = self.repeat_text_obj.borrow().clone() else {
+            self.im.reset();
+            view.error_bell();
+            return;
+        };
+        let mut spec = repeat.spec;
+        if let Some(count) = override_count {
+            spec.count = count;
+        }
+        let buffer = &self.buffer;
+        let at = buffer.iter_at_mark(&buffer.get_insert());
+        let Some(range) = text_object_range(buffer, at, spec.count, spec.around, spec.obj) else {
+            self.im.reset();
+            view.error_bell();
+            return;
+        };
+        let line_break = if buffer.line_count() > 1 {
+            document_line_break(buffer)
+        } else {
+            self.line_break.get()
+        };
+        let text = with_line_break(&repeat.inserted, line_break);
+        self.im.reset();
+        buffer.begin_user_action();
+        let mut at = self.delete_text_obj_range(&range, false);
+        if !text.is_empty() {
+            buffer.insert(&mut at, &text);
+            if !at.starts_line() {
+                at.backward_char();
+            }
+            buffer.place_cursor(&at);
+        }
+        buffer.end_user_action();
+    }
+
+    fn paste_unnamed_reg(&self, after: bool, count: usize) {
+        let Some(reg) = self.unnamed_reg.borrow().clone() else { return };
+        let buffer = &self.buffer;
+        let line_break = if buffer.line_count() > 1 {
+            document_line_break(buffer)
+        } else {
+            self.line_break.get()
+        };
+        let normalized = with_line_break(&reg.text, line_break);
+        self.im.reset();
+        buffer.begin_user_action();
+        if !reg.linewise {
+            let mut at = buffer.iter_at_mark(&buffer.get_insert());
+            if after && !at.ends_line() && !at.is_end() {
+                at.forward_char();
+            }
+            let chunk = normalized.repeat(count);
+            if !chunk.is_empty() {
+                buffer.insert(&mut at, &chunk);
+                if at.offset() > 0 {
+                    at.backward_char();
+                }
+                buffer.place_cursor(&at);
+            }
+        } else {
+            let lines = if normalized.ends_with(line_break) {
+                normalized
+            } else {
+                format!("{normalized}{line_break}")
+            };
+            let chunk = lines.repeat(count);
+            let mut at = buffer.iter_at_mark(&buffer.get_insert());
+            if after {
+                if at.forward_line() && at.starts_line() {
+                    let target = at.offset();
+                    buffer.insert(&mut at, &chunk);
+                    buffer.place_cursor(&buffer.iter_at_offset(target));
+                } else {
+                    let mut end = buffer.end_iter();
+                    let body = chunk.strip_suffix(line_break).unwrap_or(&chunk);
+                    let to_insert = format!("{line_break}{body}");
+                    let target = end.offset() + line_break.chars().count() as i32;
+                    buffer.insert(&mut end, &to_insert);
+                    buffer.place_cursor(&buffer.iter_at_offset(target));
+                }
+            } else {
+                at.set_line_offset(0);
+                let target = at.offset();
+                buffer.insert(&mut at, &chunk);
+                buffer.place_cursor(&buffer.iter_at_offset(target));
+            }
+        }
+        buffer.end_user_action();
     }
 
     /// Notes that a visual selection has opened or closed. `by_key` when the
@@ -472,12 +837,24 @@ impl State {
     fn edits(&self) -> Option<Change> {
         let doing = self.doing.get()?;
         if !matches!(doing, Change::Unrepeated | Change::Indent | Change::Replace) {
-            self.repeat.set(doing);
+            self.set_repeat(doing);
         }
         Some(doing)
     }
 
     fn insert(&self, values: &[glib::Value]) {
+        match self.replace_im.get() {
+            Some(ReplaceIm::Probing) => {
+                self.buffer.stop_signal_emission_by_name("insert-text");
+                return;
+            }
+            Some(ReplaceIm::Composing) => {
+                self.replace_im.set(Some(ReplaceIm::Committed));
+                return;
+            }
+            Some(ReplaceIm::Committed) => return,
+            None => {}
+        }
         let Some(doing) = self.edits() else { return };
         let (Ok(text), Ok(length)) = (values[2].get::<&str>(), values[3].get::<i32>()) else { return };
         let Some(text) = text.get(..length as usize) else { return };
@@ -509,6 +886,10 @@ impl State {
     }
 
     fn delete(&self, values: &[glib::Value]) {
+        if matches!(self.replace_im.get(), Some(ReplaceIm::Probing | ReplaceIm::Committed)) {
+            self.buffer.stop_signal_emission_by_name("delete-range");
+            return;
+        }
         let Some(doing) = self.edits() else { return };
         let (from, to) = (iter_in(&values[1]), iter_in(&values[2]));
         let (mut start, mut end) = ((*from).min(*to), (*from).max(*to));
@@ -538,7 +919,18 @@ impl State {
                 }
             }
         }
-        self.deleted.replace(Some((start.offset(), start.slice(&end).into())));
+        let deleted_text: String = start.slice(&end).into();
+        if doing == Change::ChangeWord && trimmed {
+            if !self.change_named_reg.get() {
+                self.unnamed_reg.replace(Some(YankReg {
+                    text: deleted_text.clone(),
+                    linewise: false,
+                }));
+            }
+        } else if !matches!(doing, Change::Replace | Change::Join | Change::Indent | Change::Unrepeated) {
+            self.unnamed_reg.borrow_mut().take();
+        }
+        self.deleted.replace(Some((start.offset(), deleted_text)));
         if inside != (false, false) || trimmed {
             self.buffer.stop_signal_emission_by_name("delete-range");
             self.doing.set(None);
@@ -759,6 +1151,255 @@ fn word_text_object_range(at: TextIter, count: usize, around: bool, big: bool) -
         }
     }
     (end > start).then_some((start, end))
+}
+
+/// Range for a counted Vim text object (`w`/`W`, `(`/`)`/`b`, `{`/`}`/`B`,
+/// `[`/`]`, `<`/`>`, `p`, `"`/`'`/`` ` ``) matching Vim 9.1 without splitting `\r\n`.
+fn text_object_range(
+    buffer: &TextBuffer,
+    at: TextIter,
+    count: usize,
+    around: bool,
+    obj: char,
+) -> Option<TextObjRange> {
+    if count == 0 {
+        return None;
+    }
+    match obj {
+        'w' | 'W' => {
+            let (s, e) = word_text_object_range(at, count, around, obj == 'W')?;
+            Some(TextObjRange { start: s.offset(), end: e.offset(), linewise: false })
+        }
+        '(' | ')' | 'b' => delimited_text_object_range(at, count, around, '(', ')'),
+        '{' | '}' | 'B' => delimited_text_object_range(at, count, around, '{', '}'),
+        '[' | ']' => delimited_text_object_range(at, count, around, '[', ']'),
+        '<' | '>' => delimited_text_object_range(at, count, around, '<', '>'),
+        '"' | '\'' | '`' => quote_text_object_range(at, count, around, obj),
+        'p' => paragraph_text_object_range(buffer, at, count, around),
+        _ => None,
+    }
+}
+
+/// Range for the `count`-th enclosing `(open, close)` block from `at`.
+fn delimited_text_object_range(
+    at: TextIter,
+    count: usize,
+    around: bool,
+    open: char,
+    close: char,
+) -> Option<TextObjRange> {
+    let mut found = 0usize;
+    let mut open_it = at;
+    let mut depth = 0usize;
+
+    if at.char() == open {
+        found = 1;
+    }
+    if found < count {
+        let mut scan = at;
+        while scan.backward_char() {
+            let ch = scan.char();
+            if ch == close {
+                depth += 1;
+            } else if ch == open {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    found += 1;
+                    if found == count {
+                        open_it = scan;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Vim falls back to searching forward on the current line when `at` is
+    // outside any pair (only meaningful for `count == 1`).
+    if found < count && found == 0 && count == 1 {
+        let mut scan = at;
+        while !scan.ends_line() {
+            if scan.char() == open {
+                open_it = scan;
+                found = 1;
+                break;
+            }
+            if !scan.forward_char() {
+                break;
+            }
+        }
+    }
+    if found < count {
+        return None;
+    }
+
+    let mut close_it = open_it;
+    depth = 0;
+    let mut matched = false;
+    while close_it.forward_char() {
+        let ch = close_it.char();
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            if depth == 0 {
+                matched = true;
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    if !matched {
+        return None;
+    }
+
+    let (start, end) = if around {
+        let mut after = close_it;
+        after.forward_char();
+        (open_it, after)
+    } else {
+        let mut inner = open_it;
+        inner.forward_char();
+        (inner, close_it)
+    };
+    Some(TextObjRange { start: start.offset(), end: end.offset(), linewise: false })
+}
+
+/// Range for single-line quote text objects (`"`, `'`, `` ` ``).
+fn quote_text_object_range(at: TextIter, count: usize, around: bool, quote: char) -> Option<TextObjRange> {
+    let mut line_start = at;
+    line_start.set_line_offset(0);
+    let mut line_end = line_start;
+    if !line_end.ends_line() {
+        line_end.forward_to_line_end();
+    }
+    let line_text: String = line_start.slice(&line_end).into();
+    let chars: Vec<char> = line_text.chars().collect();
+    let mut positions = Vec::new();
+    let mut backslashes = 0usize;
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == quote && backslashes % 2 == 0 {
+            positions.push(idx);
+        }
+        if ch == '\\' {
+            backslashes += 1;
+        } else {
+            backslashes = 0;
+        }
+    }
+    let col = at.line_offset().max(0) as usize;
+    let mut pair = None;
+    for chunk in positions.chunks_exact(2) {
+        let (a, b) = (chunk[0], chunk[1]);
+        if col <= b {
+            pair = Some((a, b));
+            break;
+        }
+    }
+    let (a, b) = pair?;
+    let base = line_start.offset();
+    let (mut s_col, mut e_col) = if !around && count == 1 {
+        (a + 1, b)
+    } else {
+        (a, b + 1)
+    };
+    if around {
+        let mut after = e_col;
+        while after < chars.len() && matches!(chars[after], ' ' | '\t') {
+            after += 1;
+        }
+        if after > e_col {
+            e_col = after;
+        } else {
+            let mut before = s_col;
+            while before > 0 && matches!(chars[before - 1], ' ' | '\t') {
+                before -= 1;
+            }
+            s_col = before;
+        }
+    }
+    Some(TextObjRange {
+        start: base + s_col as i32,
+        end: base + e_col as i32,
+        linewise: false,
+    })
+}
+
+/// Range for linewise paragraph text objects (`ip`/`ap`), matching Vim 9.1
+/// without splitting `\r\n`.
+fn paragraph_text_object_range(
+    buffer: &TextBuffer,
+    at: TextIter,
+    count: usize,
+    around: bool,
+) -> Option<TextObjRange> {
+    let total_lines = buffer.line_count();
+    if total_lines == 0 {
+        return None;
+    }
+    // A buffer ending with `\n` / `\r\n` has an empty sentinel line at the end.
+    let real_lines = if total_lines > 1 && buffer.end_iter().starts_line() {
+        total_lines - 1
+    } else {
+        total_lines
+    };
+    if real_lines <= 0 {
+        return None;
+    }
+    let is_blank = |line: i32| -> bool {
+        let Some(mut it) = buffer.iter_at_line(line) else { return true };
+        while !it.ends_line() {
+            if !matches!(it.char(), ' ' | '\t') {
+                return false;
+            }
+            it.forward_char();
+        }
+        true
+    };
+    let cur = at.line().clamp(0, real_lines - 1);
+    let cur_blank = is_blank(cur);
+    let mut start_line = cur;
+    while start_line > 0 && is_blank(start_line - 1) == cur_blank {
+        start_line -= 1;
+    }
+    let mut end_line = start_line;
+    if !around {
+        for _ in 0..count {
+            if end_line >= real_lines {
+                break;
+            }
+            let run_blank = is_blank(end_line);
+            while end_line < real_lines && is_blank(end_line) == run_blank {
+                end_line += 1;
+            }
+        }
+    } else {
+        for _ in 0..count {
+            if end_line >= real_lines {
+                break;
+            }
+            let first_blank = is_blank(end_line);
+            while end_line < real_lines && is_blank(end_line) == first_blank {
+                end_line += 1;
+            }
+            if end_line < real_lines {
+                let second_blank = is_blank(end_line);
+                while end_line < real_lines && is_blank(end_line) == second_blank {
+                    end_line += 1;
+                }
+            }
+        }
+    }
+    let start_iter = buffer.iter_at_line(start_line)?;
+    let end_iter = if end_line < total_lines {
+        buffer.iter_at_line(end_line)?
+    } else {
+        buffer.end_iter()
+    };
+    Some(TextObjRange {
+        start: start_iter.offset(),
+        end: end_iter.offset(),
+        linewise: true,
+    })
 }
 
 /// `:j` or `:join`, with any range: Vim joins the selection all the same.
@@ -1455,8 +2096,183 @@ mod vim_mode_tests {
             (five, "0cwX<Esc>w.", "X X third fourth fifth.\n"),
             (five, "0c2wX<Esc>w.", "X X fifth.\n"),
             (line, "0cawX<Esc>.", "Xthird fourth.\n"),
+            // R24D-03: `2c2w` `.`, `p`/`P`, `u`, and superseding `.` with another edit.
+            ("a b c d e f g h i\n", "02c2wX<Esc>w.", "X X i\n"),
+            ("a-1 b-2 c-3 d-4 e-5 f-6 g-7 h-8 i-9\n", "02c2WX<Esc>w.", "X X i-9\n"),
+            ("a b c d e f g h i\n", "02c2wX<Esc>p", "Xa b c d e f g h i\n"),
+            ("a b c d e f g h i\n", "02c2wX<Esc>P", "a b c dX e f g h i\n"),
+            ("a b c d e f g h i\n", "02c2wX<Esc>u", "a b c d e f g h i\n"),
+            ("a b c d e f g h i j\n", "02c2wX<Esc>wcwY<Esc>w.", "X Y Y g h i j\n"),
+            ("a b c d e f g h i j\n", "02c2wX<Esc>wc2wY<Esc>w.", "X Y Y i j\n"),
+            ("a b c d e f g h i j\n", "02c2wX<Esc>w2cwY<Esc>w.", "X Y Y i j\n"),
+            ("a b c d e f\nline2\nline3\nline4\n", "02c2wX<Esc>jdd.", "X e f\nline4\n"),
+            ("a b c d e f g\n", "02c2wX<Esc>wcawY<Esc>.", "X Yg\n"),
+            ("a b c d e f g\n", "02c2wX<Esc>wiY<Esc>.", "X YYe f g\n"),
+            // R24D-03: `c2aw`/`c2iw`/`2c2aw`/`2c2iw`/`2ciw` `.`, `p`/`P`, `u`, and register reset.
+            ("one two three four five\n", "0c2awX<Esc>.", "Xfive\n"),
+            ("one two three four five\n", "0c2awX<Esc>p", "Xone two three four five\n"),
+            ("one two three four five\n", "0c2awX<Esc>P", "one two Xthree four five\n"),
+            ("one two three four five\n", "0c2awX<Esc>u", "one two three four five\n"),
+            ("one two three four five\n", "0c2iwX<Esc>.", "Xthree four five\n"),
+            ("one two three four five\n", "0c2iwX<Esc>p", "Xone two three four five\n"),
+            ("one two three four five\n", "0c2iwX<Esc>P", "one Xtwo three four five\n"),
+            ("one two three four five\n", "0c2iwX<Esc>u", "one two three four five\n"),
+            ("one two three four five\n", "02ciwX<Esc>.", "Xthree four five\n"),
+            ("a b c d e f g h i\n", "02c2awX<Esc>.", "Xi\n"),
+            ("a b c d e f g h i\n", "02c2iwX<Esc>.", "Xe f g h i\n"),
+            ("one two three\nsecond\nthird\n", "0c2awX<Esc>jyyP", "Xthree\nsecond\nsecond\nthird\n"),
+            ("one two three\nsecond\nthird\n", "0c2awX<Esc>jddp", "Xthree\nthird\nsecond\n"),
+            // R24D-03: Non-`w`/`W` counted text objects (`c2i(`, `c2a(`, `c2i{`, `c2i[`, `c2a<`, `c2ip`, `c2ap`, `c2i"`, `c2a"`).
+            ("((inner) outer)\n", "0llc2i(X<Esc>", "(X)\n"),
+            ("((inner) outer)\n", "0ll2ci(X<Esc>", "(X)\n"),
+            ("((inner) outer)\n", "0llc2a(X<Esc>", "X\n"),
+            ("((inner) outer)\n", "0ll2ca(X<Esc>", "X\n"),
+            ("((a) b) ((c) d)\n", "0llc2i(X<Esc>fcl.", "(X) (X)\n"),
+            ("((a) b) ((c) d)\n", "0llc2a(X<Esc>fcl.", "X X\n"),
+            ("((a) b) c\n", "0llc2i(X<Esc>p", "(X(a) b) c\n"),
+            ("((a) b) c\n", "0llc2a(X<Esc>p", "X((a) b) c\n"),
+            ("{{a} b}\n", "0llc2i{X<Esc>", "{X}\n"),
+            ("[[a] b]\n", "0llc2i[X<Esc>", "[X]\n"),
+            ("<<a > b>\n", "0llc2a<X<Esc>", "X\n"),
+            ("(only one)\n", "0lc2i(<Esc>", "(only one)\n"),
+            ("foo \"bar\" baz\n", "0fblc2i\"X<Esc>", "foo X baz\n"),
+            ("foo \"bar\" baz\n", "0fblc2a\"X<Esc>", "foo Xbaz\n"),
+            ("p1\n\np2\n\np3\n", "0c2ipX<Esc>", "X\np2\n\np3\n"),
+            ("p1\n\np2\n\np3\n", "02cipX<Esc>", "X\np2\n\np3\n"),
+            ("p1\n\np2\n\np3\n", "0c2apX<Esc>", "X\np3\n"),
+            ("p1\n\np2\n\np3\n", "02capX<Esc>", "X\np3\n"),
+            ("p1\n\np2\n\np3\n", "0c2ipX<Esc>p", "X\np1\n\np2\n\np3\n"),
+            ("p1\n\np2\n\np3\n", "0c2apX<Esc>p", "X\np1\n\np2\n\np3\n"),
+            ("p1\n\np2\n\np3\n\np4\n", "0c2ipX<Esc>j.", "X\np3\n\np4\n"),
+            ("p1\n\np2\n\np3\n\np4\n", "0c2apX<Esc>j.", "X\n"),
+            ("p1\n\np2\n\np3\n", "0jc2ipX<Esc>", "p1\nX\n\np3\n"),
+            // Guardrail: `2cfa` / `2cta` char search must not be misread as counted `a` text object.
+            ("foo bar baz\n", "02cfaX<Esc>", "Xz\n"),
+            ("foo bar baz\n", "02ctaX<Esc>", "Xaz\n"),
         ] {
             leaves(&harness, text, keys, expected);
+        }
+    }
+
+    /// R24D-04: single-char replace (`r`) handles IM preedit compositions
+    /// (IBus Hangul) without dropping the first syllable or overwriting past
+    /// the replaced character, while preserving ASCII `r` and Replace mode `R`.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn vim_single_char_replace_im_composition() {
+        crate::app_ui::on_shared_gtk_thread(single_char_replace_im_composition);
+    }
+
+    fn single_char_replace_im_composition() {
+        let harness = Harness::new();
+        // ASCII `r` guardrails through real key events.
+        for (text, keys, expected) in [
+            ("First line\n", "0rZ<Esc>", "Zirst line\n"),
+            ("First line\n", "03rZ<Esc>", "ZZZst line\n"),
+            ("First line\n", "0VrZ<Esc>", "ZZZZZZZZZZ\n"),
+            ("First line\n", "0r<Esc>", "First line\n"),
+            ("First line\n", "0r<CR>", "\nirst line\n"),
+        ] {
+            leaves(&harness, text, keys, expected);
+        }
+
+        // Real MultiCursorController + State IM-composition signal sequences
+        // mirroring live `ibus-hangul` for `0r` + `한`/`한 `/`한글` and `R`.
+        let make_env = |text: &str| {
+            let buffer = sourceview5::Buffer::new(None);
+            buffer.set_text(text);
+            buffer.place_cursor(&buffer.start_iter());
+            let view = sourceview5::View::with_buffer(&buffer);
+            let mc = crate::multi_cursor::MultiCursorController::new(view.clone(), buffer.clone());
+            let vim_im = sourceview5::VimIMContext::new();
+            vim_im.set_client_widget(Some(&view));
+            let state = super::State::new(&view, &vim_im);
+            let view_im = crate::app_ui::key_controllers(&view)
+                .find_map(|k| k.im_context())
+                .expect("view has an input method");
+            (buffer, view, mc, vim_im, state, view_im)
+        };
+        let buf_text = |buffer: &sourceview5::Buffer| {
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        };
+
+        // Case 1: `0r` + `한` + `<Esc>` -> `"한irst line\n"`, single undo restores.
+        {
+            let (buffer, view, _mc, _vim_im, state, view_im) = make_env("First line\n");
+            assert!(view.overwrites());
+            state.waits.set(Some('r'));
+            state.replace_im.set(Some(super::ReplaceIm::Composing));
+            state.has_preedit.set(true);
+            state.has_preedit.set(false);
+            view_im.emit_by_name::<()>("commit", &[&"한"]);
+            assert!(state.finish_replace_im());
+            assert_eq!(buf_text(&buffer), "한irst line\n");
+            assert!(view.overwrites());
+            assert_eq!(state.waits.get(), None);
+            assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 0);
+            buffer.undo();
+            assert_eq!(buf_text(&buffer), "First line\n");
+        }
+
+        // Case 2: `0r` + `한` + `<Space>` -> `"한 irst line\n"` (space must not overwrite `'i'`).
+        {
+            let (buffer, view, _mc, _vim_im, state, view_im) = make_env("First line\n");
+            state.waits.set(Some('r'));
+            state.replace_im.set(Some(super::ReplaceIm::Composing));
+            state.has_preedit.set(true);
+            state.has_preedit.set(false);
+            view_im.emit_by_name::<()>("commit", &[&"한"]);
+            view_im.emit_by_name::<()>("commit", &[&" "]);
+            assert!(state.finish_replace_im());
+            assert_eq!(buf_text(&buffer), "한 irst line\n");
+            assert!(view.overwrites());
+            assert_eq!(state.waits.get(), None);
+        }
+
+        // Case 3: `0r` + `한글` + `<Esc>` -> `"한글irst line\n"` (second syllable must not overwrite `'i'`).
+        {
+            let (buffer, view, _mc, _vim_im, state, view_im) = make_env("First line\n");
+            state.waits.set(Some('r'));
+            state.replace_im.set(Some(super::ReplaceIm::Composing));
+            state.has_preedit.set(true);
+            view_im.emit_by_name::<()>("commit", &[&"한"]);
+            // Preedit stays active for second syllable `'글'`.
+            assert_eq!(state.replace_im.get(), Some(super::ReplaceIm::Committed));
+            state.has_preedit.set(false);
+            view_im.emit_by_name::<()>("commit", &[&"글"]);
+            assert!(state.finish_replace_im());
+            assert_eq!(buf_text(&buffer), "한글irst line\n");
+            assert!(view.overwrites());
+        }
+
+        // Case 4: cancel preedit without commit leaves `"First line\n"` untouched.
+        {
+            let (buffer, _view, _mc, _vim_im, state, _view_im) = make_env("First line\n");
+            state.waits.set(Some('r'));
+            state.replace_im.set(Some(super::ReplaceIm::Composing));
+            state.has_preedit.set(false);
+            assert!(!state.finish_replace_im());
+            assert_eq!(buf_text(&buffer), "First line\n");
+            assert_eq!(state.waits.get(), Some('r'));
+        }
+
+        // Case 5: `Probing` suppresses immediate ASCII commits without mutating buffer.
+        {
+            let (buffer, _view, _mc, _vim_im, state, view_im) = make_env("First line\n");
+            state.replace_im.set(Some(super::ReplaceIm::Probing));
+            view_im.emit_by_name::<()>("commit", &[&"Z"]);
+            state.replace_im.set(None);
+            assert_eq!(buf_text(&buffer), "First line\n");
+        }
+
+        // Case 6: Vim `R` (Replace mode, `replace_im == None`) still overwrites each syllable.
+        {
+            let (buffer, view, _mc, _vim_im, state, view_im) = make_env("First line\n");
+            assert_eq!(state.replace_im.get(), None);
+            assert!(view.overwrites());
+            view_im.emit_by_name::<()>("commit", &[&"한"]);
+            view_im.emit_by_name::<()>("commit", &[&"글"]);
+            assert_eq!(buf_text(&buffer), "한글rst line\n");
         }
     }
 

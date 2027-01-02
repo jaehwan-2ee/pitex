@@ -2038,7 +2038,7 @@ mod language_parser {
                 if !reference_command && !citation_command {
                     if inactive.is_none()
                         && command == "unless"
-                        && (!is_operand(bytes, command_start) || after_endcsname(bytes, command_start))
+                        && !is_operand(bytes, command_start)
                     {
                         negated_test = Some(skip_comments(index, bytes));
                     } else if inactive.is_none() && opens_conditional(bytes, command_start, command) {
@@ -3046,33 +3046,162 @@ mod language_parser {
         Some((truth, cursor))
     }
 
-    /// Whether `bytes[..start]` ends with `\endcsname` followed only by ASCII whitespace.
-    fn after_endcsname(bytes: &[u8], start: usize) -> bool {
-        let mut end = start;
-        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-            end -= 1;
+    const MAX_CSNAME_SCAN: usize = 4096;
+
+    /// Whether `bytes[pos]` is an unescaped control-sequence backslash
+    /// (preceded by an even number of `\`).
+    fn is_control_backslash(bytes: &[u8], pos: usize) -> bool {
+        if bytes.get(pos) != Some(&b'\\') {
+            return false;
         }
-        bytes[..end].ends_with(b"\\endcsname")
+        let mut backslashes = 0usize;
+        let mut i = pos;
+        while i > 0 && bytes[i - 1] == b'\\' {
+            backslashes += 1;
+            i -= 1;
+        }
+        backslashes % 2 == 0
+    }
+
+    /// Byte offset of the first unescaped `%` in `bytes[line_start..end]`.
+    fn comment_start_in_slice(bytes: &[u8], line_start: usize, end: usize) -> Option<usize> {
+        let mut i = line_start;
+        while i < end {
+            if bytes[i] == b'%' && (i == 0 || !is_control_backslash(bytes, i - 1)) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Skips ASCII whitespace and `%`-comments backward from `end`, bounded by `limit`.
+    fn skip_ws_and_comments_back(bytes: &[u8], mut end: usize, limit: usize) -> usize {
+        loop {
+            let mut crossed_newline = false;
+            while end > limit && is_whitespace(bytes[end - 1]) {
+                if bytes[end - 1] == b'\n' || bytes[end - 1] == b'\r' {
+                    crossed_newline = true;
+                }
+                end -= 1;
+            }
+            if !crossed_newline || end <= limit {
+                break;
+            }
+            let mut line_start = end;
+            while line_start > limit && bytes[line_start - 1] != b'\n' && bytes[line_start - 1] != b'\r' {
+                line_start -= 1;
+            }
+            if let Some(comment) = comment_start_in_slice(bytes, line_start, end) {
+                end = comment;
+            } else {
+                break;
+            }
+        }
+        end
+    }
+
+    /// Finds the `\` of the `\csname` matching `\endcsname` at `close_backslash`,
+    /// bounded by `MAX_CSNAME_SCAN` bytes, handling nested `\csname...\endcsname`,
+    /// `%`-comments, escaped `\\`, and control-word boundaries.
+    fn matching_csname(bytes: &[u8], close_backslash: usize) -> Option<usize> {
+        let limit = close_backslash.saturating_sub(MAX_CSNAME_SCAN);
+        let mut depth = 1usize;
+        let mut pos = close_backslash;
+        let mut on_initial_line = true;
+
+        while pos > limit {
+            if !on_initial_line {
+                while pos > limit && (bytes[pos - 1] == b'\n' || bytes[pos - 1] == b'\r') {
+                    pos -= 1;
+                }
+                if pos <= limit {
+                    break;
+                }
+            }
+            let mut line_start = pos;
+            while line_start > limit && bytes[line_start - 1] != b'\n' && bytes[line_start - 1] != b'\r' {
+                line_start -= 1;
+            }
+            let active_end = if on_initial_line {
+                pos
+            } else {
+                comment_start_in_slice(bytes, line_start, pos).unwrap_or(pos)
+            };
+            on_initial_line = false;
+
+            let mut i = active_end;
+            while i > line_start {
+                i -= 1;
+                if !is_control_backslash(bytes, i) {
+                    continue;
+                }
+                let mut end = i + 1;
+                while end < active_end && is_letter(bytes[end]) {
+                    end += 1;
+                }
+                if matches!(bytes.get(end), Some(&b) if is_letter(b)) {
+                    continue;
+                }
+                match &bytes[i + 1..end] {
+                    b"endcsname" => depth += 1,
+                    b"csname" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pos = line_start;
+        }
+        None
+    }
+
+    /// Whether the `\csname` at `csname_backslash` is immediately preceded
+    /// (skipping whitespace and comments) by `\let` (or `\ifx` when `allow_ifx`).
+    fn csname_preceded_by_let_or_ifx(bytes: &[u8], csname_backslash: usize, allow_ifx: bool) -> bool {
+        let limit = csname_backslash.saturating_sub(MAX_CSNAME_SCAN);
+        let end = skip_ws_and_comments_back(bytes, csname_backslash, limit);
+        let mut word = end;
+        while word > 0 && (is_letter(bytes[word - 1]) || bytes[word - 1] == b'@') {
+            word -= 1;
+        }
+        if word == 0 || word == end || !is_control_backslash(bytes, word - 1) {
+            return false;
+        }
+        &bytes[word..end] == b"let" || (allow_ifx && &bytes[word..end] == b"ifx")
     }
 
     /// Whether the control word at `start` is only named there, not run:
-    /// `\newif\ifdraft`, `\let\ifdraft\iffalse`, `\ifx\ifdraft\iftrue`.
+    /// `\newif\ifdraft`, `\let\ifdraft\iffalse`, `\ifx\ifdraft\iftrue`,
+    /// `\expandafter\let\csname iffoo\endcsname\iffalse`.
     fn is_operand(bytes: &[u8], start: usize) -> bool {
+        let limit = start.saturating_sub(MAX_CSNAME_SCAN);
         let mut end = start;
         for distance in 1..=2 {
-            while end > 0 && (is_whitespace(bytes[end - 1]) || bytes[end - 1] == b'=') {
-                end -= 1;
+            end = skip_ws_and_comments_back(bytes, end, limit);
+            let saw_eq = end > limit && bytes[end - 1] == b'=';
+            if saw_eq {
+                end = skip_ws_and_comments_back(bytes, end - 1, limit);
             }
             let mut word = end;
             while word > 0 && (is_letter(bytes[word - 1]) || bytes[word - 1] == b'@') {
                 word -= 1;
             }
-            if word == 0 || word == end || bytes[word - 1] != b'\\' {
+            if word == 0 || word == end || !is_control_backslash(bytes, word - 1) {
                 return false;
             }
             match &bytes[word..end] {
                 b"let" | b"ifx" => return true,
-                b"newif" | b"ifdefined" | b"string" | b"endcsname" => return distance == 1,
+                b"newif" | b"ifdefined" | b"string" => return distance == 1 && !saw_eq,
+                b"endcsname" => {
+                    return distance == 1
+                        && matching_csname(bytes, word - 1).is_some_and(|csname| {
+                            csname_preceded_by_let_or_ifx(bytes, csname, !saw_eq)
+                        });
+                }
                 _ => end = word - 1,
             }
         }
@@ -3381,6 +3510,110 @@ mod conditional_and_verbatim_tests {
                 .map(|r| &src[r.utf8_offset as usize..r.end_utf8_offset() as usize])
                 .collect();
             assert_eq!(inactive, expected_inactive, "{src}");
+        }
+    }
+
+    #[test]
+    fn r24d02_csname_before_conditionals_and_operands() {
+        fn inactive_slices(src: &str) -> Vec<&str> {
+            let parsed = parse(src);
+            parsed
+                .inactive_branches
+                .iter()
+                .map(|r| &src[r.utf8_offset as usize..r.end_utf8_offset() as usize])
+                .collect()
+        }
+
+        // Vector A: `\csname...\endcsname` before `\ifmmode` inside always-true `\ifnum1=1`
+        // must NOT treat `\ifmmode` as an operand and drop live `\input{f1}`.
+        let vec_a = "\\ifnum1=1 \\csname small\\endcsname \\ifmmode x\\else\\input{f1}\\fi \\fi\n";
+        let parsed_a = parse(vec_a);
+        assert!(parsed_a.inactive_branches.is_empty(), "Vector A marked live branch inactive: {:?}", inactive_slices(vec_a));
+        assert_eq!(parsed_a.includes.iter().map(|i| i.target.as_str()).collect::<Vec<_>>(), ["f1"]);
+
+        // Vector B: `\csname...\endcsname` before `\ifmmode` inside `\iffalse`
+        // must nest `\ifmmode...\fi` so `SECRET` and `\input{secret}` stay inactive.
+        let vec_b = "\\iffalse \\csname small\\endcsname \\ifmmode x\\fi SECRET \\input{secret}\\fi\n";
+        let parsed_b = parse(vec_b);
+        assert_eq!(parsed_b.inactive_branches.len(), 1);
+        let inactive_b = inactive_slices(vec_b);
+        assert!(inactive_b[0].contains("SECRET") && inactive_b[0].contains("\\input{secret}"), "{inactive_b:?}");
+        assert!(parsed_b.outline.is_empty());
+
+        // Preserved operand cases: token following `\endcsname` IS an operand when
+        // the matching `\csname` is preceded by `\let` or `\ifx` (with optional `\expandafter`).
+        for src in [
+            "\\expandafter\\let\\csname iffoo\\endcsname\\iffalse\n\\section{Live}\n",
+            "\\let\\csname iffoo\\endcsname=\\iffalse\n\\section{Live}\n",
+            "\\expandafter\\let\\csname iffoo\\endcsname = \\iffalse\n\\section{Live}\n",
+            "\\expandafter\\let % comment\n\\csname iffoo\\endcsname % comment\n\\iffalse\n\\section{Live}\n",
+            "\\expandafter\\let\\csname outer\\csname inner\\endcsname\\endcsname\\iffalse\n\\section{Live}\n",
+            "\\expandafter\\let\\csname foo% \\csname fake\nbar\\endcsname\\iffalse\n\\section{Live}\n",
+        ] {
+            let parsed = parse(src);
+            assert!(parsed.inactive_branches.is_empty(), "false inactive on {src:?}");
+            assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Live"], "{src:?}");
+        }
+
+        // `\expandafter\let\csname iffoo\endcsname\iffalse` inside an outer `\iffalse`
+        // must NOT increment conditional depth and leave the outer `\iffalse` unclosed.
+        let let_inside_iffalse = "\\iffalse\n\\expandafter\\let\\csname iffoo\\endcsname\\iffalse\n\\section{Dead}\n\\fi\n\\section{Live}\n";
+        let parsed = parse(let_inside_iffalse);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Live"]);
+        assert_eq!(parsed.inactive_branches.len(), 1);
+
+        // `\expandafter\ifx\csname iffoo\endcsname\iftrue`: `\iftrue` is the second operand
+        // of `\ifx`, NOT an always-true conditional whose `\else` branch would be dropped.
+        let ifx_iftrue = "\\expandafter\\ifx\\csname iffoo\\endcsname\\iftrue\n\\section{BranchA}\n\\else\n\\section{BranchB}\n\\fi\n";
+        let parsed = parse(ifx_iftrue);
+        assert!(parsed.inactive_branches.is_empty(), "ifx operand \\iftrue dropped \\else: {:?}", inactive_slices(ifx_iftrue));
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["BranchA", "BranchB"]);
+
+        // `\expandafter\let\csname foo\endcsname\unless`: `\unless` IS an operand of `\let`,
+        // so the following `\iftrue` is NOT negated.
+        let let_unless = "\\expandafter\\let\\csname foo\\endcsname\\unless\n\\iftrue\n\\section{Live}\n\\else\n\\section{Dead}\n\\fi\n";
+        let parsed = parse(let_unless);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Live"]);
+        assert_eq!(parsed.inactive_branches.len(), 1);
+
+        // Non-operand chained csname: `\expandafter\ifx\csname a\endcsname\csname b\endcsname \ifmmode ... \fi`
+        // The token after `\csname b\endcsname` is NOT an operand (preceded by `\endcsname`, not `\ifx`).
+        let chained_a = "\\ifnum1=1 \\expandafter\\ifx\\csname a\\endcsname\\csname b\\endcsname \\ifmmode x\\else\\input{f1}\\fi \\fi \\fi\n";
+        let parsed = parse(chained_a);
+        assert!(parsed.inactive_branches.is_empty(), "chained csname dropped live branch: {:?}", inactive_slices(chained_a));
+        assert_eq!(parsed.includes.iter().map(|i| i.target.as_str()).collect::<Vec<_>>(), ["f1"]);
+
+        let chained_b = "\\iffalse \\expandafter\\ifx\\csname a\\endcsname\\csname b\\endcsname \\ifmmode x\\fi \\fi SECRET \\input{secret}\\fi\n";
+        let parsed = parse(chained_b);
+        assert_eq!(parsed.inactive_branches.len(), 1);
+        let inactive_cb = inactive_slices(chained_b);
+        assert!(inactive_cb[0].contains("SECRET") && inactive_cb[0].contains("\\input{secret}"), "{inactive_cb:?}");
+
+        // `\csname small\endcsname\unless\iftrue ... \fi` still negates `\iftrue`.
+        let csname_unless = "\\csname small\\endcsname\\unless\\iftrue \\section{Dead}\\else\\section{Live}\\fi\n";
+        let parsed = parse(csname_unless);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Live"]);
+        assert_eq!(parsed.inactive_branches.len(), 1);
+
+        // Nested non-operand `\csname...\csname...\endcsname...\endcsname`, unmatched `\endcsname`,
+        // escaped `\\csname`, control-word boundaries (`\mycsname`, `\csnamex`), and comments before `\csname`.
+        for src in [
+            "\\iffalse \\csname outer\\csname inner\\endcsname\\endcsname \\ifmmode x\\fi SECRET \\input{secret}\\fi\n",
+            "\\iffalse \\endcsname \\ifmmode x\\fi SECRET \\input{secret}\\fi\n",
+            "\\iffalse \\let\\foo bar\\endcsname \\ifmmode x\\fi SECRET \\input{secret}\\fi\n",
+            "\\iffalse \\let\\\\csname foo\\endcsname \\ifmmode x\\fi SECRET \\input{secret}\\fi\n",
+            "\\iffalse \\let\\mycsname foo\\endcsname \\ifmmode x\\fi SECRET \\input{secret}\\fi\n",
+            "\\iffalse \\let\\csnamex foo\\endcsname \\ifmmode x\\fi SECRET \\input{secret}\\fi\n",
+            "\\iffalse\n% \\expandafter\\let\\csname fake\n\\csname real\\endcsname \\ifmmode x\\fi SECRET \\input{secret}\\fi\n",
+            "\\iffalse \\csname foo% \\endcsname fake\nbar\\endcsname \\ifmmode x\\fi SECRET \\input{secret}\\fi\n",
+        ] {
+            let parsed = parse(src);
+            assert_eq!(parsed.inactive_branches.len(), 1, "expected 1 inactive branch for {src:?}");
+            let inactive = inactive_slices(src);
+            assert!(
+                inactive[0].contains("SECRET") && inactive[0].contains("\\input{secret}"),
+                "SECRET or \\input{{secret}} leaked for {src:?}: {inactive:?}"
+            );
         }
     }
 }
