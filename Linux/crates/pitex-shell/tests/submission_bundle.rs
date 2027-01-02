@@ -3591,7 +3591,7 @@ fn export_keeps_and_names_text_that_tex_may_read() {
         // TeX does not count the undefined `\ifnope`, so it reads the WORD.
         ("", "A \\iftrue\\iffalse \\ifnope a\\fi WORD \\fi B", "", true),
         ("", "A \\if0 WORD\\fi B", "", true),
-        ("", "A \\unless\\iffalse WORD\\fi B", "", true),
+        ("", "A \\unless\\iffalse WORD\\fi B", "", false),
         // An environment, or a name for `\\verb`, that may print its text.
         ("\\usepackage{moreverb}\n", "\\begin{listing}{1}\n\\iffalse WORD \\fi\n\\end{listing}", "", true),
         ("\\usepackage{fancyvrb}\n\\newcommand{\\code}{\\Verb}\n", "\\code|\\iffalse WORD \\fi|", "", true),
@@ -3908,4 +3908,38 @@ fn export_ships_the_fonts_named_by_their_file() {
     assert_eq!(export(&dir.0, &main, &zip).unwrap().missing_figures, ["fonts/Paper-Italic"]);
     let Some(read) = read_zip(&zip) else { return };
     assert_eq!(read.keys().collect::<Vec<_>>(), ["fonts/Paper-Bold.otf", "fonts/Paper.otf", "main.tex"]);
+}
+
+/// R23D-03 F1: `\unless` directly after `\endcsname` must still negate the
+/// following conditional so active inputs are exported and dead ones are not.
+#[test]
+fn export_keeps_active_inputs_under_unless_after_endcsname() {
+    for (name, body) in [
+        ("ifnum-lt", "\\csname small\\endcsname\n\\unless\\ifnum2<1\n\\input{f1}\n\\fi\nEND"),
+        ("ifnum-eq-else", "\\csname small\\endcsname\n\\unless\\ifnum1=1\n\\input{f2}\n\\else\n\\input{f1}\n\\fi\nEND"),
+        ("if11-else", "\\csname small\\endcsname\n\\unless\\if11\\input{f2}\\else\\input{f1}\\fi\nEND"),
+        ("iffalse", "\\csname small\\endcsname\n\\unless\\iffalse\n\\input{f1}\n\\fi\nEND"),
+        (
+            "newif-endcsname-iffalse",
+            "\\expandafter\\newif\\csname ifmyflag\\endcsname\n\\unless\\iffalse\n\\input{f1}\n\\fi\nEND",
+        ),
+        ("relax-control", "\\relax\n\\unless\\iffalse\n\\input{f1}\n\\fi\nEND"),
+    ] {
+        let main_tex = paper("", body);
+        let (dir, main) = project(
+            &format!("unless-endcsname-{name}"),
+            &[("main.tex", &main_tex), ("f1.tex", "FILEONE\n"), ("f2.tex", "FILETWO\n")],
+        );
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        let main_out = String::from_utf8_lossy(&read["main.tex"]);
+        let has_f1 = read.contains_key("f1.tex") || main_out.contains("FILEONE");
+        assert!(has_f1, "{name}: f1.tex missing from export: keys={:?}, main={main_out}", read.keys().collect::<Vec<_>>());
+        assert!(
+            !read.contains_key("f2.tex") && !main_out.contains("FILETWO"),
+            "{name}: dead f2.tex leaked into export: keys={:?}",
+            read.keys().collect::<Vec<_>>()
+        );
+    }
 }
