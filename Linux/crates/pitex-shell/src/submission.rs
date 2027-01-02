@@ -5566,4 +5566,99 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn r24d02_csname_before_ifmmode_preserves_live_input_and_strips_iffalse_secret() {
+        let unpack_zip = |zip_path: &Path, out_dir: &Path| -> Vec<String> {
+            std::fs::create_dir_all(out_dir).unwrap();
+            let py = Command::new("python3")
+                .args([
+                    "-c",
+                    "import json, sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nz.extractall(sys.argv[2])\nprint(json.dumps(sorted(z.namelist())))",
+                    zip_path.to_str().unwrap(),
+                    out_dir.to_str().unwrap(),
+                ])
+                .output()
+                .expect("unpack zip");
+            assert!(py.status.success(), "{}", String::from_utf8_lossy(&py.stderr));
+            serde_json::from_slice(&py.stdout).unwrap()
+        };
+
+        // Vector A: `\ifnum1=1 \csname small\endcsname \ifmmode x\else\input{f1}\fi \fi`
+        // must keep `f1.tex` live in the exported archive and compile with `pdflatex`.
+        {
+            let dir = TempDir::new("r24d02-vector-a");
+            let root = dir.0.join("proj");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("main.tex"),
+                concat!(
+                    "\\documentclass{article}\n",
+                    "\\begin{document}\n",
+                    "\\ifnum1=1 \\csname small\\endcsname \\ifmmode x\\else\\input{f1}\\fi \\fi\n",
+                    "\\end{document}\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(root.join("f1.tex"), "LIVEF1CONTENT\n").unwrap();
+
+            let out_zip = dir.0.join("vec_a.zip");
+            export(&root, &root.join("main.tex"), &out_zip).unwrap();
+            let unpacked = dir.0.join("unpacked");
+            let members = unpack_zip(&out_zip, &unpacked);
+            let exported_main = std::fs::read_to_string(unpacked.join("main.tex")).unwrap();
+
+            assert!(
+                members.contains(&"f1.tex".to_string()) || exported_main.contains("LIVEF1CONTENT"),
+                "Vector A dropped live f1.tex: members={members:?}\n{exported_main}"
+            );
+            if let Ok(pdf_out) = Command::new("pdflatex")
+                .args(["-interaction=nonstopmode", "-halt-on-error", "main.tex"])
+                .current_dir(&unpacked)
+                .output()
+            {
+                assert!(
+                    pdf_out.status.success(),
+                    "pdflatex failed on Vector A export:\n{}\n{}",
+                    String::from_utf8_lossy(&pdf_out.stdout),
+                    String::from_utf8_lossy(&pdf_out.stderr)
+                );
+            }
+        }
+
+        // Vector B: `\iffalse \csname small\endcsname \ifmmode x\fi SECRET \input{secret}\fi`
+        // must strip the confidential draft and exclude `secret.tex` from the archive.
+        {
+            let dir = TempDir::new("r24d02-vector-b");
+            let root = dir.0.join("proj");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("main.tex"),
+                concat!(
+                    "\\documentclass{article}\n",
+                    "\\begin{document}\n",
+                    "LIVEOUTSIDE\n",
+                    "\\iffalse \\csname small\\endcsname \\ifmmode x\\fi\n",
+                    "SECRET_AFTER_CSNAME_IF\n",
+                    "\\input{secret}\\fi\n",
+                    "\\end{document}\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(root.join("secret.tex"), "CONFIDENTIAL_SECRET_FILE\n").unwrap();
+
+            let out_zip = dir.0.join("vec_b.zip");
+            let report = export(&root, &root.join("main.tex"), &out_zip).unwrap();
+            assert!(report.removed_text, "Vector B should strip \\iffalse draft: {report:?}");
+
+            let unpacked = dir.0.join("unpacked");
+            let members = unpack_zip(&out_zip, &unpacked);
+            let exported_main = std::fs::read_to_string(unpacked.join("main.tex")).unwrap();
+
+            assert!(!members.contains(&"secret.tex".to_string()), "Vector B leaked secret.tex: {members:?}");
+            assert!(!exported_main.contains("SECRET_AFTER_CSNAME_IF"), "Vector B leaked draft:\n{exported_main}");
+            assert!(!exported_main.contains("CONFIDENTIAL_SECRET_FILE"), "Vector B inlined secret.tex:\n{exported_main}");
+            assert!(exported_main.contains("LIVEOUTSIDE"), "Vector B stripped live text:\n{exported_main}");
+        }
+    }
 }
