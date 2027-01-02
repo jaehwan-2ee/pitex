@@ -2062,7 +2062,7 @@ unsafe extern "C" fn jpeg_encode(
         } else {
             b"DeviceCMYK\0" as *const u8 as *const ::core::ffi::c_char
         },
-        if comps == 4 as ::core::ffi::c_int && adobe as ::core::ffi::c_int != 0 {
+        if comps == 4 as ::core::ffi::c_int && (adobe as ::core::ffi::c_int != 0 || pdftex) {
             b"/Decode[1 0 1 0 1 0 1 0]\0" as *const u8 as *const ::core::ffi::c_char
         } else {
             b"\0" as *const u8 as *const ::core::ffi::c_char

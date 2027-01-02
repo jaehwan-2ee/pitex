@@ -48,14 +48,60 @@ fn main() {
         eprintln!("{tool}: unrecognized option '{}'", args.last().unwrap());
         std::process::exit(1);
     }
-    if tool != "bibtex" && tool != "biber" && args[0] != "--descendant" {
+    if tool != "bibtex" && tool != "biber" && tool != "makeindex" && args[0] != "--descendant" {
         // `repstopdf` may run; a command of the paper's own may not.
         assert!(args.iter().any(|a| a == "-shell-restricted") && !args.iter().any(|a| a.contains("shell-escape")));
         // Nor a program that lies in the paper's folder.
         assert!(std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some());
         assert!(!PathBuf::from("CMD.exe").exists());
     }
+    if tool == "makeindex" {
+        assert!(std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some());
+        let indexstyle = env::var("INDEXSTYLE").expect("INDEXSTYLE set for makeindex");
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("../makeindex-runs.txt")
+            .unwrap()
+            .write_all(b"run\n")
+            .unwrap();
+        let mut style_tag = String::new();
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "-s" {
+                if let Some(style) = args.get(i + 1) {
+                    let content = indexstyle
+                        .split(separator)
+                        .filter(|d| !d.is_empty())
+                        .find_map(|d| fs::read_to_string(PathBuf::from(d).join(style)).ok())
+                        .unwrap_or_default();
+                    style_tag = format!("{style}={}", content.trim());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        let idx_path = PathBuf::from(args.last().unwrap());
+        let idx_text = fs::read_to_string(&idx_path).unwrap_or_default();
+        fs::write(
+            idx_path.with_extension("ind"),
+            format!("makeindex:{style_tag}:{}", idx_text.trim()),
+        )
+        .unwrap();
+        return;
+    }
     if tool == "bibtex" || tool == "biber" {
+        if PathBuf::from("../build").is_dir() {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("../bib-runs.txt")
+                .unwrap()
+                .write_all(b"run\n")
+                .unwrap();
+        }
         // `./refs` is relative to the working directory; a bare name comes from
         // BIBINPUTS. Biber tries --input-directory, then the working directory first.
         let stem = args.last().unwrap();
@@ -76,7 +122,8 @@ fn main() {
                 std::process::exit(2);
             })
         };
-        fs::write(format!("{stem}.bbl"), format!("{tool}:{}", bib.trim())).unwrap();
+        let extra = if request.contains("key2") { ":key2" } else { "" };
+        fs::write(format!("{stem}.bbl"), format!("{tool}:{}{extra}", bib.trim())).unwrap();
         return;
     }
     if args.first().map(String::as_str) == Some("--descendant") {
@@ -130,16 +177,51 @@ fn main() {
     if text.contains("PKG") { next += "PKG\n"; }
     if text.contains("WRITESBIB") { fs::write(out.join("refs.bib"), "written entry").unwrap(); }
     let refs = if text.contains("DOTREFS") { "./refs" } else { "refs" };
-    if text.contains("CITE") { next += &format!("\\citation{{key}}\n\\bibdata{{{refs}}}\n"); }
+    if text.contains("CITE2") {
+        next += &format!("\\citation{{key}}\n\\citation{{key2}}\n\\bibdata{{{refs}}}\n");
+    } else if text.contains("CITE") {
+        next += &format!("\\citation{{key}}\n\\bibdata{{{refs}}}\n");
+    }
     if text.contains("LABELS") { next += "\\newlabel{draft}{{1}{1}}\n"; }
     fs::write(&aux, next).unwrap();
-    if text.contains("BIBLATEX") {
+    if text.contains("BIBLATEX2") {
+        fs::write(out.join(stem).with_extension("bcf"), format!("BIB={refs}\nCITE=key2\n")).unwrap();
+    } else if text.contains("BIBLATEX") {
         fs::write(out.join(stem).with_extension("bcf"), format!("BIB={refs}\n")).unwrap();
+    }
+    if let Some(entries) = text.split("MAKEINDEX:").nth(1).and_then(|s| s.split_whitespace().next()) {
+        fs::write(out.join(stem).with_extension("idx"), format!("\\indexentry{{{entries}}}{{1}}\n")).unwrap();
+    }
+    let mut extra_log = String::new();
+    if let Some(style) = text.split("INDSTYLE:").nth(1).and_then(|s| s.split_whitespace().next()) {
+        extra_log += &format!("runsystem(makeindex -s {style} main.idx)...executed safely (allowed).\n");
+    }
+    if text.contains("XINDY") {
+        extra_log += "Package imakeidx Warning: Remember to run xelatex again after calling\n(imakeidx)                `xindy -L english main.idx'\n";
+    }
+    if text.contains("GLOSSARY") {
+        fs::write(out.join(stem).with_extension("glo"), "\\glossaryentry{term}{1}\n").unwrap();
+        let gls = PathBuf::from(stem).with_extension("gls");
+        if !out.join(&gls).is_file() && !gls.is_file() {
+            extra_log += &format!("No file {}.\n", gls.display());
+        }
+    }
+    if text.contains("NOMENCL") {
+        fs::write(out.join(stem).with_extension("nlo"), "\\nomenclatureentry{sym}{1}\n").unwrap();
+        let nls = PathBuf::from(stem).with_extension("nls");
+        if !out.join(&nls).is_file() && !nls.is_file() {
+            extra_log += &format!("No file {}.\n", nls.display());
+        }
     }
     // TeX looks in the output directory, then beside the paper.
     let bbl = PathBuf::from(stem).with_extension("bbl");
     let bbl = fs::read_to_string(out.join(&bbl)).or_else(|_| fs::read_to_string(&bbl)).unwrap_or_default();
-    let body = format!("engine={tool} {} {} {} {bbl}", text, chapter.unwrap_or_default(), parent_preamble);
+    let ind_path = PathBuf::from(stem).with_extension("ind");
+    let ind = fs::read_to_string(out.join(&ind_path))
+        .or_else(|_| fs::read_to_string(&ind_path))
+        .map(|s| format!("IND={s}"))
+        .unwrap_or_default();
+    let body = format!("engine={tool} {} {} {} {bbl} {ind}", text, chapter.unwrap_or_default(), parent_preamble);
     fs::write(out.join(stem).with_extension("pdf"), format!("%PDF-1.4\n/Type /Page\n{body}\n%%EOF\n")).unwrap();
     let cwd = env::current_dir().unwrap();
     let extra_sync = if text.contains("PARENTINPUT") {
@@ -154,7 +236,12 @@ fn main() {
     let rerun = if text.contains("LABELS") && previous.is_none() {
         "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\n"
     } else { "" };
-    let mut report = format!("{recoverable}{rerun}Output written on main.pdf (1 page).\n").into_bytes();
+    let summary = if text.contains("WRAPPED_PAGES") {
+        "Output written on C:/very/long/path/to/some/nested/directory/output_document_name.pdf (3\n1 pages, 12345 bytes).\n"
+    } else {
+        "Output written on main.pdf (1 page).\n"
+    };
+    let mut report = format!("{recoverable}{rerun}{extra_log}{summary}").into_bytes();
     // TeX prints an overfull line in the font's encoding (T1: \xe9 is é).
     if text.contains("OVERFULL") { report.splice(..0, *b"[]\\T1/cmr/m/n/10 caf\xe9\n"); }
     fs::write(log, report).unwrap();
@@ -1772,4 +1859,251 @@ fn too_many_names_are_refused() {
         fs::File::create(names.join(i.to_string())).unwrap();
     }
     refused_then_recovers(&root, &out, || fs::remove_dir_all(&names).unwrap());
+}
+
+fn count_lines(path: &Path) -> usize {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// R23P-03 / R23I-01 / R23P-01(c)+(d): warm edits preserve `build/*.ind` and
+/// skip `makeindex` + pass 2 when `.idx` and style are unchanged, while editing
+/// an index entry, editing `.ist`, switching to `xindy`, or removing `\makeindex`
+/// updates/removes `.ind` immediately.
+#[test]
+fn warm_edits_preserve_and_cache_indices_and_invalidate_on_changes() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    fs::copy(
+        compiler(),
+        bin.join("makeindex").with_extension(std::env::consts::EXE_EXTENSION),
+    )
+    .unwrap();
+    let main = root.join("main.tex");
+    let style = root.join("my.ist");
+    fs::write(&style, "style_v1").unwrap();
+    let out = temp.0.join("preview");
+    let makeindex_log = out.join("makeindex-runs.txt");
+    let mut peer = Peer::from_path(&root, &out, &bin, None);
+
+    // Gen 1 (cold): runs pass 1 -> makeindex -> pass 2 (pass 2 hits cache).
+    let g1 = published_body(
+        &mut peer,
+        1,
+        json!([{ "path": main, "text": "MAKEINDEX:alpha INDSTYLE:my.ist body1" }]),
+        json!([]),
+    );
+    assert!(g1.contains("IND=makeindex:my.ist=style_v1:\\indexentry{alpha}{1}"), "{g1}");
+    assert_eq!(compiler_runs(&out), 2);
+    assert_eq!(count_lines(&makeindex_log), 1);
+
+    // Gen 2 (warm body-only edit): preserves build/main.ind, skips makeindex AND pass 2.
+    let g2 = published_body(
+        &mut peer,
+        2,
+        json!([{ "path": main, "text": "MAKEINDEX:alpha INDSTYLE:my.ist body2" }]),
+        json!([]),
+    );
+    assert!(g2.contains("body2"), "{g2}");
+    assert!(g2.contains("IND=makeindex:my.ist=style_v1:\\indexentry{alpha}{1}"), "{g2}");
+    assert_eq!(compiler_runs(&out), 3, "warm body edit must compile in 1 pass");
+    assert_eq!(count_lines(&makeindex_log), 1, "warm body edit must skip makeindex");
+
+    // Gen 3 (warm index entry edit): invalidates cache -> runs makeindex + pass 2.
+    let g3 = published_body(
+        &mut peer,
+        3,
+        json!([{ "path": main, "text": "MAKEINDEX:alpha,beta INDSTYLE:my.ist body2" }]),
+        json!([]),
+    );
+    assert!(g3.contains("IND=makeindex:my.ist=style_v1:\\indexentry{alpha,beta}{1}"), "{g3}");
+    assert_eq!(compiler_runs(&out), 5);
+    assert_eq!(count_lines(&makeindex_log), 2);
+
+    // Gen 4 (warm edit of project-local .ist): invalidates cache -> runs makeindex + pass 2.
+    let g4 = published_body(
+        &mut peer,
+        4,
+        json!([{ "path": style, "text": "style_v2" }]),
+        json!([]),
+    );
+    assert!(g4.contains("IND=makeindex:my.ist=style_v2:\\indexentry{alpha,beta}{1}"), "{g4}");
+    assert_eq!(compiler_runs(&out), 7);
+    assert_eq!(count_lines(&makeindex_log), 3);
+
+    // Gen 5 (remove \makeindex): deletes stale build/main.ind and reruns pass 2 without makeindex.
+    let g5 = published_body(
+        &mut peer,
+        5,
+        json!([{ "path": main, "text": "plain body without index" }]),
+        json!([]),
+    );
+    assert!(!g5.contains("IND=makeindex:"), "{g5}");
+    assert_eq!(compiler_runs(&out), 9);
+    assert_eq!(count_lines(&makeindex_log), 3);
+
+    // Gen 6 (unsupported xindy processor): emits warning and does NOT spawn makeindex.
+    peer.update(
+        6,
+        json!([{ "path": main, "text": "MAKEINDEX:gamma XINDY" }]),
+        json!([]),
+    );
+    let g6 = peer.published(6);
+    assert!(
+        g6["warnings"]
+            .as_str()
+            .is_some_and(|w| w.contains("xindy")),
+        "{g6}"
+    );
+    assert!(!body(&g6).contains("IND=makeindex:"), "{}", body(&g6));
+    assert_eq!(count_lines(&makeindex_log), 3);
+    peer.release(&g6);
+
+    peer.quit();
+}
+
+/// R23I-02: warm body-only edits with BibTeX or Biber skip the bibliography tool
+/// and pass 2 (1 compiler pass total), while adding a citation or modifying/deleting
+/// `.bib` re-runs bibliography and updates immediately.
+#[test]
+fn warm_body_edits_skip_bibliography_and_pass_two_while_bib_changes_rerun() {
+    for (mode, cite1, cite2, tool) in [
+        ("bibtex", "CITE", "CITE2", "bibtex"),
+        ("biber", "BIBLATEX", "BIBLATEX2", "biber"),
+    ] {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let bin = tex_tools(&temp);
+        let main = root.join("main.tex");
+        let bib = root.join("refs.bib");
+        fs::write(&bib, "entry1").unwrap();
+        let out = temp.0.join(format!("preview-{mode}"));
+        let bib_log = out.join("bib-runs.txt");
+        let mut peer = Peer::from_path(&root, &out, &bin, None);
+
+        // Gen 1 (cold): pass 1 -> bib tool -> pass 2.
+        let g1 = published_body(
+            &mut peer,
+            1,
+            json!([{ "path": main, "text": format!("{cite1} body1") }]),
+            json!([]),
+        );
+        assert!(g1.contains(&format!("{tool}:entry1")), "{mode}: {g1}");
+        assert_eq!(compiler_runs(&out), 2, "{mode}: cold build runs 2 passes");
+        assert_eq!(count_lines(&bib_log), 1, "{mode}: cold build runs bib once");
+
+        // Gen 2 (warm body-only edit): Fast Path A skips bib tool AND pass 2.
+        let g2 = published_body(
+            &mut peer,
+            2,
+            json!([{ "path": main, "text": format!("{cite1} body2") }]),
+            json!([]),
+        );
+        assert!(g2.contains("body2") && g2.contains(&format!("{tool}:entry1")), "{mode}: {g2}");
+        assert_eq!(compiler_runs(&out), 3, "{mode}: warm body edit runs only 1 pass");
+        assert_eq!(count_lines(&bib_log), 1, "{mode}: warm body edit skips bib tool");
+
+        // Gen 3 (warm citation added): signature control changes -> re-runs bib + pass 2.
+        let g3 = published_body(
+            &mut peer,
+            3,
+            json!([{ "path": main, "text": format!("{cite2} body2") }]),
+            json!([]),
+        );
+        assert!(g3.contains(&format!("{tool}:entry1:key2")), "{mode}: {g3}");
+        assert_eq!(compiler_runs(&out), 5, "{mode}: new citation runs 2 passes");
+        assert_eq!(count_lines(&bib_log), 2, "{mode}: new citation re-runs bib");
+
+        // Gen 4 (warm whitespace-only .bib edit -> identical .bbl): Fast Path B runs bib but skips pass 2!
+        let g4 = published_body(
+            &mut peer,
+            4,
+            json!([{ "path": bib, "text": "entry1   \n" }]),
+            json!([]),
+        );
+        assert!(g4.contains(&format!("{tool}:entry1:key2")), "{mode}: {g4}");
+        assert_eq!(compiler_runs(&out), 6, "{mode}: unchanged .bbl skips pass 2");
+        assert_eq!(count_lines(&bib_log), 3, "{mode}: edited .bib runs bib");
+
+        // Gen 5 (warm substantive .bib edit): re-runs bib + pass 2 immediately.
+        let g5 = published_body(
+            &mut peer,
+            5,
+            json!([{ "path": bib, "text": "entry2" }]),
+            json!([]),
+        );
+        assert!(g5.contains(&format!("{tool}:entry2:key2")), "{mode}: {g5}");
+        assert_eq!(compiler_runs(&out), 8, "{mode}: changed .bbl runs pass 2");
+        assert_eq!(count_lines(&bib_log), 4, "{mode}: edited .bib runs bib");
+
+        // Gen 6 (delete .bib): re-runs bib (fails) + pass 2 and clears old bibliography.
+        fs::remove_file(&bib).unwrap();
+        let g6 = published_body(&mut peer, 6, json!([]), json!([bib]));
+        assert!(!g6.contains(&format!("{tool}:entry2")), "{mode}: {g6}");
+        assert_eq!(count_lines(&bib_log), 5, "{mode}: deleted .bib re-runs bib");
+
+        peer.quit();
+    }
+}
+
+/// R23P-04: missing `.gls` / `.nls` emits non-empty `"warnings"` in `published`
+/// and omits `"warnings"` once cleared or supplied by the author.
+#[test]
+fn missing_glossaries_and_nomenclature_emit_published_warnings() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let mut peer = Peer::new(&root, &temp.0.join("preview"), compiler());
+
+    peer.update(
+        1,
+        json!([{ "path": main, "text": "GLOSSARY NOMENCL" }]),
+        json!([]),
+    );
+    let g1 = peer.published(1);
+    let warnings = g1["warnings"].as_str().expect("published warnings");
+    assert!(warnings.contains("glossaries or nomenclature"), "{warnings}");
+    assert!(warnings.contains("main.gls"), "{warnings}");
+    assert!(warnings.contains("main.nls"), "{warnings}");
+    peer.release(&g1);
+
+    // Removing glossaries/nomenclature omits `warnings` cleanly.
+    peer.update(2, json!([{ "path": main, "text": "plain" }]), json!([]));
+    let g2 = peer.published(2);
+    assert!(g2.get("warnings").is_none(), "{g2}");
+    peer.release(&g2);
+
+    // Author-supplied `main.gls` suppresses the warning for `.gls`.
+    fs::write(root.join("main.gls"), "% prebuilt glossary\n").unwrap();
+    peer.update(3, json!([{ "path": main, "text": "GLOSSARY" }]), json!([]));
+    let g3 = peer.published(3);
+    assert!(g3.get("warnings").is_none(), "{g3}");
+    peer.release(&g3);
+
+    peer.quit();
+}
+
+/// R23P-05: 79-column wrapped `Output written on ...` lines report the exact
+/// multi-page count in `published`.
+#[test]
+fn wrapped_output_written_reports_exact_multipage_count() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let mut peer = Peer::new(&root, &temp.0.join("preview"), compiler());
+
+    peer.update(
+        1,
+        json!([{ "path": main, "text": "WRAPPED_PAGES" }]),
+        json!([]),
+    );
+    let published = peer.published(1);
+    assert_eq!(published["pages"], 31, "{published}");
+    assert_eq!(published["current_pages"], 31, "{published}");
+    peer.release(&published);
+
+    peer.quit();
 }

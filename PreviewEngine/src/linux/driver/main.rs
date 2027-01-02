@@ -2196,6 +2196,7 @@ unsafe extern "C" fn canonical_path(
 // Services never write a bibliography, cache, or modified source into the project.
 static mut AUX_ORIGINAL_BUFFERS: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
 static mut AUX_GENERATED_FILES: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+static mut AUX_GENERATED_INDICES: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 static mut AUX_WARNINGS: Vec<String> = Vec::new();
 static mut AUX_SOURCE_WARNINGS: Vec<String> = Vec::new();
 // Of the last finished pass; the snapshots of the next one still carry it.
@@ -2283,6 +2284,14 @@ unsafe fn prepare_embedded_auxiliary_files() {
         if let Ok(key) = std::ffi::CString::new(path) { interpret_open(key.as_ptr(), text.as_ptr().cast(), text.len()); }
     }
     AUX_GENERATED_FILES = new_files;
+    for ind_path in AUX_GENERATED_INDICES.iter().cloned().collect::<Vec<_>>() {
+        if aux_load_original(&ind_path).is_some() {
+            AUX_GENERATED_INDICES.remove(&ind_path);
+            if let Ok(key) = std::ffi::CString::new(ind_path.as_str()) {
+                interpret_close(key.as_ptr());
+            }
+        }
+    }
     AUX_SOURCE_WARNINGS = prepared.warnings[prepared.bibliography_warning_count..].to_vec();
     AUX_WARNINGS = prepared.warnings;
     for warning in &AUX_WARNINGS { eprintln!("[embedded auxiliary] {warning}"); }
@@ -2356,6 +2365,14 @@ unsafe fn unserved_bibliographies() -> Option<String> {
 /// `(generated_ind_files, unserved_index_jobs)`.
 unsafe fn collect_embedded_indices() -> (std::collections::BTreeMap<String, String>, Vec<String>) {
     let fs = txp_engine_fs(engine);
+    let log = txp_engine_log(engine);
+    let log_bytes = if !log.is_null() && !(*log).data.is_null() {
+        std::slice::from_raw_parts((*log).data, (*log).len)
+    } else {
+        &[]
+    };
+    let main_job = std::ffi::CStr::from_ptr(cfg.job.as_ptr()).to_string_lossy();
+    let requests = crate::preview_diagnostics::index_requests_from_log(log_bytes, &main_job);
     let mut generated = std::collections::BTreeMap::new();
     let mut unserved = Vec::new();
     let mut index = 0;
@@ -2376,45 +2393,179 @@ unsafe fn collect_embedded_indices() -> (std::collections::BTreeMap<String, Stri
         let data = (*entry).saved.data;
         let bytes = std::slice::from_raw_parts((*data).data, (*data).len);
         if bytes.iter().all(|b| b.is_ascii_whitespace()) { continue; }
-        if let Some(ind_text) = crate::preview_diagnostics::build_index(bytes) {
+        let ind_text = match requests.get(job) {
+            Some(req) if req.unsupported_reason.is_some() => {
+                unserved.push(job.to_string());
+                continue;
+            }
+            Some(req) if req.style.is_some() => {
+                let style_name = req.style.as_deref().unwrap_or_default();
+                let style_text = if crate::preview_diagnostics::is_safe_style_name(style_name) {
+                    aux_load_original(style_name).or_else(|| {
+                        if !style_name.ends_with(".ist") {
+                            aux_load_original(&format!("{style_name}.ist"))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                let Some(text) = style_text else {
+                    unserved.push(job.to_string());
+                    continue;
+                };
+                let Ok(style) = crate::preview_diagnostics::parse_index_style(&text) else {
+                    unserved.push(job.to_string());
+                    continue;
+                };
+                crate::preview_diagnostics::build_index_with_style(bytes, &style)
+            }
+            _ => crate::preview_diagnostics::build_index(bytes),
+        };
+        if let Some(ind_text) = ind_text {
             generated.insert(ind_path, ind_text);
-        } else if (*ind_entry).edit_data.is_null() && (*ind_entry).fs_data.is_null() {
+        } else if ((*ind_entry).edit_data.is_null() && (*ind_entry).fs_data.is_null())
+            || AUX_GENERATED_INDICES.contains(&ind_path)
+        {
             unserved.push(job.to_string());
         }
     }
     (generated, unserved)
 }
+/// Glossaries, acronyms, and nomenclature lists that this pass wrote an input
+/// file for (`.glo`, `.acn`, `.nlo`) and whose output file (`.gls`, `.acr`,
+/// `.nls`) TeX asked for in vain.
+unsafe fn unserved_glossaries() -> Option<String> {
+    let fs = txp_engine_fs(engine);
+    let mut missing = Vec::new();
+    let mut index = 0;
+    loop {
+        let entry = filesystem_scan(fs, &raw mut index);
+        if entry.is_null() { break; }
+        if (*entry).seen < 0 || (*entry).saved.level != FILE_WRITE || (*entry).saved.data.is_null() {
+            continue;
+        }
+        let path = std::ffi::CStr::from_ptr((*entry).path).to_string_lossy();
+        let out_path = if let Some(job) = path.strip_suffix(".glo") {
+            format!("{job}.gls")
+        } else if let Some(job) = path.strip_suffix(".acn") {
+            format!("{job}.acr")
+        } else if let Some(job) = path.strip_suffix(".nlo") {
+            format!("{job}.nls")
+        } else {
+            continue;
+        };
+        let data = (*entry).saved.data;
+        let bytes = std::slice::from_raw_parts((*data).data, (*data).len);
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let Ok(out_key) = std::ffi::CString::new(out_path.as_str()) else { continue; };
+        let out_entry = filesystem_lookup(fs, out_key.as_ptr());
+        if out_entry.is_null() || (*out_entry).seen < 0 {
+            continue;
+        }
+        if aux_load_original(&out_path).is_some() {
+            continue;
+        }
+        if ((*out_entry).saved.level == FILE_WRITE && !(*out_entry).saved.data.is_null())
+            || !(*out_entry).edit_data.is_null()
+            || !(*out_entry).fs_data.is_null()
+        {
+            continue;
+        }
+        missing.push(out_path);
+    }
+    crate::preview_diagnostics::unserved_glossaries(missing)
+}
 unsafe fn refresh_embedded_bibliography(
     generated_indices: &std::collections::BTreeMap<String, String>,
 ) -> bool {
-    let main=std::ffi::CStr::from_ptr(cfg.tex_name.as_ptr()).to_string_lossy().into_owned();
-    let prepared=crate::embedded_aux::prepare_from_controls(&main,|path|aux_load_after_pass(path));
-    AUX_WARNINGS=AUX_SOURCE_WARNINGS.clone();
-    for warning in prepared.warnings {if !AUX_WARNINGS.contains(&warning){AUX_WARNINGS.push(warning);}}
-    let mut files=prepared.files;
-    for (path,text) in generated_indices {files.entry(path.clone()).or_insert_with(||text.clone());}
-    if files.is_empty(){return false;}
-    let changed=files.iter().any(|(path,text)|{
-        let Ok(key)=std::ffi::CString::new(path.as_str())else{return false;};
-        let entry=filesystem_lookup(txp_engine_fs(engine),key.as_ptr());
-        if entry.is_null(){return true;}
-        let data=if !(*entry).edit_data.is_null(){(*entry).edit_data}else{(*entry).fs_data};
-        data.is_null()||std::slice::from_raw_parts((*data).data,(*data).len)!=crate::embedded_aux::file_bytes(text)
+    let main = std::ffi::CStr::from_ptr(cfg.tex_name.as_ptr())
+        .to_string_lossy()
+        .into_owned();
+    let prepared = crate::embedded_aux::prepare_from_controls(&main, |path| aux_load_after_pass(path));
+    AUX_WARNINGS = AUX_SOURCE_WARNINGS.clone();
+    for warning in prepared.warnings {
+        if !AUX_WARNINGS.contains(&warning) {
+            AUX_WARNINGS.push(warning);
+        }
+    }
+    let stale_indices: Vec<String> = AUX_GENERATED_INDICES
+        .iter()
+        .filter(|path| !generated_indices.contains_key(path.as_str()))
+        .cloned()
+        .collect();
+    if prepared.files.is_empty() && generated_indices.is_empty() && stale_indices.is_empty() {
+        return false;
+    }
+    let fs = txp_engine_fs(engine);
+    let changed_files = prepared
+        .files
+        .iter()
+        .chain(generated_indices.iter())
+        .any(|(path, text)| {
+            let Ok(key) = std::ffi::CString::new(path.as_str()) else { return false; };
+            let entry = filesystem_lookup(fs, key.as_ptr());
+            if entry.is_null() { return true; }
+            let data = if !(*entry).edit_data.is_null() {
+                (*entry).edit_data
+            } else {
+                (*entry).fs_data
+            };
+            data.is_null()
+                || std::slice::from_raw_parts((*data).data, (*data).len)
+                    != crate::embedded_aux::file_bytes(text)
+        });
+    let stale_needs_rerun = stale_indices.iter().any(|path| {
+        let Ok(key) = std::ffi::CString::new(path.as_str()) else { return false; };
+        let entry = filesystem_lookup(fs, key.as_ptr());
+        !entry.is_null()
+            && !(*entry).edit_data.is_null()
+            && !(*entry).edit_data_from_convergence
+            && (*entry).seen >= 0
     });
-    if !changed{return false;}
+    if !changed_files && !stale_needs_rerun {
+        for stale_ind in stale_indices {
+            AUX_GENERATED_INDICES.remove(&stale_ind);
+            if let Ok(key) = std::ffi::CString::new(stale_ind.as_str()) {
+                interpret_close(key.as_ptr());
+            }
+        }
+        return false;
+    }
     // Carry the actual AUX/BCF and other TeX-generated files into the next
     // pass before replacing BBL/IND. The engine's existing convergence machinery
     // owns checkpoint state and keeps all output in its virtual filesystem.
     txp_engine_start_finishing(engine);
-    let converging=txp_engine_finish_convergence(engine);
+    let converging = txp_engine_finish_convergence(engine);
     txp_engine_begin_changes(engine);
-    for (path,text) in files {
-        let text=crate::embedded_aux::file_bytes(&text);
-        if let Ok(key)=std::ffi::CString::new(path.as_str()){interpret_open(key.as_ptr(),text.as_ptr().cast(),text.len());AUX_GENERATED_FILES.insert(path);}
+    for (path, text) in prepared.files {
+        let text = crate::embedded_aux::file_bytes(&text);
+        if let Ok(key) = std::ffi::CString::new(path.as_str()) {
+            interpret_open(key.as_ptr(), text.as_ptr().cast(), text.len());
+            AUX_GENERATED_FILES.insert(path);
+        }
     }
-    let rolled_back=txp_engine_end_changes(engine);
-    if !converging && !rolled_back {txp_engine_restart(engine);}
-    txp_engine_step(engine,true);
+    for (path, text) in generated_indices {
+        let text = crate::embedded_aux::file_bytes(text);
+        if let Ok(key) = std::ffi::CString::new(path.as_str()) {
+            interpret_open(key.as_ptr(), text.as_ptr().cast(), text.len());
+            AUX_GENERATED_INDICES.insert(path.clone());
+        }
+    }
+    for stale_ind in stale_indices {
+        AUX_GENERATED_INDICES.remove(&stale_ind);
+        if let Ok(key) = std::ffi::CString::new(stale_ind.as_str()) {
+            interpret_close(key.as_ptr());
+        }
+    }
+    let rolled_back = txp_engine_end_changes(engine);
+    if !converging && !rolled_back {
+        txp_engine_restart(engine);
+    }
+    txp_engine_step(engine, true);
     eprintln!("[embedded auxiliary] bibliography/index refreshed from executed TeX control files");
     true
 }
@@ -2959,6 +3110,9 @@ unsafe extern "C" fn on_pass_end() {
         AUX_UNSERVED_WARNINGS.push(warning);
     }
     if let Some(warning) = crate::preview_diagnostics::unserved_indices(unserved_index_jobs) {
+        AUX_UNSERVED_WARNINGS.push(warning);
+    }
+    if let Some(warning) = unserved_glossaries() {
         AUX_UNSERVED_WARNINGS.push(warning);
     }
     snapshot_take(&raw mut s);
