@@ -2932,24 +2932,46 @@ mod language_parser {
         PRINTED_LABEL_ENVIRONMENTS.contains(&name) || custom_lists.iter().any(|list| list == name)
     }
 
-    /// Whether the control word `name` at `start` starts a conditional that a
-    /// `\fi` ends. `\iff` is a relation; a word before two groups
+    /// TeX and e-TeX conditional primitives that are always defined, so TeX
+    /// counts them while skipping a false branch even in operand positions
+    /// (`\let\foo\iftrue`, `\string\iftrue`, `\ifx\foo\iftrue`,
+    /// `\ifdefined\iftrue`). Undefined custom flags such as `\newif\ifdraft`
+    /// inside `\iffalse ... \fi` are not counted by TeX.
+    fn is_tex_conditional_primitive(name: &str) -> bool {
+        matches!(
+            name,
+            "if" | "ifcat" | "ifnum" | "ifdim" | "ifodd" | "ifvmode" | "ifhmode" | "ifmmode"
+                | "ifinner" | "ifvoid" | "ifhbox" | "ifvbox" | "ifx" | "ifeof" | "iftrue"
+                | "iffalse" | "ifcase" | "ifdefined" | "ifcsname" | "iffontchar"
+        )
+    }
+
+    /// Whether the control word `name` at `start` is a conditional token that
+    /// a `\fi` ends. `\iff` is a relation; a word before two groups
     /// (`\ifthenelse{…}{…}{…}`) and etoolbox's `\ifdefempty\x{…}{…}` take
     /// arguments. In doubt this says no: a block that ends too early hides less.
-    fn opens_conditional(bytes: &[u8], start: usize, name: &str) -> bool {
+    fn is_conditional(bytes: &[u8], start: usize, name: &str) -> bool {
+        if is_tex_conditional_primitive(name) {
+            return true;
+        }
         if !name.starts_with("if")
             || matches!(name, "iff" | "ifundef")
-            || name.starts_with("ifdef") && name != "ifdefined"
+            || name.starts_with("ifdef")
             || BRANCH_ARGUMENT_COMMANDS.iter().any(|(command, _)| *command == name)
         {
             return false;
         }
         let end = start + 1 + name.len();
         let before_group = bytes[end..].iter().find(|b| !is_whitespace(**b)) == Some(&b'{');
-        let takes_arguments = !matches!(name, "iffalse" | "iftrue" | "if")
-            && before_group
+        let takes_arguments = before_group
             && group_after(end, bytes).map_or(true, |first| group_after(first.2, bytes).is_some());
-        !takes_arguments && !is_operand(bytes, start)
+        !takes_arguments
+    }
+
+    /// Whether the control word `name` at `start` starts a conditional in
+    /// active code (excluding operand positions such as `\let\foo\iftrue`).
+    fn opens_conditional(bytes: &[u8], start: usize, name: &str) -> bool {
+        is_conditional(bytes, start, name) && !is_operand(bytes, start)
     }
 
     /// Evaluates statically known TeX conditionals: `\iffalse`, `\iftrue`,
@@ -3236,7 +3258,11 @@ mod language_parser {
                 "fi" if depth == 0 => return Some(alternative.unwrap_or(command)),
                 "fi" => depth -= 1,
                 "else" if stop_at_else && depth == 0 => alternative = alternative.or(Some(command)),
-                name if opens_conditional(bytes, command, name) => depth += 1,
+                name if is_tex_conditional_primitive(name)
+                    || opens_conditional(bytes, command, name) =>
+                {
+                    depth += 1
+                }
                 _ => {}
             }
         }
@@ -3555,12 +3581,16 @@ mod conditional_and_verbatim_tests {
             assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Live"], "{src:?}");
         }
 
-        // `\expandafter\let\csname iffoo\endcsname\iffalse` inside an outer `\iffalse`
-        // must NOT increment conditional depth and leave the outer `\iffalse` unclosed.
-        let let_inside_iffalse = "\\iffalse\n\\expandafter\\let\\csname iffoo\\endcsname\\iffalse\n\\section{Dead}\n\\fi\n\\section{Live}\n";
+        // R25D-01: Inside a skipped `\iffalse`, TeX counts `\iffalse` lexically
+        // without executing `\expandafter\let\csname...\endcsname`, so two `\fi`
+        // tokens are required (the first closes the skipped `\iffalse`, the
+        // second closes the outer `\iffalse`).
+        let let_inside_iffalse = "\\iffalse\n\\expandafter\\let\\csname iffoo\\endcsname\\iffalse\n\\fi\n\\section{Dead}\n\\fi\n\\section{Live}\n";
         let parsed = parse(let_inside_iffalse);
         assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Live"]);
         assert_eq!(parsed.inactive_branches.len(), 1);
+        let inactive_let = inactive_slices(let_inside_iffalse);
+        assert!(inactive_let[0].contains("\\section{Dead}"), "{inactive_let:?}");
 
         // `\expandafter\ifx\csname iffoo\endcsname\iftrue`: `\iftrue` is the second operand
         // of `\ifx`, NOT an always-true conditional whose `\else` branch would be dropped.
@@ -3613,6 +3643,68 @@ mod conditional_and_verbatim_tests {
             assert!(
                 inactive[0].contains("SECRET") && inactive[0].contains("\\input{secret}"),
                 "SECRET or \\input{{secret}} leaked for {src:?}: {inactive:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r25d01_skipped_branch_counts_conditional_operands_lexically() {
+        // Inside skipped `\iffalse` / `\unless\iftrue` branches, TeX does not
+        // execute `\let`, `\string`, `\ifx`, or `\ifdefined` — it counts every
+        // conditional token lexically.
+        for (name, skipped) in [
+            ("iffalse_let", "\\iffalse\n\\let\\foo\\iftrue\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("iffalse_string", "\\iffalse\n\\string\\iftrue\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("iffalse_ifx", "\\iffalse\n\\ifx\\foo\\iftrue\n\\fi\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("iffalse_ifdefined", "\\iffalse\n\\ifdefined\\iftrue\n\\fi\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("unless_iftrue_let", "\\unless\\iftrue\n\\let\\foo\\iftrue\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("unless_iftrue_string", "\\unless\\iftrue\n\\string\\iftrue\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("unless_iftrue_ifx", "\\unless\\iftrue\n\\ifx\\foo\\iftrue\n\\fi\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("unless_iftrue_ifdefined", "\\unless\\iftrue\n\\ifdefined\\iftrue\n\\fi\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("iffalse_let_undef_iftrue", "\\iffalse\n\\let\\ifdraft\\iftrue\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("iffalse_ifdefined_undef", "\\iffalse\n\\ifdefined\\ifdraft\n\\fi\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+            ("iffalse_newif_undef", "\\iffalse\n\\newif\\ifdraft\n\\section{Dead}\n\\input{secret}\n\\fi\n"),
+        ] {
+            let src = format!("{skipped}\\section{{Live}}\n\\input{{live}}\n");
+            let parsed = parse(&src);
+            assert_eq!(
+                parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+                ["Live"],
+                "{name}: unexpected outline"
+            );
+            assert_eq!(parsed.inactive_branches.len(), 1, "{name}: expected 1 inactive branch");
+            let r = parsed.inactive_branches[0];
+            let slice = &src[r.utf8_offset as usize..r.end_utf8_offset() as usize];
+            assert!(
+                slice.contains("\\section{Dead}") && slice.contains("\\input{secret}"),
+                "{name}: inactive branch ended early: {slice:?}"
+            );
+            let live_includes: Vec<&str> = parsed
+                .includes
+                .iter()
+                .filter(|inc| {
+                    let off = inc.range.utf8_offset;
+                    off < r.utf8_offset || off >= r.end_utf8_offset()
+                })
+                .map(|inc| inc.target.as_str())
+                .collect();
+            assert_eq!(live_includes, ["live"], "{name}: unexpected live includes");
+        }
+
+        // Active-mode operand suppression must remain intact: `\let`, `\string`,
+        // `\ifx`, `\ifdefined`, and `\newif` operands do not open conditionals.
+        for src in [
+            "\\let\\foo\\iffalse\n\\section{Live}\n",
+            "\\string\\iffalse\n\\section{Live}\n",
+            "\\newif\\ifdraft\n\\section{Live}\n",
+            "\\ifx\\foo\\iftrue\n\\section{Live}\n\\else\n\\section{Else}\n\\fi\n",
+            "\\ifdefined\\iftrue\n\\section{Live}\n\\else\n\\section{Else}\n\\fi\n",
+        ] {
+            let parsed = parse(src);
+            assert!(parsed.inactive_branches.is_empty(), "false inactive on active-mode {src:?}");
+            assert!(
+                parsed.outline.iter().any(|o| o.title == "Live"),
+                "missing Live section on active-mode {src:?}"
             );
         }
     }
