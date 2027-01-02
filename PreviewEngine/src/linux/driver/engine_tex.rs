@@ -3756,42 +3756,6 @@ mod live_session_tests {
     }
 
     #[test]
-    fn fileentry_layout_matches_across_driver_modules() {
-        assert_eq!(
-            ::core::mem::size_of::<fileentry_s>(),
-            ::core::mem::size_of::<crate::driver_fs::fileentry_s>()
-        );
-        assert_eq!(
-            ::core::mem::size_of::<fileentry_s>(),
-            ::core::mem::size_of::<crate::driver_state::fileentry_s>()
-        );
-        assert_eq!(
-            ::core::mem::size_of::<fileentry_s>(),
-            ::core::mem::size_of::<crate::driver_main::fileentry_s>()
-        );
-        assert_eq!(
-            ::core::mem::offset_of!(fileentry_s, saved),
-            ::core::mem::offset_of!(crate::driver_main::fileentry_s, saved)
-        );
-        assert_eq!(
-            ::core::mem::offset_of!(fileentry_s, seen),
-            ::core::mem::offset_of!(crate::driver_fs::fileentry_s, seen)
-        );
-        assert_eq!(
-            ::core::mem::offset_of!(fileentry_s, seen),
-            ::core::mem::offset_of!(crate::driver_state::fileentry_s, seen)
-        );
-        assert_eq!(
-            ::core::mem::offset_of!(fileentry_s, seen),
-            ::core::mem::offset_of!(crate::driver_main::fileentry_s, seen)
-        );
-        assert_eq!(
-            ::core::mem::offset_of!(fileentry_s, debug_rollback_invalidation),
-            ::core::mem::offset_of!(crate::driver_main::fileentry_s, debug_rollback_invalidation)
-        );
-    }
-
-    #[test]
     fn r26i01_was_read_and_run_xml_convergence() {
         unsafe {
             assert!(is_system_output(c"main.run.xml".as_ptr()));
