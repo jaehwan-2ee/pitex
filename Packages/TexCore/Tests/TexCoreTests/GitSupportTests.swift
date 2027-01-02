@@ -2254,7 +2254,7 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSrc.path, "lib"], in: outer).code, 0)
         let libDir = outer.appendingPathComponent("lib")
         XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "add", nestedSrc.path, "nested"], in: libDir).code, 0)
-        XCTAssertEqual(try runGitResult(["commit", "-q", "-m", "add nested"], in: libDir).code, 0)
+        XCTAssertEqual(try runGitResult(["-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "add nested"], in: libDir).code, 0)
 
         // Un-absorb `lib/nested/.git` from a gitfile into an embedded `.git` directory.
         let nestedDir = libDir.appendingPathComponent("nested")
@@ -2271,9 +2271,9 @@ final class GitSupportTests: XCTestCase {
         // Make an unpushed local commit inside `lib/nested` and record it in `lib` so both repos are clean.
         try Data("unpushed local commit\n".utf8).write(to: nestedDir.appendingPathComponent("precious.tex"))
         XCTAssertEqual(try runGitResult(["add", "precious.tex"], in: nestedDir).code, 0)
-        XCTAssertEqual(try runGitResult(["commit", "-q", "-m", "unpushed"], in: nestedDir).code, 0)
+        XCTAssertEqual(try runGitResult(["-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "unpushed"], in: nestedDir).code, 0)
         XCTAssertEqual(try runGitResult(["add", "nested"], in: libDir).code, 0)
-        XCTAssertEqual(try runGitResult(["commit", "-q", "-m", "bump nested"], in: libDir).code, 0)
+        XCTAssertEqual(try runGitResult(["-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "bump nested"], in: libDir).code, 0)
 
         // Outer `lib/.git` is still a regular gitfile, while `lib/nested/.git` is an embedded directory.
         XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0)
