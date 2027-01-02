@@ -523,6 +523,359 @@ fn index_requests_from_log(log: &str, main_stem: &str) -> IndexRequests {
     requests
 }
 
+fn log_loads_imakeidx(log: &str) -> bool {
+    log.contains("Package: imakeidx") || unwrap_log_for_search(log).contains("imakeidx.sty")
+}
+
+/// Strips TeX `%` line comments while keeping escaped `\%` and `\\` intact.
+fn strip_tex_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.split_inclusive('\n') {
+        let mut chars = line.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                out.push(ch);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else if ch == '%' {
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Scans a balanced `{...}` group at the start of `s`, returning `(inner, rest)`.
+fn scan_braced(s: &str) -> Option<(&str, &str)> {
+    if !s.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut iter = s.char_indices();
+    while let Some((idx, ch)) = iter.next() {
+        match ch {
+            '\\' => {
+                iter.next();
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[1..idx], &s[idx + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Scans a balanced `[...]` group at the start of `s` (respecting `{...}` brace
+/// protection), returning `(inner, rest)`.
+fn scan_bracketed(s: &str) -> Option<(&str, &str)> {
+    if !s.starts_with('[') {
+        return None;
+    }
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut iter = s.char_indices();
+    while let Some((idx, ch)) = iter.next() {
+        match ch {
+            '\\' => {
+                iter.next();
+            }
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' if brace_depth == 0 => bracket_depth += 1,
+            ']' if brace_depth == 0 => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    return Some((&s[1..idx], &s[idx + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_outer_braces(s: &str) -> &str {
+    let mut cur = s.trim();
+    while let Some((inner, rest)) = scan_braced(cur) {
+        if rest.is_empty() {
+            cur = inner.trim();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut iter = s.char_indices();
+    while let Some((idx, ch)) = iter.next() {
+        match ch {
+            '\\' => {
+                iter.next();
+            }
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Visits every TeX control word (`\<letters>`) in `src` with the remaining
+/// slice immediately after the control word.
+fn for_each_tex_macro<'a>(src: &'a str, mut f: impl FnMut(&'a str, &'a str)) {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        if start >= bytes.len() {
+            break;
+        }
+        if !bytes[start].is_ascii_alphabetic() {
+            let ch_len = src[start..].chars().next().map_or(1, char::len_utf8);
+            i = start + ch_len;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        f(&src[start..end], &src[end..]);
+        i = end;
+    }
+}
+
+fn extract_tex_include_targets(stripped_src: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for_each_tex_macro(stripped_src, |name, rest| {
+        if name != "input" && name != "include" {
+            return;
+        }
+        if let Some((arg, _)) = scan_braced(rest.trim_start()) {
+            let target = arg.trim();
+            if !target.is_empty() {
+                targets.push(target.to_owned());
+            }
+        }
+    });
+    targets
+}
+
+/// Parses `imakeidx` `\makeindex[...]` declarations from comment-stripped TeX
+/// sources and fills missing entries in `requests` through `parse_index_command`.
+fn imakeidx_requests_from_sources(
+    sources: &[String],
+    main_stem: &str,
+    requests: &mut IndexRequests,
+) {
+    let existing_keys: HashSet<String> = requests.by_idx.keys().cloned().collect();
+    for src in sources {
+        for_each_tex_macro(src, |name, rest| {
+            if name != "makeindex" {
+                return;
+            }
+            let Some((opts, _)) = scan_bracketed(rest.trim_start()) else {
+                return;
+            };
+            let mut idx_name: Option<&str> = None;
+            let mut program: Option<&str> = None;
+            let mut options: Option<&str> = None;
+            for item in split_top_level_commas(opts) {
+                let Some((raw_k, raw_v)) = item.split_once('=') else {
+                    continue;
+                };
+                let k = raw_k.trim();
+                let v = strip_outer_braces(raw_v);
+                match k {
+                    "name" if !v.is_empty() => idx_name = Some(v),
+                    "program" if !v.is_empty() => program = Some(v),
+                    "options" => options = Some(v),
+                    _ => {}
+                }
+            }
+            let raw_target = idx_name.unwrap_or(main_stem);
+            if raw_target.is_empty() {
+                return;
+            }
+            let target = if Path::new(raw_target)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("idx"))
+            {
+                raw_target.to_owned()
+            } else {
+                format!("{raw_target}.idx")
+            };
+            let Some(key) = normalize_idx_key(&target) else {
+                return;
+            };
+            if existing_keys.contains(&key) {
+                return;
+            }
+            let prog = program.unwrap_or("makeindex");
+            let opts_str = options.unwrap_or("");
+            let quoted_target = if target.chars().any(char::is_whitespace) {
+                format!("\"{target}\"")
+            } else {
+                target
+            };
+            let cmd = if opts_str.is_empty() {
+                format!("{prog} {quoted_target}")
+            } else {
+                format!("{prog} {opts_str} {quoted_target}")
+            };
+            parse_index_command(&cmd, requests);
+        });
+    }
+}
+
+fn is_safe_index_ext(value: &str) -> bool {
+    is_safe_ext_or_tag(value) && !value.bytes().any(|b| b.is_ascii_whitespace())
+}
+
+/// Parses CTAN `index` package 4-argument `\newindex`/`\renewindex`
+/// declarations (`\newindex[opt]{tag}{raw_ext}{out_ext}{title}`) into
+/// `(raw_ext_lower -> out_ext)` pairs.
+fn custom_index_extensions_from_sources(sources: &[String]) -> BTreeMap<String, String> {
+    let mut pairs = BTreeMap::new();
+    for src in sources {
+        for_each_tex_macro(src, |name, rest| {
+            if name != "newindex" && name != "renewindex" {
+                return;
+            }
+            let mut cur = rest.trim_start();
+            if let Some(after_star) = cur.strip_prefix('*') {
+                cur = after_star.trim_start();
+            }
+            if let Some((_, after_opt)) = scan_bracketed(cur) {
+                cur = after_opt.trim_start();
+            }
+            if let Some(after_star) = cur.strip_prefix('*') {
+                cur = after_star.trim_start();
+            }
+            let mut args = [""; 4];
+            for slot in &mut args {
+                cur = cur.trim_start();
+                let Some((arg, after)) = scan_braced(cur) else {
+                    return;
+                };
+                *slot = arg.trim();
+                cur = after;
+            }
+            let raw_ext = args[1].strip_prefix('.').unwrap_or(args[1]).trim();
+            let out_ext = args[2].strip_prefix('.').unwrap_or(args[2]).trim();
+            if is_safe_index_ext(raw_ext)
+                && is_safe_index_ext(out_ext)
+                && !raw_ext.eq_ignore_ascii_case("idx")
+                && !raw_ext.eq_ignore_ascii_case(out_ext)
+            {
+                pairs.insert(raw_ext.to_ascii_lowercase(), out_ext.to_owned());
+            }
+        });
+    }
+    pairs
+}
+
+/// Whether `bytes` contains at least one standard MakeIndex `\indexentry` line
+/// (`\indexentry{...}{...}` or `\indexentry {...}{...}`, excluding `splitidx`
+/// `\indexentry[tag]{...}`).
+fn has_makeindex_entries(bytes: &[u8]) -> bool {
+    for line in bytes.split(|&b| b == b'\n') {
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let Some(rest) = text.trim_start().strip_prefix("\\indexentry") else {
+            continue;
+        };
+        let after_ws = rest.trim_start_matches([' ', '\t']);
+        if let Some((_, after_first)) = scan_braced(after_ws) {
+            if scan_braced(after_first.trim_start_matches([' ', '\t'])).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const NON_INDEX_EXTS: [&str; 34] = [
+    "aux",
+    "log",
+    "toc",
+    "lof",
+    "lot",
+    "out",
+    "nav",
+    "snm",
+    "vrb",
+    "bcf",
+    "bbl",
+    "blg",
+    "glo",
+    "acn",
+    "nlo",
+    "gls",
+    "acr",
+    "nls",
+    "fls",
+    "pdf",
+    "xdv",
+    "dvi",
+    "tex",
+    "sty",
+    "cls",
+    "ind",
+    "ilg",
+    "synctex",
+    "glstex",
+    "ist",
+    "bib",
+    "bst",
+    "gz",
+    "fdb_latexmk",
+];
+
+/// Collects regular files under `directory` whose extension is neither `idx`
+/// nor one of `NON_INDEX_EXTS`, as relative paths.
+fn candidate_custom_index_files(directory: &Path, below: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let rel = below.join(entry.file_name());
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            candidate_custom_index_files(&path, &rel, found);
+        } else if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if !ext.eq_ignore_ascii_case("idx")
+                    && !NON_INDEX_EXTS.iter().any(|k| ext.eq_ignore_ascii_case(k))
+                {
+                    found.push(rel);
+                }
+            }
+        }
+    }
+}
+
 fn format_indexstyle(main: &Path, existing: &str, separator: &str) -> String {
     let mut parts = vec![".".to_owned()];
     if let Some(parent) = main.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -623,17 +976,50 @@ fn splitidx_tags(idx: &[u8]) -> Vec<String> {
     tags
 }
 
+/// Parses `\glsxtr@resource{<opts>}{<basename>}` lines from `.aux` bytes
+/// (`glossaries-extra` with `[record]` / `bib2gls`) into deduplicated
+/// `<basename>.glstex` file names.
+fn parse_glsxtr_resources_aux(aux: &[u8]) -> Vec<String> {
+    let mut resources = Vec::new();
+    for line in aux.split(|&b| b == b'\n') {
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let Some(rest) = text.trim_start().strip_prefix("\\glsxtr@resource") else {
+            continue;
+        };
+        let Some((_, after_opts)) = scan_braced(rest.trim_start()) else {
+            continue;
+        };
+        let Some((raw_base, _)) = scan_braced(after_opts.trim_start()) else {
+            continue;
+        };
+        let base = raw_base.trim();
+        let base = if base.len() >= 7 && base[base.len() - 7..].eq_ignore_ascii_case(".glstex") {
+            &base[..base.len() - 7]
+        } else {
+            base
+        };
+        if is_safe_index_ext(base) {
+            let file_name = format!("{base}.glstex");
+            if !resources.contains(&file_name) {
+                resources.push(file_name);
+            }
+        }
+    }
+    resources
+}
+
 /// Detects non-whitespace glossary/nomenclature inputs (`.glo`/`.acn`/`.nlo`
-/// plus any custom `\@newglossary` extensions declared in `.aux`) whose
-/// corresponding output file is missing and requested in the pass log.
+/// plus any custom `\@newglossary` extensions declared in `.aux`) and
+/// `glossaries-extra` `[record]` (`bib2gls` `\glsxtr@resource`) `.glstex`
+/// files whose corresponding output file is missing and requested in the pass
+/// log.
 fn unserved_glossaries(build: &Path, main_dir: &Path, log: &str) -> Option<String> {
     let pairs = glossary_extension_pairs(build);
     let exts: Vec<&str> = pairs.keys().map(String::as_str).collect();
     let mut inputs = Vec::new();
     written_files_with_ext(build, Path::new(""), &exts, &mut inputs);
-    if inputs.is_empty() {
-        return None;
-    }
     inputs.sort();
     let unwrapped = unwrap_log_for_search(log);
     let mut missing = Vec::new();
@@ -658,6 +1044,34 @@ fn unserved_glossaries(build: &Path, main_dir: &Path, log: &str) -> Option<Strin
             || unwrapped.contains(&format!("No file ./{out_name}."))
         {
             if !missing.contains(&out_name) {
+                missing.push(out_name);
+            }
+        }
+    }
+    let mut aux_files = Vec::new();
+    written_files_with_ext(build, Path::new(""), &["aux"], &mut aux_files);
+    aux_files.sort();
+    for rel_aux in aux_files {
+        let Ok(bytes) = fs::read(build.join(&rel_aux)) else {
+            continue;
+        };
+        let parent = rel_aux.parent().filter(|p| !p.as_os_str().is_empty());
+        for glstex in parse_glsxtr_resources_aux(&bytes) {
+            let rel_out = match parent {
+                Some(p) => p.join(&glstex),
+                None => PathBuf::from(&glstex),
+            };
+            if main_dir.join(&rel_out).is_file() || build.join(&rel_out).is_file() {
+                continue;
+            }
+            let out_name = rel_out.to_string_lossy().replace('\\', "/");
+            let requested = unwrapped.contains(&format!("No file `{out_name}'"))
+                || unwrapped.contains(&format!("No file '{out_name}'"))
+                || unwrapped.contains(&format!("No file `./{out_name}'"))
+                || unwrapped.contains(&format!("No file './{out_name}'"))
+                || unwrapped.contains(&format!("No file {out_name}."))
+                || unwrapped.contains(&format!("No file ./{out_name}."));
+            if requested && !missing.contains(&out_name) {
                 missing.push(out_name);
             }
         }
@@ -987,6 +1401,7 @@ enum Entry {
 
 #[derive(Clone, PartialEq, Eq)]
 struct IndexCacheKey {
+    out_rel: PathBuf,
     style_arg: Option<String>,
     style_file_bytes: Option<Vec<u8>>,
     flags: Vec<String>,
@@ -1059,8 +1474,10 @@ struct Session {
     /// (e.g. `filecontents*`) rather than BibTeX/Biber, so warm starts remove
     /// it before pass 1 and let TeX regenerate it fresh.
     bbl_written_by_tex: bool,
-    /// Cached inputs to `makeindex` per relative `.idx` path in `build`.
+    /// Cached inputs to `makeindex` per relative index input path in `build`.
     index_cache: BTreeMap<PathBuf, IndexCacheKey>,
+    /// Custom index output files generated by `build_indices` (`rel_out -> rel_raw`).
+    generated_index_outputs: BTreeMap<PathBuf, PathBuf>,
     /// Signature of the last successful bibliography run whose `.bbl` is in `build`.
     last_bib_signature: Option<BibSignature>,
     /// User-visible preview warnings for the current generation.
@@ -1082,6 +1499,7 @@ impl Session {
             warm_start: false,
             bbl_written_by_tex: false,
             index_cache: BTreeMap::new(),
+            generated_index_outputs: BTreeMap::new(),
             last_bib_signature: None,
             warnings: Vec::new(),
             last_duration: None,
@@ -1435,6 +1853,11 @@ impl Session {
                 glossary_pairs.keys().map(String::as_str).collect();
             remove_written_inputs(&self.build)?;
             remove_written_idx_logs(&self.build, &extra_glossary_exts)?;
+            // Remove previously tracked custom raw index inputs so a warm edit
+            // that drops a secondary index does not leave stale `.adx` files behind.
+            for rel_raw in self.generated_index_outputs.values() {
+                remove_file_if_present(&self.build.join(rel_raw))?;
+            }
             // Preserve `build/*.ind` across warm starts, except any now shadowed
             // by an author-supplied `.ind` beside the document.
             let mut build_inds = Vec::new();
@@ -1444,6 +1867,19 @@ impl Session {
                     remove_file_if_present(&self.build.join(&rel_ind))?;
                     self.index_cache.remove(&rel_ind.with_extension("idx"));
                 }
+            }
+            // Preserve generated custom index outputs across warm starts too,
+            // except any now shadowed by an author-supplied file.
+            let shadowed_custom: Vec<(PathBuf, PathBuf)> = self
+                .generated_index_outputs
+                .iter()
+                .filter(|(rel_out, _)| self.main_dir().join(rel_out).is_file())
+                .map(|(out, raw)| (out.clone(), raw.clone()))
+                .collect();
+            for (rel_out, rel_raw) in shadowed_custom {
+                remove_file_if_present(&self.build.join(&rel_out))?;
+                self.index_cache.remove(&rel_raw);
+                self.generated_index_outputs.remove(&rel_out);
             }
             self.mirror_build_directories()
         } else {
@@ -1485,6 +1921,7 @@ impl Session {
     fn clear_build(&mut self) -> io::Result<()> {
         self.bbl_written_by_tex = false;
         self.index_cache.clear();
+        self.generated_index_outputs.clear();
         self.last_bib_signature = None;
         self.warnings.clear();
         match fs::remove_dir_all(&self.build) {
@@ -1511,6 +1948,81 @@ impl Session {
             Some("lualatex") => "lualatex".into(),
             _ => "xelatex".into(),
         }
+    }
+
+    fn is_lualatex(&self) -> bool {
+        let engine = self.engine();
+        let name = Path::new(&engine)
+            .file_name()
+            .unwrap_or(engine.as_os_str())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let stem = name.strip_suffix(".exe").unwrap_or(&name);
+        stem == "lualatex"
+    }
+
+    /// Collects comment-stripped TeX sources reachable from `main` via
+    /// `\input{...}` and `\include{...}` within `self.work`, bounded by depth
+    /// and file count.
+    fn collect_active_tex_sources(&self) -> Vec<String> {
+        const MAX_FILES: usize = 64;
+        const MAX_DEPTH: usize = 16;
+
+        let Ok(work_canon) = canonical(&self.work) else {
+            return Vec::new();
+        };
+        let main_path = self.work.join(&self.cfg.main);
+        let Ok(main_canon) = canonical(&main_path) else {
+            return Vec::new();
+        };
+        if !main_canon.starts_with(&work_canon) {
+            return Vec::new();
+        }
+        let main_dir = self.main_dir();
+        let search_dirs: Vec<&Path> = if main_dir == self.work {
+            vec![self.work.as_path()]
+        } else {
+            vec![main_dir.as_path(), self.work.as_path()]
+        };
+
+        let mut visited = HashSet::new();
+        let mut sources = Vec::new();
+        let mut stack = vec![(main_canon, 0usize)];
+        while let Some((path, depth)) = stack.pop() {
+            if sources.len() >= MAX_FILES || !visited.insert(path.clone()) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let stripped = strip_tex_comments(&String::from_utf8_lossy(&bytes));
+            if depth < MAX_DEPTH {
+                let mut children = Vec::new();
+                for target in extract_tex_include_targets(&stripped) {
+                    let resolved = search_dirs.iter().find_map(|dir| {
+                        let direct = dir.join(&target);
+                        let cand = if direct.is_file() {
+                            Some(direct)
+                        } else {
+                            let with_tex = dir.join(format!("{target}.tex"));
+                            with_tex.is_file().then_some(with_tex)
+                        }?;
+                        let canon = canonical(&cand).ok()?;
+                        canon.starts_with(&work_canon).then_some(canon)
+                    });
+                    if let Some(child) = resolved {
+                        if !visited.contains(&child) {
+                            children.push(child);
+                        }
+                    }
+                }
+                for child in children.into_iter().rev() {
+                    stack.push((child, depth + 1));
+                }
+            }
+            sources.push(stripped);
+        }
+        sources
     }
 
     /// `name` searches the source snapshot first, then the distribution
@@ -1932,10 +2444,11 @@ impl Session {
         None
     }
 
-    /// Runs installed `makeindex` in `build` for any non-empty `.idx` TeX wrote
-    /// whose `.ind` is not already supplied by the author in the project
-    /// snapshot. Never writes into the project folder. Returns whether any
-    /// `.ind` changed (including removing a stale `.ind`).
+    /// Runs installed `makeindex` in `build` for any non-empty `.idx` (or CTAN
+    /// `index` package secondary raw index such as `.adx`) TeX wrote whose
+    /// output is not already supplied by the author in the project snapshot.
+    /// Never writes into the project folder. Returns whether any generated
+    /// index output changed (including removing a stale output).
     fn build_indices(&mut self, log: &str) -> io::Result<bool> {
         self.warnings.clear();
         let mut idx_files = Vec::new();
@@ -1946,6 +2459,52 @@ impl Session {
             if let Ok(bytes) = fs::read(self.build.join(&rel_idx)) {
                 if bytes.iter().any(|b| !b.is_ascii_whitespace()) {
                     active_idx.insert(rel_idx, bytes);
+                }
+            }
+        }
+
+        let mut active_sources: Option<Vec<String>> = None;
+        let mut unwrapped_log: Option<String> = None;
+
+        // Discover CTAN `index` package secondary raw indices (e.g. `main.adx` -> `main.and`).
+        let mut custom_candidates = Vec::new();
+        candidate_custom_index_files(&self.build, Path::new(""), &mut custom_candidates);
+        custom_candidates.sort();
+        let mut active_custom: BTreeMap<PathBuf, (PathBuf, Vec<u8>)> = BTreeMap::new();
+        if !custom_candidates.is_empty() {
+            let sources = active_sources.get_or_insert_with(|| self.collect_active_tex_sources());
+            let declared_custom = custom_index_extensions_from_sources(sources);
+            for rel_raw in custom_candidates {
+                if self.generated_index_outputs.contains_key(&rel_raw) {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(self.build.join(&rel_raw)) else {
+                    continue;
+                };
+                if !has_makeindex_entries(&bytes) {
+                    continue;
+                }
+                let Some(ext) = rel_raw.extension().and_then(|e| e.to_str()) else {
+                    continue;
+                };
+                let ext_lower = ext.to_ascii_lowercase();
+                let rel_out = if let Some(out_ext) = declared_custom.get(&ext_lower) {
+                    Some(rel_raw.with_extension(out_ext))
+                } else if ext_lower.len() > 2 && ext_lower.ends_with("dx") {
+                    let cand_ext = format!("{}nd", &ext[..ext.len() - 2]);
+                    let cand_out = rel_raw.with_extension(&cand_ext);
+                    let out_name = cand_out.to_string_lossy().replace('\\', "/");
+                    let unwrapped =
+                        unwrapped_log.get_or_insert_with(|| unwrap_log_for_search(log));
+                    let matched = unwrapped.contains(&format!("No file {out_name}."))
+                        || unwrapped.contains(&format!("No file ./{out_name}."))
+                        || self.generated_index_outputs.contains_key(&cand_out);
+                    matched.then_some(cand_out)
+                } else {
+                    None
+                };
+                if let Some(rel_out) = rel_out {
+                    active_custom.insert(rel_raw, (rel_out, bytes));
                 }
             }
         }
@@ -1966,7 +2525,29 @@ impl Session {
             }
         }
 
-        if active_idx.is_empty() {
+        let tracked_custom: Vec<(PathBuf, PathBuf)> = self
+            .generated_index_outputs
+            .iter()
+            .map(|(out, raw)| (out.clone(), raw.clone()))
+            .collect();
+        for (rel_out, rel_raw) in tracked_custom {
+            let shadowed = self.main_dir().join(&rel_out).is_file();
+            let still_active = active_custom
+                .get(&rel_raw)
+                .is_some_and(|(cur_out, _)| cur_out == &rel_out);
+            if shadowed || !still_active {
+                let build_out = self.build.join(&rel_out);
+                let existed = build_out.is_file();
+                remove_file_if_present(&build_out)?;
+                self.index_cache.remove(&rel_raw);
+                self.generated_index_outputs.remove(&rel_out);
+                if !shadowed && existed {
+                    changed = true;
+                }
+            }
+        }
+
+        if active_idx.is_empty() && active_custom.is_empty() {
             return Ok(changed);
         }
 
@@ -1976,7 +2557,25 @@ impl Session {
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy();
-        let requests = index_requests_from_log(log, &main_stem);
+        let mut requests = index_requests_from_log(log, &main_stem);
+        // Under `lualatex -shell-restricted`, `imakeidx` invokes Lua `os.execute`
+        // without logging `runsystem(...)` or `Remember to run`. Fall back to
+        // parsing `\makeindex[...]` from active TeX sources through the same
+        // allowlist/validator.
+        let has_unparsed_idx = active_idx.keys().any(|rel| {
+            normalize_idx_key(&rel.to_string_lossy())
+                .as_deref()
+                .is_none_or(|k| !requests.by_idx.contains_key(k))
+        });
+        if has_unparsed_idx
+            && requests.global_unsupported.is_none()
+            && self.is_lualatex()
+            && log_loads_imakeidx(log)
+        {
+            let sources = active_sources.get_or_insert_with(|| self.collect_active_tex_sources());
+            imakeidx_requests_from_sources(sources, &main_stem, &mut requests);
+        }
+
         let separator = if cfg!(windows) { ";" } else { ":" };
         let existing_indexstyle = std::env::var("INDEXSTYLE").unwrap_or_default();
         let indexstyle = format_indexstyle(&self.cfg.main, &existing_indexstyle, separator);
@@ -2047,6 +2646,7 @@ impl Session {
             };
 
             let cache_key = IndexCacheKey {
+                out_rel: rel_ind.clone(),
                 style_arg: style.clone(),
                 style_file_bytes: self.index_style_bytes(style.as_deref()),
                 flags: flags.clone(),
@@ -2129,6 +2729,91 @@ impl Session {
                 Err(e) => return Err(e),
             }
         }
+
+        for (rel_raw, (rel_out, raw_bytes)) in active_custom {
+            let build_out = self.build.join(&rel_out);
+            // Author-provided secondary index beside the document always wins.
+            if self.main_dir().join(&rel_out).is_file() {
+                remove_file_if_present(&build_out)?;
+                self.index_cache.remove(&rel_raw);
+                self.generated_index_outputs.remove(&rel_out);
+                continue;
+            }
+            let cache_key = IndexCacheKey {
+                out_rel: rel_out.clone(),
+                style_arg: None,
+                style_file_bytes: None,
+                flags: Vec::new(),
+                idx_bytes: raw_bytes,
+            };
+            if build_out.is_file() && self.index_cache.get(&rel_raw) == Some(&cache_key) {
+                self.generated_index_outputs.insert(rel_out, rel_raw);
+                continue;
+            }
+
+            let before = fs::read(&build_out).ok();
+            remove_file_if_present(&build_out)?;
+            let status = Command::new("makeindex")
+                .current_dir(&self.build)
+                .env("NoDefaultCurrentDirectoryInExePath", "1")
+                .env("INDEXSTYLE", &indexstyle)
+                .arg("-q")
+                .arg("-o")
+                .arg(file_argument(rel_out.as_os_str()))
+                .arg(file_argument(rel_raw.as_os_str()))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            match status {
+                Ok(status) if status.success() => {
+                    let after = fs::read(&build_out).ok();
+                    self.index_cache.insert(rel_raw.clone(), cache_key);
+                    self.generated_index_outputs.insert(rel_out, rel_raw);
+                    if after != before {
+                        changed = true;
+                    }
+                }
+                Ok(status) => {
+                    self.index_cache.remove(&rel_raw);
+                    let after = fs::read(&build_out)
+                        .ok()
+                        .filter(|b| b.iter().any(|c| !c.is_ascii_whitespace()));
+                    if after.is_none() {
+                        remove_file_if_present(&build_out)?;
+                        self.generated_index_outputs.remove(&rel_out);
+                        let detail = match status.code() {
+                            Some(code) => {
+                                format!("makeindex failed for {} (exit {code})", rel_raw.display())
+                            }
+                            None => format!("makeindex failed for {}", rel_raw.display()),
+                        };
+                        self.push_warning(detail);
+                        if before.is_some() {
+                            changed = true;
+                        }
+                    } else {
+                        self.generated_index_outputs.insert(rel_out, rel_raw);
+                        if after != before {
+                            changed = true;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.index_cache.remove(&rel_raw);
+                    self.push_warning(
+                        "makeindex is unavailable; index entries stay empty until makeindex is installed"
+                            .to_owned(),
+                    );
+                    if before.is_some() {
+                        changed = true;
+                    }
+                    return Ok(changed);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
         if !unserved_splitidx.is_empty() {
             unserved_splitidx.sort();
             unserved_splitidx.dedup();
@@ -4090,6 +4775,239 @@ mod tests {
                 "main",
                 "Output written on main.pdf (1 page).\n"
             ),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R25P-01: `lualatex` + `imakeidx` source fallback parses `\makeindex[...]`
+    /// options (`-s`, `-r`, `-c`, `-l`, `name=`, `program=xindy`), ignores
+    /// commented declarations, rejects unsafe style paths, and never overrides
+    /// requests already parsed from the log.
+    #[test]
+    fn imakeidx_requests_from_sources_parses_options_rejects_unsafe_and_ignores_comments() {
+        use super::{IndexRequest, IndexRequests};
+
+        let raw_src = concat!(
+            "% \\makeindex[options=-s commented.ist]\n",
+            "\\makeindex[options=-s my.ist]\n",
+            "\\makeindex[name=aut, options={-r -c -l}, title={Authors [A]}]\n",
+            "\\makeindex[name=xin, program=xindy, options={-L english}]\n",
+            "\\makeindex[name=bad, options=-s ../evil.ist]\n",
+            "\\makeindexfoo[options=-s ignored.ist]\n",
+            "\\\\% comment after escaped backslash \\makeindex[name=skip, options=-s nope.ist]\n",
+            "Literal \\% \\makeindex[name=lit, options={-g}]\n",
+        );
+        let stripped = vec![super::strip_tex_comments(raw_src)];
+        let mut reqs = IndexRequests::default();
+        super::imakeidx_requests_from_sources(&stripped, "main", &mut reqs);
+
+        assert_eq!(
+            reqs.by_idx.get("main.idx"),
+            Some(&IndexRequest::MakeIndex {
+                style: Some("my.ist".into()),
+                flags: vec![],
+            })
+        );
+        assert_eq!(
+            reqs.by_idx.get("aut.idx"),
+            Some(&IndexRequest::MakeIndex {
+                style: None,
+                flags: vec!["-r".into(), "-c".into(), "-l".into()],
+            })
+        );
+        assert!(
+            matches!(reqs.by_idx.get("xin.idx"), Some(IndexRequest::Unsupported(w)) if w.contains("xindy")),
+            "{:?}",
+            reqs.by_idx.get("xin.idx")
+        );
+        assert!(
+            matches!(reqs.by_idx.get("bad.idx"), Some(IndexRequest::Unsupported(w)) if w.contains("../evil.ist")),
+            "{:?}",
+            reqs.by_idx.get("bad.idx")
+        );
+        assert_eq!(
+            reqs.by_idx.get("lit.idx"),
+            Some(&IndexRequest::MakeIndex {
+                style: None,
+                flags: vec!["-g".into()],
+            })
+        );
+        assert!(!reqs.by_idx.contains_key("skip.idx"));
+
+        // Existing log-parsed requests must not be overwritten by source fallback.
+        let mut from_log = IndexRequests::default();
+        from_log.by_idx.insert(
+            "main.idx".into(),
+            IndexRequest::MakeIndex {
+                style: Some("from_log.ist".into()),
+                flags: vec!["-c".into()],
+            },
+        );
+        super::imakeidx_requests_from_sources(&stripped, "main", &mut from_log);
+        assert_eq!(
+            from_log.by_idx.get("main.idx"),
+            Some(&IndexRequest::MakeIndex {
+                style: Some("from_log.ist".into()),
+                flags: vec!["-c".into()],
+            })
+        );
+        assert!(from_log.by_idx.contains_key("aut.idx"));
+    }
+
+    /// R25P-02: CTAN `index` package `\newindex`/`\renewindex` parsing,
+    /// `has_makeindex_entries`, safety validation, and secondary index build +
+    /// author shadowing + warm stale cleanup.
+    #[test]
+    fn custom_index_package_parsing_and_makeindex_entries() {
+        let src = concat!(
+            "% \\newindex{commented}{cdx}{cnd}{Commented}\n",
+            "\\newindex{aut}{adx}{and}{Author Index}\n",
+            "\\newindex[thepage]{sub}{.sdx}{.snd}{Subjects}\n",
+            "\\renewindex*{top}{tdx}{tnd}{Topics}\n",
+            "\\newindex[General]{idx}\n",
+            "\\newindex{bad1}{../adx}{and}{Bad Raw}\n",
+            "\\newindex{bad2}{bdx}{../bnd}{Bad Out}\n",
+            "\\newindex{same}{xdx}{xdx}{Same Ext}\n",
+            "\\newindex{def}{idx}{ind}{Default}\n",
+        );
+        let pairs = super::custom_index_extensions_from_sources(&[super::strip_tex_comments(src)]);
+        assert_eq!(pairs.get("adx").map(String::as_str), Some("and"));
+        assert_eq!(pairs.get("sdx").map(String::as_str), Some("snd"));
+        assert_eq!(pairs.get("tdx").map(String::as_str), Some("tnd"));
+        assert_eq!(pairs.len(), 3, "{pairs:?}");
+
+        assert!(super::has_makeindex_entries(b"\\indexentry{Euler}{1}\n"));
+        assert!(super::has_makeindex_entries(b"\\indexentry {Euler}{1}\n"));
+        assert!(!super::has_makeindex_entries(b"\\indexentry[per]{Euler}{1}\n"));
+        assert!(!super::has_makeindex_entries(b"\\begin{theindex}\n\\item Euler, 1\n\\end{theindex}\n"));
+
+        // Active TeX source collector follows `\input`, handles cycles, and stays inside `work`.
+        let (base, root, mut session) = test_session("r25p02-custom-idx");
+        let outside = base.join("outside.tex");
+        std::fs::write(&outside, "\\newindex{ext}{edx}{end}{Outside}\n").unwrap();
+        std::fs::write(
+            root.join("main.tex"),
+            "\\input{sub}\n\\input{../outside}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("sub.tex"),
+            "\\input{main}\n\\newindex{aut}{adx}{and}{Author Index}\n",
+        )
+        .unwrap();
+        session.snapshot().unwrap();
+        let sources = session.collect_active_tex_sources();
+        let collected_pairs = super::custom_index_extensions_from_sources(&sources);
+        assert_eq!(collected_pairs.get("adx").map(String::as_str), Some("and"));
+        assert!(!collected_pairs.contains_key("edx"));
+
+        // End-to-end `build_indices` with `makeindex` builds `main.and`, caches it,
+        // lets author-provided `main.and` win, and cleans up stale `main.and`.
+        if std::process::Command::new("makeindex")
+            .arg("-q")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+        {
+            std::fs::write(
+                session.build.join("main.adx"),
+                "\\indexentry {Euler}{1}\n",
+            )
+            .unwrap();
+            assert!(session.build_indices("No file main.and.\n").unwrap());
+            let and_text = std::fs::read_to_string(session.build.join("main.and")).unwrap();
+            assert!(and_text.contains("Euler"), "{and_text}");
+            assert!(!root.join("main.and").exists());
+            // Cache hit on pass 2.
+            assert!(!session.build_indices("").unwrap());
+
+            // Warm edit dropping `main.adx` removes stale `build/main.and`.
+            session.warm = Some(session.engine());
+            session.snapshot().unwrap();
+            assert!(!session.build.join("main.adx").exists());
+            assert!(session.build.join("main.and").is_file());
+            assert!(session.build_indices("").unwrap());
+            assert!(!session.build.join("main.and").exists());
+
+            // Fallback pairing without `\newindex` when log requests `No file main.and.`.
+            std::fs::write(root.join("main.tex"), "\\documentclass{article}\n").unwrap();
+            session.warm = Some(session.engine());
+            session.snapshot().unwrap();
+            std::fs::write(
+                session.build.join("main.adx"),
+                "\\indexentry {Gauss}{2}\n",
+            )
+            .unwrap();
+            assert!(session.build_indices("No file main.and.\n").unwrap());
+            assert!(std::fs::read_to_string(session.build.join("main.and"))
+                .unwrap()
+                .contains("Gauss"));
+
+            // Author-provided `main.and` wins and deletes `build/main.and`.
+            std::fs::write(
+                root.join("main.and"),
+                "\\begin{theindex}\\item Author, 9\\end{theindex}\n",
+            )
+            .unwrap();
+            session.warm = Some(session.engine());
+            session.snapshot().unwrap();
+            assert!(!session.build.join("main.and").exists());
+            std::fs::write(
+                session.build.join("main.adx"),
+                "\\indexentry {Gauss}{2}\n",
+            )
+            .unwrap();
+            assert!(!session.build_indices("").unwrap());
+            assert!(!session.build.join("main.and").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// R25P-04: `glossaries-extra` `[record]` (`bib2gls` `\glsxtr@resource`)
+    /// parsing and warning with zero `.glo` files, suppressed once `.glstex` exists.
+    #[test]
+    fn unserved_glossaries_detects_bib2gls_glsxtr_resource_without_glo() {
+        let aux = concat!(
+            "\\relax \n",
+            "\\providecommand*{\\glsxtr@resource}[2]{}\n",
+            "\\glsxtr@resource{src={entries}}{main}\n",
+            "\\glsxtr@resource{src={symbols},sort=en}{syms.glstex}\n",
+            "\\glsxtr@resource{src={entries}}{main}\n",
+            "\\glsxtr@resource{src={bad}}{../escape}\n",
+            "\\glsxtr@resource{src={bad}}{has space}\n",
+        );
+        assert_eq!(
+            super::parse_glsxtr_resources_aux(aux.as_bytes()),
+            vec!["main.glstex", "syms.glstex"]
+        );
+
+        let (base, _root, session) = test_session("r25p04-bib2gls");
+        std::fs::create_dir_all(&session.build).unwrap();
+        std::fs::create_dir_all(session.main_dir()).unwrap();
+
+        // Zero `.glo` files exist; only `main.aux` with `\glsxtr@resource`.
+        std::fs::write(session.build.join("main.aux"), aux).unwrap();
+        let log = concat!(
+            "Package glossaries-extra Warning: No file `main.glstex' on input line 3.\n",
+            "Package glossaries-extra Warning: No file `./syms.glstex' on input line 4.\n",
+        );
+        let warning = super::unserved_glossaries(&session.build, &session.main_dir(), log)
+            .expect("bib2gls warning");
+        assert_eq!(
+            warning,
+            "The preview does not build glossaries or nomenclature (main.glstex, syms.glstex); these sections stay empty until a full build has written these files"
+        );
+
+        // Supplying `main.glstex` and `syms.glstex` in `main_dir` suppresses all warnings.
+        std::fs::write(session.main_dir().join("main.glstex"), "% generated\n").unwrap();
+        std::fs::write(session.main_dir().join("syms.glstex"), "% generated\n").unwrap();
+        assert_eq!(
+            super::unserved_glossaries(&session.build, &session.main_dir(), log),
             None
         );
 
