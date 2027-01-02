@@ -2005,7 +2005,7 @@ mod language_parser {
                     | "DeclareDocumentCommand" | "newenvironment" | "renewenvironment"
                     | "NewDocumentEnvironment" | "RenewDocumentEnvironment" | "def" | "gdef"
                     | "edef" | "xdef" | "let"
-            ) {
+            ) && !is_operand(bytes, command_start) {
                 index = skip_definition(Some(command), index, bytes);
                 let definition = &bytes[command_start..index];
                 result.defines_hidden_labels = result.defines_hidden_labels || makes_label(definition, &custom_lists);
@@ -4034,6 +4034,47 @@ mod conditional_and_verbatim_tests {
             skipped_fi.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
             ["AfterFi"]
         );
+
+        // Stage-3 parity fix: `\def`/`\gdef`/`\edef`/`\xdef`/`\let` in operand position
+        // (e.g. `\let\mydef\def`) must not trigger `skip_definition` and swallow `\iffalse`.
+        for (name, src) in [
+            (
+                "let_mydef_def_adjacent_iffalse",
+                "\\let\\mydef\\def\n\\iffalse\n\\section{Secret}\n\\input{secret}\n\\fi\n\\section{Live}\n\\input{live}\n",
+            ),
+            (
+                "let_mydef_eq_def_adjacent_iffalse",
+                "\\let\\mydef=\\def\n\\iffalse\n\\section{Secret}\n\\input{secret}\n\\fi\n\\section{Live}\n\\input{live}\n",
+            ),
+            (
+                "let_mydef_def_pretext_iffalse",
+                "\\let\\mydef\\def\n\\noindent PRETEXT\n\\iffalse\n\\section{Secret}\n\\input{secret}\n\\fi\n\\section{Live}\n\\input{live}\n",
+            ),
+            (
+                "string_def_adjacent_iffalse",
+                "\\string\\def\n\\iffalse\n\\section{Secret}\n\\input{secret}\n\\fi\n\\section{Live}\n\\input{live}\n",
+            ),
+            (
+                "noexpand_def_adjacent_iffalse",
+                "\\noexpand\\def\n\\iffalse\n\\section{Secret}\n\\input{secret}\n\\fi\n\\section{Live}\n\\input{live}\n",
+            ),
+        ] {
+            let parsed = parse(src);
+            assert_eq!(
+                parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+                ["Live"],
+                "{name}: operand \\def swallowed \\iffalse"
+            );
+            assert_eq!(parsed.inactive_branches.len(), 1, "{name}: expected 1 inactive branch");
+            let r = parsed.inactive_branches[0];
+            let live_includes: Vec<&str> = parsed
+                .includes
+                .iter()
+                .filter(|inc| inc.range.utf8_offset < r.utf8_offset || inc.range.utf8_offset >= r.end_utf8_offset())
+                .map(|inc| inc.target.as_str())
+                .collect();
+            assert_eq!(live_includes, ["live"], "{name}: leaked secret include");
+        }
     }
 
     #[test]

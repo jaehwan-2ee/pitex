@@ -2665,6 +2665,18 @@ fn has_unescaped_brace(slice: &str) -> bool {
     false
 }
 
+/// Whether `words[i]` is named as an operand rather than executed (mirroring
+/// `SubmissionBundle.swift`): preceded by `\let`, `\ifx`, `\string`,
+/// `\meaning`, `\noexpand`, or `\ifdefined` at `i - 1`, or `\let`/`\ifx` at `i - 2`.
+fn is_named_operand(words: &[(usize, &str)], i: usize) -> bool {
+    (i >= 1
+        && matches!(
+            words[i - 1].1,
+            "let" | "ifx" | "string" | "meaning" | "noexpand" | "ifdefined"
+        ))
+        || (i >= 2 && matches!(words[i - 2].1, "let" | "ifx"))
+}
+
 /// Whether TeX, skipping from the end of an `\iffalse` or `\unless\iftrue` at
 /// `start` of `text`, surely stops at `end`, and a macro argument around it
 /// holds the same braces without that part. While it skips, TeX counts each of
@@ -2684,12 +2696,16 @@ fn surely_skipped(text: &str, words: &[(usize, &str)], braces: &regex::Regex, st
     let opener_idx = if plain_false { before.len() - 1 } else { before.len() - 2 };
     let opener_at = before[opener_idx].0;
     // Reject when the opener lies inside a `\def`/`\gdef`/`\edef`/`\xdef`
-    // header or delimited parameter text (before its opening `{`).
+    // header or delimited parameter text (before its opening `{`), skipping
+    // `\def` tokens that are merely named operands (e.g. `\let\mydef\def`).
     if before[..opener_idx]
         .iter()
+        .enumerate()
         .rev()
-        .find(|&&(_, word)| matches!(word, "def" | "gdef" | "edef" | "xdef"))
-        .is_some_and(|&(def_at, def_word)| {
+        .find(|&(i, &(_, word))| {
+            matches!(word, "def" | "gdef" | "edef" | "xdef") && !is_named_operand(before, i)
+        })
+        .is_some_and(|(_, &(def_at, def_word))| {
             !has_unescaped_brace(&text[def_at + 1 + def_word.len()..opener_at])
         })
     {
@@ -2697,16 +2713,18 @@ fn surely_skipped(text: &str, words: &[(usize, &str)], braces: &regex::Regex, st
     }
     if plain_false {
         if before.len() > 1 && matches!(before[before.len() - 2].1, "expandafter" | "unless")
-            || before.windows(2).any(|pair| {
+            || before.windows(2).enumerate().any(|(i, pair)| {
                 matches!(pair[0].1, "let" | "def" | "gdef" | "edef" | "xdef" | "newif" | "renewcommand")
+                    && !is_named_operand(before, i)
                     && pair[1].1 == "iffalse"
             })
         {
             return false;
         }
     } else if before.len() > 2 && matches!(before[before.len() - 3].1, "expandafter" | "unless")
-        || before.windows(2).any(|pair| {
+        || before.windows(2).enumerate().any(|(i, pair)| {
             matches!(pair[0].1, "let" | "def" | "gdef" | "edef" | "xdef" | "newif" | "renewcommand")
+                && !is_named_operand(before, i)
                 && matches!(pair[1].1, "iftrue" | "unless")
         })
     {
@@ -5957,6 +5975,55 @@ mod tests {
                 if let Some(pdf) = compile_if_pdflatex(&unpacked) {
                     assert_eq!(pdf, "BEFORE LIVEAFTER LIVEFILE 1", "{prim}: unexpected PDF output");
                 }
+            }
+        }
+
+        // Stage-3 parity fix: `\let\mydef\def` before `\iffalse` (both adjacent and with
+        // intervening `\noindent PRETEXT`) must still strip SECRETBODY and exclude secret.tex.
+        for (tag, prefix, expected_pdf) in [
+            (
+                "r26-let-mydef-def-pretext",
+                "\\let\\mydef\\def\n\\noindent PRETEXT\n",
+                "PRETEXT LIVEBODY LIVEFILE 1",
+            ),
+            (
+                "r26-let-mydef-def-adjacent",
+                "\\let\\mydef\\def\n",
+                "LIVEBODY LIVEFILE 1",
+            ),
+            (
+                "r26-let-mydef-eq-def-adjacent",
+                "\\let\\mydef=\\def\n",
+                "LIVEBODY LIVEFILE 1",
+            ),
+            (
+                "r26-ifdefined-def-adjacent",
+                "\\ifdefined\\def\\fi\n",
+                "LIVEBODY LIVEFILE 1",
+            ),
+        ] {
+            let main_tex = format!(
+                "\\documentclass{{article}}\n\\begin{{document}}\n{prefix}\\iffalse\nSECRETBODY\n\\input{{secret}}\n\\fi\nLIVEBODY\n\\input{{live}}\n\\end{{document}}\n"
+            );
+            let (rep, members, main_out, pdf) = run_export(
+                tag,
+                &[
+                    ("main.tex", &main_tex),
+                    ("secret.tex", "SECRETFILE\n"),
+                    ("live.tex", "LIVEFILE\n"),
+                ],
+            );
+            assert!(rep.removed_text, "{tag}: expected dead \\iffalse block to be stripped");
+            assert!(!members.contains_key("secret.tex"), "{tag}: leaked secret.tex");
+            assert!(!main_out.contains("SECRETBODY"), "{tag}: leaked SECRETBODY:\n{main_out}");
+            assert!(!main_out.contains("SECRETFILE"), "{tag}: inlined secret.tex:\n{main_out}");
+            assert!(main_out.contains("LIVEBODY"), "{tag}: dropped LIVEBODY:\n{main_out}");
+            assert!(
+                members.contains_key("live.tex") || main_out.contains("LIVEFILE"),
+                "{tag}: dropped live.tex:\n{main_out}"
+            );
+            if let Some(pdf) = pdf {
+                assert_eq!(pdf, expected_pdf, "{tag}: unexpected PDF output");
             }
         }
     }
