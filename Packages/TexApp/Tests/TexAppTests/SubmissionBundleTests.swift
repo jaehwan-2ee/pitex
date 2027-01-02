@@ -2775,4 +2775,60 @@ final class SubmissionBundleTests: XCTestCase {
             XCTAssertEqual(res.changes.emptiedBlocks, 0, guarded)
         }
     }
+
+    /// R25D-01: skipped `\iffalse` / `\unless\iftrue` branches containing `\let`, `\string`,
+    /// `\ifx`, or `\ifdefined` before a conditional token count nested conditionals lexically,
+    /// stripping confidential text/inputs without dropping live content.
+    func testR25D01SkippedConditionalsCountNestedTokensLexically() throws {
+        let skippedFixtures: [(name: String, block: String)] = [
+            ("iffalse_let", "\\iffalse\n\\let\\foo\\iftrue\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+            ("iffalse_string", "\\iffalse\n\\string\\iftrue\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+            ("iffalse_ifx", "\\iffalse\n\\ifx\\foo\\iftrue\n\\fi\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+            ("iffalse_ifdefined", "\\iffalse\n\\ifdefined\\iftrue\n\\fi\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+            ("unless_iftrue_let", "\\unless\\iftrue\n\\let\\foo\\iftrue\n\\fi\nSECRETTEXT\n\\input{secret}\n\\fi"),
+        ]
+        for (name, block) in skippedFixtures {
+            let main = "\\documentclass{article}\n\\begin{document}\nLIVEOUTSIDE\n\(block)\n\\end{document}\n"
+            let res = try bundle([("main.tex", main), ("secret.tex", "CONFIDENTIAL\n")])
+            let shipped = try XCTUnwrap(res.texts["main.tex"], name)
+            XCTAssertFalse(shipped.contains("SECRETTEXT"), name)
+            XCTAssertFalse(shipped.contains("\\input{secret}"), name)
+            XCTAssertTrue(shipped.contains("LIVEOUTSIDE"), name)
+            XCTAssertEqual(res.changes.emptiedBlocks, 1, name)
+        }
+
+        // `iffalse_let` with `\end{document}` inside the skipped branch must strip the dead block and keep live `\input{live}`.
+        let endDocMain = """
+        \\documentclass{article}
+        \\begin{document}
+        \\iffalse
+        \\let\\foo\\iftrue
+        \\fi
+        \\end{document}
+        \\fi
+        \\input{live}
+        \\end{document}
+
+        """
+        let endDocRes = try bundle([("main.tex", endDocMain), ("live.tex", "LIVE\n")])
+        let endDocShipped = try XCTUnwrap(endDocRes.texts["main.tex"])
+        XCTAssertTrue(endDocShipped.contains("\\input{live}"), endDocShipped)
+        XCTAssertFalse(endDocShipped.contains("\\let\\foo\\iftrue"), endDocShipped)
+        XCTAssertEqual(endDocRes.changes.emptiedBlocks, 1)
+
+        // Active-mode controls: operand conditionals at top level must NOT strip following live sections/inputs.
+        for control in [
+            "\\documentclass{article}\n\\begin{document}\n\\let\\foo\\iftrue\n\\section{Live}\n\\input{live}\n\\end{document}\n",
+            "\\documentclass{article}\n\\begin{document}\n\\ifx\\foo\\iftrue\n\\section{Live}\n\\input{live}\n\\fi\n\\end{document}\n",
+            "\\documentclass{article}\n\\begin{document}\n\\string\\iftrue\n\\section{Live}\n\\input{live}\n\\end{document}\n",
+            "\\documentclass{article}\n\\begin{document}\n\\ifdefined\\iftrue\n\\section{Live}\n\\input{live}\n\\fi\n\\end{document}\n",
+            "\\documentclass{article}\n\\begin{document}\n\\expandafter\\let\\csname iffoo\\endcsname\\iffalse\n\\section{Live}\n\\input{live}\n\\end{document}\n",
+        ] {
+            let res = try bundle([("main.tex", control), ("live.tex", "LIVE\n")])
+            let shipped = try XCTUnwrap(res.texts["main.tex"], control)
+            XCTAssertTrue(shipped.contains("\\section{Live}"), control)
+            XCTAssertTrue(shipped.contains("\\input{live}"), control)
+            XCTAssertEqual(res.changes.emptiedBlocks, 0, control)
+        }
+    }
 }
