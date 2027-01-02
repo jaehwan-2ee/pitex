@@ -123,7 +123,20 @@ fn main() {
             })
         };
         let extra = if request.contains("key2") { ":key2" } else { "" };
-        fs::write(format!("{stem}.bbl"), format!("{tool}:{}{extra}", bib.trim())).unwrap();
+        let conf = if tool == "biber" {
+            let env_conf = env::var_os("BIBER_CONF")
+                .filter(|v| !v.is_empty())
+                .and_then(|p| fs::read_to_string(p).ok());
+            fs::read_to_string("biber.conf")
+                .ok()
+                .or_else(|| fs::read_to_string(".biber.conf").ok())
+                .or(env_conf)
+                .map(|s| format!(":conf={}", s.trim()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        fs::write(format!("{stem}.bbl"), format!("{tool}:{}{extra}{conf}", bib.trim())).unwrap();
         return;
     }
     if args.first().map(String::as_str) == Some("--descendant") {
@@ -183,6 +196,9 @@ fn main() {
         next += &format!("\\citation{{key}}\n\\bibdata{{{refs}}}\n");
     }
     if text.contains("LABELS") { next += "\\newlabel{draft}{{1}{1}}\n"; }
+    if text.contains("SYMGLOSS") {
+        next += "\\@newglossary{symbols}{slg}{syi}{syg}\n";
+    }
     fs::write(&aux, next).unwrap();
     if text.contains("BIBLATEX2") {
         fs::write(out.join(stem).with_extension("bcf"), format!("BIB={refs}\nCITE=key2\n")).unwrap();
@@ -191,6 +207,13 @@ fn main() {
     }
     if let Some(entries) = text.split("MAKEINDEX:").nth(1).and_then(|s| s.split_whitespace().next()) {
         fs::write(out.join(stem).with_extension("idx"), format!("\\indexentry{{{entries}}}{{1}}\n")).unwrap();
+    }
+    if text.contains("SPLITIDX") {
+        fs::write(
+            out.join(stem).with_extension("idx"),
+            "\\indexentry[idx]{Alpha}{1}\n\\indexentry[per]{Euler}{1}\n",
+        )
+        .unwrap();
     }
     let mut extra_log = String::new();
     if let Some(style) = text.split("INDSTYLE:").nth(1).and_then(|s| s.split_whitespace().next()) {
@@ -204,6 +227,19 @@ fn main() {
         let gls = PathBuf::from(stem).with_extension("gls");
         if !out.join(&gls).is_file() && !gls.is_file() {
             extra_log += &format!("No file {}.\n", gls.display());
+        }
+    }
+    if text.contains("SYMGLOSS") {
+        fs::write(out.join(stem).with_extension("syg"), "\\glossaryentry{pi}{1}\n").unwrap();
+        let syi = PathBuf::from(stem).with_extension("syi");
+        if !out.join(&syi).is_file() && !syi.is_file() {
+            extra_log += &format!("No file {}.\n", syi.display());
+        }
+    }
+    if text.contains("MULTIBIB") {
+        fs::write(out.join("sec.aux"), "\\citation{b}\n\\bibdata{refs}\n").unwrap();
+        if !out.join("sec.bbl").is_file() && !PathBuf::from("sec.bbl").is_file() {
+            extra_log += "No file sec.bbl.\n";
         }
     }
     if text.contains("NOMENCL") {
@@ -536,7 +572,7 @@ fn path_with(bin: &Path) -> std::ffi::OsString {
 fn tex_tools(temp: &Temp) -> PathBuf {
     let bin = temp.0.join("bin");
     fs::create_dir(&bin).unwrap();
-    for tool in ["xelatex", "pdflatex", "bibtex", "biber"] {
+    for tool in ["xelatex", "pdflatex", "lualatex", "bibtex", "biber"] {
         fs::copy(compiler(), bin.join(tool).with_extension(std::env::consts::EXE_EXTENSION)).unwrap();
     }
     bin
@@ -1357,7 +1393,8 @@ fn real_pass(peer: &mut Peer, generation: u64, main: &Path, text: &str) -> (Valu
     // The helper deletes the publication once it is released.
     assert!(Path::new(event["synctex"].as_str().unwrap()).is_file(), "{event}");
     peer.release(&event);
-    let log = fs::read_to_string(peer.out.join("build").join(main.file_name().unwrap()).with_extension("log")).unwrap();
+    let log_bytes = fs::read(peer.out.join("build").join(main.file_name().unwrap()).with_extension("log")).unwrap();
+    let log = String::from_utf8_lossy(&log_bytes).into_owned();
     (event, log)
 }
 
@@ -2106,4 +2143,588 @@ fn wrapped_output_written_reports_exact_multipage_count() {
     peer.release(&published);
 
     peer.quit();
+}
+
+/// R24P-04: `lualatex` is selected from `PITEX_PREVIEW_PROGRAM` or the document's
+/// `% !TEX program = lualatex` magic comment, and switching engines starts cold.
+#[test]
+fn lualatex_follows_app_program_and_magic_line() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    let main = root.join("main.tex");
+
+    let mut peer = Peer::from_path(&root, &temp.0.join("app-lua"), &bin, Some("lualatex"));
+    peer.update(1, json!([{ "path": main, "text": "plain" }]), json!([]));
+    assert!(body(&peer.published(1)).contains("engine=lualatex"));
+    peer.quit();
+
+    let out = temp.0.join("magic-lua");
+    let mut peer = Peer::from_path(&root, &out, &bin, None);
+    peer.update(
+        1,
+        json!([{ "path": main, "text": "% !TEX program = lualatex\nLABELS" }]),
+        json!([]),
+    );
+    let first = peer.published(1);
+    assert!(body(&first).contains("engine=lualatex"));
+    assert_eq!(first["errors"], 0, "{first}");
+    assert!(first.get("warnings").is_none(), "{first}");
+    peer.release(&first);
+    assert_eq!(compiler_runs(&out), 2);
+
+    // Switching away from lualatex starts cold and does not reuse lualatex's .aux.
+    peer.update(2, json!([{ "path": main, "text": "LABELS xelatex" }]), json!([]));
+    let second = peer.published(2);
+    assert!(body(&second).contains("engine=xelatex"));
+    assert_eq!(second["errors"], 0, "{second}");
+    assert_eq!(compiler_runs(&out), 4);
+    peer.release(&second);
+    peer.quit();
+}
+
+/// R24P-05: editing `biber.conf` (via overlay or disk) invalidates `BibSignature`
+/// and re-runs `biber` immediately while body-only edits stay cached.
+#[test]
+fn biber_conf_overlay_edit_invalidates_bib_signature_cache() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    let main = root.join("main.tex");
+    let conf = root.join("biber.conf");
+    fs::write(root.join("refs.bib"), "entry1").unwrap();
+    fs::write(&conf, "ConfOne").unwrap();
+    let out = temp.0.join("preview");
+    let bib_log = out.join("bib-runs.txt");
+    let mut peer = Peer::from_path(&root, &out, &bin, None);
+
+    let g1 = published_body(
+        &mut peer,
+        1,
+        json!([{ "path": main, "text": "BIBLATEX body1" }]),
+        json!([]),
+    );
+    assert!(g1.contains("biber:entry1:conf=ConfOne"), "{g1}");
+    assert_eq!(count_lines(&bib_log), 1);
+
+    // Warm body-only edit keeps BibSignature cached (no extra biber run).
+    let g2 = published_body(
+        &mut peer,
+        2,
+        json!([{ "path": main, "text": "BIBLATEX body2" }]),
+        json!([]),
+    );
+    assert!(g2.contains("body2") && g2.contains("biber:entry1:conf=ConfOne"), "{g2}");
+    assert_eq!(count_lines(&bib_log), 1);
+
+    // Warm overlay edit to `biber.conf` invalidates BibSignature and re-runs biber.
+    let g3 = published_body(
+        &mut peer,
+        3,
+        json!([{ "path": conf, "text": "ConfTwo" }]),
+        json!([]),
+    );
+    assert!(g3.contains("biber:entry1:conf=ConfTwo"), "{g3}");
+    assert_eq!(count_lines(&bib_log), 2);
+    assert_eq!(fs::read_to_string(&conf).unwrap(), "ConfOne");
+
+    // Closing the overlay reverts to disk `ConfOne` and re-runs biber.
+    let g4 = published_body(&mut peer, 4, json!([]), json!([conf]));
+    assert!(g4.contains("biber:entry1:conf=ConfOne"), "{g4}");
+    assert_eq!(count_lines(&bib_log), 3);
+
+    peer.quit();
+}
+
+/// R24P-03 & R24P-06: custom `\newglossary`, `splitidx`, and secondary
+/// bibliographies emit clear warnings when outputs are missing and suppress
+/// them once supplied by the author.
+#[test]
+fn custom_glossaries_splitidx_and_secondary_bibliographies_emit_warnings() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let mut peer = Peer::new(&root, &temp.0.join("preview"), compiler());
+
+    peer.update(
+        1,
+        json!([{ "path": main, "text": "SYMGLOSS SPLITIDX MULTIBIB" }]),
+        json!([]),
+    );
+    let g1 = peer.published(1);
+    let warnings = g1["warnings"].as_str().expect("published warnings");
+    assert!(warnings.contains("main.syi"), "{warnings}");
+    assert!(
+        warnings.contains("The preview could not build indices for main-idx.ind, main-per.ind"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("The preview builds only the main bibliography; citations and lists from sec.bbl"),
+        "{warnings}"
+    );
+    peer.release(&g1);
+
+    // Author-supplied files suppress every warning.
+    fs::write(root.join("main.syi"), "% symbols\n").unwrap();
+    fs::write(root.join("main-idx.ind"), "% idx\n").unwrap();
+    fs::write(root.join("main-per.ind"), "% per\n").unwrap();
+    fs::write(root.join("sec.bbl"), "% sec\n").unwrap();
+    peer.update(2, json!([]), json!([]));
+    let g2 = peer.published(2);
+    assert!(g2.get("warnings").is_none(), "{g2}");
+    peer.release(&g2);
+
+    peer.quit();
+}
+
+fn has_tex_file(name: &str) -> bool {
+    Command::new("kpsewhich")
+        .arg(name)
+        .output()
+        .is_ok_and(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+}
+
+fn has_tool(name: &str) -> bool {
+    Command::new(name)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// R24P-03: real TeX tests for custom `\newglossary`, `glossaries-extra`,
+/// and `splitidx` warnings (and author-supplied suppression).
+#[test]
+#[ignore = "requires an installed pdfLaTeX"]
+fn real_tex_r24p03_custom_glossaries_and_splitidx() {
+    // 0. Core-LaTeX check (works even on minimal TinyTeX without optional packages).
+    {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        let text = concat!(
+            "% !TEX program = pdflatex\n",
+            "\\documentclass{article}\n",
+            "\\makeatletter\n",
+            "\\providecommand\\@newglossary[4]{}\n",
+            "\\newwrite\\sygout\n",
+            "\\newwrite\\idxout\n",
+            "\\begin{document}\n",
+            "\\immediate\\write\\@auxout{\\string\\@newglossary{symbols}{slg}{syi}{syg}}\n",
+            "\\immediate\\openout\\sygout=\\jobname.syg\n",
+            "\\immediate\\write\\sygout{\\string\\glossaryentry{pi}{1}}\n",
+            "\\immediate\\closeout\\sygout\n",
+            "\\immediate\\openout\\idxout=\\jobname.idx\n",
+            "\\immediate\\write\\idxout{\\string\\indexentry[idx]{Alpha}{1}}\n",
+            "\\immediate\\closeout\\idxout\n",
+            "Hello.\n",
+            "\\@input@{\\jobname.syi}\n",
+            "\\@input@{\\jobname-idx.ind}\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-core-r24p03"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, _) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}");
+        let w = g1["warnings"].as_str().expect("custom glossary + splitidx warnings");
+        assert!(w.contains("main.syi"), "{w}");
+        assert!(w.contains("main-idx.ind"), "{w}");
+
+        fs::write(root.join("main.syi"), "% prebuilt symbols\n").unwrap();
+        fs::write(root.join("main-idx.ind"), "% prebuilt splitidx\n").unwrap();
+        let (g2, _) = real_pass(&mut peer, 2, &main, text);
+        assert_eq!(g2["errors"], 0, "{g2}");
+        assert!(g2.get("warnings").is_none(), "{g2}");
+        peer.quit();
+    }
+
+    // 1. Custom `\newglossary[slg]{symbols}{syi}{syg}{List of Symbols}`
+    if has_tex_file("glossaries.sty") {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        let text = concat!(
+            "% !TEX program = pdflatex\n",
+            "\\documentclass{article}\n",
+            "\\usepackage{glossaries}\n",
+            "\\newglossary[slg]{symbols}{syi}{syg}{List of Symbols}\n",
+            "\\makeglossaries\n",
+            "\\newglossaryentry{pi}{type=symbols,name={$\\pi$},description={Circle ratio.}}\n",
+            "\\begin{document}\n",
+            "Value \\gls{pi}.\n",
+            "\\printglossary[type=symbols]\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-newglossary"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, _) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}");
+        let w = g1["warnings"].as_str().expect("custom glossary warning");
+        assert!(w.contains("main.syi"), "{w}");
+
+        // Supplying `main.syi` suppresses the warning.
+        fs::write(root.join("main.syi"), "% prebuilt symbols\n").unwrap();
+        let (g2, _) = real_pass(&mut peer, 2, &main, text);
+        assert_eq!(g2["errors"], 0, "{g2}");
+        assert!(g2.get("warnings").is_none(), "{g2}");
+        peer.quit();
+    } else {
+        eprintln!("skipped: glossaries.sty not installed here");
+    }
+
+    // 2. `glossaries-extra` with `[abbreviations,symbols]`
+    if has_tex_file("glossaries-extra.sty") {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        let text = concat!(
+            "% !TEX program = pdflatex\n",
+            "\\documentclass{article}\n",
+            "\\usepackage[abbreviations,symbols]{glossaries-extra}\n",
+            "\\makeglossaries\n",
+            "\\newabbreviation{api}{API}{Application Programming Interface}\n",
+            "\\glsxtrnewsymbol[description={Circle ratio.}]{pi}{$\\pi$}\n",
+            "\\begin{document}\n",
+            "Use \\gls{api} and \\gls{pi}.\n",
+            "\\printglossary[type=abbreviations]\n",
+            "\\printglossary[type=symbols]\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-glsextra"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, _) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}");
+        let w = g1["warnings"].as_str().expect("glossaries-extra warning");
+        assert!(w.contains("main.gls-abr") && w.contains("main.sls"), "{w}");
+        peer.quit();
+    } else {
+        eprintln!("skipped: glossaries-extra.sty not installed here");
+    }
+
+    // 3. `splitidx` with `\newindex[General]{idx}` and `\sindex[idx]{Alpha}`
+    if has_tex_file("splitidx.sty") {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        let text = concat!(
+            "% !TEX program = pdflatex\n",
+            "\\documentclass{article}\n",
+            "\\usepackage{splitidx}\n",
+            "\\makeindex\n",
+            "\\newindex[General]{idx}\n",
+            "\\begin{document}\n",
+            "Hello \\sindex[idx]{Alpha}.\n",
+            "\\printindex*\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-splitidx"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, _) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}");
+        let w = g1["warnings"].as_str().expect("splitidx warning");
+        assert!(
+            w.contains("The preview could not build indices for main-idx.ind"),
+            "{w}"
+        );
+
+        fs::write(
+            root.join("main-idx.ind"),
+            "\\begin{theindex}\n\\item Alpha, 1\n\\end{theindex}\n",
+        )
+        .unwrap();
+        let (g2, _) = real_pass(&mut peer, 2, &main, text);
+        assert_eq!(g2["errors"], 0, "{g2}");
+        assert!(g2.get("warnings").is_none(), "{g2}");
+        peer.quit();
+    } else {
+        eprintln!("skipped: splitidx.sty not installed here");
+    }
+}
+
+/// R24P-04: real `lualatex` executes natively for `% !TEX program = lualatex`
+/// and `PITEX_PREVIEW_PROGRAM=lualatex`, taking the `\ifluatex` branch and
+/// publishing a valid PDF + rewritten SyncTeX.
+#[test]
+#[ignore = "requires an installed LuaLaTeX distribution"]
+fn real_tex_r24p04_lualatex_compiles_natively() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let text = concat!(
+        "% !TEX program = lualatex\n",
+        "\\documentclass{article}\n",
+        "\\usepackage{ifluatex}\n",
+        "\\begin{document}\n",
+        "\\ifluatex\\typeout{BRANCH_LUALATEX}\\else\\typeout{BRANCH_OTHER}\\fi\n",
+        "Engine: \\ifluatex LUALATEXBRANCH\\else NOTLUABRANCH\\fi.\n",
+        "\\end{document}\n",
+    );
+    fs::write(&main, text).unwrap();
+    let mut peer = Peer::spawn_main(
+        &root,
+        "main.tex",
+        &temp.0.join("preview-magic"),
+        Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+    );
+    peer.update(1, json!([]), json!([]));
+    let published = peer.published(1);
+    assert_eq!(published["errors"], 0, "{published}");
+    assert!(published.get("warnings").is_none(), "{published}");
+    let log = fs::read_to_string(published["log"].as_str().unwrap()).unwrap();
+    assert!(log.contains("LuaHBTeX") || log.contains("LuaTeX"), "{log}");
+    assert!(log.contains("BRANCH_LUALATEX"), "{log}");
+    assert!(!log.contains("BRANCH_OTHER"), "{log}");
+    let sync = fs::read_to_string(published["synctex"].as_str().unwrap()).unwrap();
+    assert!(
+        sync.contains(&root.join("main.tex").to_string_lossy().replace('\\', "/")),
+        "{sync}"
+    );
+    peer.release(&published);
+    peer.quit();
+
+    // `PITEX_PREVIEW_PROGRAM=lualatex` without magic comment also runs LuaLaTeX.
+    let no_magic = text.replace("% !TEX program = lualatex\n", "");
+    fs::write(&main, &no_magic).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
+    cmd.env("PITEX_PREVIEW_PROGRAM", "lualatex")
+        .env_remove("PITEX_PREVIEW_TEX_ENGINE");
+    let mut peer = Peer::spawn_main(&root, "main.tex", &temp.0.join("preview-env"), cmd);
+    let (g1, log) = real_pass(&mut peer, 1, &main, &no_magic);
+    assert_eq!(g1["errors"], 0, "{g1}");
+    assert!(log.contains("BRANCH_LUALATEX"), "{log}");
+    peer.quit();
+}
+
+/// R24P-05: real `biber` with `biber.conf` sourcemap updates immediately when
+/// `biber.conf` is edited via overlay `update.files`.
+#[test]
+#[ignore = "requires an installed pdfLaTeX, biblatex, and Biber"]
+fn real_tex_r24p05_biber_conf_overlay_edit_invalidates_cache() {
+    if !has_tex_file("biblatex.sty") || !has_tool("biber") {
+        eprintln!("skipped: biblatex/biber not installed here");
+        return;
+    }
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let conf = root.join("biber.conf");
+    let tex = concat!(
+        "% !TEX program = pdflatex\n",
+        "\\documentclass{article}\n",
+        "\\usepackage[backend=biber]{biblatex}\n",
+        "\\addbibresource{refs.bib}\n",
+        "\\begin{document}\n",
+        "See \\cite{ada}.\n",
+        "\\printbibliography\n",
+        "\\end{document}\n",
+    );
+    let bib = "@article{ada, author={Ada Lovelace}, title={OrigTitle}, journal={J}, year={2025}}\n";
+    let make_conf = |replacement: &str| {
+        format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<config>\n",
+                "  <sourcemap>\n",
+                "    <maps datatype=\"bibtex\">\n",
+                "      <map>\n",
+                "        <map_step map_field_source=\"TITLE\" map_match=\"OrigTitle\" map_replace=\"{}\"/>\n",
+                "      </map>\n",
+                "    </maps>\n",
+                "  </sourcemap>\n",
+                "</config>\n",
+            ),
+            replacement,
+        )
+    };
+    fs::write(&main, tex).unwrap();
+    fs::write(root.join("refs.bib"), bib).unwrap();
+    fs::write(&conf, make_conf("ConfOne")).unwrap();
+
+    let mut peer = Peer::spawn_main(
+        &root,
+        "main.tex",
+        &temp.0.join("preview"),
+        Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+    );
+    peer.update(1, json!([]), json!([]));
+    let g1 = peer.published(1);
+    assert_eq!(g1["errors"], 0, "{g1}");
+    let bbl1 = fs::read_to_string(peer.out.join("build/main.bbl")).unwrap();
+    assert!(bbl1.contains("ConfOne"), "{bbl1}");
+    peer.release(&g1);
+
+    // Warm overlay edit to `biber.conf` must invalidate `BibSignature` and update `.bbl`.
+    peer.update(
+        2,
+        json!([{ "path": conf, "text": make_conf("ConfTwo") }]),
+        json!([]),
+    );
+    let g2 = peer.published(2);
+    assert_eq!(g2["errors"], 0, "{g2}");
+    let bbl2 = fs::read_to_string(peer.out.join("build/main.bbl")).unwrap();
+    assert!(bbl2.contains("ConfTwo") && !bbl2.contains("ConfOne"), "{bbl2}");
+    peer.release(&g2);
+    peer.quit();
+}
+
+/// R24P-06: real `multibib` and `bibunits` emit the secondary bibliography
+/// warning and suppress it when the author supplies the secondary `.bbl`.
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_r24p06_secondary_bibliographies_warn_and_respect_author_bbl() {
+    let bib = concat!(
+        "@book{a, author={A}, title={Mainref}, publisher={P}, year={2025}}\n",
+        "@book{b, author={B}, title={Secref}, publisher={P}, year={2025}}\n",
+    );
+
+    // 0. Core-LaTeX check (works even on minimal TinyTeX without multibib/bibunits).
+    {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        fs::write(root.join("refs.bib"), bib).unwrap();
+        let text = concat!(
+            "% !TEX program = pdflatex\n",
+            "\\documentclass{article}\n",
+            "\\makeatletter\n",
+            "\\newwrite\\secaux\n",
+            "\\begin{document}\n",
+            "Main \\cite{a}.\n",
+            "\\immediate\\openout\\secaux=sec.aux\n",
+            "\\immediate\\write\\secaux{\\string\\citation{b}}\n",
+            "\\immediate\\write\\secaux{\\string\\bibstyle{plain}}\n",
+            "\\immediate\\write\\secaux{\\string\\bibdata{refs}}\n",
+            "\\immediate\\closeout\\secaux\n",
+            "\\bibliographystyle{plain}\\bibliography{refs}\n",
+            "\\@input@{sec.bbl}\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-core-secbib"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, _) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}");
+        let w = g1["warnings"].as_str().expect("secondary bibliography warning");
+        assert!(
+            w.contains("The preview builds only the main bibliography; citations and lists from sec.bbl"),
+            "{w}"
+        );
+
+        fs::write(
+            root.join("sec.bbl"),
+            "\\begin{thebibliography}{1}\n\\bibitem{b} B. Secref. 2025.\n\\end{thebibliography}\n",
+        )
+        .unwrap();
+        let (g2, _) = real_pass(&mut peer, 2, &main, text);
+        assert_eq!(g2["errors"], 0, "{g2}");
+        assert!(g2.get("warnings").is_none(), "{g2}");
+        peer.quit();
+    }
+
+    // 1. `multibib`
+    if has_tex_file("multibib.sty") {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        fs::write(root.join("refs.bib"), bib).unwrap();
+        let text = concat!(
+            "% !TEX program = pdflatex\n",
+            "\\documentclass{article}\n",
+            "\\usepackage{multibib}\n",
+            "\\newcites{sec}{Secondary}\n",
+            "\\begin{document}\n",
+            "Main \\cite{a}. Sec \\citesec{b}.\n",
+            "\\bibliographystyle{plain}\\bibliography{refs}\n",
+            "\\bibliographystylesec{plain}\\bibliographysec{refs}\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-multibib"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, _) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}");
+        let w = g1["warnings"].as_str().expect("multibib warning");
+        assert!(
+            w.contains("The preview builds only the main bibliography; citations and lists from sec.bbl"),
+            "{w}"
+        );
+
+        // Supplying `sec.bbl` beside the paper suppresses the warning.
+        fs::write(
+            root.join("sec.bbl"),
+            "\\begin{thebibliography}{1}\n\\bibitem{b} B. Secref. 2025.\n\\end{thebibliography}\n",
+        )
+        .unwrap();
+        let (g2, _) = real_pass(&mut peer, 2, &main, text);
+        assert_eq!(g2["errors"], 0, "{g2}");
+        assert!(g2.get("warnings").is_none(), "{g2}");
+        peer.quit();
+    } else {
+        eprintln!("skipped: multibib.sty not installed here");
+    }
+
+    // 2. `bibunits`
+    if has_tex_file("bibunits.sty") {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        fs::write(root.join("refs.bib"), bib).unwrap();
+        let text = concat!(
+            "% !TEX program = pdflatex\n",
+            "\\documentclass{article}\n",
+            "\\usepackage{bibunits}\n",
+            "\\begin{document}\n",
+            "Main \\cite{a}.\n",
+            "\\begin{bibunit}[plain]\n",
+            "Unit \\cite{b}.\n",
+            "\\putbib[refs]\n",
+            "\\end{bibunit}\n",
+            "\\bibliographystyle{plain}\\bibliography{refs}\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-bibunits"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, _) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}");
+        let w = g1["warnings"].as_str().expect("bibunits warning");
+        assert!(
+            w.contains("The preview builds only the main bibliography; citations and lists from bu1.bbl"),
+            "{w}"
+        );
+        peer.quit();
+    } else {
+        eprintln!("skipped: bibunits.sty not installed here");
+    }
 }

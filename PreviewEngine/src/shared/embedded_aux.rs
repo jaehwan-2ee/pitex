@@ -776,10 +776,10 @@ pub fn prepare(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prep
             reads.entry(path.to_string()).or_insert_with(|| text.clone());
             text
         });
-        let databases = reads.iter().filter(|(path, _)| is_database(path)).filter_map(|(_, text)| text.as_deref());
+        let databases = database_digest(&reads);
         LAST_PREPARED.set(Some(PreparedInputs {
             main: main.to_string(),
-            databases: md5(databases.collect::<String>()),
+            databases,
             reads,
             prepared: prepared.clone(),
         }));
@@ -789,8 +789,147 @@ pub fn prepare(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prep
     reuse_executed_bbl(main, &mut result.files, databases, &mut load);
     result
 }
+fn is_biber_conf(path: &str) -> bool {
+    matches!(
+        path.strip_prefix("./").unwrap_or(path),
+        "biber.conf" | ".biber.conf"
+    )
+}
 fn is_database(path: &str) -> bool {
-    path.ends_with(".bib") || path.ends_with(".bst")
+    path.ends_with(".bib") || path.ends_with(".bst") || is_biber_conf(path)
+}
+fn database_digest(reads: &BTreeMap<String, Option<String>>) -> String {
+    let mut buf = String::new();
+    for (path, text) in reads {
+        if is_database(path) {
+            buf.push_str(path);
+            match text {
+                Some(content) => {
+                    buf.push_str("=1:");
+                    buf.push_str(&content.len().to_string());
+                    buf.push(':');
+                    buf.push_str(content);
+                }
+                None => buf.push_str("=0"),
+            }
+            buf.push('\n');
+        }
+    }
+    md5(buf)
+}
+fn warn_biber_conf(load: &mut impl FnMut(&str) -> Option<String>, warnings: &mut Vec<String>) {
+    let mut found = Vec::new();
+    for name in ["biber.conf", ".biber.conf"] {
+        if load(name).is_some() {
+            found.push(name);
+        }
+    }
+    if !found.is_empty() {
+        let names = found.join(" / ");
+        let warning = format!(
+            "Biber configuration file ({names}) is not applied by the embedded bibliography engine; bibliography output may differ from a full Biber build"
+        );
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct BibCacheKey {
+    main: String,
+    biblatex: bool,
+    resources: Vec<String>,
+    style: String,
+    cite_keys: Vec<String>,
+    sorting: Option<String>,
+    bibstyle: Option<String>,
+    style_opt: Option<String>,
+    mincrossrefs: Option<String>,
+    minxrefs: Option<String>,
+    natbib: bool,
+}
+
+struct CachedBib {
+    key: BibCacheKey,
+    reads: BTreeMap<String, Option<String>>,
+    files: BTreeMap<String, String>,
+    warnings: Vec<String>,
+}
+
+thread_local! {
+    static LAST_BIB: std::cell::RefCell<Option<CachedBib>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static BIB_CACHE_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn bibliography_cached(
+    main: &str,
+    source: &str,
+    load: &mut impl FnMut(&str) -> Option<String>,
+    result: &mut Prepared,
+) {
+    let biblatex = package_used(source, "biblatex");
+    let resources = if biblatex {
+        command_args(source, "addbibresource")
+    } else {
+        command_args(source, "bibliography")
+    };
+    if resources.is_empty() {
+        return;
+    }
+    let style = command_args(source, "bibliographystyle")
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "plain".into());
+    let cite_keys = extract_cite_keys(source);
+    let key = BibCacheKey {
+        main: main.to_string(),
+        biblatex,
+        resources,
+        style,
+        cite_keys,
+        sorting: option_value(source, "sorting"),
+        bibstyle: option_value(source, "bibstyle"),
+        style_opt: option_value(source, "style"),
+        mincrossrefs: option_value(source, "mincrossrefs"),
+        minxrefs: option_value(source, "minxrefs"),
+        natbib: source.contains("{natbib}"),
+    };
+    let hit = LAST_BIB.with_borrow(|last| {
+        let last = last.as_ref().filter(|last| last.key == key)?;
+        let unchanged = last.reads.iter().all(|(path, text)| load(path) == *text);
+        unchanged.then(|| (last.files.clone(), last.warnings.clone()))
+    });
+    if let Some((files, warnings)) = hit {
+        result.files.extend(files);
+        result.warnings.extend(warnings);
+        return;
+    }
+    #[cfg(test)]
+    BIB_CACHE_MISSES.with(|c| c.set(c.get() + 1));
+    let mut reads = BTreeMap::new();
+    let mut bib_result = Prepared::default();
+    bibliography(
+        main,
+        source,
+        &mut |path| {
+            let text = load(path);
+            reads.entry(path.to_string()).or_insert_with(|| text.clone());
+            text
+        },
+        &mut bib_result,
+        None,
+    );
+    LAST_BIB.set(Some(CachedBib {
+        key,
+        reads,
+        files: bib_result.files.clone(),
+        warnings: bib_result.warnings.clone(),
+    }));
+    result.files.extend(bib_result.files);
+    result.warnings.extend(bib_result.warnings);
 }
 
 fn prepare_uncached(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prepared {
@@ -801,7 +940,7 @@ fn prepare_uncached(main: &str, mut load: impl FnMut(&str) -> Option<String>) ->
         .map(|s| uncomment(s))
         .collect::<Vec<_>>()
         .join("\n");
-    bibliography(main, &combined, &mut load, &mut result, None);
+    bibliography_cached(main, &combined, &mut load, &mut result);
     result.bibliography_warning_count = result.warnings.len();
     for command in command_args(&combined, "ShellEscape") {
         result.warnings.push(format!(
@@ -893,16 +1032,48 @@ fn reuse_executed_bbl(main: &str, files: &mut BTreeMap<String, String>, database
     });
 }
 
+struct ControlPreparedInputs {
+    main: String,
+    reads: BTreeMap<String, Option<String>>,
+    controls: BTreeMap<String, Option<String>>,
+    prepared: Prepared,
+}
+
+thread_local! {
+    static LAST_CONTROL_PREPARED: std::cell::RefCell<Option<ControlPreparedInputs>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static CONTROL_PREPARE_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Actual TeX execution supplies expanded citation/resource names and section
 // contexts. Source scanning is only the first-pass bootstrap.
 pub fn prepare_from_controls(main: &str, mut load: impl FnMut(&str) -> Option<String>) -> Prepared {
-    let mut controls = BTreeMap::new();
-    let result = prepare_from_controls_uncached(main, |path| {
-        let text = load(path);
-        if path.ends_with(".aux") || path.ends_with(".bcf") {
-            controls.insert(path.to_string(), text.clone());
-        }
-        text
+    let cached = LAST_CONTROL_PREPARED.with_borrow(|last| {
+        let last = last.as_ref().filter(|last| last.main == main)?;
+        let unchanged = last.reads.iter().all(|(path, text)| load(path) == *text);
+        unchanged.then(|| (last.prepared.clone(), last.controls.clone()))
+    });
+    let (result, controls) = cached.unwrap_or_else(|| {
+        #[cfg(test)]
+        CONTROL_PREPARE_MISSES.with(|c| c.set(c.get() + 1));
+        let mut reads = BTreeMap::new();
+        let mut controls = BTreeMap::new();
+        let prepared = prepare_from_controls_uncached(main, |path| {
+            let text = load(path);
+            if path.ends_with(".aux") || path.ends_with(".bcf") {
+                controls.entry(path.to_string()).or_insert_with(|| text.clone());
+            }
+            reads.entry(path.to_string()).or_insert_with(|| text.clone());
+            text
+        });
+        LAST_CONTROL_PREPARED.set(Some(ControlPreparedInputs {
+            main: main.to_string(),
+            reads,
+            controls: controls.clone(),
+            prepared: prepared.clone(),
+        }));
+        (prepared, controls)
     });
     if let Some(bbl) = result.files.get(&bbl_name(main)) {
         BBL_CACHE.with_borrow_mut(|cache| {
@@ -947,6 +1118,7 @@ fn prepare_from_controls_uncached(
         bibliography(main, &source, &mut load, &mut result, None);
         return result;
     }
+    warn_biber_conf(&mut load, &mut result.warnings);
     let mut assembled = String::new();
     for section in &control.sections {
         if section.keys.is_empty() {
@@ -983,7 +1155,11 @@ fn prepare_from_controls_uncached(
                 &mut prepared,
                 control.document.as_ref().map(|doc| (doc, &list)),
             );
-            result.warnings.extend(prepared.warnings);
+            for warning in prepared.warnings {
+                if !result.warnings.contains(&warning) {
+                    result.warnings.push(warning);
+                }
+            }
             if let Some(bbl) = prepared.files.get(&output) {
                 if assembled.is_empty() {
                     assembled.push_str(bbl.split("\\refsection{").next().unwrap_or(""));
@@ -1298,6 +1474,32 @@ impl<'a> BibParser<'a> {
         entries
     }
 }
+const PARSED_BIB_CACHE_MAX: usize = 16;
+
+type ParsedBibOutput = (Vec<Entry>, Vec<String>, Vec<(String, String)>, String);
+
+struct ParsedBibEntry {
+    biber: bool,
+    style_macros: BTreeMap<String, String>,
+    content_hash: u64,
+    content: String,
+    output: ParsedBibOutput,
+}
+
+thread_local! {
+    static PARSED_BIB_CACHE: std::cell::RefCell<Vec<ParsedBibEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static PARSED_BIB_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn hash_str(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[cfg(test)]
 fn parse_bib(s: &str) -> (Vec<Entry>, Vec<String>) {
     let (entries, warnings, _, _) = parse_bib_with_macros(s, &BTreeMap::new(), false);
@@ -1307,7 +1509,46 @@ fn parse_bib_with_macros(
     s: &str,
     style_macros: &BTreeMap<String, String>,
     biber: bool,
-) -> (Vec<Entry>, Vec<String>, Vec<(String, String)>, String) {
+) -> ParsedBibOutput {
+    let content_hash = hash_str(s);
+    let cached = PARSED_BIB_CACHE.with_borrow_mut(|cache| {
+        let idx = cache.iter().position(|entry| {
+            entry.biber == biber
+                && entry.content_hash == content_hash
+                && entry.content.len() == s.len()
+                && entry.style_macros == *style_macros
+                && entry.content == s
+        })?;
+        let entry = cache.remove(idx);
+        let output = entry.output.clone();
+        cache.push(entry);
+        Some(output)
+    });
+    if let Some(output) = cached {
+        return output;
+    }
+    #[cfg(test)]
+    PARSED_BIB_MISSES.with(|c| c.set(c.get() + 1));
+    let output = parse_bib_with_macros_uncached(s, style_macros, biber);
+    PARSED_BIB_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= PARSED_BIB_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push(ParsedBibEntry {
+            biber,
+            style_macros: style_macros.clone(),
+            content_hash,
+            content: s.to_string(),
+            output: output.clone(),
+        });
+    });
+    output
+}
+fn parse_bib_with_macros_uncached(
+    s: &str,
+    style_macros: &BTreeMap<String, String>,
+    biber: bool,
+) -> ParsedBibOutput {
     let months = [
         "January",
         "February",
@@ -1784,6 +2025,65 @@ fn author_label(e: &Entry, bibtex: bool) -> String {
         _ => format!("{} et~al.", ns[0].family),
     }
 }
+fn extract_cite_keys(source: &str) -> Vec<String> {
+    let mut occurrences = Vec::new();
+    for command in [
+        "cite",
+        "citep",
+        "citet",
+        "citealp",
+        "citealt",
+        "citeauthor",
+        "citeyear",
+        "autocite",
+        "parencite",
+        "textcite",
+        "footcite",
+        "smartcite",
+        "supercite",
+        "fullcite",
+        "nocite",
+    ] {
+        let needle = format!("\\{command}");
+        let mut offset = 0;
+        while let Some(position) = source[offset..].find(&needle) {
+            let position = position + offset;
+            let mut i = position + needle.len();
+            offset = i;
+            if source
+                .as_bytes()
+                .get(i)
+                .map(|b| b.is_ascii_alphabetic())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if source.as_bytes().get(i) == Some(&b'*') {
+                i += 1;
+            }
+            for _ in 0..2 {
+                if let Some((_, end)) = group(source, i, b'[', b']') {
+                    i = end;
+                } else {
+                    break;
+                }
+            }
+            if let Some((keys, end)) = group(source, i, b'{', b'}') {
+                occurrences.push((position, keys));
+                offset = end;
+            }
+        }
+    }
+    occurrences.sort_by_key(|(p, _)| *p);
+    let mut out = Vec::new();
+    for (_, keys) in occurrences {
+        for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
 fn bibliography(
     main: &str,
     source: &str,
@@ -1807,6 +2107,9 @@ fn bibliography(
     let output = format!("{job}.bbl");
     if load(&output).is_some() {
         return;
+    }
+    if biblatex {
+        warn_biber_conf(load, &mut result.warnings);
     }
     let style = command_args(source, "bibliographystyle")
         .first()
@@ -1913,55 +2216,7 @@ fn bibliography(
     }
     let mut cited = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut occurrences = Vec::new();
-    for command in [
-        "cite",
-        "citep",
-        "citet",
-        "citealp",
-        "citealt",
-        "citeauthor",
-        "citeyear",
-        "autocite",
-        "parencite",
-        "textcite",
-        "footcite",
-        "smartcite",
-        "supercite",
-        "fullcite",
-        "nocite",
-    ] {
-        let needle = format!("\\{command}");
-        let mut offset = 0;
-        while let Some(position) = source[offset..].find(&needle) {
-            let position = position + offset;
-            let mut i = position + needle.len();
-            offset = i;
-            if source
-                .as_bytes()
-                .get(i)
-                .map(|b| b.is_ascii_alphabetic())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            if source.as_bytes().get(i) == Some(&b'*') {
-                i += 1;
-            }
-            for _ in 0..2 {
-                if let Some((_, end)) = group(source, i, b'[', b']') {
-                    i = end;
-                } else {
-                    break;
-                }
-            }
-            if let Some((keys, end)) = group(source, i, b'{', b'}') {
-                occurrences.push((position, keys));
-                offset = end;
-            }
-        }
-    }
-    occurrences.sort_by_key(|(p, _)| *p);
+    let raw_cite_keys = extract_cite_keys(source);
     // Biber resolves a citation of a key listed in an entry's ids field to
     // that entry and records the alias with \keyalias.
     let mut aliases = BTreeMap::new();
@@ -1998,32 +2253,31 @@ fn bibliography(
     // Where the star put the entries, for BibTeX, which spells their keys as a
     // later citation does.
     let mut by_star = BTreeMap::new();
-    for (_, keys) in occurrences {
-        for key in keys.split(',').map(str::trim).filter(|key| !key.is_empty()) {
-            if key == "*" {
-                // The whole database is cited at the place of the star.
-                all_cited = true;
-                cited_aliases.clone_from(&aliases);
-                for key in &database_order {
-                    if all.contains_key(&lookup(key)) && seen.insert(lookup(key)) {
-                        by_star.insert(lookup(key), cited.len());
-                        cited.push(key.clone());
-                    }
+    for key in raw_cite_keys {
+        let key = key.as_str();
+        if key == "*" {
+            // The whole database is cited at the place of the star.
+            all_cited = true;
+            cited_aliases.clone_from(&aliases);
+            for key in &database_order {
+                if all.contains_key(&lookup(key)) && seen.insert(lookup(key)) {
+                    by_star.insert(lookup(key), cited.len());
+                    cited.push(key.clone());
                 }
-                continue;
             }
-            let key = match aliases.get(key) {
-                Some(target) => {
-                    cited_aliases.insert(key.to_string(), target.clone());
-                    target.as_str()
-                }
-                None => key,
-            };
-            if seen.insert(lookup(key)) {
-                cited.push(key.to_string());
-            } else if let Some(place) = by_star.remove(&lookup(key)) {
-                cited[place] = key.to_string();
+            continue;
+        }
+        let key = match aliases.get(key) {
+            Some(target) => {
+                cited_aliases.insert(key.to_string(), target.clone());
+                target.as_str()
             }
+            None => key,
+        };
+        if seen.insert(lookup(key)) {
+            cited.push(key.to_string());
+        } else if let Some(place) = by_star.remove(&lookup(key)) {
+            cited[place] = key.to_string();
         }
     }
     if all_cited && control.is_some() {
@@ -6915,5 +7169,274 @@ mod tests {
         assert_ne!(extract_hash(&sv, "a1"), extract_hash(&sv, "a3"), "å is distinct from A in sv_SE: {sv}");
         assert_eq!(extract_hash(&sv, "v1"), extract_hash(&sv, "w1"), "V == W in sv_SE: {sv}");
         assert!(sv.find("\\entry{w1}").unwrap() < sv.find("\\entry{v1}").unwrap(), "Wahl sorts before Vik in sv_SE: {sv}");
+    }
+
+    #[test]
+    fn r24p05_biber_conf_warning_and_invalidation() {
+        assert!(is_database("biber.conf"));
+        assert!(is_database(".biber.conf"));
+        assert!(is_database("./biber.conf"));
+        assert!(is_database("./.biber.conf"));
+
+        let biblatex_tex = "\\usepackage[backend=biber]{biblatex}\\addbibresource{refs.bib}\\autocite{doe}";
+        let bcf = concat!(
+            r#"<bcf:controlfile>"#,
+            r#"<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+            r#"<bcf:section number="0"><bcf:citekey order="1">doe</bcf:citekey></bcf:section>"#,
+            r#"<bcf:datalist section="0" type="entry" name="nty/global//global/global" sortingtemplatename="nty"/>"#,
+            r#"</bcf:controlfile>"#,
+        );
+        let bib = "@article{doe,author={Jane Doe},title={OrigTitle},year=2025}";
+        let has_conf_warn = |warnings: &[String]| {
+            warnings
+                .iter()
+                .any(|w| w.contains("biber.conf") && w.contains("not applied"))
+        };
+
+        // Absent biber.conf: no warning in either path.
+        let mut files = BTreeMap::from([
+            ("r24p05.tex".to_string(), biblatex_tex.to_string()),
+            ("r24p05.bcf".to_string(), bcf.to_string()),
+            ("refs.bib".to_string(), bib.to_string()),
+        ]);
+        let prep_absent = prepare("r24p05.tex", |p| files.get(p).cloned());
+        assert!(!has_conf_warn(&prep_absent.warnings), "{:?}", prep_absent.warnings);
+        let ctrl_absent = prepare_from_controls("r24p05.tex", |p| files.get(p).cloned());
+        assert!(!has_conf_warn(&ctrl_absent.warnings), "{:?}", ctrl_absent.warnings);
+
+        // Creating biber.conf immediately invalidates caches and warns in both paths.
+        files.insert("biber.conf".into(), "<config/>".into());
+        let prep_with_conf = prepare("r24p05.tex", |p| files.get(p).cloned());
+        assert!(has_conf_warn(&prep_with_conf.warnings), "{:?}", prep_with_conf.warnings);
+        assert_eq!(
+            prep_with_conf
+                .warnings
+                .iter()
+                .filter(|w| w.contains("biber.conf"))
+                .count(),
+            1
+        );
+        assert_eq!(prep_with_conf.bibliography_warning_count, prep_with_conf.warnings.len());
+        let ctrl_with_conf = prepare_from_controls("r24p05.tex", |p| files.get(p).cloned());
+        assert!(has_conf_warn(&ctrl_with_conf.warnings), "{:?}", ctrl_with_conf.warnings);
+
+        // Removing biber.conf immediately clears the warning in both paths.
+        files.remove("biber.conf");
+        let prep_removed = prepare("r24p05.tex", |p| files.get(p).cloned());
+        assert!(!has_conf_warn(&prep_removed.warnings), "{:?}", prep_removed.warnings);
+        let ctrl_removed = prepare_from_controls("r24p05.tex", |p| files.get(p).cloned());
+        assert!(!has_conf_warn(&ctrl_removed.warnings), "{:?}", ctrl_removed.warnings);
+
+        // Hidden .biber.conf is also detected and warns.
+        files.insert(".biber.conf".into(), "<config/>".into());
+        let prep_dot = prepare("r24p05.tex", |p| files.get(p).cloned());
+        assert!(
+            prep_dot.warnings.iter().any(|w| w.contains(".biber.conf")),
+            "{:?}",
+            prep_dot.warnings
+        );
+        let ctrl_dot = prepare_from_controls("r24p05.tex", |p| files.get(p).cloned());
+        assert!(
+            ctrl_dot.warnings.iter().any(|w| w.contains(".biber.conf")),
+            "{:?}",
+            ctrl_dot.warnings
+        );
+
+        // Plain BibTeX does NOT warn even when biber.conf is present.
+        let bibtex_files = BTreeMap::from([
+            (
+                "r24p05-bt.tex".to_string(),
+                "\\bibliographystyle{plain}\\bibliography{refs}\\cite{doe}".to_string(),
+            ),
+            (
+                "r24p05-bt.aux".to_string(),
+                "\\citation{doe}\n\\bibstyle{plain}\n\\bibdata{refs}\n".to_string(),
+            ),
+            ("refs.bib".to_string(), bib.to_string()),
+            ("biber.conf".to_string(), "<config/>".to_string()),
+            (".biber.conf".to_string(), "<config/>".to_string()),
+        ]);
+        let bt_prep = prepare("r24p05-bt.tex", |p| bibtex_files.get(p).cloned());
+        assert!(!has_conf_warn(&bt_prep.warnings), "{:?}", bt_prep.warnings);
+        let bt_ctrl = prepare_from_controls("r24p05-bt.tex", |p| bibtex_files.get(p).cloned());
+        assert!(!has_conf_warn(&bt_ctrl.warnings), "{:?}", bt_ctrl.warnings);
+    }
+
+    #[test]
+    fn r24i01_prepare_from_controls_cache_hit_and_invalidation() {
+        let bcf_a = concat!(
+            r#"<bcf:controlfile>"#,
+            r#"<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+            r#"<bcf:section number="0"><bcf:citekey order="1">a</bcf:citekey></bcf:section>"#,
+            r#"<bcf:datalist section="0" type="entry" name="nty/global//global/global" sortingtemplatename="nty"/>"#,
+            r#"</bcf:controlfile>"#,
+        );
+        let bcf_ab = bcf_a.replace(
+            r#"<bcf:citekey order="1">a</bcf:citekey>"#,
+            r#"<bcf:citekey order="1">a</bcf:citekey><bcf:citekey order="2">b</bcf:citekey>"#,
+        );
+        let mut files = BTreeMap::from([
+            ("r24i01-ctrl.bcf".to_string(), bcf_a.to_string()),
+            (
+                "refs.bib".to_string(),
+                "@article{a,author={Ann},title={TitleV1},year=2025}\n@article{b,author={Bob},title={Second},year=2024}".to_string(),
+            ),
+        ]);
+
+        let before = CONTROL_PREPARE_MISSES.with(|c| c.get());
+        let first = prepare_from_controls("r24i01-ctrl.tex", |p| files.get(p).cloned());
+        assert_eq!(CONTROL_PREPARE_MISSES.with(|c| c.get()), before + 1);
+        assert!(first.files["r24i01-ctrl.bbl"].contains("TitleV1"));
+
+        // Identical inputs hit LAST_CONTROL_PREPARED without re-running.
+        let second = prepare_from_controls("r24i01-ctrl.tex", |p| files.get(p).cloned());
+        assert_eq!(CONTROL_PREPARE_MISSES.with(|c| c.get()), before + 1);
+        assert_eq!(second.files, first.files);
+
+        // Editing .bib invalidates immediately.
+        files.insert(
+            "refs.bib".into(),
+            "@article{a,author={Ann},title={TitleV2},year=2025}\n@article{b,author={Bob},title={Second},year=2024}".into(),
+        );
+        let after_bib = prepare_from_controls("r24i01-ctrl.tex", |p| files.get(p).cloned());
+        assert_eq!(CONTROL_PREPARE_MISSES.with(|c| c.get()), before + 2);
+        assert!(after_bib.files["r24i01-ctrl.bbl"].contains("TitleV2"));
+
+        // Editing .bcf invalidates immediately.
+        files.insert("r24i01-ctrl.bcf".into(), bcf_ab);
+        let after_bcf = prepare_from_controls("r24i01-ctrl.tex", |p| files.get(p).cloned());
+        assert_eq!(CONTROL_PREPARE_MISSES.with(|c| c.get()), before + 3);
+        assert!(after_bcf.files["r24i01-ctrl.bbl"].contains("\\entry{b}"));
+
+        // Adding biber.conf invalidates immediately.
+        files.insert("biber.conf".into(), "<config/>".into());
+        let after_conf = prepare_from_controls("r24i01-ctrl.tex", |p| files.get(p).cloned());
+        assert_eq!(CONTROL_PREPARE_MISSES.with(|c| c.get()), before + 4);
+        assert!(after_conf.warnings.iter().any(|w| w.contains("biber.conf")));
+
+        // BibTeX .bst edit invalidates immediately.
+        let mut bt = BTreeMap::from([
+            (
+                "r24i01-bst.aux".to_string(),
+                "\\citation{a}\n\\bibstyle{custom}\n\\bibdata{refs}\n".to_string(),
+            ),
+            (
+                "refs.bib".to_string(),
+                "@article{a,author={Ann},title={Paper},year=2025}".to_string(),
+            ),
+            (
+                "custom.bst".to_string(),
+                "ENTRY { title } {} {}\nFUNCTION {article} { \"STYLE_V1:\" title * write$ newline$ }\nREAD\nITERATE { call.type$ }\n".to_string(),
+            ),
+        ]);
+        let bst1 = prepare_from_controls("r24i01-bst.tex", |p| bt.get(p).cloned());
+        assert!(bst1.files["r24i01-bst.bbl"].contains("STYLE_V1:Paper"), "{:?}", bst1.files);
+        let misses_after_bst1 = CONTROL_PREPARE_MISSES.with(|c| c.get());
+        let bst1_hit = prepare_from_controls("r24i01-bst.tex", |p| bt.get(p).cloned());
+        assert_eq!(CONTROL_PREPARE_MISSES.with(|c| c.get()), misses_after_bst1);
+        assert_eq!(bst1_hit.files, bst1.files);
+
+        bt.insert(
+            "custom.bst".into(),
+            "ENTRY { title } {} {}\nFUNCTION {article} { \"STYLE_V2:\" title * write$ newline$ }\nREAD\nITERATE { call.type$ }\n".into(),
+        );
+        let bst2 = prepare_from_controls("r24i01-bst.tex", |p| bt.get(p).cloned());
+        assert_eq!(CONTROL_PREPARE_MISSES.with(|c| c.get()), misses_after_bst1 + 1);
+        assert!(bst2.files["r24i01-bst.bbl"].contains("STYLE_V2:Paper"), "{:?}", bst2.files);
+    }
+
+    #[test]
+    fn r24i01_prepare_body_edit_cache_hit_and_invalidation() {
+        let mut files = BTreeMap::from([
+            (
+                "r24i01-body.tex".to_string(),
+                "\\documentclass{article}\n\\bibliographystyle{plain}\n\\begin{document}\nHello v1 \\cite{a}.\n\\bibliography{refs}\n\\end{document}\n".to_string(),
+            ),
+            (
+                "refs.bib".to_string(),
+                "@article{a,author={Ann},title={Alpha},year=2025}\n@article{b,author={Bob},title={Beta},year=2024}".to_string(),
+            ),
+        ]);
+
+        let before = BIB_CACHE_MISSES.with(|c| c.get());
+        let first = prepare("r24i01-body.tex", |p| files.get(p).cloned());
+        assert_eq!(BIB_CACHE_MISSES.with(|c| c.get()), before + 1);
+        assert!(first.files["r24i01-body.bbl"].contains("Alpha"));
+
+        // Body-only edit misses LAST_PREPARED (main.tex changed) but hits LAST_BIB.
+        files.insert(
+            "r24i01-body.tex".into(),
+            "\\documentclass{article}\n\\bibliographystyle{plain}\n\\begin{document}\nHello edited prose v2 \\cite{a}.\n\\bibliography{refs}\n\\end{document}\n".into(),
+        );
+        let body_edit = prepare("r24i01-body.tex", |p| files.get(p).cloned());
+        assert_eq!(BIB_CACHE_MISSES.with(|c| c.get()), before + 1);
+        assert_eq!(body_edit.files["r24i01-body.bbl"], first.files["r24i01-body.bbl"]);
+
+        // Editing refs.bib immediately invalidates LAST_BIB.
+        files.insert(
+            "refs.bib".into(),
+            "@article{a,author={Ann},title={AlphaEdited},year=2025}\n@article{b,author={Bob},title={Beta},year=2024}".into(),
+        );
+        let bib_edit = prepare("r24i01-body.tex", |p| files.get(p).cloned());
+        assert_eq!(BIB_CACHE_MISSES.with(|c| c.get()), before + 2);
+        assert!(bib_edit.files["r24i01-body.bbl"].contains("AlphaEdited"));
+
+        // Adding a new citation immediately invalidates LAST_BIB.
+        files.insert(
+            "r24i01-body.tex".into(),
+            "\\documentclass{article}\n\\bibliographystyle{plain}\n\\begin{document}\nHello edited prose v2 \\cite{a} and \\cite{b}.\n\\bibliography{refs}\n\\end{document}\n".into(),
+        );
+        let new_cite = prepare("r24i01-body.tex", |p| files.get(p).cloned());
+        assert_eq!(BIB_CACHE_MISSES.with(|c| c.get()), before + 3);
+        assert!(new_cite.files["r24i01-body.bbl"].contains("Beta"));
+    }
+
+    #[test]
+    fn r24i01_parsed_bib_cache_hit_invalidation_and_lru_eviction() {
+        PARSED_BIB_CACHE.with_borrow_mut(|c| c.clear());
+        let macros = BTreeMap::new();
+        let make_bib = |i: usize| format!("@article{{k{i},author={{Author {i}}},title={{Title {i}}},year=2025}}");
+
+        let before = PARSED_BIB_MISSES.with(|c| c.get());
+        let b0 = make_bib(0);
+        let (e0, _, _, _) = parse_bib_with_macros(&b0, &macros, false);
+        assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), before + 1);
+        assert_eq!(e0[0].key, "k0");
+
+        // Identical call hits cache.
+        let (e0_hit, _, _, _) = parse_bib_with_macros(&b0, &macros, false);
+        assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), before + 1);
+        assert_eq!(e0_hit[0].key, "k0");
+
+        // Different mode (biber=true) or different style_macros misses cache.
+        let _ = parse_bib_with_macros(&b0, &macros, true);
+        assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), before + 2);
+        let alt_macros = BTreeMap::from([("j".to_string(), "Journal".to_string())]);
+        let _ = parse_bib_with_macros(&b0, &alt_macros, false);
+        assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), before + 3);
+
+        // Fill cache to exact capacity (16 entries), touch k0 so k1 becomes LRU, then add k16.
+        PARSED_BIB_CACHE.with_borrow_mut(|c| c.clear());
+        let base = PARSED_BIB_MISSES.with(|c| c.get());
+        for i in 0..PARSED_BIB_CACHE_MAX {
+            let _ = parse_bib_with_macros(&make_bib(i), &macros, false);
+        }
+        assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), base + PARSED_BIB_CACHE_MAX);
+        assert_eq!(PARSED_BIB_CACHE.with_borrow(|c| c.len()), PARSED_BIB_CACHE_MAX);
+
+        // Touch k0 (moves k0 to MRU; k1 is now LRU).
+        let _ = parse_bib_with_macros(&make_bib(0), &macros, false);
+        assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), base + PARSED_BIB_CACHE_MAX);
+
+        // Inserting k16 evicts k1 while keeping capacity bounded at 16.
+        let _ = parse_bib_with_macros(&make_bib(PARSED_BIB_CACHE_MAX), &macros, false);
+        assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), base + PARSED_BIB_CACHE_MAX + 1);
+        assert_eq!(PARSED_BIB_CACHE.with_borrow(|c| c.len()), PARSED_BIB_CACHE_MAX);
+
+        // k0 is still cached (hit), whereas k1 was evicted (miss).
+        let _ = parse_bib_with_macros(&make_bib(0), &macros, false);
+        assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), base + PARSED_BIB_CACHE_MAX + 1);
+        let _ = parse_bib_with_macros(&make_bib(1), &macros, false);
+        assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), base + PARSED_BIB_CACHE_MAX + 2);
     }
 }
