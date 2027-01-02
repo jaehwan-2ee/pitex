@@ -2612,4 +2612,135 @@ final class GitSupportTests: XCTestCase {
         }
         XCTAssertNil(refusal)
     }
+
+    /// R26D-02: Discard must refuse when a non-submodule tracked file is replaced on disk
+    /// by a non-empty directory or nested Git repository (both local and remote runners),
+    /// and `rowSnapshot` must detect mutations inside directories after confirmation opens,
+    /// while preserving submodule `TypeChanged`, file-to-symlink `TypeChanged`, and empty-dir controls.
+    func testR26D02DiscardRefusesNonEmptyDirAndNestedRepoAndSnapshotsDirectoryContents() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-r26d02-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fm = FileManager.default
+
+        for isRemote in [false, true] {
+            let caseDir = base.appendingPathComponent(isRemote ? "remote" : "local", isDirectory: true)
+            try initSeededRepo(at: caseDir, file: "main.tex", content: "original\n")
+            try Data("dash orig\n".utf8).write(to: caseDir.appendingPathComponent("-dash.tex"))
+            XCTAssertEqual(try runGitResult(["add", "--", ":(literal)-dash.tex"], in: caseDir).code, 0)
+            XCTAssertEqual(try runGitResult(["-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "add dash"], in: caseDir).code, 0)
+
+            let run: ([String]) async -> GitCommandResult = { args in
+                (try? self.runGitResult(args, in: caseDir)) ?? GitCommandResult(code: -1, stdout: "", stderr: "spawn failed")
+            }
+
+            // 1. Tracked file replaced by a nested Git repo (` T main.tex`) -> REFUSED & preserved.
+            let mainURL = caseDir.appendingPathComponent("main.tex")
+            try fm.removeItem(at: mainURL)
+            try initSeededRepo(at: mainURL, file: "paper.tex", content: "PRECIOUS NESTED COMMITTED\n")
+            try Data("DIRTY WORK\n".utf8).write(to: mainURL.appendingPathComponent("dirty.tex"))
+
+            let parsed = GitSupport.parseStatus(try runGitResult(GitSupport.statusArgs, in: caseDir).stdout, root: caseDir.path)
+            let change = try XCTUnwrap(parsed.unstaged.first { $0.path == "main.tex" })
+            XCTAssertEqual(change.kind, .typeChanged)
+
+            // rowSnapshot must detect post-prompt file writes and edits inside `main.tex/`.
+            let snap1 = await GitSupport.rowSnapshot(change, in: caseDir, isRemote: isRemote, run: run)
+            guard case let .ok(s1) = snap1 else { return XCTFail("snap1 failed (isRemote=\(isRemote)): \(snap1)") }
+            try Data("WRITTEN AFTER PROMPT\n".utf8).write(to: mainURL.appendingPathComponent("after_prompt.tex"))
+            let snap2 = await GitSupport.rowSnapshot(change, in: caseDir, isRemote: isRemote, run: run)
+            guard case let .ok(s2) = snap2 else { return XCTFail("snap2 failed (isRemote=\(isRemote)): \(snap2)") }
+            XCTAssertNotEqual(s1, s2, "rowSnapshot(isRemote=\(isRemote)) must detect new file inside directory")
+
+            try Data("MODIFIED AFTER PROMPT\n".utf8).write(to: mainURL.appendingPathComponent("after_prompt.tex"))
+            let snap3 = await GitSupport.rowSnapshot(change, in: caseDir, isRemote: isRemote, run: run)
+            guard case let .ok(s3) = snap3 else { return XCTFail("snap3 failed (isRemote=\(isRemote)): \(snap3)") }
+            XCTAssertNotEqual(s2, s3, "rowSnapshot(isRemote=\(isRemote)) must detect edited file inside directory")
+
+            // Broken symlink inside nested repo must not break rowSnapshot and must change hash.
+            try fm.createSymbolicLink(
+                atPath: mainURL.appendingPathComponent("broken_link").path,
+                withDestinationPath: "/nonexistent/r26d02-target"
+            )
+            let snap4 = await GitSupport.rowSnapshot(change, in: caseDir, isRemote: isRemote, run: run)
+            guard case let .ok(s4) = snap4 else { return XCTFail("snap4 failed (isRemote=\(isRemote)): \(snap4)") }
+            XCTAssertNotEqual(s3, s4, "rowSnapshot(isRemote=\(isRemote)) must detect symlink added inside directory")
+
+            let refusal = await GitSupport.discardPreflight(change, in: caseDir, isRemote: isRemote, run: run)
+            XCTAssertEqual(refusal, GitSupport.nonEmptyDirectoryRefusalMessage("main.tex"), "isRemote=\(isRemote)")
+            XCTAssertTrue(fm.fileExists(atPath: mainURL.appendingPathComponent(".git").path))
+            XCTAssertTrue(fm.fileExists(atPath: mainURL.appendingPathComponent("paper.tex").path))
+
+            // 2. Leading-dash tracked file replaced by nested Git repo -> REFUSED.
+            let dashURL = caseDir.appendingPathComponent("-dash.tex")
+            try fm.removeItem(at: dashURL)
+            try initSeededRepo(at: dashURL, file: "d.tex", content: "DASH PRECIOUS\n")
+            let dashParsed = GitSupport.parseStatus(try runGitResult(GitSupport.statusArgs, in: caseDir).stdout, root: caseDir.path)
+            let dashChange = try XCTUnwrap(dashParsed.unstaged.first { $0.path == "-dash.tex" })
+            XCTAssertEqual(dashChange.kind, .typeChanged)
+            let dashRefusal = await GitSupport.discardPreflight(dashChange, in: caseDir, isRemote: isRemote, run: run)
+            XCTAssertEqual(dashRefusal, GitSupport.nonEmptyDirectoryRefusalMessage("-dash.tex"), "isRemote=\(isRemote)")
+            try fm.removeItem(at: dashURL)
+            XCTAssertEqual(try runGitResult(["checkout", "--", ":(literal)-dash.tex"], in: caseDir).code, 0)
+
+            // 3. Staged modified file replaced on disk by unborn nested Git repo (`MD main.tex`) -> REFUSED.
+            try fm.removeItem(at: mainURL)
+            XCTAssertEqual(try runGitResult(["checkout", "--", ":(literal)main.tex"], in: caseDir).code, 0)
+            try Data("staged edit\n".utf8).write(to: mainURL)
+            XCTAssertEqual(try runGitResult(["add", "main.tex"], in: caseDir).code, 0)
+            try fm.removeItem(at: mainURL)
+            XCTAssertEqual(try runGitResult(["init", "-q", "main.tex"], in: caseDir).code, 0)
+            let stagedMod = GitChange(path: "main.tex", originalPath: nil, kind: .modified, staged: true)
+            let stagedModRefusal = await GitSupport.discardPreflight(stagedMod, in: caseDir, isRemote: isRemote, run: run)
+            XCTAssertEqual(stagedModRefusal, GitSupport.nonEmptyDirectoryRefusalMessage("main.tex"), "isRemote=\(isRemote)")
+            XCTAssertTrue(fm.fileExists(atPath: mainURL.appendingPathComponent(".git").path))
+
+            // 4. Control: empty directory replacing tracked file is NOT refused by nonEmptyDirectoryRefusal.
+            try fm.removeItem(at: mainURL)
+            XCTAssertEqual(try runGitResult(["checkout", "HEAD", "--", ":(literal)main.tex"], in: caseDir).code, 0)
+            try fm.removeItem(at: mainURL)
+            try fm.createDirectory(at: mainURL, withIntermediateDirectories: true)
+            let indexOut = try runGitResult(GitSupport.snapshotIndexArgs(change), in: caseDir).stdout
+            let emptyDirRefusal = await GitSupport.nonEmptyDirectoryRefusal(
+                change, indexOutput: indexOut, in: caseDir, isRemote: isRemote, run: run
+            )
+            XCTAssertNil(emptyDirRefusal, "empty directory must not be refused (isRemote=\(isRemote))")
+
+            // Non-empty directory holding only an empty subdirectory IS refused.
+            try fm.createDirectory(at: mainURL.appendingPathComponent("sub"), withIntermediateDirectories: true)
+            let emptySubdirRefusal = await GitSupport.nonEmptyDirectoryRefusal(
+                change, indexOutput: indexOut, in: caseDir, isRemote: isRemote, run: run
+            )
+            XCTAssertEqual(emptySubdirRefusal, GitSupport.nonEmptyDirectoryRefusalMessage("main.tex"), "isRemote=\(isRemote)")
+
+            // 5. Control: normal file-to-symlink TypeChanged (pointing to a non-empty dir) IS allowed.
+            let targetDir = base.appendingPathComponent("target-\(isRemote)", isDirectory: true)
+            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            try Data("external\n".utf8).write(to: targetDir.appendingPathComponent("ext.tex"))
+            try fm.removeItem(at: mainURL)
+            try fm.createSymbolicLink(atPath: mainURL.path, withDestinationPath: targetDir.path)
+            let symParsed = GitSupport.parseStatus(try runGitResult(GitSupport.statusArgs, in: caseDir).stdout, root: caseDir.path)
+            let symChange = try XCTUnwrap(symParsed.unstaged.first { $0.path == "main.tex" })
+            XCTAssertEqual(symChange.kind, .typeChanged)
+            let symRefusal = await GitSupport.discardPreflight(symChange, in: caseDir, isRemote: isRemote, run: run)
+            XCTAssertNil(symRefusal, "file-to-symlink TypeChanged must remain allowed (isRemote=\(isRemote))")
+            for step in GitSupport.discardSteps(symChange) {
+                XCTAssertEqual(try runGitResult(step, in: caseDir).code, 0)
+            }
+            XCTAssertEqual(try String(contentsOf: mainURL, encoding: .utf8), "original\n")
+            XCTAssertTrue(fm.fileExists(atPath: targetDir.appendingPathComponent("ext.tex").path))
+
+            // 6. Control: clean registered submodule TypeChanged (mode 160000) remains allowed.
+            let subSrc = base.appendingPathComponent("sub-src-\(isRemote)", isDirectory: true)
+            try initSeededRepo(at: subSrc, file: "s.tex", content: "sub\n")
+            try Data("file lib\n".utf8).write(to: caseDir.appendingPathComponent("lib"))
+            XCTAssertEqual(try runGitResult(["add", "lib"], in: caseDir).code, 0)
+            XCTAssertEqual(try runGitResult(["-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "add lib file"], in: caseDir).code, 0)
+            XCTAssertEqual(try runGitResult(["rm", "-q", "lib"], in: caseDir).code, 0)
+            XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSrc.path, "lib"], in: caseDir).code, 0)
+            let subTypeChange = GitChange(path: "lib", originalPath: nil, kind: .typeChanged, staged: true)
+            let subTypeRefusal = await GitSupport.discardPreflight(subTypeChange, in: caseDir, isRemote: isRemote, run: run)
+            XCTAssertNil(subTypeRefusal, "clean registered submodule TypeChanged must remain allowed (isRemote=\(isRemote))")
+        }
+    }
 }

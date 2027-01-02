@@ -1012,4 +1012,165 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertEqual(nestedSnap.outline.map(\.title), ["Live"], "iftrue_iffalse_newif_undef")
         XCTAssertEqual(nestedSnap.includes.map(\.target), ["live"], "iftrue_iffalse_newif_undef")
     }
+
+    /// R26D-03, R26D-04, R26D-05: `@`-macro & delimited `\def` skipping (with unclosed mid-edit safety),
+    /// active-mode `\else`/`\or`/`\fi` operand gating, and unified 28 TeX/e-TeX/pdfTeX/XeTeX/LuaTeX
+    /// conditional primitives.
+    func testR26D03_04_05DefinitionSkippingActiveOperandsAndAll28Primitives() throws {
+        func parse(_ source: String) throws -> (outline: [String], inactive: [String], labels: [String]) {
+            let snap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source, includeTokens: false)
+            let bytes = Array(source.utf8)
+            return (
+                snap.outline.map(\.title),
+                snap.inactiveBranches.map { String(decoding: bytes[$0], as: UTF8.self) },
+                snap.references.filter { $0.kind == .label }.map(\.key)
+            )
+        }
+
+        // R26D-03: `@`-containing macro names and delimited `\def`/`\gdef`/`\edef`/`\xdef` parameter text.
+        for defCmd in ["def", "gdef", "edef", "xdef"] {
+            let atMacro = "\\makeatletter\n\\\(defCmd)\\my@hide{\\iffalse}\n\\makeatother\n\\section{LiveOne}\n\\\(defCmd)\\my@end{\\fi}\n"
+            let atRes = try parse(atMacro)
+            XCTAssertEqual(atRes.outline, ["LiveOne"], defCmd)
+            XCTAssertEqual(atRes.inactive, [], defCmd)
+
+            let delim = "\\\(defCmd)\\mya(\\iffalse){ok}\\section{LiveOne}\\label{live:1}\\\(defCmd)\\myb(\\fi){ok}\n"
+            let delimRes = try parse(delim)
+            XCTAssertEqual(delimRes.outline, ["LiveOne"], defCmd)
+            XCTAssertEqual(delimRes.labels, ["live:1"], defCmd)
+            XCTAssertEqual(delimRes.inactive, [], defCmd)
+        }
+
+        // Escaped braces, brackets, `%` comments in parameter text, and ExplSyntax `_`/`:` names.
+        for extraDef in [
+            "\\def\\foo\\{\\iffalse\\}{ok}\\section{LiveOne}\\def\\bar\\{\\fi\\}{ok}\n",
+            "\\def\\foo[#1\\iffalse]{ok}\\section{LiveOne}\\def\\bar[#1\\fi]{ok}\n",
+            "\\def\\mya(% comment\n  \\iffalse){ok}\\section{LiveOne}\\def\\myb(\\fi){ok}\n",
+            "\\ExplSyntaxOn\n\\def\\my_hide:n#1{\\iffalse}\n\\ExplSyntaxOff\n\\section{LiveOne}\n\\def\\my_end:n#1{\\fi}\n",
+            "\\makeatletter\\newcommand\\@hide{\\iffalse}\\makeatother\\section{LiveOne}\\newcommand\\@end{\\fi}\n",
+            "\\def\\foo\n{\\iffalse}\\section{LiveOne}\\def\\bar\n{\\fi}\n",
+        ] {
+            let res = try parse(extraDef)
+            XCTAssertEqual(res.outline, ["LiveOne"], extraDef)
+            XCTAssertEqual(res.inactive, [], extraDef)
+        }
+
+        // R26D-03 guardrail: unclosed `\def\foo` typed mid-edit must NOT consume following sections or labels.
+        for midEdit in [
+            "\\def\\foo\n\\section{Intro}\\label{sec:intro}\n",
+            "\\def\\foo#1\n\\section{Intro}\\label{sec:intro}\n",
+            "{\\def\\foo}\\section{Intro}\\label{sec:intro}\n",
+            "\\def\\foo(unclosed\n\\section{Intro}\\label{sec:intro}\n",
+            "\\def\\foo{unclosed\n\\section{Intro}\\label{sec:intro}\n",
+        ] {
+            let res = try parse(midEdit)
+            XCTAssertEqual(res.outline, ["Intro"], midEdit)
+            XCTAssertEqual(res.labels, ["sec:intro"], midEdit)
+        }
+
+        // R26D-03 Stage-3 parity: `@`-prefixed control words like `\def@foo{...}` are not `\def`,
+        // and unclosed `\def\foo` must not skip across a blank line (`\par`) into a following group.
+        let defAtFoo = "\\makeatletter\n\\def@foo{\\section{Keep}\\input{live}}\n\\makeatother\n"
+        let defAtFooSnap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: defAtFoo, includeTokens: false)
+        XCTAssertEqual(defAtFooSnap.outline.map(\.title), ["Keep"])
+        XCTAssertEqual(defAtFooSnap.includes.map(\.target), ["live"])
+
+        for afterBlank in [
+            "\\def\\foo\n\n{\\section{AfterBlank}}\n",
+            "\\def\\foo\r\n\r\n{\\section{AfterBlank}}\n",
+            "\\def\\foo#1\n\n{\\section{AfterBlank}}\n",
+        ] {
+            let res = try parse(afterBlank)
+            XCTAssertEqual(res.outline, ["AfterBlank"], afterBlank)
+        }
+        // Control: a single line break (or comment line) directly before `{` still skips the definition body.
+        let commentBridged = "\\def\\foo\n  % body follows\n  {\\iffalse}\\section{LiveOne}\\def\\bar\n{\\fi}\n"
+        let commentBridgedRes = try parse(commentBridged)
+        XCTAssertEqual(commentBridgedRes.outline, ["LiveOne"])
+        XCTAssertEqual(commentBridgedRes.inactive, [])
+
+        // R26D-04: active-mode `\else`, `\or`, `\fi` operands inside `\iftrue` / `\ifcase` do not flip or close branches.
+        let elseOperands = [
+            "\\let\\myelse\\else",
+            "\\let\\myelse=\\else",
+            "\\let\\my@else = \\else",
+            "\\futurelet\\a\\b\\else",
+            "\\string\\else",
+            "\\meaning\\else",
+            "\\noexpand\\else",
+            "\\expandafter\\let\\csname myelse\\endcsname\\else",
+            "\\string % a=\n\\else",
+        ]
+        for op in elseOperands {
+            let src = "\\iftrue\n\(op)\n\\section{Live}\n\\else\n\\section{Dead}\n\\fi\n"
+            let res = try parse(src)
+            XCTAssertEqual(res.outline, ["Live"], op)
+            XCTAssertEqual(res.inactive, ["\n\\section{Dead}\n"], op)
+        }
+
+        let fiOperands = [
+            "\\let\\myfi\\fi",
+            "\\let\\myfi=\\fi",
+            "\\futurelet\\a\\b\\fi",
+            "\\string\\fi",
+            "\\meaning\\fi",
+            "\\noexpand\\fi",
+            "\\expandafter\\let\\csname myfi\\endcsname=\\fi",
+        ]
+        for op in fiOperands {
+            let src = "\\iftrue\n\(op)\n\\section{Live}\n\\else\n\\section{Dead}\n\\fi\n"
+            let res = try parse(src)
+            XCTAssertEqual(res.outline, ["Live"], op)
+            XCTAssertEqual(res.inactive, ["\n\\section{Dead}\n"], op)
+        }
+
+        let orOperands = [
+            "\\let\\myor\\or",
+            "\\let\\myor=\\or",
+            "\\futurelet\\a\\b\\or",
+            "\\string\\or",
+            "\\meaning\\or",
+            "\\noexpand\\or",
+        ]
+        for op in orOperands {
+            let src = "\\iftrue\n\(op)\n\\section{Live}\n\\else\n\\section{Dead}\n\\fi\n"
+            let res = try parse(src)
+            XCTAssertEqual(res.outline, ["Live"], op)
+            XCTAssertEqual(res.inactive, ["\n\\section{Dead}\n"], op)
+        }
+
+        // R26D-04 controls: complete `\let\a\b`, `\ifx\a\b`, and `\string=` followed by real `\else`/`\fi` still act normally.
+        for control in [
+            "\\iftrue\n\\let\\a\\b\n\\section{Live}\n\\else\n\\section{Dead}\n\\fi\n",
+            "\\iftrue\n\\string=\\else\n\\section{Dead}\n\\fi\n\\section{Live}\n",
+        ] {
+            let res = try parse(control)
+            XCTAssertEqual(res.outline, ["Live"], control)
+            XCTAssertEqual(res.inactive.count, 1, control)
+            XCTAssertTrue(res.inactive[0].contains("\\section{Dead}"), control)
+        }
+
+        // R26D-05: canonical 28 primitives table and lexical counting inside skipped `\iffalse` branches.
+        let expected28: Set<String> = [
+            "if", "ifcat", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode",
+            "ifinner", "ifvoid", "ifhbox", "ifvbox", "ifx", "ifeof", "iftrue",
+            "iffalse", "ifcase", "ifdefined", "ifcsname", "iffontchar", "ifincsname",
+            "ifpdfprimitive", "ifpdfabsnum", "ifpdfabsdim",
+            "ifprimitive", "ifabsnum", "ifabsdim", "ifcondition",
+        ]
+        XCTAssertEqual(LanguageIndex.texConditionalPrimitives, expected28)
+        XCTAssertEqual(LanguageIndex.texConditionalPrimitives.count, 28)
+
+        for prim in [
+            "ifincsname", "ifpdfprimitive", "ifpdfabsnum", "ifpdfabsdim",
+            "ifprimitive", "ifabsnum", "ifabsdim", "ifcondition",
+        ] {
+            let src = "\\iffalse\n\\let\\foo\\\(prim)\n\\fi\n\\section{Dead}\n\\fi\n\\section{Live}\n"
+            let res = try parse(src)
+            XCTAssertEqual(res.outline, ["Live"], prim)
+            XCTAssertEqual(res.inactive.count, 1, prim)
+            XCTAssertTrue(res.inactive[0].contains("\\section{Dead}"), prim)
+            XCTAssertFalse(res.inactive[0].contains("\\section{Live}"), prim)
+        }
+    }
 }

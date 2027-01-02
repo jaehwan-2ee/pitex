@@ -1,6 +1,7 @@
 import Foundation
+import LanguageCore
 import ProjectCore
-import ProjectFeature
+@testable import ProjectFeature
 import XCTest
 
 final class SubmissionBundleTests: XCTestCase {
@@ -2829,6 +2830,187 @@ final class SubmissionBundleTests: XCTestCase {
             XCTAssertTrue(shipped.contains("\\section{Live}"), control)
             XCTAssertTrue(shipped.contains("\\input{live}"), control)
             XCTAssertEqual(res.changes.emptiedBlocks, 0, control)
+        }
+    }
+
+    /// R26D-03, R26D-04, R26D-05: SubmissionBundle stays in lockstep with `LanguageIndex.texConditionalPrimitives`,
+    /// preserves live text across delimited/`@`-macro `\def`s and active `\else`/`\fi` operands,
+    /// strips skipped branches containing all 8 added primitives, and matches real `pdflatex` output.
+    func testR26D03_04_05SubmissionBundleParityAndLivePdflatex() throws {
+        // R26D-05: prevent drift between `SubmissionBundle.primitiveConditionals` and `LanguageIndex.texConditionalPrimitives`.
+        XCTAssertEqual(SubmissionBundle.primitiveConditionals, LanguageIndex.texConditionalPrimitives)
+        XCTAssertEqual(SubmissionBundle.primitiveConditionals.count, 28)
+        for prim in [
+            "ifincsname", "ifpdfprimitive", "ifpdfabsnum", "ifpdfabsdim",
+            "ifprimitive", "ifabsnum", "ifabsdim", "ifcondition",
+        ] {
+            XCTAssertTrue(SubmissionBundle.primitiveConditionals.contains(prim), prim)
+        }
+
+        // R26D-03: delimited `\def` and `@`-macro `\def` must NOT erase live text or drop live inputs.
+        let delimMain = "\\documentclass{article}\n\\begin{document}\n\\def\\mya(\\iffalse){ok}LIVERESULTS\\input{live}\\def\\myb(\\fi){ok}\n\\end{document}\n"
+        let delimRes = try bundle([("main.tex", delimMain), ("live.tex", "LIVEFILE\n")])
+        let delimOut = try XCTUnwrap(delimRes.texts["main.tex"])
+        XCTAssertEqual(delimRes.changes.emptiedBlocks, 0)
+        XCTAssertTrue(delimOut.contains("LIVERESULTS"), delimOut)
+        XCTAssertTrue(delimOut.contains("\\input{live}"), delimOut)
+
+        let atMain = "\\documentclass{article}\n\\begin{document}\n\\makeatletter\n\\def\\my@hide{\\iffalse}\nLIVERESULTS\n\\input{live}\n\\def\\my@end{\\fi}\n\\makeatother\n\\end{document}\n"
+        let atRes = try bundle([("main.tex", atMain), ("live.tex", "LIVEFILE\n")])
+        let atOut = try XCTUnwrap(atRes.texts["main.tex"])
+        XCTAssertEqual(atRes.changes.emptiedBlocks, 0)
+        XCTAssertTrue(atOut.contains("LIVERESULTS"), atOut)
+        XCTAssertTrue(atOut.contains("\\input{live}"), atOut)
+
+        // R26D-03 defense-in-depth: `hidesSurely` directly rejects `\iffalse` / `\unless\iftrue` inside `\def`/`\gdef`/`\edef`/`\xdef` headers.
+        for (src, opener) in [
+            ("\\def\\mya(\\iffalse){ok}LIVERESULTS\\def\\myb(\\fi){ok}\n", "\\iffalse"),
+            ("\\gdef\\mya(\\unless\\iftrue){ok}LIVERESULTS\\gdef\\myb(\\fi){ok}\n", "\\iftrue"),
+            ("\\edef\\mya(\\{\\iffalse){ok}LIVERESULTS\\edef\\myb(\\fi){ok}\n", "\\iffalse"),
+            ("\\xdef\\mya(% {\n\\iffalse){ok}LIVERESULTS\\xdef\\myb(\\fi){ok}\n", "\\iffalse"),
+        ] {
+            let raw = Array(src.utf8)
+            let start = try XCTUnwrap(src.range(of: opener)).upperBound
+            let end = try XCTUnwrap(src.range(of: "\\fi", range: start..<src.endIndex)).lowerBound
+            let range = src.utf8.distance(from: src.startIndex, to: start)..<src.utf8.distance(from: src.startIndex, to: end)
+            XCTAssertFalse(SubmissionBundle.hidesSurely(range, raw, code: raw), src)
+        }
+        // Control: `\let\mydef\def` before a real `\iffalse` still allows stripping.
+        let letDefRes = try bundle([("main.tex", "\\let\\mydef\\def\n\\iffalse\nDEADSECRET\n\\fi\nLIVE\n")])
+        XCTAssertEqual(letDefRes.changes.emptiedBlocks, 1)
+        XCTAssertFalse(letDefRes.texts["main.tex"]?.contains("DEADSECRET") ?? true)
+        XCTAssertTrue(letDefRes.texts["main.tex"]?.contains("LIVE") ?? false)
+
+        // R26D-04: active `\let\myelse\else` and `\let\myfi\fi` preserve live text and do not break branches.
+        let letElseMain = "\\documentclass{article}\n\\begin{document}\n\\iftrue\n\\let\\myelse\\else\nLIVERESULTS\n\\input{live}\n\\else\nDEADDRAFT\n\\input{secret}\n\\fi\n\\end{document}\n"
+        let letElseRes = try bundle([("main.tex", letElseMain), ("live.tex", "LIVEFILE\n"), ("secret.tex", "SECRETFILE\n")])
+        let letElseOut = try XCTUnwrap(letElseRes.texts["main.tex"])
+        XCTAssertTrue(letElseOut.contains("LIVERESULTS"), letElseOut)
+        XCTAssertTrue(letElseOut.contains("\\input{live}"), letElseOut)
+
+        // R26D-05: all 8 newly added primitives inside `\iffalse` strip `SECRETTEXT` and preserve `LIVEAFTER`.
+        for prim in [
+            "ifincsname", "ifpdfprimitive", "ifpdfabsnum", "ifpdfabsdim",
+            "ifprimitive", "ifabsnum", "ifabsdim", "ifcondition",
+        ] {
+            let main = "\\documentclass{article}\n\\begin{document}\nBEFORE\n\\iffalse\n\\let\\foo\\\(prim)\n\\fi\nSECRETTEXT\n\\input{secret}\n\\end{document}\n\\fi\nLIVEAFTER\n\\input{live}\n\\end{document}\n"
+            let res = try bundle([("main.tex", main), ("secret.tex", "SECRETFILE\n"), ("live.tex", "LIVEFILE\n")])
+            let shipped = try XCTUnwrap(res.texts["main.tex"], prim)
+            XCTAssertEqual(res.changes.emptiedBlocks, 1, prim)
+            XCTAssertFalse(shipped.contains("SECRETTEXT"), prim)
+            XCTAssertFalse(shipped.contains("\\input{secret}"), prim)
+            XCTAssertTrue(shipped.contains("BEFORE"), prim)
+            XCTAssertTrue(shipped.contains("LIVEAFTER"), prim)
+            XCTAssertTrue(shipped.contains("\\input{live}"), prim)
+        }
+
+        // Live `pdflatex` + `pdftotext` verification when both tools are installed on this host.
+        let pdflatexURL = ["/usr/bin/pdflatex", "/Library/TeX/texbin/pdflatex"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
+        let pdftotextURL = ["/usr/bin/pdftotext", "/opt/homebrew/bin/pdftotext", "/usr/local/bin/pdftotext"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
+        if let pdflatexURL, let pdftotextURL {
+            func compilePDF(_ files: [String: String]) throws -> String {
+                let dir = try fixture()
+                for (rel, content) in files {
+                    let url = dir.appendingPathComponent(rel)
+                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try content.write(to: url, atomically: true, encoding: .utf8)
+                }
+                let p = Process()
+                p.executableURL = pdflatexURL
+                p.arguments = ["-interaction=nonstopmode", "-halt-on-error", "main.tex"]
+                p.currentDirectoryURL = dir
+                p.standardOutput = Pipe()
+                p.standardError = Pipe()
+                try p.run()
+                p.waitUntilExit()
+                XCTAssertEqual(p.terminationStatus, 0, "pdflatex failed on \(files["main.tex"] ?? "")")
+                let txt = Process()
+                let out = Pipe()
+                txt.executableURL = pdftotextURL
+                txt.arguments = [dir.appendingPathComponent("main.pdf").path, "-"]
+                txt.standardOutput = out
+                txt.standardError = Pipe()
+                try txt.run()
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                txt.waitUntilExit()
+                return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            }
+
+            // R26D-03 delimited + @-macro, R26D-04 active operands, and all 4 pdfTeX R26D-05 primitives compile identically to original.
+            let liveCases: [(String, [(String, String)], String)] = [
+                ("delim", [("main.tex", delimMain), ("live.tex", "LIVEFILE\n")], "LIVERESULTSLIVEFILE 1"),
+                ("at_macro", [("main.tex", atMain), ("live.tex", "LIVEFILE\n")], "LIVERESULTS LIVEFILE 1"),
+                ("let_else", [("main.tex", letElseMain), ("live.tex", "LIVEFILE\n"), ("secret.tex", "SECRETFILE\n")], "LIVERESULTS LIVEFILE 1"),
+            ] + ["ifincsname", "ifpdfprimitive", "ifpdfabsnum", "ifpdfabsdim"].map { prim in
+                (
+                    prim,
+                    [
+                        ("main.tex", "\\documentclass{article}\n\\begin{document}\nBEFORE\n\\iffalse\n\\let\\foo\\\(prim)\n\\fi\nSECRETTEXT\n\\input{secret}\n\\end{document}\n\\fi\nLIVEAFTER\n\\input{live}\n\\end{document}\n"),
+                        ("secret.tex", "SECRETFILE\n"),
+                        ("live.tex", "LIVEFILE\n"),
+                    ],
+                    "BEFORE LIVEAFTER LIVEFILE 1"
+                )
+            }
+            for (name, files, expectedText) in liveCases {
+                let origMap = Dictionary(uniqueKeysWithValues: files)
+                let origText = try compilePDF(origMap)
+                XCTAssertEqual(origText, expectedText, "orig \(name)")
+                let bundled = try bundle(files)
+                let expText = try compilePDF(bundled.texts)
+                XCTAssertEqual(expText, expectedText, "exported \(name)")
+            }
+
+            // Also verify `\ifprimitive`/`\ifabsnum`/`\ifabsdim`/`\ifcondition` against real `lualatex` when installed.
+            if let lualatexURL = ["/usr/bin/lualatex", "/Library/TeX/texbin/lualatex"]
+                .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+                .map({ URL(fileURLWithPath: $0) })
+            {
+                func compileLuaPDF(_ files: [String: String]) throws -> String {
+                    let dir = try fixture()
+                    for (rel, content) in files {
+                        let url = dir.appendingPathComponent(rel)
+                        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try content.write(to: url, atomically: true, encoding: .utf8)
+                    }
+                    let p = Process()
+                    p.executableURL = lualatexURL
+                    p.arguments = ["-interaction=nonstopmode", "-halt-on-error", "main.tex"]
+                    p.currentDirectoryURL = dir
+                    p.standardOutput = Pipe()
+                    p.standardError = Pipe()
+                    try p.run()
+                    p.waitUntilExit()
+                    XCTAssertEqual(p.terminationStatus, 0, "lualatex failed on \(files["main.tex"] ?? "")")
+                    let txt = Process()
+                    let out = Pipe()
+                    txt.executableURL = pdftotextURL
+                    txt.arguments = [dir.appendingPathComponent("main.pdf").path, "-"]
+                    txt.standardOutput = out
+                    txt.standardError = Pipe()
+                    try txt.run()
+                    let data = out.fileHandleForReading.readDataToEndOfFile()
+                    txt.waitUntilExit()
+                    return String(decoding: data, as: UTF8.self).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                }
+
+                for prim in ["ifprimitive", "ifabsnum", "ifabsdim", "ifcondition"] {
+                    let files: [(String, String)] = [
+                        ("main.tex", "\\documentclass{article}\n\\begin{document}\nBEFORE\n\\iffalse\n\\let\\foo\\\(prim)\n\\fi\nSECRETTEXT\n\\input{secret}\n\\end{document}\n\\fi\nLIVEAFTER\n\\input{live}\n\\end{document}\n"),
+                        ("secret.tex", "SECRETFILE\n"),
+                        ("live.tex", "LIVEFILE\n"),
+                    ]
+                    let origText = try compileLuaPDF(Dictionary(uniqueKeysWithValues: files))
+                    XCTAssertEqual(origText, "BEFORE LIVEAFTER LIVEFILE 1", "orig lua \(prim)")
+                    let bundled = try bundle(files)
+                    let expText = try compileLuaPDF(bundled.texts)
+                    XCTAssertEqual(expText, "BEFORE LIVEAFTER LIVEFILE 1", "exported lua \(prim)")
+                }
+            }
         }
     }
 }
