@@ -260,6 +260,7 @@ pub fn searched_in_tex_tree(path: &str) -> bool {
         || path.ends_with(".bbx")
         || path.ends_with(".bst")
         || path.ends_with(".bib")
+        || path.ends_with(".ist")
 }
 
 /// BibTeX copies .bib bytes to the .bbl as they are, and TeX decodes the bytes of
@@ -5155,6 +5156,7 @@ mod tests {
         assert!(searched_in_tex_tree("IEEEabrv.bib"));
         assert!(searched_in_tex_tree("IEEEtran.bst"));
         assert!(searched_in_tex_tree("biblatex.sty"));
+        assert!(searched_in_tex_tree("gind.ist"));
         assert!(!searched_in_tex_tree("main.aux"));
         assert!(!searched_in_tex_tree("chapter.tex"));
     }
