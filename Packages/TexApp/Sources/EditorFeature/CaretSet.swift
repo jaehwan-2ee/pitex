@@ -134,6 +134,27 @@ public struct CaretSet: Equatable {
         return CaretSet(ranges: next, primaryIndex: primaryIndex)
     }
 
+    /// Resolves this caret set against active IME marked text at `marked` in a
+    /// buffer of UTF-16 `length`, returning `nil` if `marked` or any resulting
+    /// range falls outside `0...length`.
+    public func resolvingMarkedPrimary(_ marked: NSRange, inLength length: Int) -> CaretSet? {
+        guard length >= 0,
+              marked.location != NSNotFound,
+              marked.location >= 0,
+              marked.length >= 0,
+              marked.location <= length,
+              marked.length <= length - marked.location else {
+            return nil
+        }
+        let resolved = replacingPrimary(with: marked)
+        guard resolved.ranges.allSatisfy({
+            $0.location >= 0 && $0.length >= 0 && $0.location <= length && $0.length <= length - $0.location
+        }) else {
+            return nil
+        }
+        return resolved
+    }
+
     public func inserting(_ string: String) -> (edits: [Edit], carets: CaretSet) {
         replacingEach(with: string) { $0 }
     }
