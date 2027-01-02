@@ -522,6 +522,24 @@ impl RowGuard {
         args
     }
 
+    /// Repository-relative paths whose worktree entries Discard would rewrite
+    /// or remove for a non-untracked-folder row.
+    pub fn worktree_paths(&self) -> Vec<&str> {
+        if self.indexed_only || is_untracked_folder(&self.row) {
+            return Vec::new();
+        }
+        row_names(&self.row).map(String::as_str).collect()
+    }
+
+    /// Error message when a non-empty real directory (or nested Git repository)
+    /// stands at a non-submodule row's path.
+    pub fn non_empty_directory_message(&self, offending: &str) -> String {
+        format!(
+            "Cannot discard '{}': '{}' is a non-empty folder (or nested Git repository) in place of a tracked file. Move it away first; nothing was changed.",
+            self.row.path, offending
+        )
+    }
+
     /// Checks whether any parent component of the row's names exists in the
     /// worktree as a non-directory (regular file, symlink — including a symlink
     /// to a directory — or special file). Missing parents are allowed so
@@ -650,6 +668,43 @@ fn index_entries<'a>(raw: &'a [u8], path: &'a str) -> impl Iterator<Item = Index
 /// Whether `path` is a submodule in the index, or in a version of its conflict.
 pub fn lists_submodule(raw: &[u8], path: &str) -> bool {
     index_entries(raw, path).any(|entry| entry.mode == SUBMODULE_MODE)
+}
+
+/// Checks whether any of `paths` exists in the worktree as a real (non-symlink)
+/// directory that is non-empty or unreadable, printing each offending path
+/// NUL-terminated. Runs as a git alias so remote runners check in one round trip.
+pub fn non_empty_dir_check_args(paths: &[&str]) -> Vec<String> {
+    let alias = concat!(
+        "alias.pitex-non-empty-dir=!f() { shift; ",
+        "for p in \"$@\"; do ",
+        "q=$p; case $p in -*) q=\"./$p\" ;; esac; ",
+        "if [ -d \"$q\" ] && [ ! -L \"$q\" ]; then ",
+        "out=$(ls -A -- \"$q\" 2>&1 && printf x); ",
+        "if [ $? -ne 0 ] || [ \"$out\" != x ]; then ",
+        "printf '%s\\0' \"$p\"; ",
+        "fi; fi; done; }; f"
+    );
+    let mut args: Vec<String> = ["-c", alias, "pitex-non-empty-dir", "--"]
+        .map(String::from)
+        .to_vec();
+    args.extend(paths.iter().map(|p| (*p).to_string()));
+    args
+}
+
+/// Parses the NUL-terminated paths printed by `non_empty_dir_check_args`.
+pub fn parse_non_empty_dir_output(raw: &[u8]) -> Vec<String> {
+    raw.split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| String::from_utf8_lossy(entry).into_owned())
+        .collect()
+}
+
+/// Refusal when Accept Ours/Theirs would check out a file over a non-empty
+/// directory (or nested Git repository).
+pub fn non_empty_folder_conflict_message(path: &str) -> String {
+    format!(
+        "'{path}' is a folder that is not empty, and the version to accept is a file. Move the folder away first; nothing was changed."
+    )
 }
 
 /// Exits with 0 when deleting the submodule folder at `path` loses nothing: it
@@ -5094,6 +5149,112 @@ mod tests {
             std::os::unix::fs::symlink(&top_sibling_gd, &top_dotgit).unwrap();
             assert!(!check(false), "top-level symlink .git must be refused (keeps_history=false)");
             assert!(!check(true), "top-level symlink .git must be refused (keeps_history=true)");
+        }
+    }
+
+    #[test]
+    fn r26d01_02_non_empty_dir_helpers_and_row_guard_worktree_paths() {
+        // RowGuard::worktree_paths covers non-untracked-folder worktree rows only.
+        let shown = parse_status(
+            b"## main\0 T main.tex\0R  new.tex\0old.tex\0C  copy.tex\0src.tex\0?? sub/\0",
+            "/r",
+        );
+        let type_changed = shown.unstaged.iter().find(|c| c.path == "main.tex").unwrap();
+        let guard = row_guard(type_changed, &shown);
+        assert_eq!(guard.worktree_paths(), vec!["main.tex"]);
+        assert!(guard.non_empty_directory_message("main.tex").contains("non-empty folder"));
+        assert!(unstage_guard(type_changed).worktree_paths().is_empty());
+
+        let untracked_dir = shown.unstaged.iter().find(|c| c.path == "sub/").unwrap();
+        assert!(row_guard(untracked_dir, &shown).worktree_paths().is_empty());
+
+        let renamed = shown.staged.iter().find(|c| c.path == "new.tex").unwrap();
+        assert_eq!(row_guard(renamed, &shown).worktree_paths(), vec!["old.tex", "new.tex"]);
+
+        let copied = shown.staged.iter().find(|c| c.path == "copy.tex").unwrap();
+        assert_eq!(row_guard(copied, &shown).worktree_paths(), vec!["copy.tex"]);
+
+        assert!(non_empty_folder_conflict_message("main.tex").contains("folder that is not empty"));
+        assert_eq!(parse_non_empty_dir_output(b""), Vec::<String>::new());
+        assert_eq!(
+            parse_non_empty_dir_output(b"main.tex\0-x.tex\0"),
+            vec!["main.tex".to_string(), "-x.tex".to_string()]
+        );
+
+        // Real git alias execution on a worktree with nested repo, hidden/subdir-only
+        // dirs, leading-dash dir, empty dir, regular file, missing path, and symlinks.
+        let repo = TempRepo::new("r26d01-02");
+        std::fs::create_dir_all(repo.0.join("empty_dir")).unwrap();
+        std::fs::create_dir_all(repo.0.join("subdir_only/inner")).unwrap();
+        std::fs::create_dir_all(repo.0.join("hidden_only")).unwrap();
+        std::fs::write(repo.0.join("hidden_only/.secret"), "keep\n").unwrap();
+        std::fs::create_dir_all(repo.0.join("-dash.tex")).unwrap();
+        std::fs::write(repo.0.join("-dash.tex/a.tex"), "dash\n").unwrap();
+        std::fs::write(repo.0.join("plain.tex"), "plain\n").unwrap();
+        let nested = repo.0.join("nested.tex");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&nested)
+            .status()
+            .unwrap()
+            .success());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("nested.tex", repo.0.join("link_to_dir")).unwrap();
+            std::os::unix::fs::symlink("missing_target", repo.0.join("broken_link")).unwrap();
+        }
+
+        let query: &[&str] = &[
+            "empty_dir",
+            "subdir_only",
+            "hidden_only",
+            "-dash.tex",
+            "plain.tex",
+            "missing.tex",
+            "nested.tex",
+            #[cfg(unix)]
+            "link_to_dir",
+            #[cfg(unix)]
+            "broken_link",
+        ];
+
+        let out = std::process::Command::new("git")
+            .args(non_empty_dir_check_args(query))
+            .current_dir(&repo.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let found = parse_non_empty_dir_output(&out.stdout);
+        assert_eq!(
+            found,
+            vec![
+                "subdir_only".to_string(),
+                "hidden_only".to_string(),
+                "-dash.tex".to_string(),
+                "nested.tex".to_string(),
+            ]
+        );
+
+        // Unreadable directory must be treated conservatively as non-empty on Unix (non-root).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = repo.0.join("unreadable_dir");
+            std::fs::create_dir_all(&unreadable).unwrap();
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let is_actually_unreadable = std::fs::read_dir(&unreadable).is_err();
+            if is_actually_unreadable {
+                let out = std::process::Command::new("git")
+                    .args(non_empty_dir_check_args(&["unreadable_dir"]))
+                    .current_dir(&repo.0)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                assert_eq!(parse_non_empty_dir_output(&out.stdout), vec!["unreadable_dir".to_string()]);
+            }
+            let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o700));
         }
     }
 }

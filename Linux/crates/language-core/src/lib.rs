@@ -108,6 +108,48 @@ pub(crate) const MULTI_KEY_REFERENCE_COMMANDS: &[&str] = &[
     "labelcref", "labelcpageref", "zcref", "zcpageref",
 ];
 
+/// Always-defined TeX, e-TeX, pdfTeX, XeTeX, and LuaTeX conditional primitives
+/// that TeX counts lexically while skipping a false branch, even in operand
+/// positions (`\let\foo\iftrue`, `\string\iftrue`, `\ifx\foo\iftrue`,
+/// `\ifdefined\iftrue`). Undefined custom flags such as `\newif\ifdraft`
+/// inside `\iffalse ... \fi` are not counted by TeX.
+pub const TEX_CONDITIONAL_PRIMITIVES: &[&str] = &[
+    "if",
+    "ifcat",
+    "ifnum",
+    "ifdim",
+    "ifodd",
+    "ifvmode",
+    "ifhmode",
+    "ifmmode",
+    "ifinner",
+    "ifvoid",
+    "ifhbox",
+    "ifvbox",
+    "ifx",
+    "ifeof",
+    "iftrue",
+    "iffalse",
+    "ifcase",
+    "ifdefined",
+    "ifcsname",
+    "iffontchar",
+    "ifincsname",
+    "ifpdfprimitive",
+    "ifpdfabsnum",
+    "ifpdfabsdim",
+    "ifprimitive",
+    "ifabsnum",
+    "ifabsdim",
+    "ifcondition",
+];
+
+/// Whether `name` (without its leading `\`) is a built-in TeX/e-TeX/pdfTeX/
+/// XeTeX/LuaTeX conditional primitive.
+pub fn is_tex_conditional_primitive(name: &str) -> bool {
+    TEX_CONDITIONAL_PRIMITIVES.contains(&name)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TeXDialect {
@@ -2075,7 +2117,10 @@ mod language_parser {
                             }
                         }
                         conditionals.push((Vec::new(), index, is_true));
-                    } else if inactive.is_none() && matches!(command, "else" | "or" | "fi") {
+                    } else if inactive.is_none()
+                        && matches!(command, "else" | "or" | "fi")
+                        && !is_operand(bytes, command_start)
+                    {
                         if let Some((branches, start, is_true)) = conditionals.last_mut() {
                             branches.push(SourceRange::new(*start as i64, (command_start - *start) as i64)?);
                             *start = index;
@@ -2574,45 +2619,135 @@ mod language_parser {
     /// `\def` parameter text, and the arguments `command` takes (exact counts
     /// for standard definition commands so a following group is not eaten).
     fn skip_definition(command: Option<&str>, start: usize, bytes: &[u8]) -> usize {
-        let skip_space = |mut i: usize| {
-            while i < bytes.len() && is_whitespace(bytes[i]) {
-                i += 1;
-            }
-            i
-        };
-        let mut index = skip_space(start);
-        if index < bytes.len() && bytes[index] == b'*' {
-            index = skip_space(index + 1);
+        // E.g. `\def@foo` or `\let@bar`: `command` was only a prefix of a
+        // `@`-containing control word, not a definition command itself.
+        if command.is_some() && bytes.get(start) == Some(&b'@') {
+            return start;
         }
-        if index < bytes.len() && bytes[index] == b'{' {
+        let is_tex_def = matches!(command, Some("def" | "gdef" | "edef" | "xdef"));
+        let mut index = skip_comments(start, bytes);
+        if !is_tex_def && command != Some("let") && index < bytes.len() && bytes[index] == b'*' {
+            index = skip_comments(index + 1, bytes);
+        }
+        if !is_tex_def && command != Some("let") && index < bytes.len() && bytes[index] == b'{' {
             if let Some(name) = group_after(index, bytes) {
                 index = name.2;
             }
         } else if index < bytes.len() && bytes[index] == b'\\' {
             index += 1;
-            if index < bytes.len() && is_letter(bytes[index]) {
-                while index < bytes.len() && is_letter(bytes[index]) {
+            let is_name_char = |b: u8| {
+                is_letter(b)
+                    || b == b'@'
+                    || (command != Some("let") && matches!(b, b'_' | b':'))
+            };
+            if index < bytes.len() && is_name_char(bytes[index]) {
+                while index < bytes.len() && is_name_char(bytes[index]) {
                     index += 1;
                 }
             } else if index < bytes.len() {
                 index += 1;
+                while index < bytes.len() && bytes[index] & 0xC0 == 0x80 {
+                    index += 1;
+                }
+            }
+        } else if is_tex_def {
+            // Active-character definition (e.g. `\def~{…}`); reject bare `{`/`}` or EOF.
+            if index >= bytes.len() || matches!(bytes[index], b'{' | b'}') {
+                return start;
+            }
+            index += 1;
+            while index < bytes.len() && bytes[index] & 0xC0 == 0x80 {
+                index += 1;
             }
         }
-        let (max_options, max_bodies, allow_param_text) = match command {
-            Some("newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand") => (2, 1, false),
-            Some("newenvironment" | "renewenvironment") => (2, 2, false),
-            Some("NewDocumentCommand" | "RenewDocumentCommand" | "ProvideDocumentCommand" | "DeclareDocumentCommand") => {
-                (0, 2, false)
+        if is_tex_def {
+            // Scan optional TeX delimited parameter text up to the opening `{`
+            // of the replacement text. Stay on the same logical line (bridged
+            // by `%` comments, or a single non-blank line break directly before
+            // `{`) and bail on `}` or EOF so an unclosed `\def\foo` mid-edit
+            // never consumes following sections or document content.
+            let mut cursor = index;
+            while cursor < bytes.len() {
+                match bytes[cursor] {
+                    b'{' => {
+                        return group_after(cursor, bytes).map_or(index, |body| body.2);
+                    }
+                    b'}' => return index,
+                    b'\\' => {
+                        if cursor + 1 >= bytes.len() || matches!(bytes[cursor + 1], b'\n' | b'\r') {
+                            return index;
+                        }
+                        cursor += 2;
+                        while cursor < bytes.len() && bytes[cursor] & 0xC0 == 0x80 {
+                            cursor += 1;
+                        }
+                    }
+                    b'%' => {
+                        while cursor < bytes.len() && !matches!(bytes[cursor], b'\n' | b'\r') {
+                            cursor += 1;
+                        }
+                        if cursor < bytes.len() {
+                            if bytes[cursor] == b'\r' && bytes.get(cursor + 1) == Some(&b'\n') {
+                                cursor += 2;
+                            } else {
+                                cursor += 1;
+                            }
+                        }
+                        while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t') {
+                            cursor += 1;
+                        }
+                    }
+                    b'\n' | b'\r' => {
+                        let mut probe = cursor;
+                        if bytes[probe] == b'\r' && bytes.get(probe + 1) == Some(&b'\n') {
+                            probe += 2;
+                        } else {
+                            probe += 1;
+                        }
+                        loop {
+                            while probe < bytes.len() && matches!(bytes[probe], b' ' | b'\t') {
+                                probe += 1;
+                            }
+                            if probe < bytes.len() && bytes[probe] == b'%' {
+                                while probe < bytes.len() && !matches!(bytes[probe], b'\n' | b'\r') {
+                                    probe += 1;
+                                }
+                                if probe < bytes.len() {
+                                    if bytes[probe] == b'\r' && bytes.get(probe + 1) == Some(&b'\n') {
+                                        probe += 2;
+                                    } else {
+                                        probe += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        if bytes.get(probe) == Some(&b'{') {
+                            cursor = probe;
+                        } else {
+                            return index;
+                        }
+                    }
+                    _ => cursor += 1,
+                }
             }
-            Some("NewDocumentEnvironment" | "RenewDocumentEnvironment") => (0, 3, false),
-            Some("def" | "gdef" | "edef" | "xdef") => (usize::MAX, 1, true),
+            return index;
+        }
+        let (max_options, max_bodies) = match command {
+            Some("newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand") => (2, 1),
+            Some("newenvironment" | "renewenvironment") => (2, 2),
+            Some("NewDocumentCommand" | "RenewDocumentCommand" | "ProvideDocumentCommand" | "DeclareDocumentCommand") => {
+                (0, 2)
+            }
+            Some("NewDocumentEnvironment" | "RenewDocumentEnvironment") => (0, 3),
             Some("let") => return index,
-            _ => (usize::MAX, usize::MAX, true),
+            _ => (usize::MAX, usize::MAX),
         };
         let mut options_seen = 0usize;
         let mut bodies_seen = 0usize;
         while bodies_seen < max_bodies {
-            let mut cursor = skip_space(index);
+            let cursor = skip_comments(index, bytes);
             if cursor >= bytes.len() {
                 return cursor;
             }
@@ -2645,16 +2780,6 @@ mod language_parser {
                     let Some(body) = group_after(cursor, bytes) else { return index };
                     index = body.2;
                     bodies_seen += 1;
-                }
-                b'#' if allow_param_text && bodies_seen == 0 => {
-                    // `\def\name#1#2{…}`: parameter text up to the body.
-                    while cursor < bytes.len() && bytes[cursor] != b'{' && bytes[cursor] != b'\n' {
-                        cursor += 1;
-                    }
-                    if cursor >= bytes.len() || bytes[cursor] != b'{' {
-                        return index;
-                    }
-                    index = cursor;
                 }
                 _ => return index,
             }
@@ -2932,20 +3057,6 @@ mod language_parser {
         PRINTED_LABEL_ENVIRONMENTS.contains(&name) || custom_lists.iter().any(|list| list == name)
     }
 
-    /// TeX and e-TeX conditional primitives that are always defined, so TeX
-    /// counts them while skipping a false branch even in operand positions
-    /// (`\let\foo\iftrue`, `\string\iftrue`, `\ifx\foo\iftrue`,
-    /// `\ifdefined\iftrue`). Undefined custom flags such as `\newif\ifdraft`
-    /// inside `\iffalse ... \fi` are not counted by TeX.
-    fn is_tex_conditional_primitive(name: &str) -> bool {
-        matches!(
-            name,
-            "if" | "ifcat" | "ifnum" | "ifdim" | "ifodd" | "ifvmode" | "ifhmode" | "ifmmode"
-                | "ifinner" | "ifvoid" | "ifhbox" | "ifvbox" | "ifx" | "ifeof" | "iftrue"
-                | "iffalse" | "ifcase" | "ifdefined" | "ifcsname" | "iffontchar"
-        )
-    }
-
     /// Whether the control word `name` at `start` is a conditional token that
     /// a `\fi` ends. `\iff` is a relation; a word before two groups
     /// (`\ifthenelse{…}{…}{…}`) and etoolbox's `\ifdefempty\x{…}{…}` take
@@ -3197,15 +3308,23 @@ mod language_parser {
     }
 
     /// Whether the control word at `start` is only named there, not run:
-    /// `\newif\ifdraft`, `\let\ifdraft\iffalse`, `\ifx\ifdraft\iftrue`,
+    /// `\newif\ifdraft`, `\let\ifdraft\iffalse`, `\let\a=\else`,
+    /// `\futurelet\a\b\else`, `\ifx\ifdraft\iftrue`, `\string\else`,
+    /// `\meaning\else`, `\noexpand\else`,
     /// `\expandafter\let\csname iffoo\endcsname\iffalse`.
     fn is_operand(bytes: &[u8], start: usize) -> bool {
         let limit = start.saturating_sub(MAX_CSNAME_SCAN);
         let mut end = start;
-        for distance in 1..=2 {
+        let mut saw_eq_at_1 = false;
+        let mut saw_eq_any = false;
+        for distance in 1..=3 {
             end = skip_ws_and_comments_back(bytes, end, limit);
             let saw_eq = end > limit && bytes[end - 1] == b'=';
             if saw_eq {
+                if distance == 1 {
+                    saw_eq_at_1 = true;
+                }
+                saw_eq_any = true;
                 end = skip_ws_and_comments_back(bytes, end - 1, limit);
             }
             let mut word = end;
@@ -3216,8 +3335,16 @@ mod language_parser {
                 return false;
             }
             match &bytes[word..end] {
-                b"let" | b"ifx" => return true,
-                b"newif" | b"ifdefined" | b"string" => return distance == 1 && !saw_eq,
+                b"let" => return distance <= 2 && !saw_eq,
+                b"ifx" => return distance <= 2 && !saw_eq_any,
+                b"futurelet" => {
+                    return (distance == 1 && !saw_eq)
+                        || (distance == 3 && !saw_eq_any)
+                        || (distance == 2 && saw_eq_at_1 && !saw_eq);
+                }
+                b"newif" | b"ifdefined" | b"string" | b"meaning" | b"noexpand" => {
+                    return distance == 1 && !saw_eq;
+                }
                 b"endcsname" => {
                     return distance == 1
                         && matching_csname(bytes, word - 1).is_some_and(|csname| {
@@ -3706,6 +3833,263 @@ mod conditional_and_verbatim_tests {
                 parsed.outline.iter().any(|o| o.title == "Live"),
                 "missing Live section on active-mode {src:?}"
             );
+        }
+    }
+
+    #[test]
+    fn r26d03_skip_definition_at_macros_delimited_params_and_unclosed_safety() {
+        // `@`-containing macro names and leading `@` names must be skipped completely.
+        for (name, src) in [
+            (
+                "at_macro",
+                "\\makeatletter\n\\def\\my@hide{\\iffalse}\n\\makeatother\n\\section{LiveOne}\n\\input{live}\n\\def\\my@end{\\fi}\n",
+            ),
+            (
+                "leading_at_macro",
+                "\\makeatletter\n\\def\\@hide{\\iffalse}\n\\section{LiveOne}\n\\input{live}\n\\def\\@end{\\fi}\n\\makeatother\n",
+            ),
+            (
+                "expl3_macro",
+                "\\ExplSyntaxOn\n\\def\\my_hide:n#1{\\iffalse}\n\\newcommand\\my_other:n[1]{\\iffalse}\n\\ExplSyntaxOff\n\\section{LiveOne}\n\\input{live}\n",
+            ),
+            (
+                "delimited_def",
+                "\\def\\mya(\\iffalse){ok}\\section{LiveOne}\\input{live}\\def\\myb(\\fi){ok}\n",
+            ),
+            (
+                "delimited_gdef_brackets",
+                "\\gdef\\mya[\\iffalse]{ok}\\section{LiveOne}\\input{live}\\gdef\\myb[\\fi]{ok}\n",
+            ),
+            (
+                "delimited_edef_unmatched_bracket",
+                "\\edef\\mya[\\iffalse{ok}\\section{LiveOne}\\input{live}\\edef\\myb[\\fi{ok}\n",
+            ),
+            (
+                "delimited_xdef_comment_line",
+                "\\xdef\\mya(\\iffalse)%\n  (#1){ok}\\section{LiveOne}\\input{live}\\xdef\\myb(\\fi){ok}\n",
+            ),
+            (
+                "delimited_escaped_braces_and_percent",
+                "\\def\\mya\\{\\iffalse\\}\\%{ok}\\section{LiveOne}\\input{live}\\def\\myb\\{\\fi\\}{ok}\n",
+            ),
+            (
+                "delimited_next_line_body",
+                "\\def\\mya(\\iffalse)\n{ok}\\section{LiveOne}\\input{live}\\def\\myb(\\fi)\n{ok}\n",
+            ),
+        ] {
+            let parsed = parse(src);
+            assert!(
+                parsed.inactive_branches.is_empty(),
+                "{name}: unexpected inactive branches: {:?}",
+                parsed.inactive_branches
+            );
+            assert_eq!(
+                parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+                ["LiveOne"],
+                "{name}: missing LiveOne"
+            );
+            assert_eq!(
+                parsed.includes.iter().map(|i| i.target.as_str()).collect::<Vec<_>>(),
+                ["live"],
+                "{name}: missing live include"
+            );
+        }
+
+        // `\def@foo` is a macro name starting with `def`, not `\def`.
+        let def_prefix = "\\makeatletter\n\\def@foo{\\section{Keep}}\n\\makeatother\n";
+        let parsed = parse(def_prefix);
+        assert_eq!(parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(), ["Keep"]);
+
+        // Unclosed `\def\foo` mid-edit must never swallow following sections or includes.
+        for (name, src) in [
+            ("unclosed_newline", "\\def\\foo\n\\section{Live}\n\\input{live}\n"),
+            ("unclosed_blank_line", "\\def\\foo\n\n\\section{Live}\n\\input{live}\n"),
+            ("unclosed_delim_newline", "\\def\\foo(bar\n\\section{Live}\n\\input{live}\n"),
+            ("unclosed_in_group", "{\\def\\foo}\\section{Live}\\input{live}\n"),
+            ("unclosed_blank_before_brace", "\\def\\foo\n\n{not body}\\section{Live}\\input{live}\n"),
+            ("unclosed_open_brace", "\\def\\foo(bar){unclosed\n\\section{Live}\n\\input{live}\n"),
+        ] {
+            let parsed = parse(src);
+            assert_eq!(
+                parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+                ["Live"],
+                "{name}: unclosed \\def ate following section"
+            );
+            assert_eq!(
+                parsed.includes.iter().map(|i| i.target.as_str()).collect::<Vec<_>>(),
+                ["live"],
+                "{name}: unclosed \\def ate following include"
+            );
+        }
+        assert!(parse("\\def\\foo").outline.is_empty());
+        assert!(parse("\\def").outline.is_empty());
+    }
+
+    #[test]
+    fn r26d04_active_else_or_fi_operands_and_skipped_lexical_counting() {
+        // Active-mode `\else` and `\fi` operands inside `\iftrue` must not switch or close `\iftrue`.
+        for (name, op) in [
+            ("let_else", "\\let\\myelse\\else"),
+            ("let_eq_else", "\\let\\myelse=\\else"),
+            ("let_at_eq_else", "\\let\\my@else = \\else"),
+            ("let_comment_eq_else", "\\let\\myelse % c1\n = % c2\n \\else"),
+            ("csname_let_else", "\\expandafter\\let\\csname myelse\\endcsname\\else"),
+            ("csname_let_eq_else", "\\expandafter\\let\\csname myelse\\endcsname=\\else"),
+            ("futurelet_else", "\\futurelet\\a\\b\\else"),
+            ("futurelet_comment_else", "\\futurelet\\a % c1\n \\b % c2\n \\else"),
+            ("string_else", "\\string\\else"),
+            ("meaning_else", "\\meaning\\else"),
+            ("noexpand_else", "\\noexpand\\else"),
+            ("let_fi", "\\let\\myfi\\fi"),
+            ("let_eq_fi", "\\let\\myfi=\\fi"),
+            ("let_at_eq_fi", "\\let\\my@fi = \\fi"),
+            ("csname_let_fi", "\\expandafter\\let\\csname myfi\\endcsname\\fi"),
+            ("futurelet_fi", "\\futurelet\\a\\b\\fi"),
+            ("string_fi", "\\string\\fi"),
+            ("meaning_fi", "\\meaning\\fi"),
+            ("noexpand_fi", "\\noexpand\\fi"),
+        ] {
+            let src = format!(
+                "\\iftrue\n{op}\n\\section{{Live}}\n\\input{{live}}\n\\else\n\\section{{Dead}}\n\\input{{secret}}\n\\fi\n"
+            );
+            let parsed = parse(&src);
+            assert_eq!(
+                parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+                ["Live"],
+                "{name}: unexpected outline"
+            );
+            assert_eq!(parsed.inactive_branches.len(), 1, "{name}: expected 1 inactive branch");
+            let r = parsed.inactive_branches[0];
+            let inactive = &src[r.utf8_offset as usize..r.end_utf8_offset() as usize];
+            assert!(
+                inactive.contains("\\section{Dead}") && inactive.contains("\\input{secret}"),
+                "{name}: Dead/secret not inactive: {inactive:?}"
+            );
+            let live_includes: Vec<&str> = parsed
+                .includes
+                .iter()
+                .filter(|inc| inc.range.utf8_offset < r.utf8_offset || inc.range.utf8_offset >= r.end_utf8_offset())
+                .map(|inc| inc.target.as_str())
+                .collect();
+            assert_eq!(live_includes, ["live"], "{name}: unexpected live includes");
+        }
+
+        // Active-mode `\or` operands inside `\ifcase` must not split branches.
+        for (name, op) in [
+            ("let_or", "\\let\\a\\or"),
+            ("let_eq_or", "\\let\\a=\\or"),
+            ("futurelet_or", "\\futurelet\\a\\b\\or"),
+            ("string_or", "\\string\\or"),
+            ("meaning_or", "\\meaning\\or"),
+            ("noexpand_or", "\\noexpand\\or"),
+        ] {
+            let src = format!("\\ifcase 0\n{op}\n\\section{{Zero}}\n\\or\n\\section{{One}}\n\\fi\n");
+            let parsed = parse(&src);
+            assert_eq!(
+                parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+                ["Zero", "One"],
+                "{name}: unexpected outline"
+            );
+            assert_eq!(parsed.conditional_branches.len(), 1, "{name}: expected 1 conditional");
+            assert_eq!(
+                parsed.conditional_branches[0].len(),
+                2,
+                "{name}: operand \\or erroneously split \\ifcase branches"
+            );
+        }
+
+        // Real `\else`/`\fi` immediately after a completed `\let`/`\string`/`\meaning`/`\noexpand`/`\futurelet`/`\ifx`
+        // must still switch or close the conditional.
+        for (name, src) in [
+            ("after_let", "\\iftrue\\let\\a\\b\\else\\section{Dead}\\fi\\section{Live}\n"),
+            ("after_let_eq", "\\iftrue\\let\\a=\\b\\else\\section{Dead}\\fi\\section{Live}\n"),
+            ("after_string", "\\iftrue\\string\\a\\else\\section{Dead}\\fi\\section{Live}\n"),
+            ("after_meaning", "\\iftrue\\meaning\\a\\else\\section{Dead}\\fi\\section{Live}\n"),
+            ("after_noexpand", "\\iftrue\\noexpand\\a\\else\\section{Dead}\\fi\\section{Live}\n"),
+            ("after_futurelet", "\\iftrue\\futurelet\\a\\b\\c\\else\\section{Dead}\\fi\\section{Live}\n"),
+            ("after_let_else_then_else", "\\iftrue\\let\\a\\else\\else\\section{Dead}\\fi\\section{Live}\n"),
+        ] {
+            let parsed = parse(src);
+            assert_eq!(
+                parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+                ["Live"],
+                "{name}: real \\else was over-suppressed"
+            );
+            assert_eq!(parsed.inactive_branches.len(), 1, "{name}: expected 1 inactive branch");
+        }
+
+        let ifx_empty_true = parse("\\ifx\\a\\b\\else\\section{Else}\\fi\n");
+        assert_eq!(ifx_empty_true.conditional_branches.len(), 1);
+        assert_eq!(ifx_empty_true.conditional_branches[0].len(), 2);
+
+        // Skipped-branch lexical counting (`inactive_end`) stays unchanged:
+        // TeX counts `\else` and `\fi` lexically inside skipped false branches.
+        let skipped_else = parse("\\iffalse\\let\\a\\else\\section{ActiveElse}\\fi\n");
+        assert_eq!(
+            skipped_else.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+            ["ActiveElse"]
+        );
+        let skipped_fi = parse("\\iffalse\\let\\a\\fi\\section{AfterFi}\n");
+        assert_eq!(
+            skipped_fi.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+            ["AfterFi"]
+        );
+    }
+
+    #[test]
+    fn r26d05_all_28_tex_conditional_primitives_and_skipped_branch_counting() {
+        let expected: std::collections::BTreeSet<&str> = [
+            "if", "ifcat", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode",
+            "ifinner", "ifvoid", "ifhbox", "ifvbox", "ifx", "ifeof", "iftrue",
+            "iffalse", "ifcase", "ifdefined", "ifcsname", "iffontchar",
+            "ifincsname", "ifpdfprimitive", "ifpdfabsnum", "ifpdfabsdim",
+            "ifprimitive", "ifabsnum", "ifabsdim", "ifcondition",
+        ]
+        .into_iter()
+        .collect();
+        let actual: std::collections::BTreeSet<&str> = TEX_CONDITIONAL_PRIMITIVES.iter().copied().collect();
+        assert_eq!(TEX_CONDITIONAL_PRIMITIVES.len(), 28);
+        assert_eq!(actual, expected);
+        for prim in &expected {
+            assert!(is_tex_conditional_primitive(prim), "missing primitive {prim}");
+        }
+        assert!(!is_tex_conditional_primitive("iff"));
+        assert!(!is_tex_conditional_primitive("ifdraft"));
+
+        for prim in [
+            "iftrue",
+            "ifincsname",
+            "ifpdfprimitive",
+            "ifpdfabsnum",
+            "ifpdfabsdim",
+            "ifprimitive",
+            "ifabsnum",
+            "ifabsdim",
+            "ifcondition",
+        ] {
+            let src = format!(
+                "\\iffalse\n\\let\\foo\\{prim}\n\\fi\n\\section{{Dead}}\n\\input{{secret}}\n\\fi\n\\section{{Live}}\n\\input{{live}}\n"
+            );
+            let parsed = parse(&src);
+            assert_eq!(
+                parsed.outline.iter().map(|o| o.title.as_str()).collect::<Vec<_>>(),
+                ["Live"],
+                "{prim}: leaked Dead section"
+            );
+            assert_eq!(parsed.inactive_branches.len(), 1, "{prim}: expected 1 inactive branch");
+            let r = parsed.inactive_branches[0];
+            let inactive = &src[r.utf8_offset as usize..r.end_utf8_offset() as usize];
+            assert!(
+                inactive.contains("\\section{Dead}") && inactive.contains("\\input{secret}"),
+                "{prim}: inactive branch ended early: {inactive:?}"
+            );
+            let live_includes: Vec<&str> = parsed
+                .includes
+                .iter()
+                .filter(|inc| inc.range.utf8_offset < r.utf8_offset || inc.range.utf8_offset >= r.end_utf8_offset())
+                .map(|inc| inc.target.as_str())
+                .collect();
+            assert_eq!(live_includes, ["live"], "{prim}: unexpected live includes");
         }
     }
 }

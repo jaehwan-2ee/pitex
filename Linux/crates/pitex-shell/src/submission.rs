@@ -2566,11 +2566,7 @@ fn control_words(text: &str) -> Vec<(usize, &str)> {
 
 /// Whether `word` is a conditional: one of TeX's own, or one `before` declares.
 fn is_conditional(word: &str, before: &[(usize, &str)]) -> bool {
-    const CONDITIONALS: &[&str] = &[
-        "if", "ifcat", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode", "ifinner", "ifvoid", "ifhbox",
-        "ifvbox", "ifx", "ifeof", "iftrue", "iffalse", "ifcase", "ifdefined", "ifcsname", "iffontchar",
-    ];
-    CONDITIONALS.contains(&word)
+    language_core::is_tex_conditional_primitive(word)
         || word.starts_with("if") && before.windows(2).any(|pair| pair[0].1 == "newif" && pair[1].1 == word)
 }
 
@@ -2650,6 +2646,25 @@ fn preceded_by_unless(text: &str, words: &[(usize, &str)], idx: usize) -> bool {
     u_end <= cmd_at && only_space_and_comments(&text[u_end..cmd_at])
 }
 
+/// Whether `slice` contains an unescaped `{` or `}` outside `%` comments.
+fn has_unescaped_brace(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'{' | b'}' => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 /// Whether TeX, skipping from the end of an `\iffalse` or `\unless\iftrue` at
 /// `start` of `text`, surely stops at `end`, and a macro argument around it
 /// holds the same braces without that part. While it skips, TeX counts each of
@@ -2664,6 +2679,20 @@ fn surely_skipped(text: &str, words: &[(usize, &str)], braces: &regex::Regex, st
         && preceded_by_unless(text, before, before.len() - 1);
     let plain_false = cmd == "iffalse" && cmd_at + "\\iffalse".len() == start;
     if !plain_false && !negated {
+        return false;
+    }
+    let opener_idx = if plain_false { before.len() - 1 } else { before.len() - 2 };
+    let opener_at = before[opener_idx].0;
+    // Reject when the opener lies inside a `\def`/`\gdef`/`\edef`/`\xdef`
+    // header or delimited parameter text (before its opening `{`).
+    if before[..opener_idx]
+        .iter()
+        .rev()
+        .find(|&&(_, word)| matches!(word, "def" | "gdef" | "edef" | "xdef"))
+        .is_some_and(|&(def_at, def_word)| {
+            !has_unescaped_brace(&text[def_at + 1 + def_word.len()..opener_at])
+        })
+    {
         return false;
     }
     if plain_false {
@@ -5659,6 +5688,276 @@ mod tests {
             assert!(!exported_main.contains("SECRET_AFTER_CSNAME_IF"), "Vector B leaked draft:\n{exported_main}");
             assert!(!exported_main.contains("CONFIDENTIAL_SECRET_FILE"), "Vector B inlined secret.tex:\n{exported_main}");
             assert!(exported_main.contains("LIVEOUTSIDE"), "Vector B stripped live text:\n{exported_main}");
+        }
+    }
+
+    #[test]
+    fn r26d05_conditional_primitive_table_matches_language_core_28_primitives() {
+        let expected: BTreeSet<&str> = [
+            "if", "ifcat", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode",
+            "ifinner", "ifvoid", "ifhbox", "ifvbox", "ifx", "ifeof", "iftrue",
+            "iffalse", "ifcase", "ifdefined", "ifcsname", "iffontchar",
+            "ifincsname", "ifpdfprimitive", "ifpdfabsnum", "ifpdfabsdim",
+            "ifprimitive", "ifabsnum", "ifabsdim", "ifcondition",
+        ]
+        .into_iter()
+        .collect();
+        let actual: BTreeSet<&str> = language_core::TEX_CONDITIONAL_PRIMITIVES.iter().copied().collect();
+        assert_eq!(language_core::TEX_CONDITIONAL_PRIMITIVES.len(), 28);
+        assert_eq!(actual, expected);
+        for &prim in &expected {
+            assert!(
+                language_core::is_tex_conditional_primitive(prim),
+                "language_core::is_tex_conditional_primitive missed {prim}"
+            );
+            assert!(
+                is_conditional(prim, &[]),
+                "submission::is_conditional missed {prim}"
+            );
+        }
+        for non_prim in ["iff", "ifdef", "ifundef", "ifthenelse", "ifdraft"] {
+            assert!(!language_core::is_tex_conditional_primitive(non_prim));
+            assert!(!is_conditional(non_prim, &[]));
+        }
+    }
+
+    #[test]
+    fn r26d03_surely_skipped_rejects_def_header_and_parameter_text() {
+        let braces = regex::Regex::new(r"%[^\r\n]*|\\(?s:.)|([{}])").unwrap();
+        // Even if called directly on a slice inside a `\def`/`\gdef`/`\edef`/`\xdef`
+        // parameter text or header, `surely_skipped` must refuse to erase it.
+        for src in [
+            "\\def\\mya(\\iffalse){ok}LIVERESULTS\\def\\myb(\\fi){ok}",
+            "\\gdef\\mya(\\iffalse){ok}LIVERESULTS\\gdef\\myb(\\fi){ok}",
+            "\\edef\\mya(\\iffalse){ok}LIVERESULTS\\edef\\myb(\\fi){ok}",
+            "\\xdef\\mya(\\iffalse){ok}LIVERESULTS\\xdef\\myb(\\fi){ok}",
+            "\\def\\mya\\{(\\iffalse){ok}LIVERESULTS\\def\\myb(\\fi){ok}",
+            "\\def\\mya % {\n(\\iffalse){ok}LIVERESULTS\\def\\myb(\\fi){ok}",
+            "\\def\\mya#1(\\unless\\iftrue){ok}LIVERESULTS\\def\\myb(\\fi){ok}",
+        ] {
+            let words = control_words(src);
+            let start = src
+                .find("\\iffalse")
+                .map(|i| i + "\\iffalse".len())
+                .unwrap_or_else(|| src.find("\\iftrue").unwrap() + "\\iftrue".len());
+            let end = src.rfind("\\fi").unwrap();
+            assert!(
+                !surely_skipped(src, &words, &braces, start, end),
+                "surely_skipped accepted def parameter text: {src}"
+            );
+        }
+
+        // Passing controls: real `\iffalse` after a completed `\def` or closed group is accepted.
+        for src in [
+            "\\def\\mya{ok}\n\\iffalse\nDEAD\n\\fi\n",
+            "{\\def\\foo}\n\\iffalse\nDEAD\n\\fi\n",
+        ] {
+            let words = control_words(src);
+            let start = src.find("\\iffalse").unwrap() + "\\iffalse".len();
+            let end = src.rfind("\\fi").unwrap();
+            assert!(
+                surely_skipped(src, &words, &braces, start, end),
+                "surely_skipped rejected valid \\iffalse: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn r26d03_04_05_submission_export_preserves_live_and_strips_dead() {
+        let unpack_zip = |zip_path: &Path, out_dir: &Path| -> BTreeMap<String, Vec<u8>> {
+            std::fs::create_dir_all(out_dir).unwrap();
+            let py = Command::new("python3")
+                .args([
+                    "-c",
+                    "import json, sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nz.extractall(sys.argv[2])\nprint(json.dumps(sorted(z.namelist())))",
+                    zip_path.to_str().unwrap(),
+                    out_dir.to_str().unwrap(),
+                ])
+                .output()
+                .expect("unpack zip");
+            assert!(py.status.success(), "{}", String::from_utf8_lossy(&py.stderr));
+            let names: Vec<String> = serde_json::from_slice(&py.stdout).unwrap();
+            names
+                .into_iter()
+                .map(|name| {
+                    let data = std::fs::read(out_dir.join(&name)).unwrap();
+                    (name, data)
+                })
+                .collect()
+        };
+
+        let compile_if_pdflatex = |dir: &Path| -> Option<String> {
+            let pdf_out = Command::new("pdflatex")
+                .args(["-interaction=nonstopmode", "-halt-on-error", "main.tex"])
+                .current_dir(dir)
+                .output()
+                .ok()?;
+            assert!(
+                pdf_out.status.success(),
+                "pdflatex failed in {}:\n{}\n{}",
+                dir.display(),
+                String::from_utf8_lossy(&pdf_out.stdout),
+                String::from_utf8_lossy(&pdf_out.stderr)
+            );
+            let txt = Command::new("pdftotext")
+                .args(["main.pdf", "-"])
+                .current_dir(dir)
+                .output()
+                .ok()?;
+            assert!(txt.status.success());
+            Some(
+                String::from_utf8_lossy(&txt.stdout)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
+
+        let run_export = |tag: &str, files: &[(&str, &str)]| -> (ExportReport, BTreeMap<String, Vec<u8>>, String, Option<String>) {
+            let dir = TempDir::new(tag);
+            let root = dir.0.join("proj");
+            std::fs::create_dir_all(&root).unwrap();
+            for (rel, content) in files {
+                let p = root.join(rel);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&p, content).unwrap();
+            }
+            let out_zip = dir.0.join("out.zip");
+            let rep = export(&root, &root.join("main.tex"), &out_zip).expect("export failed");
+            let unpacked = dir.0.join("unpacked");
+            let members = unpack_zip(&out_zip, &unpacked);
+            let main_out = String::from_utf8_lossy(&members["main.tex"]).into_owned();
+            let pdf_text = compile_if_pdflatex(&unpacked);
+            (rep, members, main_out, pdf_text)
+        };
+
+        // Passing control: normal `\iffalse` strips SECRETBODY/secret.tex and keeps LIVEBODY/live.tex.
+        let (rep, members, main_out, pdf) = run_export(
+            "r26-ctrl",
+            &[
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\iffalse\nSECRETBODY\n\\input{secret}\n\\fi\nLIVEBODY\n\\input{live}\n\\end{document}\n"),
+                ("secret.tex", "SECRETFILE\n"),
+                ("live.tex", "LIVEFILE\n"),
+            ],
+        );
+        assert!(rep.removed_text);
+        assert!(!members.contains_key("secret.tex"));
+        assert!(!main_out.contains("SECRETBODY") && !main_out.contains("SECRETFILE"));
+        assert!(main_out.contains("LIVEBODY"));
+        if let Some(pdf) = pdf {
+            assert_eq!(pdf, "LIVEBODY LIVEFILE 1");
+        }
+
+        // R26D-03a: delimited `\def` parameter text with `\iffalse`/`\fi` preserves LIVERESULTS and live.tex.
+        let (rep, members, main_out, pdf) = run_export(
+            "r26d03-delim",
+            &[
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\def\\mya(\\iffalse){ok}LIVERESULTS\\input{live}\\def\\myb(\\fi){ok}\n\\end{document}\n"),
+                ("live.tex", "LIVEFILE\n"),
+            ],
+        );
+        assert!(!rep.removed_text, "delimited \\def must not strip live text: {rep:?}");
+        assert!(main_out.contains("LIVERESULTS"), "LIVERESULTS erased:\n{main_out}");
+        assert!(
+            members.contains_key("live.tex") || main_out.contains("LIVEFILE"),
+            "live.tex dropped: members={:?}\n{main_out}",
+            members.keys().collect::<Vec<_>>()
+        );
+        if let Some(pdf) = pdf {
+            assert_eq!(pdf, "LIVERESULTSLIVEFILE 1");
+        }
+
+        // R26D-03b: `\makeatletter \def\my@hide{\iffalse}` preserves LIVERESULTS and live.tex.
+        let (rep, members, main_out, pdf) = run_export(
+            "r26d03-at-macro",
+            &[
+                ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\makeatletter\n\\def\\my@hide{\\iffalse}\nLIVERESULTS\n\\input{live}\n\\def\\my@end{\\fi}\n\\makeatother\n\\end{document}\n"),
+                ("live.tex", "LIVEFILE\n"),
+            ],
+        );
+        assert!(!rep.removed_text, "@-macro \\def must not strip live text: {rep:?}");
+        assert!(main_out.contains("LIVERESULTS"), "LIVERESULTS erased:\n{main_out}");
+        assert!(
+            members.contains_key("live.tex") || main_out.contains("LIVEFILE"),
+            "live.tex dropped: members={:?}\n{main_out}",
+            members.keys().collect::<Vec<_>>()
+        );
+        if let Some(pdf) = pdf {
+            assert_eq!(pdf, "LIVERESULTS LIVEFILE 1");
+        }
+
+        // R26D-04a & R26D-04b: active-mode `\else`/`\fi` operands inside `\iftrue` keep live.tex and exclude secret.tex.
+        for (tag, op) in [
+            ("r26d04-let-else", "\\let\\myelse\\else"),
+            ("r26d04-let-eq-else", "\\let\\myelse=\\else"),
+            ("r26d04-let-fi", "\\let\\myfi\\fi"),
+            ("r26d04-let-eq-fi", "\\let\\myfi=\\fi"),
+            ("r26d04-noexpand-else", "\\noexpand\\else"),
+            ("r26d04-noexpand-fi", "\\noexpand\\fi"),
+        ] {
+            let main_tex = format!(
+                "\\documentclass{{article}}\n\\begin{{document}}\n\\iftrue\n{op}\nLIVERESULTS\n\\input{{live}}\n\\else\nDEADDRAFT\n\\input{{secret}}\n\\fi\n\\end{{document}}\n"
+            );
+            let (_, members, main_out, pdf) = run_export(
+                tag,
+                &[
+                    ("main.tex", &main_tex),
+                    ("secret.tex", "SECRETFILE\n"),
+                    ("live.tex", "LIVEFILE\n"),
+                ],
+            );
+            assert!(!members.contains_key("secret.tex"), "{tag}: leaked secret.tex");
+            assert!(!main_out.contains("SECRETFILE"), "{tag}: inlined secret.tex:\n{main_out}");
+            assert!(
+                members.contains_key("live.tex") || main_out.contains("LIVEFILE"),
+                "{tag}: dropped live.tex:\n{main_out}"
+            );
+            if let Some(pdf) = pdf {
+                assert_eq!(pdf, "LIVERESULTS LIVEFILE 1", "{tag}: unexpected PDF output");
+            }
+        }
+
+        // R26D-05: all 8 newly added conditional primitives inside `\iffalse` strip SECRETTEXT/secret.tex and keep live.tex.
+        for (prim, pdflatex_native) in [
+            ("ifincsname", true),
+            ("ifpdfprimitive", true),
+            ("ifpdfabsnum", true),
+            ("ifpdfabsdim", true),
+            ("ifprimitive", false),
+            ("ifabsnum", false),
+            ("ifabsdim", false),
+            ("ifcondition", false),
+        ] {
+            let main_tex = format!(
+                "\\documentclass{{article}}\n\\begin{{document}}\nBEFORE\n\\iffalse\n\\let\\foo\\{prim}\n\\fi\nSECRETTEXT\n\\input{{secret}}\n\\end{{document}}\n\\fi\nLIVEAFTER\n\\input{{live}}\n\\end{{document}}\n"
+            );
+            let dir = TempDir::new(&format!("r26d05-{prim}"));
+            let root = dir.0.join("proj");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("main.tex"), &main_tex).unwrap();
+            std::fs::write(root.join("secret.tex"), "SECRETFILE\n").unwrap();
+            std::fs::write(root.join("live.tex"), "LIVEFILE\n").unwrap();
+            let out_zip = dir.0.join("out.zip");
+            let rep = export(&root, &root.join("main.tex"), &out_zip).expect("export failed");
+            assert!(rep.removed_text, "{prim}: expected dead \\iffalse block to be stripped");
+            let unpacked = dir.0.join("unpacked");
+            let members = unpack_zip(&out_zip, &unpacked);
+            let main_out = String::from_utf8_lossy(&members["main.tex"]).into_owned();
+            assert!(!members.contains_key("secret.tex"), "{prim}: leaked secret.tex");
+            assert!(!main_out.contains("SECRETTEXT"), "{prim}: leaked SECRETTEXT:\n{main_out}");
+            assert!(!main_out.contains("SECRETFILE"), "{prim}: inlined secret.tex:\n{main_out}");
+            assert!(main_out.contains("LIVEAFTER"), "{prim}: dropped LIVEAFTER:\n{main_out}");
+            assert!(
+                members.contains_key("live.tex") || main_out.contains("LIVEFILE"),
+                "{prim}: dropped live.tex:\n{main_out}"
+            );
+            if pdflatex_native {
+                if let Some(pdf) = compile_if_pdflatex(&unpacked) {
+                    assert_eq!(pdf, "BEFORE LIVEAFTER LIVEFILE 1", "{prim}: unexpected PDF output");
+                }
+            }
         }
     }
 }
