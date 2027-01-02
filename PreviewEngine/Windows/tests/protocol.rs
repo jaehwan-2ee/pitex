@@ -2277,13 +2277,73 @@ fn custom_glossaries_splitidx_and_secondary_bibliographies_emit_warnings() {
     peer.quit();
 }
 
-/// R24P-03: real TeX Live tests for custom `\newglossary`, `glossaries-extra`,
+fn has_tex_file(name: &str) -> bool {
+    Command::new("kpsewhich")
+        .arg(name)
+        .output()
+        .is_ok_and(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+}
+
+fn has_tool(name: &str) -> bool {
+    Command::new(name)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// R24P-03: real TeX tests for custom `\newglossary`, `glossaries-extra`,
 /// and `splitidx` warnings (and author-supplied suppression).
 #[test]
-#[ignore = "requires an installed pdfLaTeX with glossaries, glossaries-extra, and splitidx"]
+#[ignore = "requires an installed pdfLaTeX"]
 fn real_tex_r24p03_custom_glossaries_and_splitidx() {
-    // 1. Custom `\newglossary[slg]{symbols}{syi}{syg}{List of Symbols}`
+    // 0. Core-LaTeX check (works even on minimal TinyTeX without optional packages).
     {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        let text = concat!(
+            "% !TEX program = pdflatex\n",
+            "\\documentclass{article}\n",
+            "\\makeatletter\n",
+            "\\providecommand\\@newglossary[4]{}\n",
+            "\\newwrite\\sygout\n",
+            "\\newwrite\\idxout\n",
+            "\\begin{document}\n",
+            "\\immediate\\write\\@auxout{\\string\\@newglossary{symbols}{slg}{syi}{syg}}\n",
+            "\\immediate\\openout\\sygout=\\jobname.syg\n",
+            "\\immediate\\write\\sygout{\\string\\glossaryentry{pi}{1}}\n",
+            "\\immediate\\closeout\\sygout\n",
+            "\\immediate\\openout\\idxout=\\jobname.idx\n",
+            "\\immediate\\write\\idxout{\\string\\indexentry[idx]{Alpha}{1}}\n",
+            "\\immediate\\closeout\\idxout\n",
+            "Hello.\n",
+            "\\@input@{\\jobname.syi}\n",
+            "\\@input@{\\jobname-idx.ind}\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-core-r24p03"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, _) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}");
+        let w = g1["warnings"].as_str().expect("custom glossary + splitidx warnings");
+        assert!(w.contains("main.syi"), "{w}");
+        assert!(w.contains("main-idx.ind"), "{w}");
+
+        fs::write(root.join("main.syi"), "% prebuilt symbols\n").unwrap();
+        fs::write(root.join("main-idx.ind"), "% prebuilt splitidx\n").unwrap();
+        let (g2, _) = real_pass(&mut peer, 2, &main, text);
+        assert_eq!(g2["errors"], 0, "{g2}");
+        assert!(g2.get("warnings").is_none(), "{g2}");
+        peer.quit();
+    }
+
+    // 1. Custom `\newglossary[slg]{symbols}{syi}{syg}{List of Symbols}`
+    if has_tex_file("glossaries.sty") {
         let temp = Temp::new();
         let root = sources(&temp);
         let main = root.join("main.tex");
@@ -2317,10 +2377,12 @@ fn real_tex_r24p03_custom_glossaries_and_splitidx() {
         assert_eq!(g2["errors"], 0, "{g2}");
         assert!(g2.get("warnings").is_none(), "{g2}");
         peer.quit();
+    } else {
+        eprintln!("skipped: glossaries.sty not installed here");
     }
 
     // 2. `glossaries-extra` with `[abbreviations,symbols]`
-    {
+    if has_tex_file("glossaries-extra.sty") {
         let temp = Temp::new();
         let root = sources(&temp);
         let main = root.join("main.tex");
@@ -2349,10 +2411,12 @@ fn real_tex_r24p03_custom_glossaries_and_splitidx() {
         let w = g1["warnings"].as_str().expect("glossaries-extra warning");
         assert!(w.contains("main.gls-abr") && w.contains("main.sls"), "{w}");
         peer.quit();
+    } else {
+        eprintln!("skipped: glossaries-extra.sty not installed here");
     }
 
     // 3. `splitidx` with `\newindex[General]{idx}` and `\sindex[idx]{Alpha}`
-    {
+    if has_tex_file("splitidx.sty") {
         let temp = Temp::new();
         let root = sources(&temp);
         let main = root.join("main.tex");
@@ -2391,6 +2455,8 @@ fn real_tex_r24p03_custom_glossaries_and_splitidx() {
         assert_eq!(g2["errors"], 0, "{g2}");
         assert!(g2.get("warnings").is_none(), "{g2}");
         peer.quit();
+    } else {
+        eprintln!("skipped: splitidx.sty not installed here");
     }
 }
 
@@ -2453,6 +2519,10 @@ fn real_tex_r24p04_lualatex_compiles_natively() {
 #[test]
 #[ignore = "requires an installed pdfLaTeX, biblatex, and Biber"]
 fn real_tex_r24p05_biber_conf_overlay_edit_invalidates_cache() {
+    if !has_tex_file("biblatex.sty") || !has_tool("biber") {
+        eprintln!("skipped: biblatex/biber not installed here");
+        return;
+    }
     let temp = Temp::new();
     let root = sources(&temp);
     let main = root.join("main.tex");
@@ -2519,15 +2589,63 @@ fn real_tex_r24p05_biber_conf_overlay_edit_invalidates_cache() {
 /// R24P-06: real `multibib` and `bibunits` emit the secondary bibliography
 /// warning and suppress it when the author supplies the secondary `.bbl`.
 #[test]
-#[ignore = "requires an installed pdfLaTeX, BibTeX, multibib, and bibunits"]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
 fn real_tex_r24p06_secondary_bibliographies_warn_and_respect_author_bbl() {
     let bib = concat!(
         "@book{a, author={A}, title={Mainref}, publisher={P}, year={2025}}\n",
         "@book{b, author={B}, title={Secref}, publisher={P}, year={2025}}\n",
     );
 
-    // 1. `multibib`
+    // 0. Core-LaTeX check (works even on minimal TinyTeX without multibib/bibunits).
     {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        fs::write(root.join("refs.bib"), bib).unwrap();
+        let text = concat!(
+            "% !TEX program = pdflatex\n",
+            "\\documentclass{article}\n",
+            "\\makeatletter\n",
+            "\\newwrite\\secaux\n",
+            "\\begin{document}\n",
+            "Main \\cite{a}.\n",
+            "\\immediate\\openout\\secaux=sec.aux\n",
+            "\\immediate\\write\\secaux{\\string\\citation{b}}\n",
+            "\\immediate\\write\\secaux{\\string\\bibstyle{plain}}\n",
+            "\\immediate\\write\\secaux{\\string\\bibdata{refs}}\n",
+            "\\immediate\\closeout\\secaux\n",
+            "\\bibliographystyle{plain}\\bibliography{refs}\n",
+            "\\@input@{sec.bbl}\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-core-secbib"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, _) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}");
+        let w = g1["warnings"].as_str().expect("secondary bibliography warning");
+        assert!(
+            w.contains("The preview builds only the main bibliography; citations and lists from sec.bbl"),
+            "{w}"
+        );
+
+        fs::write(
+            root.join("sec.bbl"),
+            "\\begin{thebibliography}{1}\n\\bibitem{b} B. Secref. 2025.\n\\end{thebibliography}\n",
+        )
+        .unwrap();
+        let (g2, _) = real_pass(&mut peer, 2, &main, text);
+        assert_eq!(g2["errors"], 0, "{g2}");
+        assert!(g2.get("warnings").is_none(), "{g2}");
+        peer.quit();
+    }
+
+    // 1. `multibib`
+    if has_tex_file("multibib.sty") {
         let temp = Temp::new();
         let root = sources(&temp);
         let main = root.join("main.tex");
@@ -2568,10 +2686,12 @@ fn real_tex_r24p06_secondary_bibliographies_warn_and_respect_author_bbl() {
         assert_eq!(g2["errors"], 0, "{g2}");
         assert!(g2.get("warnings").is_none(), "{g2}");
         peer.quit();
+    } else {
+        eprintln!("skipped: multibib.sty not installed here");
     }
 
     // 2. `bibunits`
-    {
+    if has_tex_file("bibunits.sty") {
         let temp = Temp::new();
         let root = sources(&temp);
         let main = root.join("main.tex");
@@ -2604,5 +2724,7 @@ fn real_tex_r24p06_secondary_bibliographies_warn_and_respect_author_bbl() {
             "{w}"
         );
         peer.quit();
+    } else {
+        eprintln!("skipped: bibunits.sty not installed here");
     }
 }
