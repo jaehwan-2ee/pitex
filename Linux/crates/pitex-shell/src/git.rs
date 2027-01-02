@@ -8721,6 +8721,7 @@ mod tests {
         // 4. Control: empty directory resolves cleanly.
         {
             let project = conflicted_project(false);
+            run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
             let target = project.0.join("main.tex");
             std::fs::remove_file(&target).unwrap();
             std::fs::create_dir(&target).unwrap();
@@ -8735,6 +8736,7 @@ mod tests {
         // 5. Control: missing file resolves cleanly.
         {
             let project = conflicted_project(false);
+            run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
             let target = project.0.join("main.tex");
             std::fs::remove_file(&target).unwrap();
             assert_eq!(
