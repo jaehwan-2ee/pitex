@@ -2621,14 +2621,65 @@ fn may_print_as_written(text: &str, cleaned: &str) -> Vec<std::ops::Range<usize>
     ranges
 }
 
-/// Whether TeX, skipping from the end of an `\iffalse` at `start` of `text`,
-/// surely stops at `end`, and a macro argument around it holds the same braces
-/// without that part. While it skips, TeX counts each of the control `words`
-/// that is a conditional.
+/// Whether `between` contains only ASCII whitespace and TeX `%` comments.
+fn only_space_and_comments(between: &str) -> bool {
+    let bytes = between.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                i += 1;
+            }
+        } else if matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `words[idx]` is immediately preceded by `\unless` with only
+/// whitespace and `%`-comments between them.
+fn preceded_by_unless(text: &str, words: &[(usize, &str)], idx: usize) -> bool {
+    if idx == 0 || words[idx - 1].1 != "unless" {
+        return false;
+    }
+    let u_end = words[idx - 1].0 + "\\unless".len();
+    let cmd_at = words[idx].0;
+    u_end <= cmd_at && only_space_and_comments(&text[u_end..cmd_at])
+}
+
+/// Whether TeX, skipping from the end of an `\iffalse` or `\unless\iftrue` at
+/// `start` of `text`, surely stops at `end`, and a macro argument around it
+/// holds the same braces without that part. While it skips, TeX counts each of
+/// the control `words` that is a conditional.
 fn surely_skipped(text: &str, words: &[(usize, &str)], braces: &regex::Regex, start: usize, end: usize) -> bool {
     let (before, rest) = words.split_at(words.partition_point(|&(at, _)| at < start));
-    if before.len() > 1 && matches!(before[before.len() - 2].1, "expandafter" | "unless")
-        || before.windows(2).any(|pair| matches!(pair[0].1, "let" | "def" | "newif") && pair[1].1 == "iffalse")
+    let Some(&(cmd_at, cmd)) = before.last() else {
+        return false;
+    };
+    let negated = cmd == "iftrue"
+        && cmd_at + "\\iftrue".len() == start
+        && preceded_by_unless(text, before, before.len() - 1);
+    let plain_false = cmd == "iffalse" && cmd_at + "\\iffalse".len() == start;
+    if !plain_false && !negated {
+        return false;
+    }
+    if plain_false {
+        if before.len() > 1 && matches!(before[before.len() - 2].1, "expandafter" | "unless")
+            || before.windows(2).any(|pair| {
+                matches!(pair[0].1, "let" | "def" | "gdef" | "edef" | "xdef" | "newif" | "renewcommand")
+                    && pair[1].1 == "iffalse"
+            })
+        {
+            return false;
+        }
+    } else if before.len() > 2 && matches!(before[before.len() - 3].1, "expandafter" | "unless")
+        || before.windows(2).any(|pair| {
+            matches!(pair[0].1, "let" | "def" | "gdef" | "edef" | "xdef" | "newif" | "renewcommand")
+                && matches!(pair[1].1, "iftrue" | "unless")
+        })
     {
         return false;
     }
@@ -2676,11 +2727,10 @@ fn may_read_on(cleaned: &str, end: usize) -> bool {
 }
 
 /// `text`, a `.tex` member, without what TeX never reads: what lies between
-/// `\iffalse` and its `\else` or `\fi`, and in `main` what follows the
-/// `\end{document}` line. Where that is not certain the text stays; the second
-/// value tells whether some did.
+/// `\iffalse` or `\unless\iftrue` and its `\else` or `\fi`, and in `main` what
+/// follows the `\end{document}` line. Where that is not certain the text stays;
+/// the second value tells whether some did.
 fn without_unread_text(text: &str, is_main: bool, decl_lines: &[String]) -> (String, bool) {
-    const IFFALSE: &str = "\\iffalse";
     let clean = |text: &str, ranges: &[(usize, usize)]| {
         blank_inert_with_declarations(&blank_ranges(text, ranges), decl_lines)
     };
@@ -2693,14 +2743,22 @@ fn without_unread_text(text: &str, is_main: bool, decl_lines: &[String]) -> (Str
         skipped.remove(printed);
         cleaned = clean(text, &skipped);
     }
-    // An `\iffalse` in a macro's definition, or one without an end. `\let\ifdraft\iffalse` only names it.
+    // An `\iffalse` or `\unless\iftrue` in a macro's definition, or one without an end.
+    // `\let\ifdraft\iffalse` only names it, and `\unless\iffalse` is active.
     let words = control_words(&cleaned);
     let mut kept = words.iter().enumerate().any(|(i, &(at, word))| {
-        let after = at + IFFALSE.len();
-        word == "iffalse"
-            && !skipped.iter().any(|&(start, _)| start == after)
+        let is_plain_false = word == "iffalse" && !preceded_by_unless(&cleaned, &words, i);
+        let is_negated_true = word == "iftrue" && preceded_by_unless(&cleaned, &words, i);
+        if !is_plain_false && !is_negated_true {
+            return false;
+        }
+        let after = at + 1 + word.len();
+        let before_end = if is_negated_true { i - 1 } else { i };
+        !skipped.iter().any(|&(start, _)| start == after)
             && !["\\fi", "\\else"].iter().any(|end| cleaned[after..].trim_start().starts_with(end))
-            && !words[i.saturating_sub(2)..i].iter().any(|(_, word)| matches!(*word, "let" | "endcsname" | "string" | "ifx"))
+            && !words[before_end.saturating_sub(2)..before_end]
+                .iter()
+                .any(|(_, word)| matches!(*word, "let" | "endcsname" | "string" | "ifx"))
             && words[i..].iter().any(|(_, word)| *word == "fi")
     });
     let all_words = control_words(text);
@@ -2712,8 +2770,7 @@ fn without_unread_text(text: &str, is_main: bool, decl_lines: &[String]) -> (Str
         if text[start..end].trim().is_empty() {
             continue;
         }
-        if text[..start].ends_with(IFFALSE)
-            && !printed.iter().any(|part| part.contains(&start))
+        if !printed.iter().any(|part| part.contains(&start))
             && surely_skipped(text, &all_words, &braces, start, end)
         {
             out.push_str(&text[from..start]);
@@ -5322,5 +5379,191 @@ mod tests {
         // Without an `.aux` any changed database counts, as before.
         std::fs::remove_file(root.join("s.aux")).unwrap();
         assert!(outdated());
+    }
+
+    #[test]
+    fn r23d03_unless_without_unread_text_strips_dead_and_keeps_active_and_guards() {
+        // Active `\unless\iffalse` (including with intervening comments) stays intact and is not flagged as `kept`.
+        let uf = "\\documentclass{article}\n\\begin{document}\nA \\unless\\iffalse ACTIVE \\fi B\n\\end{document}\n";
+        assert_eq!(without_unread_text(uf, true, &[]), (uf.to_string(), false));
+        let uf_comment = "\\documentclass{article}\n\\begin{document}\nA \\unless % flip\n  \\iffalse ACTIVE \\fi B\n\\end{document}\n";
+        assert_eq!(without_unread_text(uf_comment, true, &[]), (uf_comment.to_string(), false));
+
+        // Dead `\unless\iftrue ... \else ... \fi` and `\unless\iftrue ... \fi` strip only the dead branch.
+        let ut_else = "\\documentclass{article}\n\\begin{document}\n\\unless\\iftrue\nSECRET DRAFT\n\\else\nLIVE TEXT\n\\fi\n\\end{document}\n";
+        let (stripped, kept) = without_unread_text(ut_else, true, &[]);
+        assert!(!kept);
+        assert!(!stripped.contains("SECRET DRAFT"), "{stripped}");
+        assert!(stripped.contains("LIVE TEXT"), "{stripped}");
+        assert_eq!(without_unread_text(&stripped, true, &[]), (stripped.clone(), false));
+
+        let ut_only = "\\documentclass{article}\n\\begin{document}\n\\unless % flip\n\\iftrue\nSECRET ONLY\n\\fi\nKEEP\n\\end{document}\n";
+        let (stripped_only, kept_only) = without_unread_text(ut_only, true, &[]);
+        assert!(!kept_only);
+        assert!(!stripped_only.contains("SECRET ONLY"), "{stripped_only}");
+        assert!(stripped_only.contains("KEEP"), "{stripped_only}");
+        assert_eq!(without_unread_text(&stripped_only, true, &[]), (stripped_only.clone(), false));
+
+        // Guards against `\expandafter` and redefined `\iftrue` / `\unless` keep the text and flag `kept`.
+        for guarded in [
+            "\\documentclass{article}\n\\begin{document}\n\\def\\t{x}\n\\expandafter\\unless\\iftrue KEEP \\fi\n\\end{document}\n",
+            "\\documentclass{article}\n\\begin{document}\n{\\let\\iftrue\\iffalse \\unless\\iftrue KEEP \\fi}\n\\end{document}\n",
+            "\\documentclass{article}\n\\begin{document}\n{\\let\\unless\\relax \\unless\\iftrue KEEP \\fi}\n\\end{document}\n",
+        ] {
+            let (out, kept) = without_unread_text(guarded, true, &[]);
+            assert_eq!(out, guarded, "must not strip guarded branch: {guarded}");
+            assert!(kept, "guarded branch must set kept: {guarded}");
+        }
+
+        // Dead `\else` branches of `\iftrue` and `\unless\iffalse` are blanked by `active_export_source`
+        // while staying flagged as `kept` by `without_unread_text`.
+        for src in [
+            "\\documentclass{article}\n\\begin{document}\n\\iftrue LIVE \\else DEAD \\fi\n\\end{document}\n",
+            "\\documentclass{article}\n\\begin{document}\n\\unless\\iffalse LIVE \\else DEAD \\fi\n\\end{document}\n",
+        ] {
+            let active = active_export_source(src, true, &[]);
+            assert!(active.contains("LIVE") && !active.contains("DEAD"), "{active}");
+            let (out, kept) = without_unread_text(src, true, &[]);
+            assert_eq!(out, src);
+            assert!(kept);
+        }
+    }
+
+    #[test]
+    fn r23d03_unless_export_includes_active_deps_excludes_dead_and_compiles_with_pdflatex() {
+        let dir = TempDir::new("r23d03-unless-export");
+        let root = dir.0.join("proj");
+        std::fs::create_dir_all(root.join("chapters")).unwrap();
+        std::fs::create_dir_all(root.join("figs")).unwrap();
+
+        // Valid 1x1 white RGB PNG so `pdflatex` compiles `\includegraphics{figs/plot.png}`.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xFF, 0xFF, 0x3F,
+            0x00, 0x05, 0xFE, 0x02, 0xFE, 0xA7, 0x35, 0x81, 0x84, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let main_tex = concat!(
+            "\\documentclass{article}\n",
+            "\\usepackage{graphicx}\n",
+            "\\unless % active style\n",
+            "\\iffalse\n",
+            "\\usepackage{localpkg}\n",
+            "\\fi\n",
+            "\\begin{document}\n",
+            "\\unless\\iffalse\n",
+            "\\localtag\n",
+            "\\input{chapters/active_uf}\n",
+            "\\includegraphics{figs/plot.png}\n",
+            "\\fi\n",
+            "\\unless % dead draft\n",
+            "\\iftrue\n",
+            "\\input{chapters/dead_ut}\n",
+            "\\includegraphics{figs/secret.png}\n",
+            "\\bibliography{private}\n",
+            "\\else\n",
+            "\\input{chapters/active_ute}\n",
+            "\\fi\n",
+            "\\unless\\iftrue\n",
+            "\\input{chapters/dead_only}\n",
+            "\\fi\n",
+            "\\iffalse\n",
+            "\\unless\\iffalse\n",
+            "\\input{chapters/nested_dead}\n",
+            "\\fi\n",
+            "\\fi\n",
+            "\\unless\\iffalse\n",
+            "\\bibliographystyle{plain}\n",
+            "\\bibliography{refs}\n",
+            "\\fi\n",
+            "\\end{document}\n",
+        );
+        std::fs::write(root.join("main.tex"), main_tex).unwrap();
+        std::fs::write(root.join("localpkg.sty"), "\\ProvidesPackage{localpkg}\n\\newcommand{\\localtag}{LocalPkgLoaded}\n").unwrap();
+        std::fs::write(root.join("chapters/active_uf.tex"), "ActiveUFBody\\cite{ref1}\n").unwrap();
+        std::fs::write(root.join("chapters/active_ute.tex"), "ActiveUTEBody\n").unwrap();
+        std::fs::write(root.join("chapters/dead_ut.tex"), "DeadUTSecret\n").unwrap();
+        std::fs::write(root.join("chapters/dead_only.tex"), "DeadOnlySecret\n").unwrap();
+        std::fs::write(root.join("chapters/nested_dead.tex"), "NestedDeadSecret\n").unwrap();
+        std::fs::write(root.join("figs/plot.png"), PNG_1X1).unwrap();
+        std::fs::write(root.join("figs/secret.png"), PNG_1X1).unwrap();
+        std::fs::write(root.join("refs.bib"), "@article{ref1, author={Doe}, title={Active Ref}, year={2026}}\n").unwrap();
+        std::fs::write(root.join("private.bib"), "@article{sec, author={Anon}, title={Private Ref}, year={2026}}\n").unwrap();
+
+        let out_zip = dir.0.join("unless.zip");
+        let report = export(&root, &root.join("main.tex"), &out_zip).unwrap();
+        assert!(report.removed_text, "dead \\unless\\iftrue drafts should be removed: {report:?}");
+        assert!(report.kept_text.is_empty(), "\\unless\\iffalse must not be misflagged as kept: {report:?}");
+
+        let extract_dir = dir.0.join("unpacked");
+        std::fs::create_dir_all(&extract_dir).unwrap();
+        let py = Command::new("python3")
+            .args([
+                "-c",
+                "import json, sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nz.extractall(sys.argv[2])\nprint(json.dumps(sorted(z.namelist())))",
+                out_zip.to_str().unwrap(),
+                extract_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("unpack zip");
+        assert!(py.status.success(), "{}", String::from_utf8_lossy(&py.stderr));
+        let members: Vec<String> = serde_json::from_slice(&py.stdout).unwrap();
+        let exported_main = std::fs::read_to_string(extract_dir.join("main.tex")).unwrap();
+
+        assert!(members.contains(&"figs/plot.png".to_string()), "missing figs/plot.png: {members:?}");
+        assert!(members.contains(&"localpkg.sty".to_string()), "missing localpkg.sty: {members:?}");
+        assert!(
+            members.contains(&"refs.bib".to_string()) || members.contains(&"main.bbl".to_string()),
+            "missing refs.bib/main.bbl: {members:?}"
+        );
+        assert!(
+            members.contains(&"chapters/active_uf.tex".to_string()) || exported_main.contains("ActiveUFBody"),
+            "missing active_uf: {members:?}\n{exported_main}"
+        );
+        assert!(
+            members.contains(&"chapters/active_ute.tex".to_string()) || exported_main.contains("ActiveUTEBody"),
+            "missing active_ute: {members:?}\n{exported_main}"
+        );
+
+        for forbidden in [
+            "figs/secret.png",
+            "private.bib",
+            "chapters/dead_ut.tex",
+            "chapters/dead_only.tex",
+            "chapters/nested_dead.tex",
+        ] {
+            assert!(!members.contains(&forbidden.to_string()), "{forbidden} leaked into zip: {members:?}");
+        }
+        for secret in ["DeadUTSecret", "DeadOnlySecret", "NestedDeadSecret", "dead_ut", "dead_only", "nested_dead"] {
+            assert!(!exported_main.contains(secret), "{secret} leaked into main.tex:\n{exported_main}");
+        }
+
+        // Verify the exported ZIP compiles cleanly with real `pdflatex`.
+        if let Ok(pdf_out) = Command::new("pdflatex")
+            .args(["-interaction=nonstopmode", "-halt-on-error", "main.tex"])
+            .current_dir(&extract_dir)
+            .output()
+        {
+            assert!(
+                pdf_out.status.success(),
+                "pdflatex failed on exported ZIP:\n{}\n{}",
+                String::from_utf8_lossy(&pdf_out.stdout),
+                String::from_utf8_lossy(&pdf_out.stderr)
+            );
+            assert!(extract_dir.join("main.pdf").is_file(), "main.pdf not created");
+            if let Ok(txt) = Command::new("pdftotext").args(["main.pdf", "-"]).current_dir(&extract_dir).output() {
+                if txt.status.success() {
+                    let body = String::from_utf8_lossy(&txt.stdout);
+                    assert!(body.contains("LocalPkgLoaded"), "missing LocalPkgLoaded in PDF: {body}");
+                    assert!(body.contains("ActiveUFBody"), "missing ActiveUFBody in PDF: {body}");
+                    assert!(body.contains("ActiveUTEBody"), "missing ActiveUTEBody in PDF: {body}");
+                    for secret in ["DeadUTSecret", "DeadOnlySecret", "NestedDeadSecret"] {
+                        assert!(!body.contains(secret), "{secret} appeared in compiled PDF: {body}");
+                    }
+                }
+            }
+        }
     }
 }
