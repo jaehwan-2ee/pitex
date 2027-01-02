@@ -984,6 +984,16 @@ fn prepare_uncached(main: &str, mut load: impl FnMut(&str) -> Option<String>) ->
     result
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct BiblatexTemplateMeta {
+    resources: Vec<String>,
+    sorting: Option<String>,
+    bibstyle: Option<String>,
+    style_opt: Option<String>,
+    mincrossrefs: Option<String>,
+    minxrefs: Option<String>,
+}
+
 /// Per main file: the last source-scan BBL and the executed-control BBL that replaced it.
 struct ExecutedBbl {
     bootstrap: String,
@@ -991,6 +1001,7 @@ struct ExecutedBbl {
     executed: String,
     /// The AUX and BCF files that name what `executed` holds.
     controls: BTreeMap<String, Option<String>>,
+    biblatex_meta: Option<BiblatexTemplateMeta>,
 }
 thread_local! {
     static BBL_CACHE: std::cell::RefCell<BTreeMap<String, ExecutedBbl>> =
@@ -1002,13 +1013,150 @@ fn bbl_name(main: &str) -> String {
     format!("{job}.bbl")
 }
 
+fn bcf_name(main: &str) -> String {
+    let job = Path::new(main).file_stem().unwrap_or_default().to_string_lossy();
+    format!("{job}.bcf")
+}
+
+fn current_biblatex_state(main: &str) -> Option<(BiblatexTemplateMeta, Vec<String>)> {
+    LAST_BIB.with_borrow(|last| {
+        let key = &last.as_ref()?.key;
+        (key.main == main && key.biblatex).then(|| {
+            (
+                BiblatexTemplateMeta {
+                    resources: key.resources.clone(),
+                    sorting: key.sorting.clone(),
+                    bibstyle: key.bibstyle.clone(),
+                    style_opt: key.style_opt.clone(),
+                    mincrossrefs: key.mincrossrefs.clone(),
+                    minxrefs: key.minxrefs.clone(),
+                },
+                key.cite_keys.clone(),
+            )
+        })
+    })
+}
+
+fn patch_single_section_bcf(bcf_xml: &str, cite_keys: &[String]) -> Option<String> {
+    if cite_keys.is_empty() {
+        return None;
+    }
+    let mut deduped = Vec::with_capacity(cite_keys.len());
+    let mut seen = BTreeSet::new();
+    for key in cite_keys {
+        if key.is_empty()
+            || key
+                .chars()
+                .any(|c| matches!(c, '&' | '<' | '>' | '"' | '\'') || c.is_control())
+        {
+            return None;
+        }
+        if seen.insert(key.as_str()) {
+            deduped.push(key.as_str());
+        }
+    }
+
+    let section_starts: Vec<usize> = bcf_xml
+        .match_indices("<bcf:section")
+        .filter_map(|(pos, _)| {
+            let next = bcf_xml.as_bytes().get(pos + "<bcf:section".len()).copied();
+            matches!(next, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')).then_some(pos)
+        })
+        .collect();
+    if section_starts.len() != 1 {
+        return None;
+    }
+    let open_tag = r#"<bcf:section number="0">"#;
+    let section_start = section_starts[0];
+    if !bcf_xml[section_start..].starts_with(open_tag) {
+        return None;
+    }
+    let close_tag = "</bcf:section>";
+    if bcf_xml.matches(close_tag).count() != 1 {
+        return None;
+    }
+    let body_start = section_start + open_tag.len();
+    let body_end = body_start + bcf_xml[body_start..].find(close_tag)?;
+    let body = &bcf_xml[body_start..body_end];
+    if body.contains(r#"type="set""#) || body.contains("type='set'") {
+        return None;
+    }
+
+    let mut cleaned = String::with_capacity(body.len());
+    let mut cursor = 0;
+    while let Some(rel) = body[cursor..].find("<bcf:citekey") {
+        let elem_start = cursor + rel;
+        let after_name = elem_start + "<bcf:citekey".len();
+        if !matches!(
+            body.as_bytes().get(after_name).copied(),
+            Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+        ) {
+            cleaned.push_str(&body[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+        let open_end = after_name + body[after_name..].find('>')?;
+        let elem_end = if body.as_bytes()[open_end - 1] == b'/' {
+            open_end + 1
+        } else {
+            let close_start = open_end + 1 + body[open_end + 1..].find("</bcf:citekey>")?;
+            close_start + "</bcf:citekey>".len()
+        };
+
+        cleaned.push_str(&body[cursor..elem_start]);
+        let line_prefix_start = cleaned.rfind('\n').map_or(0, |p| p + 1);
+        let prefix_is_ws = cleaned[line_prefix_start..]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t');
+        let rest = &body[elem_end..];
+        let rest_ws_len = rest
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let after_ws = &rest[rest_ws_len..];
+        let (suffix_is_line_end, advance_len) = if after_ws.starts_with("\r\n") {
+            (true, rest_ws_len + 2)
+        } else if after_ws.starts_with('\n') {
+            (true, rest_ws_len + 1)
+        } else if after_ws.is_empty() {
+            (true, rest_ws_len)
+        } else {
+            (false, 0)
+        };
+        if prefix_is_ws && suffix_is_line_end {
+            cleaned.truncate(line_prefix_start);
+            cursor = elem_end + advance_len;
+        } else {
+            cursor = elem_end;
+        }
+    }
+    cleaned.push_str(&body[cursor..]);
+
+    let mut out = String::with_capacity(bcf_xml.len() + deduped.len() * 48);
+    out.push_str(&bcf_xml[..body_start]);
+    out.push_str(&cleaned);
+    for (idx, key) in deduped.iter().enumerate() {
+        out.push_str(&format!(
+            r#"<bcf:citekey order="{}">{}</bcf:citekey>"#,
+            idx + 1,
+            key
+        ));
+    }
+    out.push_str(&bcf_xml[body_end..]);
+    Some(out)
+}
+
 // Any change to main.bbl reruns TeX. The bootstrap is a function of the citations and
 // databases a source scan finds, so while it is unchanged the executed BBL still holds;
 // refresh_embedded_bibliography corrects anything else. The scan misses citations by
 // other commands and what the control file says about fields, so with other databases
-// the last control files say what is new.
+// the last control files say what is new. On a warm biblatex citation edit with
+// unchanged preamble options, carrying forward the single-section .bcf template avoids
+// polluting pass 1 with a crude bootstrap BBL.
 fn reuse_executed_bbl(main: &str, files: &mut BTreeMap<String, String>, databases: String, load: &mut impl FnMut(&str) -> Option<String>) {
     let name = bbl_name(main);
+    let biblatex_state = current_biblatex_state(main);
+    let current_meta = biblatex_state.as_ref().map(|(meta, _)| meta.clone());
     BBL_CACHE.with_borrow_mut(|cache| {
         let Some(bbl) = files.get_mut(&name) else {
             cache.remove(main);
@@ -1024,8 +1172,53 @@ fn reuse_executed_bbl(main: &str, files: &mut BTreeMap<String, String>, database
                 }
                 bbl.clone_from(&last.executed);
             }
-            _ => {
-                let last = ExecutedBbl { bootstrap: bbl.clone(), databases, executed: bbl.clone(), controls: BTreeMap::new() };
+            Some(last) => {
+                let bcf = bcf_name(main);
+                let patched = biblatex_state
+                    .as_ref()
+                    .filter(|(meta, _)| last.biblatex_meta.as_ref() == Some(meta))
+                    .and_then(|(_, cite_keys)| {
+                        let bcf_xml = last.controls.get(&bcf).and_then(Option::as_deref)?;
+                        patch_single_section_bcf(bcf_xml, cite_keys)
+                    });
+                if let Some(patched_bcf) = patched {
+                    let prepared = {
+                        let controls = &last.controls;
+                        prepare_from_controls_uncached(main, |path| {
+                            if path == bcf {
+                                Some(patched_bcf.clone())
+                            } else {
+                                controls.get(path).cloned().unwrap_or_else(|| load(path))
+                            }
+                        })
+                    };
+                    if prepared.warnings.is_empty() {
+                        if let Some(new_bbl) = prepared.files.get(&name).filter(|s| !s.is_empty()) {
+                            last.bootstrap.clone_from(bbl);
+                            last.databases = databases;
+                            last.executed.clone_from(new_bbl);
+                            last.controls.insert(bcf, Some(patched_bcf));
+                            bbl.clone_from(new_bbl);
+                            return;
+                        }
+                    }
+                }
+                *last = ExecutedBbl {
+                    bootstrap: bbl.clone(),
+                    databases,
+                    executed: bbl.clone(),
+                    controls: BTreeMap::new(),
+                    biblatex_meta: current_meta,
+                };
+            }
+            None => {
+                let last = ExecutedBbl {
+                    bootstrap: bbl.clone(),
+                    databases,
+                    executed: bbl.clone(),
+                    controls: BTreeMap::new(),
+                    biblatex_meta: current_meta,
+                };
                 cache.insert(main.to_string(), last);
             }
         }
@@ -7438,5 +7631,341 @@ mod tests {
         assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), base + PARSED_BIB_CACHE_MAX + 1);
         let _ = parse_bib_with_macros(&make_bib(1), &macros, false);
         assert_eq!(PARSED_BIB_MISSES.with(|c| c.get()), base + PARSED_BIB_CACHE_MAX + 2);
+    }
+
+    fn r25i01_authoryear_bcf(citekeys: &str) -> String {
+        format!(
+            concat!(
+                r#"<bcf:controlfile>"#,
+                r#"<bcf:options component="biblatex" type="global">"#,
+                r#"<bcf:option type="singlevalued"><bcf:key>uniquename</bcf:key><bcf:value>full</bcf:value></bcf:option>"#,
+                r#"<bcf:option type="singlevalued"><bcf:key>uniquelist</bcf:key><bcf:value>true</bcf:value></bcf:option>"#,
+                r#"<bcf:option type="singlevalued"><bcf:key>sortingtemplatename</bcf:key><bcf:value>nyt</bcf:value></bcf:option>"#,
+                r#"</bcf:options>"#,
+                r#"<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+                "\n<bcf:section number=\"0\">\n{}\n</bcf:section>\n",
+                r#"<bcf:datalist section="0" type="entry" name="nyt/global//global/global/global" sortingtemplatename="nyt" sortingnamekeytemplatename="global" uniquenametemplatename="global"/>"#,
+                r#"</bcf:controlfile>"#,
+            ),
+            citekeys,
+        )
+    }
+
+    #[test]
+    fn r25i01_warm_cite_edit_reuses_single_section_bcf_template() {
+        let bib = concat!(
+            "@article{a1,author={Smith, Alice},title={First Paper},year=2025}\n",
+            "@article{a2,author={Smith, Alice},title={Second Paper},year=2025}\n",
+            "@article{b1,author={Smith, Alan},title={Third Paper},year=2025}\n",
+        );
+        let tex_v1 = "\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\begin{document}\\cite{a1}\\end{document}";
+        let tex_v2 = "\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\begin{document}\\cite{a1}\\cite{a2}\\cite{b1}\\end{document}";
+        let bcf_v1 = r25i01_authoryear_bcf(r#"  <bcf:citekey order="1">a1</bcf:citekey>"#);
+        let bcf_v2 = r25i01_authoryear_bcf(
+            r#"  <bcf:citekey order="1">a1</bcf:citekey>
+  <bcf:citekey order="2">a2</bcf:citekey>
+  <bcf:citekey order="3">b1</bcf:citekey>"#,
+        );
+
+        let main = "r25i01-reuse.tex";
+        let _ = prepare(main, |p| match p {
+            p if p == main => Some(tex_v1.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let _ = prepare_from_controls(main, |p| match p {
+            "r25i01-reuse.bcf" => Some(bcf_v1.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+
+        let warm = prepare(main, |p| match p {
+            p if p == main => Some(tex_v2.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let warm_bbl = &warm.files["r25i01-reuse.bbl"];
+
+        let expected = prepare_from_controls("r25i01-reuse-expected.tex", |p| match p {
+            "r25i01-reuse-expected.bcf" => Some(bcf_v2.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let expected_bbl = &expected.files["r25i01-reuse-expected.bbl"];
+
+        let bootstrap = prepare("r25i01-reuse-boot.tex", |p| match p {
+            "r25i01-reuse-boot.tex" => Some(tex_v2.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let bootstrap_bbl = &bootstrap.files["r25i01-reuse-boot.bbl"];
+
+        assert_ne!(expected_bbl, bootstrap_bbl);
+        assert_eq!(warm_bbl, expected_bbl);
+        assert!(warm_bbl.contains("nyt/global//global/global/global"), "{warm_bbl}");
+        assert!(warm_bbl.contains("un=2,uniquepart=given"), "{warm_bbl}");
+        assert!(warm_bbl.contains("\\field{extradate}{1}"), "{warm_bbl}");
+        assert!(warm_bbl.contains("\\field{extradate}{2}"), "{warm_bbl}");
+    }
+
+    #[test]
+    fn r25i01_invalidates_on_preamble_style_and_bib_edits() {
+        let bib = concat!(
+            "@article{a1,author={Smith, Alice},title={OldTitle},year=2025}\n",
+            "@article{b1,author={Smith, Alan},title={SecondPaper},year=2024}\n",
+        );
+        let bib2 = "@article{c1,author={Jones, Carol},title={ExtraRes},year=2023}\n";
+        let bcf_v1 = r25i01_authoryear_bcf(r#"  <bcf:citekey order="1">a1</bcf:citekey>"#);
+
+        // 1. style=authoryear -> style=numeric must not reuse the old .bcf template.
+        let style_main = "r25i01-style.tex";
+        let _ = prepare(style_main, |p| match p {
+            p if p == style_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let _ = prepare_from_controls(style_main, |p| match p {
+            "r25i01-style.bcf" => Some(bcf_v1.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let after_style = prepare(style_main, |p| match p {
+            p if p == style_main => Some("\\usepackage[style=numeric]{biblatex}\\addbibresource{refs.bib}\\cite{a1}\\cite{b1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let style_bbl = &after_style.files["r25i01-style.bbl"];
+        assert!(!style_bbl.contains("nyt/global//global/global/global"), "{style_bbl}");
+        assert!(style_bbl.contains("nty/global//global/global"), "{style_bbl}");
+
+        // 2. sorting=nty -> sorting=ydnt must not reuse the old .bcf template.
+        let sort_main = "r25i01-sort.tex";
+        let sort_bcf = concat!(
+            r#"<bcf:controlfile>"#,
+            r#"<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+            r#"<bcf:section number="0"><bcf:citekey order="1">a1</bcf:citekey></bcf:section>"#,
+            r#"<bcf:datalist section="0" type="entry" name="nty/global//global/global/global" sortingtemplatename="nty"/>"#,
+            r#"</bcf:controlfile>"#,
+        );
+        let _ = prepare(sort_main, |p| match p {
+            p if p == sort_main => Some("\\usepackage[sorting=nty]{biblatex}\\addbibresource{refs.bib}\\cite{a1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let _ = prepare_from_controls(sort_main, |p| match p {
+            "r25i01-sort.bcf" => Some(sort_bcf.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let after_sort = prepare(sort_main, |p| match p {
+            p if p == sort_main => Some("\\usepackage[sorting=ydnt]{biblatex}\\addbibresource{refs.bib}\\cite{a1}\\cite{b1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let sort_bbl = &after_sort.files["r25i01-sort.bbl"];
+        assert!(!sort_bbl.contains("nty/global//global/global/global"), "{sort_bbl}");
+        assert!(sort_bbl.contains("ydnt/global//global/global"), "{sort_bbl}");
+
+        // 3. Adding a new \addbibresource must not reuse the old .bcf template.
+        let res_main = "r25i01-res.tex";
+        let _ = prepare(res_main, |p| match p {
+            p if p == res_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let _ = prepare_from_controls(res_main, |p| match p {
+            "r25i01-res.bcf" => Some(bcf_v1.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let after_res = prepare(res_main, |p| match p {
+            p if p == res_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\addbibresource{extra.bib}\\cite{a1}\\cite{c1}".into()),
+            "refs.bib" => Some(bib.into()),
+            "extra.bib" => Some(bib2.into()),
+            _ => None,
+        });
+        let res_bbl = &after_res.files["r25i01-res.bbl"];
+        assert!(!res_bbl.contains("nyt/global//global/global/global"), "{res_bbl}");
+        assert!(res_bbl.contains("\\entry{c1}"), "{res_bbl}");
+
+        // 4. Live .bib edit alongside a citation edit picks up the updated title and author immediately.
+        let bib_main = "r25i01-bibedit.tex";
+        let _ = prepare(bib_main, |p| match p {
+            p if p == bib_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let _ = prepare_from_controls(bib_main, |p| match p {
+            "r25i01-bibedit.bcf" => Some(bcf_v1.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let edited_bib = bib
+            .replace("OldTitle", "LiveEditedTitle")
+            .replace("Smith, Alice", "Smith, Alicia");
+        let after_bib = prepare(bib_main, |p| match p {
+            p if p == bib_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}\\cite{b1}".into()),
+            "refs.bib" => Some(edited_bib.clone()),
+            _ => None,
+        });
+        let bib_bbl = &after_bib.files["r25i01-bibedit.bbl"];
+        assert!(bib_bbl.contains("nyt/global//global/global/global"), "{bib_bbl}");
+        assert!(bib_bbl.contains("\\entry{b1}"), "{bib_bbl}");
+        assert!(bib_bbl.contains("LiveEditedTitle"), "{bib_bbl}");
+        assert!(bib_bbl.contains("Alicia"), "{bib_bbl}");
+    }
+
+    #[test]
+    fn r25i01_falls_back_on_multi_refsection_sets_and_xml_special_keys() {
+        let bib = concat!(
+            "@article{a1,author={Smith, Alice},title={One},year=2025}\n",
+            "@article{b1,author={Smith, Alan},title={Two},year=2025}\n",
+        );
+
+        // 1. Multi-refsection .bcf refuses template patching and falls back to bootstrap.
+        let multi_main = "r25i01-multi.tex";
+        let multi_bcf = concat!(
+            r#"<bcf:controlfile>"#,
+            r#"<bcf:bibdata section="0"><bcf:datasource type="file" datatype="bibtex">refs.bib</bcf:datasource></bcf:bibdata>"#,
+            r#"<bcf:section number="0"><bcf:citekey order="1">a1</bcf:citekey></bcf:section>"#,
+            r#"<bcf:section number="1"><bcf:citekey order="1">a1</bcf:citekey></bcf:section>"#,
+            r#"<bcf:datalist section="0" type="entry" name="nyt/global//global/global/global" sortingtemplatename="nyt"/>"#,
+            r#"<bcf:datalist section="1" type="entry" name="nyt/global//global/global/global" sortingtemplatename="nyt"/>"#,
+            r#"</bcf:controlfile>"#,
+        );
+        let _ = prepare(multi_main, |p| match p {
+            p if p == multi_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let _ = prepare_from_controls(multi_main, |p| match p {
+            "r25i01-multi.bcf" => Some(multi_bcf.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let after_multi = prepare(multi_main, |p| match p {
+            p if p == multi_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}\\cite{b1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let multi_bbl = &after_multi.files["r25i01-multi.bbl"];
+        assert!(!multi_bbl.contains("nyt/global//global/global/global"), "{multi_bbl}");
+        assert!(multi_bbl.contains("\\entry{b1}"), "{multi_bbl}");
+
+        // 2. <bcf:citekey type="set"> refuses template patching.
+        let set_main = "r25i01-set.tex";
+        let set_bcf = r25i01_authoryear_bcf(
+            r#"  <bcf:citekey order="1">a1</bcf:citekey>
+  <bcf:citekey order="2" type="set" members="a1,b1">myset</bcf:citekey>"#,
+        );
+        let _ = prepare(set_main, |p| match p {
+            p if p == set_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let _ = prepare_from_controls(set_main, |p| match p {
+            "r25i01-set.bcf" => Some(set_bcf.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let after_set = prepare(set_main, |p| match p {
+            p if p == set_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}\\cite{b1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let set_bbl = &after_set.files["r25i01-set.bbl"];
+        assert!(!set_bbl.contains("nyt/global//global/global/global"), "{set_bbl}");
+        assert!(set_bbl.contains("\\entry{b1}"), "{set_bbl}");
+
+        // 3. Citekeys containing XML-special characters refuse template patching.
+        let simple_bcf = r25i01_authoryear_bcf(r#"  <bcf:citekey order="1">a1</bcf:citekey>"#);
+        for bad in ["bad<key", "bad&key", "bad>key", "bad\"key", "bad'key", "bad\nkey", ""] {
+            assert!(
+                patch_single_section_bcf(&simple_bcf, &[bad.to_string()]).is_none(),
+                "expected None for key {bad:?}"
+            );
+        }
+        let xml_main = "r25i01-xmlkey.tex";
+        let _ = prepare(xml_main, |p| match p {
+            p if p == xml_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let _ = prepare_from_controls(xml_main, |p| match p {
+            "r25i01-xmlkey.bcf" => Some(simple_bcf.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let after_xml = prepare(xml_main, |p| match p {
+            p if p == xml_main => Some("\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\cite{a1}\\cite{b1}\\cite{bad<key}".into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let xml_bbl = &after_xml.files["r25i01-xmlkey.bbl"];
+        assert!(!xml_bbl.contains("nyt/global//global/global/global"), "{xml_bbl}");
+        assert!(xml_bbl.contains("\\entry{b1}"), "{xml_bbl}");
+    }
+
+    #[test]
+    fn r25i01_macro_generated_citation_corrected_by_prepare_from_controls() {
+        let bib = concat!(
+            "@article{a1,author={Smith, Alice},title={First},year=2025}\n",
+            "@article{b1,author={Smith, Alan},title={Second},year=2025}\n",
+            "@article{c1,author={Jones, Carol},title={MacroHidden},year=2024}\n",
+        );
+        let main = "r25i01-macro.tex";
+        let tex_v1 = "\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\begin{document}\\cite{a1}\\end{document}";
+        let tex_v2 = "\\usepackage[style=authoryear]{biblatex}\\addbibresource{refs.bib}\\newcommand{\\mycite}{\\cite{a1,b1}}\\newcommand{\\hiddencite}[1]{\\cite{#1}}\\begin{document}\\mycite\\hiddencite{c1}\\end{document}";
+        let tex_v2_body_edit = tex_v2.replace("\\mycite", "Prose edit \\mycite");
+
+        let bcf_v1 = r25i01_authoryear_bcf(r#"  <bcf:citekey order="1">a1</bcf:citekey>"#);
+        let bcf_v2_full = r25i01_authoryear_bcf(
+            r#"  <bcf:citekey order="1">a1</bcf:citekey>
+  <bcf:citekey order="2">b1</bcf:citekey>
+  <bcf:citekey order="3">c1</bcf:citekey>"#,
+        );
+
+        let _ = prepare(main, |p| match p {
+            p if p == main => Some(tex_v1.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let _ = prepare_from_controls(main, |p| match p {
+            "r25i01-macro.bcf" => Some(bcf_v1.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+
+        // Pre-pass warm prepare sees source-level a1,b1 via template carryover, missing macro-hidden c1.
+        let warm = prepare(main, |p| match p {
+            p if p == main => Some(tex_v2.into()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let warm_bbl = &warm.files["r25i01-macro.bbl"];
+        assert!(warm_bbl.contains("\\entry{a1}") && warm_bbl.contains("\\entry{b1}"), "{warm_bbl}");
+        assert!(!warm_bbl.contains("\\entry{c1}"), "{warm_bbl}");
+
+        // Pass 1 writes the authoritative .bcf containing a1, b1, and c1; prepare_from_controls
+        // produces the full bibliography and refreshes BBL_CACHE.
+        let after_pass1 = prepare_from_controls(main, |p| match p {
+            "r25i01-macro.bcf" => Some(bcf_v2_full.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        let full_bbl = &after_pass1.files["r25i01-macro.bbl"];
+        assert!(full_bbl.contains("\\entry{a1}"), "{full_bbl}");
+        assert!(full_bbl.contains("\\entry{b1}"), "{full_bbl}");
+        assert!(full_bbl.contains("\\entry{c1}"), "{full_bbl}");
+        assert!(full_bbl.contains("nyt/global//global/global/global"), "{full_bbl}");
+        assert!(full_bbl.contains("un=2,uniquepart=given"), "{full_bbl}");
+
+        // A subsequent body-only edit keeps the refreshed BBL_CACHE entry with all three keys.
+        let after_body = prepare(main, |p| match p {
+            p if p == main => Some(tex_v2_body_edit.clone()),
+            "refs.bib" => Some(bib.into()),
+            _ => None,
+        });
+        assert_eq!(&after_body.files["r25i01-macro.bbl"], full_bbl);
     }
 }

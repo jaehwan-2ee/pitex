@@ -2379,8 +2379,47 @@ unsafe fn index_styles_changed() -> bool {
         .iter()
         .any(|(style_name, recorded)| load_index_style(style_name) != *recorded)
 }
-/// Indices that this pass wrote an IDX for and whose IND TeX asked for, built
-/// in-process when no author-provided or TeX-written IND exists. Returns
+fn is_known_non_index_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "aux"
+            | "log"
+            | "toc"
+            | "lof"
+            | "lot"
+            | "out"
+            | "nav"
+            | "snm"
+            | "vrb"
+            | "bcf"
+            | "bbl"
+            | "blg"
+            | "glo"
+            | "acn"
+            | "nlo"
+            | "gls"
+            | "acr"
+            | "nls"
+            | "fls"
+            | "pdf"
+            | "xdv"
+            | "dvi"
+            | "tex"
+            | "sty"
+            | "cls"
+            | "idx"
+            | "ind"
+            | "ilg"
+            | "synctex"
+            | "glstex"
+            | "ist"
+            | "bib"
+            | "bst"
+    )
+}
+/// Indices that this pass wrote an IDX (or CTAN `index` secondary raw index)
+/// for and whose output file TeX asked for, built in-process when no
+/// author-provided or TeX-written output exists. Returns
 /// `(generated_ind_files, unserved_index_jobs)`.
 unsafe fn collect_embedded_indices() -> (std::collections::BTreeMap<String, String>, Vec<String>) {
     let fs = txp_engine_fs(engine);
@@ -2392,6 +2431,55 @@ unsafe fn collect_embedded_indices() -> (std::collections::BTreeMap<String, Stri
     };
     let main_job = std::ffi::CStr::from_ptr(cfg.job.as_ptr()).to_string_lossy();
     let requests = crate::preview_diagnostics::index_requests_from_log(log_bytes, &main_job);
+    let mut custom_pairs: Vec<(String, String)> = Vec::new();
+    let mut seen_non_written: Vec<String> = Vec::new();
+    let mut scan_index = 0;
+    loop {
+        let entry = filesystem_scan(fs, &raw mut scan_index);
+        if entry.is_null() { break; }
+        if (*entry).seen < 0 { continue; }
+        let path = std::ffi::CStr::from_ptr((*entry).path).to_string_lossy();
+        if (*entry).saved.level != FILE_WRITE {
+            seen_non_written.push(path.as_ref().to_string());
+        }
+        if path.ends_with(".tex") || path.ends_with(".sty") || path.ends_with(".cls") {
+            let text = if !(*entry).edit_data.is_null() {
+                let data = (*entry).edit_data;
+                (!(*data).data.is_null()).then(|| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts((*data).data, (*data).len))
+                        .into_owned()
+                })
+            } else if !(*entry).fs_data.is_null() {
+                let data = (*entry).fs_data;
+                (!(*data).data.is_null()).then(|| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts((*data).data, (*data).len))
+                        .into_owned()
+                })
+            } else if (*entry).saved.level == FILE_WRITE && !(*entry).saved.data.is_null() {
+                let data = (*entry).saved.data;
+                (!(*data).data.is_null()).then(|| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts((*data).data, (*data).len))
+                        .into_owned()
+                })
+            } else {
+                aux_load_original(&path)
+            };
+            if let Some(text) = text {
+                for (raw_ext, out_ext) in
+                    crate::preview_diagnostics::custom_index_pairs_from_tex(&text)
+                {
+                    let raw_ext = raw_ext.trim_start_matches('.');
+                    let out_ext = out_ext.trim_start_matches('.');
+                    if !raw_ext.is_empty() && !out_ext.is_empty() {
+                        let pair = (raw_ext.to_string(), out_ext.to_string());
+                        if !custom_pairs.contains(&pair) {
+                            custom_pairs.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut generated = std::collections::BTreeMap::new();
     let mut unserved = Vec::new();
     let mut style_snapshots = std::collections::BTreeMap::new();
@@ -2399,43 +2487,142 @@ unsafe fn collect_embedded_indices() -> (std::collections::BTreeMap<String, Stri
     loop {
         let entry = filesystem_scan(fs, &raw mut index);
         if entry.is_null() { break; }
-        let path = std::ffi::CStr::from_ptr((*entry).path).to_string_lossy();
-        let Some(job) = path.strip_suffix(".idx") else { continue; };
         if (*entry).seen < 0 || (*entry).saved.level != FILE_WRITE || (*entry).saved.data.is_null() { continue; }
         let data = (*entry).saved.data;
+        if (*data).data.is_null() { continue; }
         let bytes = std::slice::from_raw_parts((*data).data, (*data).len);
         if bytes.iter().all(|b| b.is_ascii_whitespace()) { continue; }
-        let tags = crate::preview_diagnostics::splitidx_tags(bytes);
-        if !tags.is_empty() {
-            for tag in tags {
-                let sub_job = format!("{job}-{tag}");
-                let sub_ind = format!("{sub_job}.ind");
-                let Ok(sub_key) = std::ffi::CString::new(sub_ind.as_str()) else { continue; };
-                let sub_entry = filesystem_lookup(fs, sub_key.as_ptr());
-                if sub_entry.is_null() || (*sub_entry).seen < 0 { continue; }
-                if aux_load_original(&sub_ind).is_some() { continue; }
-                if ((*sub_entry).saved.level == FILE_WRITE && !(*sub_entry).saved.data.is_null())
-                    || !(*sub_entry).edit_data.is_null()
-                    || !(*sub_entry).fs_data.is_null()
-                {
+        let path = std::ffi::CStr::from_ptr((*entry).path).to_string_lossy();
+        if let Some(job) = path.strip_suffix(".idx") {
+            let tags = crate::preview_diagnostics::splitidx_tags(bytes);
+            if !tags.is_empty() {
+                for tag in tags {
+                    let sub_job = format!("{job}-{tag}");
+                    let sub_ind = format!("{sub_job}.ind");
+                    let Ok(sub_key) = std::ffi::CString::new(sub_ind.as_str()) else { continue; };
+                    let sub_entry = filesystem_lookup(fs, sub_key.as_ptr());
+                    if sub_entry.is_null() || (*sub_entry).seen < 0 { continue; }
+                    if aux_load_original(&sub_ind).is_some() { continue; }
+                    if ((*sub_entry).saved.level == FILE_WRITE && !(*sub_entry).saved.data.is_null())
+                        || !(*sub_entry).edit_data.is_null()
+                        || !(*sub_entry).fs_data.is_null()
+                    {
+                        continue;
+                    }
+                    unserved.push(sub_job);
+                }
+            }
+            let ind_path = format!("{job}.ind");
+            let Ok(ind_key) = std::ffi::CString::new(ind_path.as_str()) else { continue; };
+            let ind_entry = filesystem_lookup(fs, ind_key.as_ptr());
+            if ind_entry.is_null() || (*ind_entry).seen < 0 { continue; }
+            // Author-provided `.ind` in the project or editor buffers always wins.
+            if aux_load_original(&ind_path).is_some() { continue; }
+            // A `.ind` that TeX itself wrote in this pass also wins.
+            if (*ind_entry).saved.level == FILE_WRITE && !(*ind_entry).saved.data.is_null() { continue; }
+            let ind_text = match requests.get(job) {
+                Some(req) if req.unsupported_reason.is_some() => {
+                    unserved.push(job.to_string());
                     continue;
                 }
-                unserved.push(sub_job);
+                Some(req) => {
+                    let opts = crate::preview_diagnostics::IndexBuildOptions {
+                        disable_implicit_ranges: req.disable_implicit_ranges,
+                        compress_blanks: req.compress_blanks,
+                    };
+                    if let Some(style_name) = req.style.as_deref() {
+                        let style_text = load_index_style(style_name);
+                        style_snapshots.insert(style_name.to_string(), style_text.clone());
+                        let Some(text) = style_text else {
+                            unserved.push(job.to_string());
+                            continue;
+                        };
+                        let Ok(style) = crate::preview_diagnostics::parse_index_style(&text) else {
+                            unserved.push(job.to_string());
+                            continue;
+                        };
+                        crate::preview_diagnostics::build_index_with_options(bytes, &style, opts)
+                    } else {
+                        let style = crate::preview_diagnostics::IndexStyle::default();
+                        crate::preview_diagnostics::build_index_with_options(bytes, &style, opts)
+                    }
+                }
+                None => crate::preview_diagnostics::build_index(bytes),
+            };
+            if let Some(ind_text) = ind_text {
+                generated.insert(ind_path, ind_text);
+            } else if ((*ind_entry).edit_data.is_null() && (*ind_entry).fs_data.is_null())
+                || AUX_GENERATED_INDICES.contains(&ind_path)
+            {
+                unserved.push(job.to_string());
+            }
+            continue;
+        }
+        let Some((job, raw_ext)) = path.rsplit_once('.') else { continue; };
+        if job.is_empty()
+            || raw_ext.is_empty()
+            || raw_ext.contains('/')
+            || raw_ext.contains('\\')
+            || is_known_non_index_ext(raw_ext)
+        {
+            continue;
+        }
+        if !crate::preview_diagnostics::has_makeindex_entries(bytes) {
+            continue;
+        }
+        let mut has_declared = false;
+        let mut out_path = None;
+        for (r, o) in &custom_pairs {
+            if r == raw_ext {
+                has_declared = true;
+                let cand = format!("{job}.{o}");
+                if let Ok(key) = std::ffi::CString::new(cand.as_str()) {
+                    let cand_entry = filesystem_lookup(fs, key.as_ptr());
+                    if !cand_entry.is_null() && (*cand_entry).seen >= 0 {
+                        out_path = Some(cand);
+                        break;
+                    }
+                }
             }
         }
-        let ind_path = format!("{job}.ind");
-        let Ok(ind_key) = std::ffi::CString::new(ind_path.as_str()) else { continue; };
-        let ind_entry = filesystem_lookup(fs, ind_key.as_ptr());
-        if ind_entry.is_null() || (*ind_entry).seen < 0 { continue; }
-        // Author-provided `.ind` in the project or editor buffers always wins.
-        if aux_load_original(&ind_path).is_some() { continue; }
-        // A `.ind` that TeX itself wrote in this pass also wins.
-        if (*ind_entry).saved.level == FILE_WRITE && !(*ind_entry).saved.data.is_null() { continue; }
-        let ind_text = match requests.get(job) {
-            Some(req) if req.unsupported_reason.is_some() => {
-                unserved.push(job.to_string());
-                continue;
+        if out_path.is_none() && !has_declared {
+            if let Some(prefix) = raw_ext.strip_suffix("dx") {
+                let cand = format!("{job}.{prefix}nd");
+                if let Ok(key) = std::ffi::CString::new(cand.as_str()) {
+                    let cand_entry = filesystem_lookup(fs, key.as_ptr());
+                    if !cand_entry.is_null() && (*cand_entry).seen >= 0 {
+                        out_path = Some(cand);
+                    }
+                }
+            } else {
+                let mut matches = seen_non_written.iter().filter(|cand| {
+                    cand.rsplit_once('.').is_some_and(|(cand_job, ext)| {
+                        cand_job == job
+                            && !ext.is_empty()
+                            && !ext.contains('/')
+                            && !ext.contains('\\')
+                            && ext != raw_ext
+                            && !is_known_non_index_ext(ext)
+                    })
+                });
+                if let (Some(first), None) = (matches.next(), matches.next()) {
+                    out_path = Some(first.clone());
+                }
             }
+        }
+        let Some(out_path) = out_path else { continue; };
+        let Ok(out_key) = std::ffi::CString::new(out_path.as_str()) else { continue; };
+        let out_entry = filesystem_lookup(fs, out_key.as_ptr());
+        if out_entry.is_null() || (*out_entry).seen < 0 { continue; }
+        // Author-provided index output in the project or editor buffers always wins.
+        if aux_load_original(&out_path).is_some() { continue; }
+        // An index output that TeX itself wrote in this pass also wins.
+        if (*out_entry).saved.level == FILE_WRITE && !(*out_entry).saved.data.is_null() { continue; }
+        let req = requests
+            .get(path.as_ref())
+            .or_else(|| path.strip_prefix("./").and_then(|p| requests.get(p)));
+        let ind_text = match req {
+            Some(req) if req.unsupported_reason.is_some() => continue,
             Some(req) => {
                 let opts = crate::preview_diagnostics::IndexBuildOptions {
                     disable_implicit_ranges: req.disable_implicit_ranges,
@@ -2444,12 +2631,8 @@ unsafe fn collect_embedded_indices() -> (std::collections::BTreeMap<String, Stri
                 if let Some(style_name) = req.style.as_deref() {
                     let style_text = load_index_style(style_name);
                     style_snapshots.insert(style_name.to_string(), style_text.clone());
-                    let Some(text) = style_text else {
-                        unserved.push(job.to_string());
-                        continue;
-                    };
+                    let Some(text) = style_text else { continue; };
                     let Ok(style) = crate::preview_diagnostics::parse_index_style(&text) else {
-                        unserved.push(job.to_string());
                         continue;
                     };
                     crate::preview_diagnostics::build_index_with_options(bytes, &style, opts)
@@ -2461,11 +2644,7 @@ unsafe fn collect_embedded_indices() -> (std::collections::BTreeMap<String, Stri
             None => crate::preview_diagnostics::build_index(bytes),
         };
         if let Some(ind_text) = ind_text {
-            generated.insert(ind_path, ind_text);
-        } else if ((*ind_entry).edit_data.is_null() && (*ind_entry).fs_data.is_null())
-            || AUX_GENERATED_INDICES.contains(&ind_path)
-        {
-            unserved.push(job.to_string());
+            generated.insert(out_path, ind_text);
         }
     }
     AUX_INDEX_STYLE_SNAPSHOTS = style_snapshots;
@@ -2473,7 +2652,8 @@ unsafe fn collect_embedded_indices() -> (std::collections::BTreeMap<String, Stri
 }
 /// Glossaries, acronyms, and nomenclature lists that this pass wrote an input
 /// file for (`.glo`, `.acn`, `.nlo`, or any dynamic `\@newglossary` pair in
-/// `.aux`) and whose output file TeX asked for in vain.
+/// `.aux`) or requested via `bib2gls` (`\glsxtr@resource` in `.aux`) and whose
+/// output file TeX asked for in vain.
 unsafe fn unserved_glossaries() -> Option<String> {
     let fs = txp_engine_fs(engine);
     let mut pairs: std::collections::BTreeSet<(String, String)> = [
@@ -2483,6 +2663,7 @@ unsafe fn unserved_glossaries() -> Option<String> {
     ]
     .into_iter()
     .collect();
+    let mut glstex_candidates: Vec<(Option<String>, String)> = Vec::new();
     let mut aux_index = 0;
     loop {
         let entry = filesystem_scan(fs, &raw mut aux_index);
@@ -2495,12 +2676,26 @@ unsafe fn unserved_glossaries() -> Option<String> {
             continue;
         }
         let data = (*entry).saved.data;
+        if (*data).data.is_null() {
+            continue;
+        }
         let bytes = std::slice::from_raw_parts((*data).data, (*data).len);
         for (in_ext, out_ext) in crate::preview_diagnostics::glossary_pairs_from_aux(bytes) {
             let in_ext = in_ext.trim_start_matches('.');
             let out_ext = out_ext.trim_start_matches('.');
             if !in_ext.is_empty() && !out_ext.is_empty() {
                 pairs.insert((in_ext.to_string(), out_ext.to_string()));
+            }
+        }
+        let aux_dir = path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_string);
+        for resource in crate::preview_diagnostics::glsxtr_resources_from_aux(bytes) {
+            let cand = (aux_dir.clone(), resource);
+            if !glstex_candidates.contains(&cand) {
+                glstex_candidates.push(cand);
             }
         }
     }
@@ -2545,6 +2740,39 @@ unsafe fn unserved_glossaries() -> Option<String> {
             }
             missing.push(out_path);
         }
+    }
+    for (aux_dir, resource) in glstex_candidates {
+        let mut resolved = None;
+        if let Some(dir) = aux_dir {
+            let prefixed = format!("{dir}/{resource}");
+            if let Ok(key) = std::ffi::CString::new(prefixed.as_str()) {
+                let out_entry = filesystem_lookup(fs, key.as_ptr());
+                if !out_entry.is_null() && (*out_entry).seen >= 0 {
+                    resolved = Some((prefixed, out_entry));
+                }
+            }
+        }
+        if resolved.is_none() {
+            if let Ok(key) = std::ffi::CString::new(resource.as_str()) {
+                let out_entry = filesystem_lookup(fs, key.as_ptr());
+                if !out_entry.is_null() && (*out_entry).seen >= 0 {
+                    resolved = Some((resource, out_entry));
+                }
+            }
+        }
+        let Some((out_path, out_entry)) = resolved else {
+            continue;
+        };
+        if aux_load_original(&out_path).is_some() {
+            continue;
+        }
+        if ((*out_entry).saved.level == FILE_WRITE && !(*out_entry).saved.data.is_null())
+            || !(*out_entry).edit_data.is_null()
+            || !(*out_entry).fs_data.is_null()
+        {
+            continue;
+        }
+        missing.push(out_path);
     }
     crate::preview_diagnostics::unserved_glossaries(missing)
 }

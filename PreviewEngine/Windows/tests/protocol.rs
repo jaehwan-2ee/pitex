@@ -2728,3 +2728,227 @@ fn real_tex_r24p06_secondary_bibliographies_warn_and_respect_author_bbl() {
         eprintln!("skipped: bibunits.sty not installed here");
     }
 }
+
+fn has_makeindex() -> bool {
+    Command::new("makeindex")
+        .arg("-q")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// R25P-01: real `lualatex` + `imakeidx` honors `-s`, `-r`, `-c`, `-l` via
+/// source fallback and warns for `program=xindy`.
+#[test]
+#[ignore = "requires an installed LuaLaTeX with imakeidx and makeindex"]
+fn real_tex_r25p01_lualatex_imakeidx_options_and_xindy() {
+    if !has_tex_file("imakeidx.sty") || !has_tool("lualatex") || !has_makeindex() {
+        eprintln!("skipped: lualatex/imakeidx/makeindex not installed here");
+        return;
+    }
+
+    // 1. Custom style `-s my.ist` + `-r -c -l` flags under LuaLaTeX.
+    {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        fs::write(
+            root.join("my.ist"),
+            "preamble \"\\\\begin{theindex}\\\\typeout{LUA_MY_STYLE_APPLIED}\\n\"\n",
+        )
+        .unwrap();
+        let text = concat!(
+            "% !TEX program = lualatex\n",
+            "\\documentclass{article}\n",
+            "\\usepackage{imakeidx}\n",
+            "\\makeindex[options={-s my.ist -r -c -l}]\n",
+            "\\begin{document}\n",
+            "P1 \\index{alpha}\\index{aa}\\index{a   b}\\clearpage\n",
+            "P2 \\index{alpha}\\clearpage\n",
+            "P3 \\index{alpha}\\clearpage\n",
+            "\\printindex\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-r25p01-style"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, log) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}: {log}");
+        assert!(g1.get("warnings").is_none(), "{g1}");
+        assert!(log.contains("LUA_MY_STYLE_APPLIED"), "{log}");
+        let ind = fs::read_to_string(peer.out.join("build/main.ind")).unwrap();
+        assert!(ind.contains("LUA_MY_STYLE_APPLIED"), "{ind}");
+        // `-r` disables implicit page range formation (`1, 2, 3` instead of `1--3`).
+        assert!(ind.contains("1, 2, 3") && !ind.contains("1--3"), "{ind}");
+        // `-c` compresses multiple spaces inside `a   b` -> `a b`.
+        assert!(ind.contains("a b") && !ind.contains("a   b"), "{ind}");
+        // `-l` letter order sorts `aa` before `a b` (unlike word order).
+        assert!(ind.find("aa").unwrap() < ind.find("a b").unwrap(), "{ind}");
+        assert!(!root.join("main.ind").exists());
+        peer.quit();
+    }
+
+    // 2. Unsupported `program=xindy` under LuaLaTeX emits warning.
+    {
+        let temp = Temp::new();
+        let root = sources(&temp);
+        let main = root.join("main.tex");
+        let text = concat!(
+            "% !TEX program = lualatex\n",
+            "\\documentclass{article}\n",
+            "\\usepackage{imakeidx}\n",
+            "\\makeindex[program=xindy]\n",
+            "\\begin{document}\n",
+            "Hello \\index{Alpha}.\n",
+            "\\printindex\n",
+            "\\end{document}\n",
+        );
+        fs::write(&main, text).unwrap();
+        let mut peer = Peer::spawn_main(
+            &root,
+            "main.tex",
+            &temp.0.join("preview-r25p01-xindy"),
+            Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+        );
+        let (g1, log) = real_pass(&mut peer, 1, &main, text);
+        assert_eq!(g1["errors"], 0, "{g1}: {log}");
+        let w = g1["warnings"].as_str().expect("xindy warning");
+        assert!(
+            w.contains("The preview does not run") && w.contains("xindy"),
+            "{w}"
+        );
+        assert!(!peer.out.join("build/main.ind").exists());
+        peer.quit();
+    }
+}
+
+/// R25P-02: real CTAN `index` package secondary index builds `main.and`,
+/// lets an author-provided `main.and` win, and cleans up on warm removal.
+#[test]
+#[ignore = "requires an installed pdfLaTeX with index.sty and makeindex"]
+fn real_tex_r25p02_index_package_secondary_index() {
+    if !has_tex_file("index.sty") || !has_makeindex() {
+        eprintln!("skipped: index.sty/makeindex not installed here");
+        return;
+    }
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let with_sec = concat!(
+        "% !TEX program = pdflatex\n",
+        "\\documentclass{article}\n",
+        "\\usepackage{index}\n",
+        "\\makeindex\n",
+        "\\newindex{aut}{adx}{and}{Author Index}\n",
+        "\\begin{document}\n",
+        "Body \\index{Concept}\\index[aut]{Euler}.\n",
+        "\\printindex\n",
+        "\\printindex[aut]\n",
+        "\\end{document}\n",
+    );
+    fs::write(&main, with_sec).unwrap();
+    let mut peer = Peer::spawn_main(
+        &root,
+        "main.tex",
+        &temp.0.join("preview-r25p02"),
+        Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+    );
+
+    // 1. Secondary index (`main.adx` -> `main.and`) is built in `build` and read by TeX.
+    let (g1, log1) = real_pass(&mut peer, 1, &main, with_sec);
+    assert_eq!(g1["errors"], 0, "{g1}: {log1}");
+    assert!(g1.get("warnings").is_none(), "{g1}");
+    assert!(!log1.contains("No file main.and."), "{log1}");
+    let and_text = fs::read_to_string(peer.out.join("build/main.and")).unwrap();
+    assert!(and_text.contains("Euler"), "{and_text}");
+    let ind_text = fs::read_to_string(peer.out.join("build/main.ind")).unwrap();
+    assert!(ind_text.contains("Concept"), "{ind_text}");
+    assert!(!root.join("main.and").exists());
+    assert!(!root.join("main.ind").exists());
+
+    // 2. Author-provided `main.and` beside the document wins and removes `build/main.and`.
+    fs::write(
+        root.join("main.and"),
+        "\\begin{theindex}\\typeout{AUTHOR_AND_WINS}\n  \\item CustomAuthor, 9\n\\end{theindex}\n",
+    )
+    .unwrap();
+    let (g2, log2) = real_pass(&mut peer, 2, &main, with_sec);
+    assert_eq!(g2["errors"], 0, "{g2}: {log2}");
+    assert!(g2.get("warnings").is_none(), "{g2}");
+    assert!(log2.contains("AUTHOR_AND_WINS"), "{log2}");
+    assert!(!peer.out.join("build/main.and").exists());
+
+    // 3. Removing author `main.and` regenerates `build/main.and`, then a warm edit
+    //    dropping the secondary index cleans up `build/main.and`.
+    fs::remove_file(root.join("main.and")).unwrap();
+    let (g3, log3) = real_pass(&mut peer, 3, &main, with_sec);
+    assert_eq!(g3["errors"], 0, "{g3}: {log3}");
+    assert!(peer.out.join("build/main.and").is_file());
+
+    let without_sec = concat!(
+        "% !TEX program = pdflatex\n",
+        "\\documentclass{article}\n",
+        "\\usepackage{index}\n",
+        "\\makeindex\n",
+        "\\begin{document}\n",
+        "Body \\index{Concept}.\n",
+        "\\printindex\n",
+        "\\end{document}\n",
+    );
+    let (g4, log4) = real_pass(&mut peer, 4, &main, without_sec);
+    assert_eq!(g4["errors"], 0, "{g4}: {log4}");
+    assert!(g4.get("warnings").is_none(), "{g4}");
+    assert!(!peer.out.join("build/main.and").exists());
+    peer.quit();
+}
+
+/// R25P-04: real `glossaries-extra` with `[record]` (`bib2gls`) warns when
+/// `main.glstex` is missing (despite zero `.glo` files) and stays silent once
+/// `main.glstex` is supplied beside the document.
+#[test]
+#[ignore = "requires an installed pdfLaTeX with glossaries-extra"]
+fn real_tex_r25p04_glossaries_extra_record_bib2gls() {
+    if !has_tex_file("glossaries-extra.sty") {
+        eprintln!("skipped: glossaries-extra.sty not installed here");
+        return;
+    }
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let text = concat!(
+        "% !TEX program = pdflatex\n",
+        "\\documentclass{article}\n",
+        "\\usepackage[record]{glossaries-extra}\n",
+        "\\GlsXtrLoadResources[src={entries}]\n",
+        "\\begin{document}\n",
+        "Hello world.\n",
+        "\\printunsrtglossaries\n",
+        "\\end{document}\n",
+    );
+    fs::write(&main, text).unwrap();
+    let mut peer = Peer::spawn_main(
+        &root,
+        "main.tex",
+        &temp.0.join("preview-r25p04"),
+        Command::new(env!("CARGO_BIN_EXE_pitex-preview")),
+    );
+
+    let (g1, log1) = real_pass(&mut peer, 1, &main, text);
+    assert_eq!(g1["errors"], 0, "{g1}: {log1}");
+    assert!(!peer.out.join("build/main.glo").exists());
+    let w = g1["warnings"].as_str().expect("bib2gls glstex warning");
+    assert!(w.contains("main.glstex"), "{w}");
+
+    // Author supplies `main.glstex` -> zero warnings.
+    fs::write(root.join("main.glstex"), "% prebuilt by bib2gls\n").unwrap();
+    let (g2, log2) = real_pass(&mut peer, 2, &main, text);
+    assert_eq!(g2["errors"], 0, "{g2}: {log2}");
+    assert!(g2.get("warnings").is_none(), "{g2}");
+    peer.quit();
+}
