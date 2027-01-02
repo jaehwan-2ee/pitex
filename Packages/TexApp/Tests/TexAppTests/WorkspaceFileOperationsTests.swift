@@ -1910,6 +1910,166 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertNil(plan.restricted(to: []).unwritableNotice)
     }
 
+    // MARK: - R23D-04: Escaped underscores (`\_` and `\string_`)
+
+    func testReferenceUpdaterRewritesEscapedUnderscoresPreservingStyle() {
+        let cases: [(written: String, move: (String, String, Bool), existing: Set<String>, expected: String)] = [
+            // Root-level renames with `\_`, `\string_`, and `\string _`.
+            ("\\includegraphics{top\\_k.png}", ("top_k.png", "new_name.png", false), ["top_k.png"], "\\includegraphics{new\\_name.png}"),
+            ("\\includegraphics{top\\string_k.png}", ("top_k.png", "new_name.png", false), ["top_k.png"], "\\includegraphics{new\\string_name.png}"),
+            ("\\includegraphics{top\\string _k.png}", ("top_k.png", "new_name.png", false), ["top_k.png"], "\\includegraphics{new\\string_name.png}"),
+            // Root-level rename to a name without underscores.
+            ("\\includegraphics{top\\_k.png}", ("top_k.png", "clean.png", false), ["top_k.png"], "\\includegraphics{clean.png}"),
+            ("\\includegraphics{top\\string_k.png}", ("top_k.png", "clean.png", false), ["top_k.png"], "\\includegraphics{clean.png}"),
+            // Leading underscore filename.
+            ("\\includegraphics{\\_lead.png}", ("_lead.png", "_next.png", false), ["_lead.png"], "\\includegraphics{\\_next.png}"),
+            // Folder move `pic` -> `figures/pic` preserves escape style.
+            ("\\includegraphics[width=2cm]{pic/top\\_k.png}", ("pic", "figures/pic", true), ["pic/top_k.png"], "\\includegraphics[width=2cm]{figures/pic/top\\_k.png}"),
+            ("\\includegraphics{pic/top\\string_k.png}", ("pic", "figures/pic", true), ["pic/top_k.png"], "\\includegraphics{figures/pic/top\\string_k.png}"),
+            ("\\includegraphics{pic/top\\string _k.png}", ("pic", "figures/pic", true), ["pic/top_k.png"], "\\includegraphics{figures/pic/top\\string_k.png}"),
+            ("\\includegraphics{pic/top\\_k}", ("pic", "figures/pic", true), ["pic/top_k.png"], "\\includegraphics{figures/pic/top\\_k}"),
+            // Destination folder itself contains `_`.
+            ("\\includegraphics{pic/top\\_k.png}", ("pic", "my_figs/pic", true), ["pic/top_k.png"], "\\includegraphics{my\\_figs/pic/top\\_k.png}"),
+            ("\\includegraphics{pic/top\\string_k.png}", ("pic", "my_figs/pic", true), ["pic/top_k.png"], "\\includegraphics{my\\string_figs/pic/top\\string_k.png}"),
+            ("\\includegraphics{pic/top_k.png}", ("pic", "my_figs/pic", true), ["pic/top_k.png"], "\\includegraphics{my_figs/pic/top_k.png}"),
+            // Source folder itself contains `_` and is escaped in the reference.
+            ("\\includegraphics{my\\_figs/top\\_k.png}", ("my_figs", "new_figs", true), ["my_figs/top_k.png"], "\\includegraphics{new\\_figs/top\\_k.png}"),
+            ("\\includegraphics{my\\string_figs/top\\string_k.png}", ("my_figs", "new_figs", true), ["my_figs/top_k.png"], "\\includegraphics{new\\string_figs/top\\string_k.png}"),
+        ]
+
+        for entry in cases {
+            let main = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\(entry.written)\n\\end{document}\n"
+            let expected = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\(entry.expected)\n\\end{document}\n"
+            let plan = TeXReferenceUpdater.planUpdates(
+                files: ["main.tex": main],
+                moves: [(oldPath: entry.move.0, newPath: entry.move.1, isDirectory: entry.move.2)],
+                existingPaths: entry.existing.union(["main.tex"]),
+                buildRootDirectory: "",
+                buildSourcePath: "main.tex"
+            )
+            XCTAssertEqual(plan.updates.count, 1, "expected rewrite for \(entry.written) -> \(entry.move)")
+            XCTAssertEqual(plan.updates.first?.updatedText, expected, "mismatch for \(entry.written)")
+            XCTAssertTrue(plan.stillNaming.isEmpty, "unexpected stillNaming for \(entry.written): \(plan.stillNaming)")
+        }
+
+        // `\input` with `\_` is traced as a child and both parent and child are updated cleanly.
+        let main = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{sec/chap\\_1}\n\\end{document}\n"
+        let chap = "\\includegraphics{pic/top\\_k.png}\n"
+        let multi = TeXReferenceUpdater.planUpdates(
+            files: ["main.tex": main, "sec/chap_1.tex": chap],
+            moves: [
+                (oldPath: "sec", newPath: "chapters/sec", isDirectory: true),
+                (oldPath: "pic", newPath: "figures/pic", isDirectory: true),
+            ],
+            existingPaths: ["main.tex", "sec/chap_1.tex", "pic/top_k.png"],
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex"
+        )
+        XCTAssertTrue(multi.stillNaming.isEmpty, "unexpected stillNaming: \(multi.stillNaming)")
+        let byFile = Dictionary(uniqueKeysWithValues: multi.updates.map { ($0.fileRelativePath, $0.updatedText) })
+        XCTAssertTrue(byFile["main.tex"]?.contains("\\input{chapters/sec/chap\\_1}") == true, "\(byFile)")
+        XCTAssertTrue(byFile["sec/chap_1.tex"]?.contains("\\includegraphics{figures/pic/top\\_k.png}") == true, "\(byFile)")
+    }
+
+    func testReferenceUpdaterNeverRewritesPathsWithOtherMacrosAndListsWhenApplicable() {
+        let folderMove = (oldPath: "pic", newPath: "figures/pic", isDirectory: true)
+        let fileMove = (oldPath: "pic/top_k.png", newPath: "figures/top_k.png", isDirectory: false)
+        let rootMove = (oldPath: "top_k.png", newPath: "new_name.png", isDirectory: false)
+
+        let cases: [(body: String, move: (oldPath: String, newPath: String, isDirectory: Bool), existing: Set<String>, expectedListed: [String])] = [
+            // Path continuing with another macro: never rewritten, listed when folder/prefix matches.
+            ("\\includegraphics{pic/top\\mycmd.png}", folderMove, ["pic/top_k.png"], ["main.tex:4"]),
+            ("\\includegraphics{pic/top\\mycmd.png}", fileMove, ["pic/top_k.png"], ["main.tex:4"]),
+            ("\\includegraphics{pic/top\\_k\\foo.png}", folderMove, ["pic/top_k.png"], ["main.tex:4"]),
+            ("\\includegraphics{pic/top\\_k\\foo.png}", fileMove, ["pic/top_k.png"], ["main.tex:4"]),
+            ("\\includegraphics{pic/top\\string_k\\foo.png}", folderMove, ["pic/top_k.png"], ["main.tex:4"]),
+            ("\\includegraphics{pic/top\\\\_k.png}", folderMove, ["pic/top_k.png"], ["main.tex:4"]),
+            ("\\newcommand{\\fig}[1]{\\includegraphics{pic/top\\_#1.png}}", folderMove, ["pic/top_k.png"], ["main.tex:4"]),
+            // Root-level path continuing with another macro: never rewritten.
+            ("\\includegraphics{top\\foo_k.png}", rootMove, ["top_k.png"], []),
+            // Path prefixed by a macro + escaped underscore filename: never rewritten, listed.
+            ("\\includegraphics{\\figdir/top\\_k.png}", fileMove, ["pic/top_k.png"], ["main.tex:4"]),
+            ("\\includegraphics{\\figdir/top\\_k.png}", rootMove, ["top_k.png"], ["main.tex:4"]),
+            // Unknown command with escaped underscore (root and folder): never rewritten, listed.
+            ("\\plotone{top\\_k.png}", rootMove, ["top_k.png"], ["main.tex:4"]),
+            ("\\plotone{top\\string_k.png}", rootMove, ["top_k.png"], ["main.tex:4"]),
+            ("\\plotone{pic/top\\_k.png}", folderMove, ["pic/top_k.png"], ["main.tex:4"]),
+            ("\\plotone{pic/top\\string_k.png}", folderMove, ["pic/top_k.png"], ["main.tex:4"]),
+            ("\\plotone{\\_lead.png}", ("_lead.png", "_next.png", false), ["_lead.png"], ["main.tex:4"]),
+        ]
+
+        for entry in cases {
+            let main = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\(entry.body)\n\\end{document}\n"
+            let plan = TeXReferenceUpdater.planUpdates(
+                files: ["main.tex": main],
+                moves: [entry.move],
+                existingPaths: entry.existing.union(["main.tex"]),
+                buildRootDirectory: "",
+                buildSourcePath: "main.tex"
+            )
+            XCTAssertTrue(plan.updates.isEmpty, "must never rewrite \(entry.body): \(plan.updates)")
+            let places = plan.stillNaming.flatMap { place in place.lines.map { "\(place.file):\($0)" } }
+            XCTAssertEqual(places, entry.expectedListed, "stillNaming mismatch for \(entry.body)")
+        }
+    }
+
+    func testReferenceUpdaterHandlesEscapedUnderscoresOnCaseInsensitiveVolume() {
+        let main = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n"
+            + "\\includegraphics{Pic/Top\\_K.png}\n"
+            + "\\includegraphics{Pic/Top\\string_K.png}\n"
+            + "\\end{document}\n"
+
+        // Folder move on case-insensitive volume.
+        let folderPlan = TeXReferenceUpdater.planUpdates(
+            files: ["main.tex": main],
+            moves: [(oldPath: "pic", newPath: "figures/pic", isDirectory: true)],
+            existingPaths: ["main.tex", "pic/top_k.png"],
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex",
+            caseInsensitive: true
+        )
+        XCTAssertEqual(folderPlan.updates.count, 1)
+        XCTAssertTrue(folderPlan.updates[0].updatedText.contains("\\includegraphics{figures/pic/top\\_k.png}"))
+        XCTAssertTrue(folderPlan.updates[0].updatedText.contains("\\includegraphics{figures/pic/top\\string_k.png}"))
+        XCTAssertTrue(folderPlan.stillNaming.isEmpty)
+
+        // File rename on case-insensitive volume.
+        let filePlan = TeXReferenceUpdater.planUpdates(
+            files: ["main.tex": main],
+            moves: [(oldPath: "pic/top_k.png", newPath: "pic/new_name.png", isDirectory: false)],
+            existingPaths: ["main.tex", "pic/top_k.png"],
+            buildRootDirectory: "",
+            buildSourcePath: "main.tex",
+            caseInsensitive: true
+        )
+        XCTAssertEqual(filePlan.updates.count, 1)
+        XCTAssertTrue(filePlan.updates[0].updatedText.contains("\\includegraphics{pic/new\\_name.png}"))
+        XCTAssertTrue(filePlan.updates[0].updatedText.contains("\\includegraphics{pic/new\\string_name.png}"))
+        XCTAssertTrue(filePlan.stillNaming.isEmpty)
+
+        // Case-only rename on case-insensitive volume: exact on-disk spelling updates, mismatched-case spelling stays.
+        let exactMain = "\\includegraphics{top\\_k.png}\n"
+        let exactPlan = TeXReferenceUpdater.planUpdates(
+            files: ["main.tex": exactMain],
+            moves: [(oldPath: "top_k.png", newPath: "TOP_K.png", isDirectory: false)],
+            existingPaths: ["main.tex", "top_k.png"],
+            buildRootDirectory: "",
+            caseInsensitive: true
+        )
+        XCTAssertEqual(exactPlan.updates.first?.updatedText, "\\includegraphics{TOP\\_K.png}\n")
+
+        let looseMain = "\\includegraphics{Top\\_K.png}\n"
+        let loosePlan = TeXReferenceUpdater.planUpdates(
+            files: ["main.tex": looseMain],
+            moves: [(oldPath: "top_k.png", newPath: "TOP_K.png", isDirectory: false)],
+            existingPaths: ["main.tex", "top_k.png"],
+            buildRootDirectory: "",
+            caseInsensitive: true
+        )
+        XCTAssertTrue(loosePlan.updates.isEmpty)
+        XCTAssertTrue(loosePlan.stillNaming.isEmpty)
+    }
+
     private var repositoryRoot: URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }
