@@ -434,7 +434,7 @@ final class LanguageIndexTests: XCTestCase {
             (#"\label{q}\iffalse{\label{q}}\fi \ref{q}"#, [], []),
             (#"\iffalse\label{q}\ref{none}\else\label{q}\fi\ref{q}"#, [], []),
             (#"\label{q}\iffalse \ifnum1=1 \label{q}\else x\fi \ref{none}\label{q}\else\ref{gone}\fi"#, [], ["gone"]),
-            (#"\newif\ifdraft\label{q}\iffalse \newif\ifdraft \label{q}\fi\fi \label{r}\label{r}\ifnum1=1 x\fi"#, ["r"], []),
+            (#"\label{q}\iffalse \newif\ifdraft \label{q}\fi \label{r}\label{r}\ifnum1=1 x\fi"#, ["r"], []),
             (#"\label{q}\iffalse $a \iff b$ \ifthenelse{a}{b}{c} \label{q}\fi \label{r}\label{r}\ifnum1=1 x\fi"#, ["r"], []),
             (#"\label{q}\iffalse % \fi\#n\label{q}\ref{none}\#n\fi"#, [], []),
             (#"\label{q}\iffalse\begin{verbatim}\#n\fi \ref{none}"#, [], ["none"]),
@@ -962,5 +962,54 @@ final class LanguageIndexTests: XCTestCase {
             XCTAssertTrue(snap.outline.map(\.title).contains("Live"), control)
             XCTAssertEqual(snap.includes.map(\.target), ["live"], control)
         }
+
+        // Undefined custom `\if...` operands inside skipped branches are not conditionals in TeX,
+        // while TeX/e-TeX conditional primitives still count lexically.
+        let undefFixtures: [(name: String, block: String)] = [
+            ("iffalse_newif_undef", "\\iffalse\n\\newif\\ifdraft\n\\section{Dead}\n\\label{dead:1}\n\\input{secret}\n\\fi"),
+            ("iffalse_let_undef_iftrue", "\\iffalse\n\\let\\ifdraft\\iftrue\n\\fi\n\\section{Dead}\n\\label{dead:1}\n\\input{secret}\n\\fi"),
+            ("iffalse_ifdefined_undef", "\\iffalse\n\\ifdefined\\ifdraft\n\\fi\n\\section{Dead}\n\\label{dead:1}\n\\input{secret}\n\\fi"),
+        ]
+        for (name, block) in undefFixtures {
+            let source = "\\documentclass{article}\n\\begin{document}\nBEFORE\n\(block)\n\\section{Live}\n\\label{live:1}\n\\input{live}\n\\end{document}\n"
+            let snap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source, includeTokens: false)
+            let bytes = Array(source.utf8)
+            let slices = snap.inactiveBranches.map { String(decoding: bytes[$0], as: UTF8.self) }
+            XCTAssertEqual(slices.count, 1, name)
+            XCTAssertTrue(slices[0].contains("\\section{Dead}"), name)
+            XCTAssertTrue(slices[0].contains("\\input{secret}"), name)
+            XCTAssertFalse(slices[0].contains("\\section{Live}"), name)
+            XCTAssertFalse(slices[0].contains("\\input{live}"), name)
+            XCTAssertEqual(snap.outline.map(\.title), ["Live"], name)
+            XCTAssertEqual(snap.references.filter { $0.kind == .label }.map(\.key), ["live:1"], name)
+            let secretInc = try XCTUnwrap(snap.includes.first { $0.target == "secret" }, name)
+            let liveInc = try XCTUnwrap(snap.includes.first { $0.target == "live" }, name)
+            XCTAssertTrue(snap.inactiveBranches[0].contains(secretInc.range.utf8Offset), name)
+            XCTAssertFalse(snap.inactiveBranches[0].contains(liveInc.range.utf8Offset), name)
+        }
+
+        let nestedUndef = """
+        \\documentclass{article}
+        \\begin{document}
+        BEFORE
+        \\iftrue
+        \\iffalse
+        \\newif\\ifdraft
+        DEAD
+        \\fi
+        LIVEOUT
+        \\section{Live}
+        \\input{live}
+        \\fi
+        \\end{document}
+        """
+        let nestedSnap = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: nestedUndef, includeTokens: false)
+        let nestedSlices = try inactiveSlices(nestedUndef)
+        XCTAssertEqual(nestedSlices.count, 1, "iftrue_iffalse_newif_undef")
+        XCTAssertTrue(nestedSlices[0].contains("DEAD"), "iftrue_iffalse_newif_undef")
+        XCTAssertFalse(nestedSlices[0].contains("LIVEOUT"), "iftrue_iffalse_newif_undef")
+        XCTAssertFalse(nestedSlices[0].contains("\\input{live}"), "iftrue_iffalse_newif_undef")
+        XCTAssertEqual(nestedSnap.outline.map(\.title), ["Live"], "iftrue_iffalse_newif_undef")
+        XCTAssertEqual(nestedSnap.includes.map(\.target), ["live"], "iftrue_iffalse_newif_undef")
     }
 }

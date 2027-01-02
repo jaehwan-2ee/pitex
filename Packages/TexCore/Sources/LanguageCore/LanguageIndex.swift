@@ -1134,6 +1134,14 @@ enum LanguageParser {
         return false
     }
 
+    /// Always-defined TeX/e-TeX conditional primitives that TeX counts lexically
+    /// even when skipping a false branch, regardless of preceding operands.
+    private static let texConditionalPrimitives: Set<String> = [
+        "if", "ifcat", "ifnum", "ifdim", "ifodd", "ifvmode", "ifhmode", "ifmmode",
+        "ifinner", "ifvoid", "ifhbox", "ifvbox", "ifx", "ifeof", "iftrue",
+        "iffalse", "ifcase", "ifdefined", "ifcsname", "iffontchar",
+    ]
+
     /// Whether the control word at `name` is a conditional token that a `\fi`
     /// ends. `\iff` is a relation; a word before two groups
     /// (`\ifthenelse{…}{…}{…}`) and etoolbox's `\ifdefempty\x{…}{…}` take
@@ -1141,10 +1149,11 @@ enum LanguageParser {
     private static func isConditional(_ bytes: [UInt8], name: Range<Int>) -> Bool {
         guard name.count > 1, bytes[name.lowerBound] == 105, bytes[name.lowerBound + 1] == 102 else { return false }
         let word = text(bytes, name.lowerBound, name.upperBound)
+        if texConditionalPrimitives.contains(word) { return true }
         if word == "iff" || word == "ifundef" || word.hasPrefix("ifdef") && word != "ifdefined" { return false }
         var next = name.upperBound
         while next < bytes.count, isWhitespace(bytes[next]) { next += 1 }
-        if !["iffalse", "iftrue", "if"].contains(word), next < bytes.count, bytes[next] == 123 {
+        if next < bytes.count, bytes[next] == 123 {
             guard let first = group(after: next, bytes: bytes), group(after: first.end, bytes: bytes) == nil else { return false }
         }
         return true
@@ -1387,7 +1396,7 @@ enum LanguageParser {
                 depth -= 1
             } else if stopAtElse, depth == 0, alternative == nil, TeXSourceScan.matches(bytes, name, "else") {
                 alternative = nameStart - 1
-            } else if isConditional(bytes, name: name) {
+            } else if texConditionalPrimitives.contains(text(bytes, name.lowerBound, name.upperBound)) || opensConditional(bytes, name: name) {
                 depth += 1
             }
         }
