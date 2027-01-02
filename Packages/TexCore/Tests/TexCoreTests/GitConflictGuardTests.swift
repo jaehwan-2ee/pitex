@@ -56,6 +56,20 @@ final class GitConflictGuardTests: XCTestCase {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: url)
         }
+        func symlink(_ path: String, to target: String) throws {
+            let url = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: url)
+            try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: target)
+        }
+        func symlinkTarget(_ path: String) throws -> String {
+            try FileManager.default.destinationOfSymbolicLink(atPath: root.appendingPathComponent(path).path)
+        }
+        func symlinkConflict(_ path: String, base: String = "base-target", ours: String = "ours-target", theirs: String = "theirs-target") throws {
+            try conflict(base: { try symlink(path, to: base) },
+                         ours: { try symlink(path, to: ours) },
+                         theirs: { try symlink(path, to: theirs) })
+        }
         func data(_ path: String) throws -> Data { try Data(contentsOf: root.appendingPathComponent(path)) }
         func text(_ path: String) throws -> String { String(decoding: try data(path), as: UTF8.self) }
         func commit(_ message: String) { git("add", "-A"); git("commit", "-q", "-m", message) }
@@ -277,14 +291,186 @@ final class GitConflictGuardTests: XCTestCase {
         XCTAssertEqual(linked.runLocal(["-C", tree] + GitSupport.untouchedConflictArgs("main.tex")).stdout, "")
     }
 
-    /// A file removed or turned into a link holds no text of the user's.
+    /// A removed regular file is replaced at once; turning it into a symlink asks and keeps the symlink target (R25D-02).
     func testNoRegularFileIsReplacedAtOnce() async throws {
         let repo = try Repository(), file = repo.root.appendingPathComponent("main.tex")
         try repo.conflict("main.tex")
         try FileManager.default.removeItem(at: file)
         try await assertReplacesAtOnce(repo, "main.tex")
         try FileManager.default.createSymbolicLink(atPath: file.path, withDestinationPath: "nowhere")
-        guard case .run(_, nil) = try await repo.plan("main.tex") else { return XCTFail("asked about a link") }
+        guard case let .ask(snapshot) = try await repo.plan("main.tex") else { return XCTFail("replaced a symlink without asking") }
+        XCTAssertEqual(try repo.symlinkTarget("main.tex"), "nowhere")
+        let copies = repo.scratch.appendingPathComponent("copies")
+        let keep = { (data: Data) in try ReplacedFiles.keep(data, path: "main.tex", in: copies) }
+        guard case let .run(steps, copy?) = try await repo.plan("main.tex", answering: snapshot, keepCopy: keep) else {
+            return XCTFail("did not accept confirmed symlink replacement")
+        }
+        XCTAssertEqual(try Data(contentsOf: copy), Data("nowhere".utf8))
+        for step in steps {
+            let result = await repo.run(step)
+            XCTAssertEqual(result.code, 0, step.joined(separator: " "))
+        }
+        XCTAssertEqual(try repo.text("main.tex"), Self.paper("theirs"))
+        XCTAssertEqual(repo.git("ls-files", "-u"), "")
+    }
+
+    /// R25D-02: untouched conflicted symlinks matching any 120000 stage are replaced at once.
+    func testUntouchedConflictedSymlinkIsReplacedAtOnce() async throws {
+        for onDevice in [false, true] {
+            let repo = try Repository(), path = "part/link", note = "device \(onDevice)"
+            if onDevice { repo.device = try loginShellClient(in: repo.scratch) }
+            try repo.symlinkConflict(path)
+            XCTAssertEqual(try repo.symlinkTarget(path), "ours-target", note)
+            try await assertReplacesAtOnce(repo, path, "ours \(note)")
+
+            try repo.symlink(path, to: "theirs-target")
+            try await assertReplacesAtOnce(repo, path, "theirs \(note)")
+
+            try repo.symlink(path, to: "base-target")
+            try await assertReplacesAtOnce(repo, path, "base \(note)")
+
+            guard case let .run(steps, nil) = try await repo.plan(path, ours: false) else {
+                return XCTFail("untouched symlink was asked about (\(note))")
+            }
+            for step in steps {
+                let result = await repo.run(step)
+                XCTAssertEqual(result.code, 0, "\(step.joined(separator: " ")) (\(note))")
+            }
+            XCTAssertEqual(try repo.symlinkTarget(path), "theirs-target", note)
+            XCTAssertEqual(repo.git("ls-files", "-u"), "", note)
+        }
+    }
+
+    /// R25D-02: retargeted conflicted symlinks ask, stay intact until confirmed, and back up raw target bytes.
+    func testRetargetedConflictedSymlinkAsksAndBacksUpTargetBytes() async throws {
+        for onDevice in [false, true] {
+            let holder = try Repository(), path = "part/link", note = "device \(onDevice)"
+            let pointed = holder.scratch.appendingPathComponent("pointed.txt")
+            try Data("pointed file contents\n".utf8).write(to: pointed)
+
+            let targets: [(label: String, target: String)] = [
+                ("dangling", "custom-dangling"),
+                ("trailing newline", "custom-target\n\n"),
+                ("existing file", pointed.path),
+            ]
+            for (index, item) in targets.enumerated() {
+                let caseRepo = try Repository()
+                if onDevice { caseRepo.device = try loginShellClient(in: caseRepo.scratch) }
+                try caseRepo.symlinkConflict(path)
+                try caseRepo.symlink(path, to: item.target)
+
+                let tag = "\(item.label), \(note)"
+                guard case let .ask(snapshot) = try await caseRepo.plan(path) else {
+                    return XCTFail("retargeted symlink was not asked about (\(tag))")
+                }
+                XCTAssertEqual(try caseRepo.symlinkTarget(path), item.target, tag)
+
+                let copies = caseRepo.scratch.appendingPathComponent("copies-\(index)")
+                let keep = { (data: Data) in try ReplacedFiles.keep(data, path: path, in: copies) }
+                guard case let .run(steps, copy?) = try await caseRepo.plan(path, ours: false, answering: snapshot, keepCopy: keep) else {
+                    return XCTFail("confirmed symlink replacement did not run (\(tag))")
+                }
+                XCTAssertEqual(try Data(contentsOf: copy), Data(item.target.utf8), tag)
+                XCTAssertEqual(try caseRepo.symlinkTarget(path), item.target, tag)
+
+                for step in steps {
+                    let result = await caseRepo.run(step)
+                    XCTAssertEqual(result.code, 0, "\(step.joined(separator: " ")) (\(tag))")
+                }
+                XCTAssertEqual(try caseRepo.symlinkTarget(path), "theirs-target", tag)
+                XCTAssertEqual(caseRepo.git("ls-files", "-u"), "", tag)
+            }
+            XCTAssertEqual(try Data(contentsOf: pointed), Data("pointed file contents\n".utf8), note)
+        }
+    }
+
+    /// R25D-02: file<->symlink type changes always ask even when text matches, and preserve worktree bytes.
+    func testConflictTypeChangesAskAndPreserveWorktreeBytes() async throws {
+        for onDevice in [false, true] {
+            let note = "device \(onDevice)"
+
+            // Regular-file conflict replaced by symlink whose target equals stage 2's text.
+            let fileToLink = try Repository()
+            if onDevice { fileToLink.device = try loginShellClient(in: fileToLink.scratch) }
+            try fileToLink.conflict(
+                base: { try fileToLink.write("item.tex", "base-target") },
+                ours: { try fileToLink.write("item.tex", "ours-target") },
+                theirs: { try fileToLink.write("item.tex", "theirs-target") }
+            )
+            // Control: untouched conflicted regular file is still replaced at once.
+            try await assertReplacesAtOnce(fileToLink, "item.tex", "regular file control, \(note)")
+            try fileToLink.symlink("item.tex", to: "ours-target")
+            guard case let .ask(fileToLinkSnap) = try await fileToLink.plan("item.tex") else {
+                return XCTFail("file->symlink change was not asked about (\(note))")
+            }
+            XCTAssertEqual(try fileToLink.symlinkTarget("item.tex"), "ours-target", note)
+            let fileToLinkCopies = fileToLink.scratch.appendingPathComponent("copies")
+            let keepFileToLink = { (data: Data) in try ReplacedFiles.keep(data, path: "item.tex", in: fileToLinkCopies) }
+            guard case let .run(fileToLinkSteps, fileToLinkCopy?) = try await fileToLink.plan(
+                "item.tex", ours: false, answering: fileToLinkSnap, keepCopy: keepFileToLink
+            ) else {
+                return XCTFail("confirmed file->symlink replacement did not run (\(note))")
+            }
+            XCTAssertEqual(try Data(contentsOf: fileToLinkCopy), Data("ours-target".utf8), note)
+            for step in fileToLinkSteps {
+                let result = await fileToLink.run(step)
+                XCTAssertEqual(result.code, 0, "\(step.joined(separator: " ")) (\(note))")
+            }
+            XCTAssertEqual(try fileToLink.text("item.tex"), "theirs-target", note)
+            XCTAssertEqual(fileToLink.git("ls-files", "-u"), "", note)
+
+            // Symlink conflict replaced by regular file whose contents equal stage 2's symlink target.
+            let linkToTargetText = try Repository()
+            if onDevice { linkToTargetText.device = try loginShellClient(in: linkToTargetText.scratch) }
+            try linkToTargetText.symlinkConflict("item.tex")
+            try FileManager.default.removeItem(at: linkToTargetText.root.appendingPathComponent("item.tex"))
+            try linkToTargetText.write("item.tex", "ours-target")
+            guard case let .ask(linkToTargetSnap) = try await linkToTargetText.plan("item.tex") else {
+                return XCTFail("symlink->file (target text) was not asked about (\(note))")
+            }
+            let targetCopies = linkToTargetText.scratch.appendingPathComponent("copies")
+            let keepTarget = { (data: Data) in try ReplacedFiles.keep(data, path: "item.tex", in: targetCopies) }
+            guard case let .run(targetSteps, targetCopy?) = try await linkToTargetText.plan(
+                "item.tex", ours: false, answering: linkToTargetSnap, keepCopy: keepTarget
+            ) else {
+                return XCTFail("confirmed symlink->file (target text) did not run (\(note))")
+            }
+            XCTAssertEqual(try Data(contentsOf: targetCopy), Data("ours-target".utf8), note)
+            for step in targetSteps {
+                let result = await linkToTargetText.run(step)
+                XCTAssertEqual(result.code, 0, "\(step.joined(separator: " ")) (\(note))")
+            }
+            XCTAssertEqual(try linkToTargetText.symlinkTarget("item.tex"), "theirs-target", note)
+            XCTAssertEqual(linkToTargetText.git("ls-files", "-u"), "", note)
+
+            // Symlink conflict pointing to an existing file, replaced by a regular file with that file's exact contents.
+            let linkToPointedContent = try Repository()
+            if onDevice { linkToPointedContent.device = try loginShellClient(in: linkToPointedContent.scratch) }
+            let pointed = linkToPointedContent.scratch.appendingPathComponent("pointed.txt")
+            let pointedBytes = Data("same bytes as pointed file\n".utf8)
+            try pointedBytes.write(to: pointed)
+            try linkToPointedContent.symlinkConflict("item.tex", base: "base-target", ours: pointed.path, theirs: "theirs-target")
+            try await assertReplacesAtOnce(linkToPointedContent, "item.tex", "untouched symlink to existing file, \(note)")
+            try FileManager.default.removeItem(at: linkToPointedContent.root.appendingPathComponent("item.tex"))
+            try linkToPointedContent.write("item.tex", pointedBytes)
+            guard case let .ask(pointedSnap) = try await linkToPointedContent.plan("item.tex") else {
+                return XCTFail("symlink->file (pointed file content) was not asked about (\(note))")
+            }
+            let pointedCopies = linkToPointedContent.scratch.appendingPathComponent("copies")
+            let keepPointed = { (data: Data) in try ReplacedFiles.keep(data, path: "item.tex", in: pointedCopies) }
+            guard case let .run(pointedSteps, pointedCopy?) = try await linkToPointedContent.plan(
+                "item.tex", ours: false, answering: pointedSnap, keepCopy: keepPointed
+            ) else {
+                return XCTFail("confirmed symlink->file (pointed content) did not run (\(note))")
+            }
+            XCTAssertEqual(try Data(contentsOf: pointedCopy), pointedBytes, note)
+            for step in pointedSteps {
+                let result = await linkToPointedContent.run(step)
+                XCTAssertEqual(result.code, 0, "\(step.joined(separator: " ")) (\(note))")
+            }
+            XCTAssertEqual(try linkToPointedContent.symlinkTarget("item.tex"), "theirs-target", note)
+            XCTAssertEqual(linkToPointedContent.git("ls-files", "-u"), "", note)
+        }
     }
 
     private enum Side: Equatable { case file, deleted, module }

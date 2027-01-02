@@ -62,9 +62,9 @@ extension GitSupport {
         }
     }
 
-    /// Prints `untouched` when the worktree file is what Git wrote for this
-    /// conflict, `folder` when a folder with something in it is there, and
-    /// nothing when it is not or that cannot be decided. The
+    /// Prints `untouched` when the worktree file or symlink is what Git wrote
+    /// for this conflict, `folder` when a folder with something in it is there,
+    /// and nothing when it is not or that cannot be decided. The
     /// merge is repeated from the three index stages, in each conflict style,
     /// so Git itself applies attributes, line endings and filters. That runs
     /// in a private folder with its own HEAD, index and object store: the
@@ -77,6 +77,14 @@ extension GitSupport {
         let alias = #"""
             alias.pitex-untouched=!f() { shift; p=$1; \#
             [ -d "./$p" ] && [ ! -L "./$p" ] && [ -n "$(ls -A "./$p" 2>&1)" ] && { echo folder; return; }; \#
+            if [ -L "./$p" ]; then \#
+            t=$(mktemp -d "${TMPDIR:-/tmp}/pitex-conflict.XXXXXX") || return 1; trap 'rm -rf -- "$t"' 0; trap 'exit 1' 1 2 15; \#
+            readlink -n -- "./$p" >"$t/link" || return 1; \#
+            tab=$(printf '\t'); git -c core.quotePath=true ls-files -s -- ":(literal)$p" >"$t/s" || return 1; \#
+            while IFS= read -r line; do case "$line" in "120000 "*" "[123]"$tab"*) \#
+            oid=${line#120000 }; oid=${oid%% *}; \#
+            git cat-file blob "$oid" >"$t/blob" 2>/dev/null && cmp -s -- "$t/blob" "$t/link" && { echo untouched; return; }; ;; \#
+            esac; done <"$t/s"; return 0; fi; \#
             [ -f "./$p" ] && [ ! -L "./$p" ] || { echo untouched; return; }; \#
             t=$(mktemp -d "${TMPDIR:-/tmp}/pitex-conflict.XXXXXX") || return 1; trap 'rm -rf -- "$t"' 0; trap 'exit 1' 1 2 15; \#
             top=$PWD; tab=$(printf '\t'); \#
@@ -100,19 +108,26 @@ extension GitSupport {
             unnamed() { LC_ALL=C sed -E 's/^([<>|]{7,}) ([^[:space:]]*|(parent of )?[0-9a-f]{7,} \(.*\)|Updated upstream|Stashed changes|Stash base|merged common ancestors|empty tree)(:[^[:space:]]*)?[[:cntrl:]]?$/\1/' "$1"; }; \#
             unnamed "$top/$p" >"$t/mine" || return 1; \#
             for s in merge diff3 zdiff3; do g reset -q --hard || return 1; \#
-            cmp -s -- "$t/w/$p" "$top/$p" && { echo untouched; return; }; \#
+            [ ! -L "$t/w/$p" ] && cmp -s -- "$t/w/$p" "$top/$p" && { echo untouched; return; }; \#
             case $(g check-attr -z merge -- "$p" | tr '\0' '\n' | tail -n 1) in unspecified|set|unset|text|binary|union) ;; *) return 0 ;; esac; \#
             g -c merge.conflictStyle=$s merge -q --no-commit --no-ff --no-verify-signatures "$y" >/dev/null 2>&1; \#
-            unnamed "$t/w/$p" 2>/dev/null | cmp -s -- - "$t/mine" && { echo untouched; return; }; \#
+            [ ! -L "$t/w/$p" ] && unnamed "$t/w/$p" 2>/dev/null | cmp -s -- - "$t/mine" && { echo untouched; return; }; \#
             done; }; f
             """#
         return ["-c", alias, "pitex-untouched", "--", path]
     }
 
-    /// The bytes of a worktree file as hexadecimal text, which survives a
-    /// command result that is decoded as UTF-8, here and on a device.
+    /// The bytes of a worktree file (or symlink target) as hexadecimal text,
+    /// which survives a command result that is decoded as UTF-8, here and on a device.
     static func fileBytesArgs(_ path: String) -> [String] {
-        ["-c", #"alias.pitex-bytes=!f() { shift; od -An -v -tx1 <"./$1"; }; f"#, "pitex-bytes", "--", path]
+        let alias = #"""
+            alias.pitex-bytes=!f() { shift; \#
+            if [ -L "./$1" ]; then \#
+            t=$(mktemp "${TMPDIR:-/tmp}/pitex-bytes.XXXXXX") || return 1; trap 'rm -f -- "$t"' 0; trap 'exit 1' 1 2 15; \#
+            readlink -n -- "./$1" >"$t" || return 1; od -An -v -tx1 <"$t"; \#
+            else od -An -v -tx1 <"./$1"; fi; }; f
+            """#
+        return ["-c", alias, "pitex-bytes", "--", path]
     }
 
     /// One pass, in memory of the file's own size: a conflicted figure can be large.
