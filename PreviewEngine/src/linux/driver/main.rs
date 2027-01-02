@@ -490,6 +490,12 @@ pub const FILE_NONE: accesslevel = 0;
 pub type mark_t = ::core::ffi::c_int;
 #[derive(Copy, Clone)]
 #[repr(C)]
+pub struct FileEntrySavedTail {
+    pub was_read: bool,
+    pub _align: [*mut tbuf; 0],
+}
+#[derive(Copy, Clone)]
+#[repr(C)]
 pub struct fileentry_s {
     pub path: *const ::core::ffi::c_char,
     pub fs_stat: stat,
@@ -499,6 +505,7 @@ pub struct fileentry_s {
     pub promised: bool,
     pub edit_data_from_convergence: bool,
     pub saved: C2RustUnnamed_10,
+    pub saved_tail: FileEntrySavedTail,
     pub seen: ::core::ffi::c_int,
     pub debug_rollback_invalidation: ::core::ffi::c_int,
 }

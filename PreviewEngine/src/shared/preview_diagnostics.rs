@@ -1174,8 +1174,10 @@ enum SortGroup {
 }
 
 fn sort_group(sort: &str) -> SortGroup {
+    if !sort.is_empty() && sort.bytes().all(|b| b.is_ascii_digit()) {
+        return SortGroup::Number;
+    }
     match sort.chars().next() {
-        Some(c) if c.is_ascii_digit() => SortGroup::Number,
         Some(c) if c.is_alphabetic() => {
             SortGroup::Letter(c.to_uppercase().next().unwrap_or(c))
         }
@@ -1183,24 +1185,19 @@ fn sort_group(sort: &str) -> SortGroup {
     }
 }
 
-fn leading_number(s: &str) -> Option<u128> {
-    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse().ok()
-    }
-}
-
 fn cmp_sort_keys(a: &str, b: &str) -> std::cmp::Ordering {
     let ga = sort_group(a);
     let gb = sort_group(b);
     let class_ord = match (ga, gb) {
-        (SortGroup::Symbol, SortGroup::Symbol) => std::cmp::Ordering::Equal,
+        (SortGroup::Symbol, SortGroup::Symbol) => a
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+            .cmp(&b.as_bytes().first().is_some_and(u8::is_ascii_digit)),
         (SortGroup::Symbol, _) => std::cmp::Ordering::Less,
         (_, SortGroup::Symbol) => std::cmp::Ordering::Greater,
         (SortGroup::Number, SortGroup::Number) => {
-            leading_number(a).cmp(&leading_number(b))
+            a.parse::<u128>().ok().cmp(&b.parse::<u128>().ok())
         }
         (SortGroup::Number, SortGroup::Letter(_)) => std::cmp::Ordering::Less,
         (SortGroup::Letter(_), SortGroup::Number) => std::cmp::Ordering::Greater,
@@ -1533,29 +1530,34 @@ fn format_pages(pages: &mut [PageRef], style: &IndexStyle, opts: IndexBuildOptio
         merged.push(span);
     }
 
-    let mut rendered: Vec<(PageKey, String, String)> = Vec::new();
+    let mut rendered: Vec<(PageKey, PageKey, String, String)> = Vec::new();
     for span in merged {
         let span_len =
             page_distance(&span.start_key, &span.end_key).and_then(|d| d.checked_add(1));
         if span.start_raw == span.end_raw || span_len == Some(1) {
             let text = wrap_encap(&span.encap, span.start_raw, style);
-            rendered.push((span.start_key, span.encap, text));
+            rendered.push((span.start_key.clone(), span.start_key, span.encap, text));
         } else if span_len == Some(2) {
             if let Some(suffix) = style.suffix_2p.as_deref() {
                 let text = wrap_encap(&span.encap, format!("{}{suffix}", span.start_raw), style);
-                rendered.push((span.start_key, span.encap, text));
+                rendered.push((span.start_key, span.end_key, span.encap, text));
             } else if span.explicit {
                 let text = wrap_encap(
                     &span.encap,
                     format!("{}{}{}", span.start_raw, style.delim_r, span.end_raw),
                     style,
                 );
-                rendered.push((span.start_key, span.encap, text));
+                rendered.push((span.start_key, span.end_key, span.encap, text));
             } else {
                 let first = wrap_encap(&span.encap, span.start_raw, style);
                 let second = wrap_encap(&span.encap, span.end_raw, style);
-                rendered.push((span.start_key, span.encap.clone(), first));
-                rendered.push((span.end_key, span.encap, second));
+                rendered.push((
+                    span.start_key.clone(),
+                    span.start_key,
+                    span.encap.clone(),
+                    first,
+                ));
+                rendered.push((span.end_key.clone(), span.end_key, span.encap, second));
             }
         } else if span_len == Some(3) {
             let body = if let Some(suffix) =
@@ -1566,7 +1568,7 @@ fn format_pages(pages: &mut [PageRef], style: &IndexStyle, opts: IndexBuildOptio
                 format!("{}{}{}", span.start_raw, style.delim_r, span.end_raw)
             };
             let text = wrap_encap(&span.encap, body, style);
-            rendered.push((span.start_key, span.encap, text));
+            rendered.push((span.start_key, span.end_key, span.encap, text));
         } else {
             let body = if span_len.is_some() {
                 if let Some(suffix) = style.suffix_mp.as_deref() {
@@ -1578,7 +1580,7 @@ fn format_pages(pages: &mut [PageRef], style: &IndexStyle, opts: IndexBuildOptio
                 format!("{}{}{}", span.start_raw, style.delim_r, span.end_raw)
             };
             let text = wrap_encap(&span.encap, body, style);
-            rendered.push((span.start_key, span.encap, text));
+            rendered.push((span.start_key, span.end_key, span.encap, text));
         }
     }
 
@@ -1586,11 +1588,12 @@ fn format_pages(pages: &mut [PageRef], style: &IndexStyle, opts: IndexBuildOptio
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
-    rendered.dedup_by(|a, b| a.2 == b.2);
+    rendered.dedup_by(|a, b| a.3 == b.3);
     rendered
         .into_iter()
-        .map(|(_, _, text)| text)
+        .map(|(_, _, _, text)| text)
         .collect::<Vec<_>>()
         .join(&style.delim_n)
 }
@@ -2345,5 +2348,82 @@ pub fn build_index(idx: &[u8]) -> Option<String> {
                 ("ydx".to_string(), "ynd".to_string()),
             ]
         );
+    }
+    #[test]fn r26p01_digit_prefixed_alphanumeric_keys_sort_as_symbols(){
+        let style = parse_index_style("headings_flag 1\n").unwrap();
+        let idx = concat!(
+            "\\indexentry{2D}{1}\n",
+            "\\indexentry{3D}{1}\n",
+            "\\indexentry{10D}{1}\n",
+            "\\indexentry{2-SAT}{1}\n",
+            "\\indexentry{1st}{1}\n",
+            "\\indexentry{3.14}{1}\n",
+            "\\indexentry{42num}{1}\n",
+            "\\indexentry{-1}{1}\n",
+            "\\indexentry{+5}{1}\n",
+            "\\indexentry{_under}{1}\n",
+            "\\indexentry{9}{1}\n",
+            "\\indexentry{42}{1}\n",
+            "\\indexentry{100}{1}\n",
+            "\\indexentry{alpha}{1}\n",
+        );
+        let ind = build_index_with_style(idx.as_bytes(), &style).unwrap();
+        let expected = concat!(
+            "\\begin{theindex}\n",
+            "Symbols\n",
+            "  \\item +5, 1\n",
+            "  \\item -1, 1\n",
+            "  \\item _under, 1\n",
+            "  \\item 10D, 1\n",
+            "  \\item 1st, 1\n",
+            "  \\item 2-SAT, 1\n",
+            "  \\item 2D, 1\n",
+            "  \\item 3.14, 1\n",
+            "  \\item 3D, 1\n",
+            "  \\item 42num, 1\n\n",
+            "  \\indexspace\n",
+            "Numbers\n",
+            "  \\item 9, 1\n",
+            "  \\item 42, 1\n",
+            "  \\item 100, 1\n\n",
+            "  \\indexspace\n",
+            "A\n",
+            "  \\item alpha, 1\n\n",
+            "\\end{theindex}\n",
+        );
+        assert_eq!(ind, expected);
+    }
+    #[test]fn r26p02_same_start_page_single_entries_precede_ranges(){
+        let idx = concat!(
+            "\\indexentry{alpha|(}{1}\n",
+            "\\indexentry{alpha|see{beta}}{1}\n",
+            "\\indexentry{alpha|)}{3}\n",
+            "\\indexentry{alpha|seealso{gamma}}{3}\n",
+            "\\indexentry{bold|(}{1}\n",
+            "\\indexentry{bold|textbf}{1}\n",
+            "\\indexentry{bold|)}{3}\n",
+            "\\indexentry{boldrange|(textbf}{1}\n",
+            "\\indexentry{boldrange|see{other}}{1}\n",
+            "\\indexentry{boldrange|)textbf}{3}\n",
+            "\\indexentry{samepage|(}{1}\n",
+            "\\indexentry{samepage|)}{1}\n",
+            "\\indexentry{samepage|see{x}}{1}\n",
+            "\\indexentry{plain}{1}\n",
+            "\\indexentry{plain|textbf}{1}\n",
+            "\\indexentry{plain|see{y}}{1}\n",
+            "\\indexentry{plain|emph}{1}\n",
+        );
+        let ind = build_index(idx.as_bytes()).unwrap();
+        assert!(
+            ind.contains("  \\item alpha, \\see{beta}{1}, 1--3, \\seealso{gamma}{3}\n"),
+            "{ind}"
+        );
+        assert!(ind.contains("  \\item bold, \\textbf{1}, 1--3\n"), "{ind}");
+        assert!(
+            ind.contains("  \\item boldrange, \\see{other}{1}, \\textbf{1--3}\n"),
+            "{ind}"
+        );
+        assert!(ind.contains("  \\item plain, 1, \\emph{1}, \\see{y}{1}, \\textbf{1}\n"), "{ind}");
+        assert!(ind.contains("  \\item samepage, 1, \\see{x}{1}\n"), "{ind}");
     }
 }

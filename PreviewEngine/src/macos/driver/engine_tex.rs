@@ -496,6 +496,7 @@ pub struct C2RustUnnamed_20 {
     pub data: *mut tbuf,
     pub level: accesslevel,
     pub snap: mark_t,
+    pub was_read: bool,
 }
 pub type fileentry_t = fileentry_s;
 #[derive(Copy, Clone)]
@@ -1575,6 +1576,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                         if fs_path.is_null() && (e.is_null() || entry_data(e).is_null()) {
                             e = filesystem_lookup_or_create((*self_0).fs, open_path);
                             log_fileentry((*self_0).log, e);
+                            (*e).saved.was_read = true;
                             record_seen(self_0, e, INT_MAX, (*q).time);
                             if external_font {
                                 // The engine opens it itself: not a missing file for scan_entry.
@@ -1589,6 +1591,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                                 let e_ext =
                                     filesystem_lookup_or_create((*self_0).fs, ext_c.as_ptr());
                                 log_fileentry((*self_0).log, e_ext);
+                                (*e_ext).saved.was_read = true;
                                 record_seen(self_0, e_ext, INT_MAX, (*q).time);
                                 if let Some(ref raw_ext) = raw_ext_path {
                                     let e_ext_path =
@@ -1641,6 +1644,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                     if level as ::core::ffi::c_uint
                         == FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
                     {
+                        (*e).saved.was_read = true;
                         if ((*e).saved.level as ::core::ffi::c_uint)
                             < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
                         {
@@ -1818,6 +1822,10 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             {
                 return stop_broken_process(self_0, q);
             }
+            if !(*e_0).saved.was_read {
+                log_fileentry((*self_0).log, e_0);
+                (*e_0).saved.was_read = true;
+            }
             let mut n_0: ssize_t = (*q).c2rust_unnamed.read.size as ssize_t;
             // A text written over the one TeX was reading can end before this place.
             n_0 = n_0.min((len_0 as ssize_t - (*q).c2rust_unnamed.read.pos as ssize_t).max(0));
@@ -1963,6 +1971,10 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                 return stop_broken_process(self_0, q);
             }
             let e_3: *mut fileentry_t = (*cell_2).entry;
+            if !(*e_3).saved.was_read {
+                log_fileentry((*self_0).log, e_3);
+                (*e_3).saved.was_read = true;
+            }
             // Any change of the file can change its size, so TeX has seen it all.
             if len_1 > (*e_3).seen {
                 log_fileentry((*self_0).log, e_3);
@@ -1983,6 +1995,10 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                     < FILE_READ as ::core::ffi::c_int as ::core::ffi::c_uint
             {
                 return stop_broken_process(self_0, q);
+            }
+            if !(*e_4).saved.was_read {
+                log_fileentry((*self_0).log, e_4);
+                (*e_4).saved.was_read = true;
             }
             a.tag = A_MTIM;
             a.c2rust_unnamed.mtim.mtime = (*e_4).fs_stat.st_mtimespec.tv_sec as uint32_t;
@@ -2579,6 +2595,9 @@ unsafe extern "C" fn is_system_output(mut path: *const ::core::ffi::c_char) -> b
     {
         return true_0 != 0;
     }
+    if std::ffi::CStr::from_ptr(path).to_bytes().ends_with(b".run.xml") {
+        return true_0 != 0;
+    }
     let mut dot: *const ::core::ffi::c_char = strrchr(path, '.' as i32);
     if dot.is_null() {
         return false_0 != 0;
@@ -2659,7 +2678,7 @@ pub unsafe extern "C" fn txp_engine_finish_convergence(mut self_0: *mut tex_engi
         {
             continue;
         }
-        if is_system_output((*e).path) {
+        if is_system_output((*e).path) || !(*e).saved.was_read {
             continue;
         }
         let mut stashed_match: bool = !(*e).edit_data.is_null()
@@ -2708,7 +2727,7 @@ pub unsafe extern "C" fn txp_engine_finish_convergence(mut self_0: *mut tex_engi
         {
             continue;
         }
-        if is_system_output((*e).path) {
+        if is_system_output((*e).path) || !(*e).saved.was_read {
             continue;
         }
         if !(*e).edit_data.is_null() && !(*e).edit_data_from_convergence {
@@ -3329,6 +3348,7 @@ mod live_session_tests {
             log_fileentry((*self.eng).log, e);
             log_filecell((*self.eng).log, &raw mut (*self.eng).st.table[fid]);
             (*e).saved.level = FILE_READ;
+            (*e).saved.was_read = true;
             (*self.eng).st.table[fid].entry = e;
             record_seen(self.eng, e, 0, 0);
             record_seen(self.eng, e, seen, 0);
@@ -3721,6 +3741,225 @@ mod live_session_tests {
             assert_eq!(scan_entry(s.eng, e_new_link), 0);
 
             let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn fileentry_layout_matches_across_driver_modules() {
+        assert_eq!(
+            ::core::mem::size_of::<fileentry_s>(),
+            ::core::mem::size_of::<crate::driver_fs::fileentry_s>()
+        );
+        assert_eq!(
+            ::core::mem::size_of::<fileentry_s>(),
+            ::core::mem::size_of::<crate::driver_state::fileentry_s>()
+        );
+        assert_eq!(
+            ::core::mem::size_of::<fileentry_s>(),
+            ::core::mem::size_of::<crate::driver_main::fileentry_s>()
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, saved),
+            ::core::mem::offset_of!(crate::driver_main::fileentry_s, saved)
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, seen),
+            ::core::mem::offset_of!(crate::driver_fs::fileentry_s, seen)
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, seen),
+            ::core::mem::offset_of!(crate::driver_state::fileentry_s, seen)
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, seen),
+            ::core::mem::offset_of!(crate::driver_main::fileentry_s, seen)
+        );
+        assert_eq!(
+            ::core::mem::offset_of!(fileentry_s, debug_rollback_invalidation),
+            ::core::mem::offset_of!(crate::driver_main::fileentry_s, debug_rollback_invalidation)
+        );
+    }
+
+    #[test]
+    fn r26i01_was_read_and_run_xml_convergence() {
+        unsafe {
+            assert!(is_system_output(c"main.run.xml".as_ptr()));
+            assert!(is_system_output(c"sub/paper.run.xml".as_ptr()));
+            assert!(is_system_output(c"main.log".as_ptr()));
+            assert!(is_system_output(c"stdout".as_ptr()));
+            assert!(!is_system_output(c"main.xml".as_ptr()));
+            assert!(!is_system_output(c"main.aux".as_ptr()));
+            assert!(!is_system_output(c"main.idx".as_ptr()));
+            assert!(!is_system_output(c"custom.dat".as_ptr()));
+
+            let open_file = |s: &Session, tag, fid, path: &std::ffi::CStr, kind| {
+                s.ask(query(
+                    tag,
+                    C2RustUnnamed {
+                        open: C2RustUnnamed_9 {
+                            fid,
+                            path: path.as_ptr() as *mut _,
+                            kind,
+                        },
+                    },
+                ));
+                while !s.received().is_empty() {}
+            };
+            let append_file = |s: &Session, fid, text: &str| {
+                s.ask(query(
+                    Q_APND,
+                    C2RustUnnamed {
+                        apnd: C2RustUnnamed_7 {
+                            fid,
+                            buf: text.as_ptr() as *mut _,
+                            size: text.len() as libc::c_int,
+                        },
+                    },
+                ));
+                while !s.received().is_empty() {}
+            };
+            let close_file = |s: &Session, fid| {
+                s.ask(query(Q_CLOS, C2RustUnnamed { clos: C2RustUnnamed_6 { fid } }));
+                while !s.received().is_empty() {}
+            };
+
+            // 1. Write-only files (.idx, .bcf, .run.xml) never set was_read and do not
+            //    trigger a convergence rerun or rollback.
+            {
+                let s = Session::new();
+                for (fid, name, payload) in [
+                    (1, c"r26i01_writeonly.idx", "\\indexentry{a}{1}\n"),
+                    (2, c"r26i01_writeonly.bcf", "<bcf/>\n"),
+                    (3, c"r26i01_writeonly.run.xml", "<requests/>\n"),
+                ] {
+                    open_file(&s, Q_OPWR, fid, name, TXP_KIND_TEX);
+                    append_file(&s, fid, payload);
+                    let e = (*s.eng).st.table[fid as usize].entry;
+                    assert!(!(*e).saved.was_read);
+                    close_file(&s, fid);
+                }
+                assert!(txp_engine_aux_dirty(s.eng));
+                let saved_fd = (*s.eng).processes[0].fd;
+                (*s.eng).processes[0].fd = -1;
+                txp_engine_start_finishing(s.eng);
+                assert!(!txp_engine_finish_convergence(s.eng));
+                (*s.eng).processes[0].fd = saved_fd;
+            }
+
+            // 2. Probing a missing file (e.g. \IfFileExists{custom.dat}) via Q_OPRD marks
+            //    was_read = true; writing it later in the pass triggers convergence and stashes
+            //    edit_data so the next pass reads it back.
+            {
+                let s = Session::new();
+                let custom = c"r26i01_nonexistent_custom.dat";
+                open_file(&s, Q_OPRD, 1, custom, TXP_KIND_TEX);
+                let e_probed = txp_engine_find_file(s.eng, custom.as_ptr());
+                assert!((*e_probed).saved.was_read);
+
+                // Also verify bare-name probe marks the default-extension entry (e_ext).
+                let bare = c"r26i01_nonexistent_bare";
+                let bare_tex = c"r26i01_nonexistent_bare.tex";
+                open_file(&s, Q_OPRD, 1, bare, TXP_KIND_TEX);
+                let e_bare_ext = txp_engine_find_file(s.eng, bare_tex.as_ptr());
+                assert!((*e_bare_ext).saved.was_read);
+
+                // Write to the probed custom.dat and finish convergence -> must request rerun.
+                open_file(&s, Q_OPWR, 2, custom, TXP_KIND_TEX);
+                append_file(&s, 2, "GENERATEDV1\n");
+                close_file(&s, 2);
+                assert!((*e_probed).saved.was_read);
+                let saved_fd = (*s.eng).processes[0].fd;
+                (*s.eng).processes[0].fd = -1;
+                txp_engine_start_finishing(s.eng);
+                assert!(txp_engine_finish_convergence(s.eng));
+                assert!(!(*e_probed).edit_data.is_null());
+                assert!((*e_probed).edit_data_from_convergence);
+                libc::close(saved_fd);
+            }
+
+            // 3. Write-then-read in the same pass marks was_read = true while keeping FILE_WRITE,
+            //    and log_rollback restores was_read back to false.
+            {
+                let s = Session::new();
+                let path = c"r26i01_write_then_read.dat";
+                open_file(&s, Q_OPWR, 1, path, TXP_KIND_TEX);
+                append_file(&s, 1, "HELLO");
+                let e = (*s.eng).st.table[1].entry;
+                assert!(!(*e).saved.was_read);
+                let snap = log_snapshot((*s.eng).log);
+                open_file(&s, Q_OPRD, 2, path, TXP_KIND_TEX);
+                assert!((*e).saved.was_read);
+                assert_eq!((*e).saved.level, FILE_WRITE);
+                log_rollback((*s.eng).log, snap);
+                assert!(!(*e).saved.was_read);
+            }
+
+            // 4. Warm-edit invalidation: updated write-only .idx/.bcf/.run.xml alongside
+            //    byte-stable read .aux/.dat converge immediately without stashing write-only
+            //    files; when a read custom.dat changes on a warm edit, only custom.dat is
+            //    stashed and triggers convergence.
+            {
+                let s = Session::new();
+                let aux = c"r26i01_warm.aux";
+                let dat = c"r26i01_warm.dat";
+                let idx = c"r26i01_warm.idx";
+                let bcf = c"r26i01_warm.bcf";
+                let rxml = c"r26i01_warm.run.xml";
+
+                let e_aux = txp_engine_find_file(s.eng, aux.as_ptr());
+                (*e_aux).edit_data = tbuf_from_copy(b"AUXV1".as_ptr().cast(), 5);
+                (*e_aux).edit_data_from_convergence = true;
+                let e_dat = txp_engine_find_file(s.eng, dat.as_ptr());
+                (*e_dat).edit_data = tbuf_from_copy(b"DATV1".as_ptr().cast(), 5);
+                (*e_dat).edit_data_from_convergence = true;
+
+                open_file(&s, Q_OPRD, 1, aux, TXP_KIND_TEX);
+                close_file(&s, 1);
+                open_file(&s, Q_OPRD, 1, dat, TXP_KIND_TEX);
+                close_file(&s, 1);
+
+                for (fid, name, payload) in [
+                    (1, aux, "AUXV1"),
+                    (2, dat, "DATV1"),
+                    (3, idx, "\\indexentry{warm}{2}\n"),
+                    (4, bcf, "<bcf>warm</bcf>\n"),
+                    (5, rxml, "<requests>warm</requests>\n"),
+                ] {
+                    open_file(&s, Q_OPWR, fid, name, TXP_KIND_TEX);
+                    append_file(&s, fid, payload);
+                    close_file(&s, fid);
+                }
+
+                let saved_fd = (*s.eng).processes[0].fd;
+                (*s.eng).processes[0].fd = -1;
+                txp_engine_start_finishing(s.eng);
+                assert!(!txp_engine_finish_convergence(s.eng));
+                (*s.eng).processes[0].fd = saved_fd;
+
+                let e_idx = txp_engine_find_file(s.eng, idx.as_ptr());
+                let e_bcf = txp_engine_find_file(s.eng, bcf.as_ptr());
+                let e_rxml = txp_engine_find_file(s.eng, rxml.as_ptr());
+                assert!((*e_idx).edit_data.is_null());
+                assert!((*e_bcf).edit_data.is_null());
+                assert!((*e_rxml).edit_data.is_null());
+
+                // Now warm edit updates read custom.dat to DATV2 -> must trigger convergence
+                // and stash DATV2 without touching write-only .idx/.bcf/.run.xml.
+                open_file(&s, Q_OPWR, 2, dat, TXP_KIND_TEX);
+                append_file(&s, 2, "DATV2");
+                close_file(&s, 2);
+                (*s.eng).processes[0].fd = -1;
+                txp_engine_start_finishing(s.eng);
+                assert!(txp_engine_finish_convergence(s.eng));
+                assert_eq!(
+                    std::slice::from_raw_parts((*(*e_dat).edit_data).data, (*(*e_dat).edit_data).len),
+                    b"DATV2"
+                );
+                assert!((*e_idx).edit_data.is_null());
+                assert!((*e_bcf).edit_data.is_null());
+                assert!((*e_rxml).edit_data.is_null());
+                libc::close(saved_fd);
+            }
         }
     }
 }

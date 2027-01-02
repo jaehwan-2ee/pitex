@@ -165,6 +165,7 @@ pub struct C2RustUnnamed {
     pub data: *mut tbuf,
     pub level: accesslevel,
     pub snap: mark_t,
+    pub was_read: bool,
 }
 pub type fileentry_t = fileentry_s;
 #[derive(Copy, Clone)]
