@@ -1189,18 +1189,26 @@ public enum GitSupport {
     }
 
     /// Exits with 0 when deleting the submodule folder at `path` loses nothing: it
-    /// is missing or empty, or its repository has no changes and no untracked files,
-    /// even when `status.showUntrackedFiles=no` (including inside nested submodules).
-    /// Without `keepsHistory` the repository must also use a gitfile (`-f "$p/.git"`)
-    /// so embedded `.git` history is not lost.
+    /// is missing or empty, or its repository and every nested repository inside it
+    /// have no changes and no untracked files, even when `status.showUntrackedFiles=no`
+    /// or an inner `.gitmodules` sets `submodule.<name>.ignore`.
+    /// Without `keepsHistory` every `.git` entry at any depth must also be a regular
+    /// gitfile (not a directory or symlink) so embedded `.git` history is not lost.
     public static func submoduleWorkArgs(_ path: String, keepsHistory: Bool) -> [String] {
         let alias =
             #"alias.pitex-submodule-work=!f() { shift; unset $(git rev-parse --local-env-vars); "#
-            + #"p=$2; case $p in -*) p="./$p" ;; esac; "#
+            + #"p=$2; [ -n "$p" ] || exit 0; case $p in /*|./*) ;; *) p="./$p" ;; esac; "#
             + #"if [ -L "$p" ] || [ ! -d "$p" ]; then exit 0; "#
-            + #"elif [ "$1" "$p/.git" ]; then "#
-            + #"s=$(git --no-optional-locks -c status.showUntrackedFiles=all -C "$p" status --porcelain --untracked-files=all --ignore-submodules=none); "#
-            + #"else s=$(ls -A -- "$p"); fi && [ -z "$s" ]; }; f"#
+            + #"elif [ -e "$p/.git" ] || [ -L "$p/.git" ]; then "#
+            + #"bad=$(find "$p" -name .git -prune -exec sh -c '"#
+            + #"m=$1; shift; for g in "$@"; do "#
+            + #"if [ ! -e "$g" ]; then printf x; exit 1; fi; "#
+            + #"if [ "$m" = -f ] && { [ -L "$g" ] || [ ! -f "$g" ]; }; then printf x; exit 1; fi; "#
+            + #"r=${g%/.git}; "#
+            + #"s=$(git --no-optional-locks -c status.showUntrackedFiles=all -C "$r" status --porcelain --untracked-files=all --ignore-submodules=none) || { printf x; exit 1; }; "#
+            + #"if [ -n "$s" ]; then printf x; exit 1; fi; "#
+            + #"done' sh "$1" {} +) && [ -z "$bad" ]; "#
+            + #"else s=$(ls -A -- "$p") && [ -z "$s" ]; fi; }; f"#
         let repository = keepsHistory ? "-e" : "-f"
         return ["-c", alias, "pitex-submodule-work", "--", repository, path]
     }

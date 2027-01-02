@@ -10,6 +10,7 @@ use gtk4::prelude::*;
 use sourceview5::prelude::ViewExt;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
 
 const MULTI_SEL_TAG: &str = "pitex-multi-sel";
 
@@ -23,10 +24,14 @@ pub struct MultiCursorController {
     sel_rgba: RefCell<gdk::RGBA>,
     caret_rgba: RefCell<gdk::RGBA>,
     buffer_handlers: RefCell<Vec<gtk4::glib::SignalHandlerId>>,
+    overwrite_handler: RefCell<Option<gtk4::glib::SignalHandlerId>>,
+    im_handler: RefCell<Option<gtk4::glib::SignalHandlerId>>,
     /// The view's own input method, for as long as it is editable.
     input_method: Option<gtk4::IMContext>,
-    /// GtkTextView's handler for committed text is blocked.
-    owns_commits: Cell<bool>,
+    /// GtkTextView's `commit` handler is blocked (multi-cursor or overwrite mode).
+    commit_blocked: Cell<bool>,
+    /// GtkTextView's `preedit-start` handler is blocked (multi-cursor only).
+    preedit_start_blocked: Cell<bool>,
 }
 
 impl Drop for MultiCursorController {
@@ -34,7 +39,24 @@ impl Drop for MultiCursorController {
         for id in self.buffer_handlers.borrow_mut().drain(..) {
             self.buffer.disconnect(id);
         }
-        self.clear();
+        if let Some(id) = self.overwrite_handler.borrow_mut().take() {
+            let connected = unsafe {
+                gtk4::glib::gobject_ffi::g_signal_handler_is_connected(
+                    self.view.as_ptr().cast(),
+                    id.as_raw(),
+                ) != 0
+            };
+            if connected {
+                self.view.disconnect(id);
+            }
+        }
+        if let (Some(im), Some(id)) = (&self.input_method, self.im_handler.borrow_mut().take()) {
+            im.disconnect(id);
+        }
+        self.carets.borrow_mut().take();
+        self.clear_tags();
+        self.set_im_signal_blocked(b"preedit-start\0", &self.preedit_start_blocked, false);
+        self.set_im_signal_blocked(b"commit\0", &self.commit_blocked, false);
     }
 }
 
@@ -57,8 +79,11 @@ impl MultiCursorController {
             sel_rgba: RefCell::new(gdk::RGBA::new(0.24, 0.52, 0.96, 0.28)),
             caret_rgba: RefCell::new(gdk::RGBA::new(0.15, 0.15, 0.15, 0.9)),
             buffer_handlers: RefCell::new(Vec::new()),
+            overwrite_handler: RefCell::new(None),
+            im_handler: RefCell::new(None),
             input_method: crate::app_ui::key_controllers(&view).find_map(|keys| keys.im_context()),
-            owns_commits: Cell::new(false),
+            commit_blocked: Cell::new(false),
+            preedit_start_blocked: Cell::new(false),
         });
 
         let weak = Rc::downgrade(&controller);
@@ -92,36 +117,46 @@ impl MultiCursorController {
         controller.buffer_handlers.borrow_mut().extend([changed_id, moved_id]);
         if let Some(input_method) = &controller.input_method {
             let weak = Rc::downgrade(&controller);
-            input_method.connect_commit(move |_, text| {
+            let im_id = input_method.connect_commit(move |_, text| {
                 let Some(ctrl) = weak.upgrade() else { return };
-                let carets = ctrl.carets.borrow().clone().filter(|_| ctrl.owns_commits.get());
+                if !ctrl.commit_blocked.get() {
+                    return;
+                }
+                let carets = ctrl.carets.borrow().clone().filter(CaretSet::is_multi);
                 if let Some(carets) = carets {
                     let (edits, next) = carets.insert(text);
                     ctrl.apply_edits(&edits, next);
+                } else if ctrl.view.overwrites() {
+                    ctrl.commit_overwrite(text);
                 }
             });
+            *controller.im_handler.borrow_mut() = Some(im_id);
         }
+        let weak_overwrite = Rc::downgrade(&controller);
+        let overwrite_id = view.connect_overwrite_notify(move |_| {
+            if let Some(ctrl) = weak_overwrite.upgrade() {
+                ctrl.sync_im_blocks();
+            }
+        });
+        *controller.overwrite_handler.borrow_mut() = Some(overwrite_id);
+        controller.sync_im_blocks();
 
         controller
     }
 
-    /// While several carets are active, text the input method commits goes to
-    /// each of them. GtkTextView deletes its own selection at `preedit-start`
-    /// and inserts committed text at its own caret only, so both of its
-    /// handlers (connected with the view as data) stay blocked.
-    fn own_commits(&self, own: bool) {
+    fn set_im_signal_blocked(&self, name: &[u8], blocked: &Cell<bool>, want: bool) {
         use gtk4::glib::{gobject_ffi, translate::IntoGlib};
         let Some(input_method) = &self.input_method else { return };
-        if self.owns_commits.get() == own {
+        if blocked.get() == want {
             return;
         }
-        let toggle = if own {
+        let toggle = if want {
             gobject_ffi::g_signal_handlers_block_matched
         } else {
             gobject_ffi::g_signal_handlers_unblock_matched
         };
         let im_type = gtk4::IMContext::static_type().into_glib();
-        let toggle_signal = |name: &[u8]| unsafe {
+        let found = unsafe {
             toggle(
                 input_method.as_ptr().cast(),
                 gobject_ffi::G_SIGNAL_MATCH_ID | gobject_ffi::G_SIGNAL_MATCH_DATA,
@@ -132,11 +167,48 @@ impl MultiCursorController {
                 self.view.as_ptr().cast(),
             )
         };
-        let found = toggle_signal(b"commit\0");
-        if found > 0 {
-            toggle_signal(b"preedit-start\0");
+        blocked.set(want && found > 0);
+    }
+
+    /// Single owner for blocking GtkTextView's `commit` and `preedit-start`
+    /// handlers:
+    /// - Multi-cursor blocks both so `preedit-start` keeps selections intact
+    ///   and `commit` fans out to every caret.
+    /// - Single-caret overwrite mode (plain `Insert` or Vim `R`) blocks
+    ///   `commit` so we can replace graphemes without GtkTextView calling
+    ///   `reset_im_context()` mid-syllable and corrupting IBus Hangul.
+    fn sync_im_blocks(&self) {
+        let multi = self.is_multi();
+        self.set_im_signal_blocked(b"commit\0", &self.commit_blocked, multi || self.view.overwrites());
+        self.set_im_signal_blocked(
+            b"preedit-start\0",
+            &self.preedit_start_blocked,
+            multi && self.commit_blocked.get(),
+        );
+    }
+
+    fn commit_overwrite(&self, text: &str) {
+        if !self.view.is_editable() || text.is_empty() {
+            return;
         }
-        self.owns_commits.set(own && found > 0);
+        self.buffer.begin_user_action();
+        if self.buffer.has_selection() {
+            self.buffer.delete_selection(true, true);
+        } else if !text.contains(['\n', '\r']) {
+            let mut start = self.buffer.iter_at_mark(&self.buffer.get_insert());
+            let mut end = start;
+            for _ in 0..text.graphemes(true).count() {
+                if end.ends_line() || end.is_end() || !end.forward_cursor_position() {
+                    break;
+                }
+            }
+            if start != end {
+                self.buffer.delete_interactive(&mut start, &mut end, true);
+            }
+        }
+        self.buffer.insert_interactive_at_cursor(text, true);
+        self.buffer.end_user_action();
+        self.view.scroll_mark_onscreen(&self.buffer.get_insert());
     }
 
     pub fn overlay(&self) -> &gtk4::DrawingArea {
@@ -163,10 +235,22 @@ impl MultiCursorController {
 
     pub fn clear(&self) {
         if self.carets.borrow_mut().take().is_some() {
-            self.own_commits(false);
+            self.sync_im_blocks();
             self.clear_tags();
             self.overlay.queue_draw();
         }
+    }
+
+    /// Flushes any active IME composition to all carets before clearing back to
+    /// a single caret, so clicking elsewhere mid-composition keeps the final
+    /// syllable on every caret.
+    pub fn commit_and_clear(&self) {
+        if self.is_multi() {
+            if let Some(im) = &self.input_method {
+                im.reset();
+            }
+        }
+        self.clear();
     }
 
     /// Drops multi-cursor state when any active caret or selection touches a
@@ -342,7 +426,6 @@ impl MultiCursorController {
         self.view.scroll_mark_onscreen(&self.buffer.get_insert());
 
         self.clear_tags();
-        self.own_commits(carets.is_multi());
         if carets.is_multi() {
             let tag = self.ensure_sel_tag();
             for (idx, range) in carets.ranges().iter().enumerate() {
@@ -357,6 +440,7 @@ impl MultiCursorController {
         } else {
             *self.carets.borrow_mut() = None;
         }
+        self.sync_im_blocks();
         self.overlay.queue_draw();
     }
 
@@ -421,6 +505,8 @@ mod tests {
         a_caret_moved_elsewhere_drops_the_recorded_selections();
         crlf_line_endings_are_never_split_by_moves_or_deletes();
         ime_composition_replaces_all_selected_occurrences();
+        click_away_during_ime_composition_flushes_final_syllable_to_all_carets();
+        overwrite_mode_commit_replaces_graphemes_without_resetting_im_context();
     }
 
     fn add_next_occurrence_and_edit_updates_all_carets_in_one_undo() {
@@ -559,10 +645,207 @@ mod tests {
         let mut end = buffer.end_iter();
         buffer.insert(&mut end, "!");
         assert!(!mc.is_multi(), "external edit during preedit must drop extra carets");
-        assert!(!mc.owns_commits.get());
+        assert!(!mc.commit_blocked.get());
+        assert!(!mc.preedit_start_blocked.get());
 
         im.emit_by_name::<()>("commit", &[&"X"]);
         let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
         assert_eq!(text.as_str(), "First line\nX text\n!");
+    }
+
+    /// R23D-06: clicking away while composing in multi-cursor flushes the IM
+    /// context before clearing secondary carets so the final syllable lands on
+    /// every caret once (never dropped from secondary carets, never doubled).
+    fn click_away_during_ime_composition_flushes_final_syllable_to_all_carets() {
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text("First line of text.\nFirst text follows.\n");
+        let view = sourceview5::View::with_buffer(&buffer);
+        let mc = MultiCursorController::new(view.clone(), buffer.clone());
+
+        buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(5));
+        mc.add_next_occurrence();
+        assert_eq!(mc.ranges(), vec![0..5, 20..25]);
+
+        let im = mc.input_method.as_ref().expect("view has an input method");
+        im.emit_by_name::<()>("preedit-start", &[]);
+        im.emit_by_name::<()>("commit", &[&"한"]);
+        assert!(mc.is_multi());
+        assert!(mc.commit_blocked.get());
+
+        // Simulate the IM context committing its in-flight syllable during
+        // `view.reset_im_context()` while `commit_and_clear()` is running.
+        // We hook the IM class's `reset` vfunc for the scope of this check and
+        // restore it before leaving.
+        let im_clone = im.clone();
+        let reset_calls = Rc::new(Cell::new(0usize));
+        {
+            let reset_calls_cb = reset_calls.clone();
+            let _guard = ResetHook::install(im, move || {
+                reset_calls_cb.set(reset_calls_cb.get() + 1);
+                im_clone.emit_by_name::<()>("commit", &[&"글"]);
+                im_clone.emit_by_name::<()>("preedit-end", &[]);
+            });
+            mc.commit_and_clear();
+        }
+        assert!(!mc.is_multi());
+        assert!(!mc.commit_blocked.get());
+        assert!(!mc.preedit_start_blocked.get());
+        assert_eq!(reset_calls.get(), 1, "commit_and_clear must flush the IM context once");
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(text.as_str(), "한글 line of text.\n한글 text follows.\n");
+    }
+
+    /// R23D-08: overwrite-mode IM commits replace graphemes without invoking
+    /// GtkTextView's overwrite commit path (which resets the IM context
+    /// mid-syllable) and cooperate cleanly with multi-cursor and Drop.
+    fn overwrite_mode_commit_replaces_graphemes_without_resetting_im_context() {
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text("First line of text.\n");
+        let view = sourceview5::View::with_buffer(&buffer);
+        let mc = MultiCursorController::new(view.clone(), buffer.clone());
+        let im = mc.input_method.as_ref().expect("view has an input method").clone();
+
+        assert!(!mc.commit_blocked.get());
+        view.set_overwrite(true);
+        assert!(mc.commit_blocked.get(), "overwrite mode must own commits");
+        assert!(!mc.preedit_start_blocked.get(), "single-caret overwrite keeps preedit-start");
+
+        // Multi-syllable Korean commits in overwrite mode must replace one
+        // grapheme each and must NOT call IMContext::reset().
+        buffer.place_cursor(&buffer.start_iter());
+        let resets = Rc::new(Cell::new(0usize));
+        {
+            let resets_cb = resets.clone();
+            let _guard = ResetHook::install(&im, move || resets_cb.set(resets_cb.get() + 1));
+            im.emit_by_name::<()>("commit", &[&"한"]);
+            im.emit_by_name::<()>("commit", &[&"글"]);
+        }
+        assert_eq!(resets.get(), 0, "overwrite commit must never reset the IM context");
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(text.as_str(), "한글rst line of text.\n");
+
+        // Single undo reverts the last overwritten syllable cleanly.
+        buffer.undo();
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(text.as_str(), "한irst line of text.\n");
+
+        // Combining mark counts as 1 grapheme; multi-syllable commit replaces 2.
+        buffer.set_text("abcdef\n");
+        buffer.place_cursor(&buffer.start_iter());
+        im.emit_by_name::<()>("commit", &[&"e\u{0301}"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "e\u{0301}bcdef\n"
+        );
+        im.emit_by_name::<()>("commit", &[&"가나"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "e\u{0301}가나def\n"
+        );
+
+        // Line breaks (\n and \r\n) and EOF are never overwritten.
+        buffer.set_text("ab\r\ncd");
+        buffer.place_cursor(&buffer.iter_at_offset(2));
+        im.emit_by_name::<()>("commit", &[&"한"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "ab한\r\ncd"
+        );
+        buffer.place_cursor(&buffer.end_iter());
+        im.emit_by_name::<()>("commit", &[&"글"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "ab한\r\ncd글"
+        );
+
+        // Active selection is replaced without deleting the char after it.
+        buffer.set_text("First line\n");
+        buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(2));
+        im.emit_by_name::<()>("commit", &[&"X"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "Xrst line\n"
+        );
+
+        // Cooperation with multi-cursor while overwrite mode is active.
+        buffer.set_text("foo bar foo\n");
+        buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(3));
+        mc.add_next_occurrence();
+        assert!(mc.is_multi());
+        assert!(mc.commit_blocked.get());
+        assert!(mc.preedit_start_blocked.get());
+        im.emit_by_name::<()>("commit", &[&"한"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "한 bar 한\n"
+        );
+        mc.clear();
+        assert!(!mc.is_multi());
+        assert!(!mc.preedit_start_blocked.get());
+        assert!(mc.commit_blocked.get(), "commit stays blocked while overwrite mode is still on");
+
+        // Leaving overwrite mode hands commits back to GtkTextView.
+        view.set_overwrite(false);
+        assert!(!mc.commit_blocked.get());
+        buffer.place_cursor(&buffer.start_iter());
+        im.emit_by_name::<()>("commit", &[&"Z"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "Z한 bar 한\n"
+        );
+
+        // Dropping the controller while overwrite mode is active unblocks GtkTextView.
+        view.set_overwrite(true);
+        assert!(mc.commit_blocked.get());
+        drop(mc);
+        buffer.set_text("ab");
+        buffer.place_cursor(&buffer.start_iter());
+        view.set_overwrite(false);
+        im.emit_by_name::<()>("commit", &[&"Q"]);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+            "Qab"
+        );
+    }
+
+    /// Temporarily intercepts `GtkIMContextClass::reset` on the given context's
+    /// GObject class and restores the original vfunc on drop.
+    struct ResetHook {
+        klass: *mut gtk4::ffi::GtkIMContextClass,
+        orig: Option<unsafe extern "C" fn(*mut gtk4::ffi::GtkIMContext)>,
+    }
+
+    thread_local! {
+        static RESET_CALLBACK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+
+    unsafe extern "C" fn test_reset_trampoline(_ctx: *mut gtk4::ffi::GtkIMContext) {
+        RESET_CALLBACK.with(|slot| {
+            if let Some(cb) = slot.borrow_mut().as_mut() {
+                cb();
+            }
+        });
+    }
+
+    impl ResetHook {
+        fn install(im: &gtk4::IMContext, cb: impl FnMut() + 'static) -> Self {
+            RESET_CALLBACK.with(|slot| *slot.borrow_mut() = Some(Box::new(cb)));
+            unsafe {
+                let instance: *mut gtk4::glib::gobject_ffi::GTypeInstance = im.as_ptr().cast();
+                let klass: *mut gtk4::ffi::GtkIMContextClass = (*instance).g_class.cast();
+                let orig = (*klass).reset;
+                (*klass).reset = Some(test_reset_trampoline);
+                Self { klass, orig }
+            }
+        }
+    }
+
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            unsafe {
+                (*self.klass).reset = self.orig;
+            }
+            RESET_CALLBACK.with(|slot| *slot.borrow_mut() = None);
+        }
     }
 }

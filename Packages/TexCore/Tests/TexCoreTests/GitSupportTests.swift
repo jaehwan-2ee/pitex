@@ -2149,4 +2149,270 @@ final class GitSupportTests: XCTestCase {
             }
         }
     }
+
+    /// Runs `git` in `dir`, returning `(exitCode, stdout, stderr)`.
+    private func runGitResult(_ args: [String], in dir: URL) throws -> GitCommandResult {
+        let p = Process(), out = Pipe(), err = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = args
+        p.currentDirectoryURL = dir
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        try p.run()
+        let outData = out.fileHandleForReading.readDataToEndOfFile()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return GitCommandResult(
+            code: p.terminationStatus,
+            stdout: String(decoding: outData, as: UTF8.self),
+            stderr: String(decoding: errData, as: UTF8.self)
+        )
+    }
+
+    private func initSeededRepo(at dir: URL, file: String = "a.tex", content: String = "seed\n") throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for args in [
+            ["init", "-q", "-b", "main"],
+            ["config", "user.name", "Pitex Test"],
+            ["config", "user.email", "test@example.invalid"],
+        ] {
+            XCTAssertEqual(try runGitResult(args, in: dir).code, 0)
+        }
+        try Data(content.utf8).write(to: dir.appendingPathComponent(file))
+        XCTAssertEqual(try runGitResult(["add", "."], in: dir).code, 0)
+        XCTAssertEqual(try runGitResult(["commit", "-q", "-m", "init"], in: dir).code, 0)
+    }
+
+    /// R23D-01 Case A + clean control: 3-level nested submodule `lib/mid/deep` with
+    /// `submodule.deep.ignore` set to `all`, `dirty`, or `untracked` in `mid/.gitmodules`.
+    func testR23D01NestedSubmoduleIgnoreModesRefuseDirtyAndAllowCleanControl() throws {
+        for ignoreMode in ["all", "dirty", "untracked"] {
+            let base = FileManager.default.temporaryDirectory
+                .appendingPathComponent("pitex-r23d01-a-\(ignoreMode)-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: base) }
+
+            let deepSrc = base.appendingPathComponent("deep-src")
+            let midSrc = base.appendingPathComponent("mid-src")
+            let libSrc = base.appendingPathComponent("lib-src")
+            let outer = base.appendingPathComponent("outer")
+
+            try initSeededRepo(at: deepSrc, file: "d.tex", content: "deep\n")
+            try initSeededRepo(at: midSrc, file: "m.tex", content: "mid\n")
+            XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "add", deepSrc.path, "deep"], in: midSrc).code, 0)
+            XCTAssertEqual(try runGitResult(["config", "-f", ".gitmodules", "submodule.deep.ignore", ignoreMode], in: midSrc).code, 0)
+            XCTAssertEqual(try runGitResult(["add", ".gitmodules", "deep"], in: midSrc).code, 0)
+            XCTAssertEqual(try runGitResult(["commit", "-q", "-m", "add deep"], in: midSrc).code, 0)
+
+            try initSeededRepo(at: libSrc, file: "l.tex", content: "lib\n")
+            XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "add", midSrc.path, "mid"], in: libSrc).code, 0)
+            XCTAssertEqual(try runGitResult(["commit", "-q", "-m", "add mid"], in: libSrc).code, 0)
+
+            try initSeededRepo(at: outer, file: "main.tex", content: "main\n")
+            XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "add", libSrc.path, "lib"], in: outer).code, 0)
+            XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "update", "--init", "--recursive"], in: outer).code, 0)
+
+            // Clean 3-level gitfile control: allowed for both keepsHistory modes even with ignore=<mode>.
+            XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0, "clean control keepsHistory=false (\(ignoreMode))")
+            XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: true), in: outer).code, 0, "clean control keepsHistory=true (\(ignoreMode))")
+
+            // Untracked file in deep submodule must be refused for both keepsHistory modes.
+            let draft = outer.appendingPathComponent("lib/mid/deep/UNSAVED_DRAFT.tex")
+            try Data("precious\n".utf8).write(to: draft)
+            XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0, "untracked deep draft must be refused (\(ignoreMode))")
+            XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: true), in: outer).code, 0, "untracked deep draft must be refused with keepsHistory=true (\(ignoreMode))")
+            try FileManager.default.removeItem(at: draft)
+
+            // Modified tracked file in deep submodule must also be refused.
+            let deepFile = outer.appendingPathComponent("lib/mid/deep/d.tex")
+            try Data("modified deep\n".utf8).write(to: deepFile)
+            XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0, "modified deep file must be refused (\(ignoreMode))")
+            try Data("deep\n".utf8).write(to: deepFile)
+
+            // Restored clean state passes again.
+            XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0, "restored clean control (\(ignoreMode))")
+        }
+    }
+
+    /// R23D-01 Case B: 2-level nested submodule `lib/nested` with embedded `.git` directory
+    /// and unpushed local commit must be refused when `keepsHistory: false`, allowed when
+    /// `keepsHistory: true` if clean, and refused when `keepsHistory: true` if dirty.
+    func testR23D01NestedEmbeddedGitDirectoryRespectsKeepsHistory() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-r23d01-b-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fm = FileManager.default
+
+        let nestedSrc = base.appendingPathComponent("nested-src")
+        let subSrc = base.appendingPathComponent("sub-src")
+        let outer = base.appendingPathComponent("outer")
+        try initSeededRepo(at: nestedSrc, file: "n.tex", content: "base\n")
+        try initSeededRepo(at: subSrc, file: "s.tex", content: "sub\n")
+        try initSeededRepo(at: outer, file: "lib", content: "committed file\n")
+
+        XCTAssertEqual(try runGitResult(["rm", "-qf", "lib"], in: outer).code, 0)
+        XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSrc.path, "lib"], in: outer).code, 0)
+        let libDir = outer.appendingPathComponent("lib")
+        XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "add", nestedSrc.path, "nested"], in: libDir).code, 0)
+        XCTAssertEqual(try runGitResult(["-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "add nested"], in: libDir).code, 0)
+
+        // Un-absorb `lib/nested/.git` from a gitfile into an embedded `.git` directory.
+        let nestedDir = libDir.appendingPathComponent("nested")
+        let nestedDotGit = nestedDir.appendingPathComponent(".git")
+        let gitfile = try String(contentsOf: nestedDotGit, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertTrue(gitfile.hasPrefix("gitdir: "))
+        let relGitDir = String(gitfile.dropFirst("gitdir: ".count))
+        let realGitDir = nestedDir.appendingPathComponent(relGitDir).standardizedFileURL
+        try fm.removeItem(at: nestedDotGit)
+        try fm.copyItem(at: realGitDir, to: nestedDotGit)
+        try fm.removeItem(at: realGitDir)
+        _ = try runGitResult(["config", "--file", nestedDotGit.appendingPathComponent("config").path, "--unset", "core.worktree"], in: outer)
+
+        // Make an unpushed local commit inside `lib/nested` and record it in `lib` so both repos are clean.
+        try Data("unpushed local commit\n".utf8).write(to: nestedDir.appendingPathComponent("precious.tex"))
+        XCTAssertEqual(try runGitResult(["add", "precious.tex"], in: nestedDir).code, 0)
+        XCTAssertEqual(try runGitResult(["-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "unpushed"], in: nestedDir).code, 0)
+        XCTAssertEqual(try runGitResult(["add", "nested"], in: libDir).code, 0)
+        XCTAssertEqual(try runGitResult(["-c", "user.name=Pitex Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "bump nested"], in: libDir).code, 0)
+
+        // Outer `lib/.git` is still a regular gitfile, while `lib/nested/.git` is an embedded directory.
+        XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0)
+        XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: true), in: outer).code, 0)
+
+        // Full discardPreflight on staged typeChanged `lib` refuses and keeps `lib/nested/.git` intact.
+        let typeChange = GitChange(path: "lib", originalPath: nil, kind: .typeChanged, staged: true)
+        let refusal = await GitSupport.discardPreflight(typeChange, in: outer, isRemote: false) { args in
+            (try? self.runGitResult(args, in: outer)) ?? GitCommandResult(code: -1, stdout: "", stderr: "spawn failed")
+        }
+        XCTAssertEqual(refusal, GitSupport.submoduleWorkRefusalMessage("lib"))
+        XCTAssertTrue(fm.fileExists(atPath: nestedDotGit.path))
+
+        // Dirty file in `lib/nested` refuses even when `keepsHistory: true`.
+        try Data("unsaved\n".utf8).write(to: nestedDir.appendingPathComponent("draft.tex"))
+        XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: true), in: outer).code, 0)
+    }
+
+    /// R23D-01 tricky path names: spaces, single/double quotes, `$`, leading `-`, leading `!`, Unicode.
+    func testR23D01SubmoduleWorkArgsHandlesTrickyPathNames() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-r23d01-names-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let src = base.appendingPathComponent("src")
+        let outer = base.appendingPathComponent("outer")
+        try initSeededRepo(at: src)
+        try initSeededRepo(at: outer)
+
+        let names = [
+            "sub with spaces",
+            "sub'single\"double",
+            "sub$HOME",
+            "-sub",
+            "!bang",
+            "한글 서브",
+        ]
+        for (index, name) in names.enumerated() {
+            if name.hasPrefix("-") {
+                // `git submodule add` has a known upstream bug invoking `git add` on leading-dash paths;
+                // `clone --separate-git-dir` produces the identical gitfile submodule layout.
+                let gitDir = base.appendingPathComponent("modules-\(index)")
+                let cloneResult = try runGitResult(
+                    ["-c", "protocol.file.allow=always", "clone", "-q", "--separate-git-dir", gitDir.path, src.path, "./\(name)"],
+                    in: outer
+                )
+                XCTAssertEqual(cloneResult.code, 0, "clone failed for \(name): \(cloneResult.stderr)")
+            } else {
+                let addResult = try runGitResult(
+                    ["-c", "protocol.file.allow=always", "submodule", "-q", "add", "--name", "tricky\(index)", "--", src.path, name],
+                    in: outer
+                )
+                XCTAssertEqual(addResult.code, 0, "submodule add failed for \(name): \(addResult.stderr)")
+            }
+            XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs(name, keepsHistory: false), in: outer).code, 0, "clean gitfile \(name)")
+            XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs(name, keepsHistory: true), in: outer).code, 0, "clean keepsHistory=true \(name)")
+
+            let draft = outer.appendingPathComponent(name).appendingPathComponent("dirty.tex")
+            try Data("dirty\n".utf8).write(to: draft)
+            XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs(name, keepsHistory: false), in: outer).code, 0, "dirty \(name) keepsHistory=false")
+            XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs(name, keepsHistory: true), in: outer).code, 0, "dirty \(name) keepsHistory=true")
+            try FileManager.default.removeItem(at: draft)
+        }
+    }
+
+    /// R23D-01 symlink safety & non-git directory boundaries: symlinks inside a submodule
+    /// pointing outside to a dirty git repo must not be traversed; symlinked `.git` must be
+    /// refused when `keepsHistory: false`; empty vs non-empty non-git dirs preserve existing behavior.
+    func testR23D01SubmoduleWorkArgsSymlinkAndDirectorySafety() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-r23d01-sym-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fm = FileManager.default
+
+        let outsideDirty = base.appendingPathComponent("outside-dirty")
+        try initSeededRepo(at: outsideDirty, file: "o.tex", content: "outside\n")
+        try Data("untracked\n".utf8).write(to: outsideDirty.appendingPathComponent("dirty.tex"))
+
+        let subSrc = base.appendingPathComponent("sub-src")
+        try initSeededRepo(at: subSrc)
+        try fm.createSymbolicLink(
+            atPath: subSrc.appendingPathComponent("ext_link").path,
+            withDestinationPath: outsideDirty.path
+        )
+        XCTAssertEqual(try runGitResult(["add", "ext_link"], in: subSrc).code, 0)
+        XCTAssertEqual(try runGitResult(["commit", "-q", "-m", "add symlink to outside dirty repo"], in: subSrc).code, 0)
+
+        let outer = base.appendingPathComponent("outer")
+        try initSeededRepo(at: outer)
+        XCTAssertEqual(try runGitResult(["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSrc.path, "lib"], in: outer).code, 0)
+
+        // Clean submodule containing a tracked symlink to a dirty external repo must NOT follow the symlink.
+        XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0)
+        XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: true), in: outer).code, 0)
+
+        // Top-level symlink pointing to a dirty repo exits 0 (not followed).
+        try fm.createSymbolicLink(
+            atPath: outer.appendingPathComponent("top_link").path,
+            withDestinationPath: outsideDirty.path
+        )
+        XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs("top_link", keepsHistory: false), in: outer).code, 0)
+
+        // Empty non-git directory exits 0; non-empty non-git directory exits non-zero.
+        let emptyDir = outer.appendingPathComponent("empty_dir")
+        try fm.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+        XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs("empty_dir", keepsHistory: false), in: outer).code, 0)
+        try Data("note\n".utf8).write(to: emptyDir.appendingPathComponent("note.tex"))
+        XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("empty_dir", keepsHistory: false), in: outer).code, 0)
+
+        // Symlinked `.git` pointing to a regular gitfile must still be refused when keepsHistory=false.
+        let realGitFile = outer.appendingPathComponent("lib/.git")
+        let movedGitFile = base.appendingPathComponent("moved-gitfile")
+        try fm.moveItem(at: realGitFile, to: movedGitFile)
+        try fm.createSymbolicLink(atPath: realGitFile.path, withDestinationPath: movedGitFile.path)
+        XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0)
+        // Restore gitfile.
+        try fm.removeItem(at: realGitFile)
+        try fm.moveItem(at: movedGitFile, to: realGitFile)
+        XCTAssertEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0)
+
+        // Broken nested `.git` symlink must fail closed for both keepsHistory modes.
+        let brokenSub = outer.appendingPathComponent("lib/broken_sub")
+        try fm.createDirectory(at: brokenSub, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: brokenSub.appendingPathComponent(".git").path,
+            withDestinationPath: base.appendingPathComponent("does-not-exist").path
+        )
+        XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0)
+        XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: true), in: outer).code, 0)
+        try fm.removeItem(at: brokenSub)
+
+        // Unreadable subdirectory inside submodule fails closed (non-root).
+        if geteuid() != 0 {
+            let locked = outer.appendingPathComponent("lib/locked")
+            try fm.createDirectory(at: locked, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+            XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: false), in: outer).code, 0)
+            XCTAssertNotEqual(try runGitResult(GitSupport.submoduleWorkArgs("lib", keepsHistory: true), in: outer).code, 0)
+        }
+    }
 }
